@@ -1,0 +1,35 @@
+[package]
+name = "gr-sim-cpu-rtos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Unicorn 2.1.5 ARM32 Cortex-A7 + VFPv4/NEON A7RTOS emulator, in-RAM code-cave overlay, and real-image 2D AF benchmark runner for Ricoh GR III/IIIx/IV"
+
+[lib]
+name = "gr_sim_cpu_rtos"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gr-rtos-emu"
+path = "src/main.rs"
+
+[dependencies]
+gr-af-core = { path = "../../../af/core" }
+gr-af-hooks = { path = "../../../af/hooks" }
+gr-fw = { path = "../../../fw" }
+gr-sim-camera = { path = "../../../sim/camera" }
+gr-sim-eval = { path = "../../../sim/eval" }
+gr-sim-world = { path = "../../../sim/world" }
+hex.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+unicorn-engine.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

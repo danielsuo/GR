@@ -1,0 +1,208 @@
+{
+  "schema_version": "1.0.0",
+  "model_name": "phase_conf_mlp_v1_8x16x1_int8_relu",
+  "license": "MIT OR Apache-2.0",
+  "provenance": "Self-trained clean-room via `python3 scripts/train_phase_conf_mlp.py --seed 20261224 --epochs 36` using deterministic QAT (straight-through INT8 estimator) on stock-Unicorn ZAF subwindow features exported strictly from the 45-scene `train` split of `data/manifest.json` (`gr-rtos-emu export-zaf-train --draws 3`), with checkpoint & per-body operating thresholds selected strictly on the 30-scene `val` split (`holdout_scenes_used = 0`; zero proprietary firmware bytes; zero third-party model weights).",
+  "split_lock_sha256": "a26103a9d642c133583b86dcf35a4d68b2f0951716f54ea4ebd53d48feafdcde",
+  "train_scenes": 45,
+  "val_scenes": 30,
+  "holdout_scenes_used": 0,
+  "seed": 20261224,
+  "weights_sha256": "4c67f8beff5b231dc799aa428a6bb3d2e509eb35718894afdb384bf99e70f96a",
+  "w1": [
+    [
+      49,
+      14,
+      18,
+      2,
+      21,
+      -3,
+      23,
+      9
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      3,
+      2,
+      4,
+      -5,
+      -1,
+      -2,
+      -4,
+      1
+    ],
+    [
+      2,
+      1,
+      1,
+      -3,
+      -1,
+      -1,
+      -2,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      2,
+      0
+    ],
+    [
+      -7,
+      11,
+      -15,
+      30,
+      -33,
+      -4,
+      48,
+      2
+    ],
+    [
+      4,
+      4,
+      7,
+      -7,
+      -2,
+      -3,
+      -7,
+      2
+    ],
+    [
+      1,
+      0,
+      0,
+      1,
+      0,
+      0,
+      1,
+      0
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      2,
+      -25,
+      2,
+      -1,
+      56,
+      2,
+      -9,
+      -10
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    [
+      0,
+      -1,
+      1,
+      0,
+      2,
+      0,
+      -2,
+      -1
+    ],
+    [
+      2,
+      -25,
+      1,
+      0,
+      55,
+      3,
+      -10,
+      -10
+    ],
+    [
+      -13,
+      -5,
+      3,
+      27,
+      19,
+      24,
+      19,
+      9
+    ],
+    [
+      -6,
+      -3,
+      -1,
+      35,
+      20,
+      16,
+      27,
+      11
+    ],
+    [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ]
+  ],
+  "w2": [
+    37,
+    0,
+    7,
+    4,
+    0,
+    33,
+    12,
+    1,
+    0,
+    -51,
+    0,
+    -2,
+    -50,
+    -23,
+    -28,
+    0
+  ],
+  "b2": -3,
+  "operating_gr3": {
+    "min_confidence_q8": 140,
+    "soft_attenuate": false,
+    "max_flip_pct_q7": 32
+  },
+  "operating_gr3x": {
+    "min_confidence_q8": 128,
+    "soft_attenuate": false,
+    "max_flip_pct_q7": 32
+  },
+  "operating_gr4": {
+    "min_confidence_q8": 126,
+    "soft_attenuate": false,
+    "max_flip_pct_q7": 32
+  }
+}

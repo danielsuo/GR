@@ -465,7 +465,8 @@ fn summarize(spec: &CameraSpec, outcomes: &[TrialOutcome]) -> Scorecard {
     summarize_at_aperture(spec, spec.optics.max_aperture_f, outcomes)
 }
 
-pub(crate) fn summarize_at_aperture(
+/// Summarizes trial outcomes against `spec`'s critical and standard APS-C CoC at `aperture_f`.
+pub fn summarize_at_aperture(
     spec: &CameraSpec,
     aperture_f: f64,
     outcomes: &[TrialOutcome],

@@ -15,8 +15,8 @@ pub use eval2d::{
     DEFAULT_RGBD_THREADS,
 };
 pub use metrics::{
-    evaluate_regime, evaluate_suite, run_trial, CocScorecard, FalseLockKind, RegimeScorecard,
-    Scorecard, SeedRange, SeedSplit, SeedSplitError, TrialOutcome,
+    evaluate_regime, evaluate_suite, run_trial, summarize_at_aperture, CocScorecard, FalseLockKind,
+    RegimeScorecard, Scorecard, SeedRange, SeedSplit, SeedSplitError, TrialOutcome,
 };
 pub use optimize::{
     hill_climb, objective_score, HillClimbConfig, HillClimbReport, ObjectiveWeights,

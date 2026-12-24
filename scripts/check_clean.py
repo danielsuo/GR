@@ -83,17 +83,63 @@ def check_files(root: Path) -> int:
 def check_af_isolation(root: Path) -> None:
     meta = json.loads(
         subprocess.check_output(
-            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            ["cargo", "metadata", "--format-version", "1"],
             cwd=root,
         )
     )
-    for pkg in meta["packages"]:
-        if pkg["name"] in ("gr-fw", "gr-wasm", "gr-cli", "gr-af-core", "gr-af-vision"):
-            for dep in pkg["dependencies"]:
-                if dep["name"].startswith("gr-sim-") or dep["name"] == "gr-core3-qemu":
+    ws_ids = set(meta["workspace_members"])
+    nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+    pkg_names = {p["id"]: p["name"] for p in meta["packages"]}
+
+    def reachable(start_id: str) -> set[str]:
+        seen: set[str] = set()
+        stack = [d["pkg"] for d in nodes[start_id]["deps"]]
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            for d in nodes[cur]["deps"]:
+                stack.append(d["pkg"])
+        return {pkg_names[i] for i in seen}
+
+    for pid in ws_ids:
+        name = pkg_names[pid]
+        trans = reachable(pid)
+        if name in ("gr-fw", "gr-wasm", "gr-cli", "gr-af-core", "gr-af-hooks", "gr-af-vision"):
+            for dep_name in sorted(trans):
+                if (
+                    dep_name.startswith("gr-sim-")
+                    or dep_name == "gr-core3-qemu"
+                    or dep_name.startswith("unicorn")
+                ):
                     raise SystemExit(
-                        f"FAIL: {pkg['name']} must not depend on {dep['name']}"
+                        f"FAIL: {name} must not depend (directly or transitively) on {dep_name}"
                     )
+        if name != "gr-sim-cpu-rtos":
+            for dep_name in sorted(trans):
+                if dep_name.startswith("unicorn"):
+                    raise SystemExit(
+                        f"FAIL: {name} must not depend (directly or transitively) on GPL "
+                        f"{dep_name} (confined strictly to gr-sim-cpu-rtos)"
+                    )
+
+
+def check_no_git_tags(root: Path) -> None:
+    tags = subprocess.check_output(["git", "tag", "--list"], cwd=root, text=True).strip()
+    if tags:
+        raise SystemExit(f"FAIL: unexpected git release tags present: {tags.splitlines()!r}")
+
+
+def check_self_trained_weights(root: Path) -> None:
+    trainer = root / "scripts" / "train_phase_conf_mlp.py"
+    if trainer.is_file():
+        subprocess.run(
+            [sys.executable, "-B", str(trainer), "--check"],
+            cwd=root,
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
 
 
 def check_head_commit_email(root: Path) -> None:
@@ -113,10 +159,13 @@ def main() -> None:
     root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
     checked = check_files(root)
     check_af_isolation(root)
+    check_self_trained_weights(root)
+    check_no_git_tags(root)
     check_head_commit_email(root)
     print(
         f"CLEAN OK: {checked} tracked/unignored files checked; "
-        "0 vendor/ or binary/image blobs, 0 hygiene hits, af/* decoupled from sim/*, HEAD email OK"
+        "0 vendor/ or binary/image blobs, 0 hygiene hits, 0 tags, "
+        "af/* & fw/* transitively GPL/sim-free, PhaseConf-MLP SHA OK, HEAD email OK"
     )
 
 

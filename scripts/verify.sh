@@ -27,6 +27,9 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
+if [[ -d "${HOME}/.linuxbrew/bin" ]]; then
+  export PATH="${HOME}/.linuxbrew/bin:${PATH}"
+fi
 export PATH="${HOME}/.local/bin:${PATH}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 ARM_TARGET="armv7-unknown-linux-musleabihf"
@@ -56,16 +59,32 @@ cargo clippy -p gr-fw --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features --target "${ARM_TARGET}" -- -D warnings
 
-echo "=== [3/8] cargo test --workspace (GR_FW_DIR unset) ==="
+echo "=== [3/8] cargo test --workspace & hermetic Unicorn/C++17-cave selftest (GR_FW_DIR unset) ==="
+python3 -B "${ROOT_DIR}/scripts/train_phase_conf_mlp.py" --check
 env -u GR_FW_DIR cargo test --workspace
+env -u GR_FW_DIR cargo run -p gr-sim-cpu-rtos --bin gr-rtos-emu -- selftest --json > "${TMP_DIR}/rtos_hermetic.json"
+python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_passed"] and d["hermetic_unicorn_neon_cpp_cave_ok"] and d["firmware_checks"] is None, d' "${TMP_DIR}/rtos_hermetic.json"
 
-echo "=== [4/8] cargo test --workspace (GR_FW_DIR=${FW_DIR}) ==="
+echo "=== [4/8] cargo test --workspace & real-firmware Unicorn A7RTOS + C++17 cave proofs (GR_FW_DIR=${FW_DIR}) ==="
 if [[ ! -d "${FW_DIR}" ]]; then
   echo "ERROR: expected stock firmware directory ${FW_DIR} (override via GR_FW_VERIFY_DIR)" >&2
   exit 1
 fi
 GR_FW_DIR="${FW_DIR}" cargo test --workspace -- --nocapture 2>&1 | tee "${TMP_DIR}/fw_test.log"
 grep -q "VERIFIED: GR3 " "${TMP_DIR}/fw_test.log"
+cargo run --release -p gr-sim-cpu-rtos --bin gr-rtos-emu -- selftest --fw-dir "${FW_DIR}" --json > "${TMP_DIR}/rtos_fw.json"
+cargo run --release -p gr-sim-cpu-rtos --bin gr-rtos-emu -- diff --fw-dir "${FW_DIR}" --suite all --out "${TMP_DIR}/rtos_diff.json"
+cargo run --release -p gr-sim-cpu-rtos --bin gr-rtos-emu -- bench-rgbd --fw-dir "${FW_DIR}" --fixture-only --out "${TMP_DIR}/rtos_rgbd_smoke.json" > /dev/null
+python3 - "${TMP_DIR}/rtos_fw.json" "${TMP_DIR}/rtos_diff.json" "${TMP_DIR}/rtos_rgbd_smoke.json" <<'PY'
+import json, sys
+fw, diff, sm = [json.load(open(p)) for p in sys.argv[1:4]]
+assert fw["all_passed"] and fw["firmware_checks"]["diff_suites_passed"] == 3 and fw["firmware_checks"]["stock_functions_verified"] >= 8
+assert diff["all_passed"] and len(diff["suites"]) == 3
+assert sm["all_passthrough_bit_identical"] and sm["disk_firmware_untouched"]
+assert sm["total_abi_safety_violations"] == 0 and sm["total_motor_safety_violations"] == 0
+assert sm["weights_holdout_scenes_used"] == 0 and len(sm["bodies"]) == 3
+print("UNICORN A7RTOS OK: 3 firmwares selftest + 3 C++17/NEON cave diff suites + 2D fixture coupled smoke, 0 violations")
+PY
 
 echo "=== [5/8] Core 3 ARMv7-A Cortex-A7 NEON + HTTP Range/206 parity ==="
 cargo test -p gr-af-vision -p gr-core3-qemu --target "${ARM_TARGET}"

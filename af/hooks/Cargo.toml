@@ -1,0 +1,17 @@
+[package]
+name = "gr-af-hooks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Freestanding ARMv7-A Cortex-A7 + NEON C++17 code-cave hooks and builder for Ricoh GR A7RTOS (zero Unicorn/GPL dependency)"
+
+[dependencies]
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -196,7 +196,8 @@ impl PreparedRgbdScene {
         }
     }
 
-    fn mtf50_ratio_at_pulse(&self, optical_pulse: i32, blur_diameter_um: f64) -> f64 {
+    /// Cross-spectral rendered subject MTF50 retention ratio in `[0, 1]` at `optical_pulse`.
+    pub fn mtf50_ratio_at_pulse(&self, optical_pulse: i32, blur_diameter_um: f64) -> f64 {
         if let Some(&hit) = self
             .mtf_cache
             .lock()
