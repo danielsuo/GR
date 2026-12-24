@@ -1,0 +1,55 @@
+{
+  "file": "person_head_nano_v1.q7",
+  "model": "PersonHead-Nano v1",
+  "magic": "GRPHQ7",
+  "format_version": 1,
+  "arch_id": "0x00800060",
+  "byte_len": 108456,
+  "sha256": "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754",
+  "payload_crc32": "0x7a8818ff",
+  "luts_sha256": "f5ff4b5b4f642b6e8c6f61a88f136748fc60b4464fe7426e243a768ccbf96bbd",
+  "self_trained_from_scratch": true,
+  "third_party_pretrained_weights": false,
+  "origin": "self-trained from scratch (zero third-party pretrained weights, zero GPL code/weights, zero proprietary firmware bytes)",
+  "weights_license": "follows repository license (unset pending owner confirmation)",
+  "training_recipe": {
+    "dir": "train/",
+    "prepare_script": "train/prepare_data.py",
+    "leakage_script": "train/leakage.py",
+    "train_script": "train/train.py",
+    "export_script": "train/export_int8.py",
+    "eval_script": "train/eval.py",
+    "export_metadata": "train/weights_meta.json",
+    "training_log": "train/training_log.json",
+    "thresholds": "train/thresholds.json",
+    "leakage_report": "train/leakage_report.json",
+    "seed": 20261224,
+    "checkpoint_name": "best_qat.pt",
+    "checkpoint_epoch": 10,
+    "epochs": 120,
+    "qat_epochs": 12
+  },
+  "dataset_provenance": {
+    "checked_records": 24000,
+    "train_count": 23000,
+    "internal_val_count": 1000,
+    "overlaps_with_bench": 0,
+    "split_lock_sha256": "a26103a9d642c133583b86dcf35a4d68b2f0951716f54ea4ebd53d48feafdcde",
+    "train_index_sha256": "f23e0c4b5028091cb5d33df7ecae412aac390327861f03659c80abeaf73edfda",
+    "provenance_shards_concat_sha256": "352e705448189540c3f14205e27e156bf26af60899c2baae43561eae7ae318c4",
+    "by_dataset": {
+      "coco_train2017_neg": 6000,
+      "coco_train2017_pos": 10000,
+      "open_images_v6_train": 8000
+    },
+    "dataset_licenses": {
+      "images": {
+        "CC-BY-2.0": 18065,
+        "CC-BY-SA-2.0": 5684,
+        "Flickr-No-Known-Restrictions": 251
+      },
+      "annotations": "CC-BY-4.0 (COCO 2017 & Open Images V6)",
+      "non_commercial_or_no_derivatives_included": false
+    }
+  }
+}

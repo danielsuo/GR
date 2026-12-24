@@ -3,9 +3,11 @@ use gr_af_core::{CandidateController, CandidateParams, StockController};
 use gr_fw::CameraModel;
 use gr_sim_camera::{AnalyticDefocusOptics, CorrelationMode, ReadNoiseMode, DEFAULT_EV_LADDER};
 use gr_sim_eval::{
-    evaluate_suite, export_diagnostics, format_markdown_scoreboard, hill_climb,
-    run_fixture_smoke_2d, run_rgbd_benchmark, HillClimbConfig, HillClimbReport, ObjectiveWeights,
-    RegimeScorecard, RgbdEvalConfig, Scorecard, SeedRange, SeedSplit, DEFAULT_RGBD_THREADS,
+    evaluate_suite, export_diagnostics, format_markdown_scoreboard, format_vision_af_markdown,
+    hill_climb, run_fixture_smoke_2d, run_rgbd_benchmark, run_vision_af_benchmark,
+    run_vision_af_fixture_smoke, HillClimbConfig, HillClimbReport, ObjectiveWeights,
+    RegimeScorecard, RgbdEvalConfig, Scorecard, SeedRange, SeedSplit, VisionAfConfig,
+    DEFAULT_RGBD_THREADS, DEFAULT_VISION_WEIGHTS_PATH,
 };
 use serde::Serialize;
 use std::fs;
@@ -107,6 +109,56 @@ enum Command {
         /// Print per-EV and 15-regime breakdown to stdout.
         #[arg(long)]
         per_regime: bool,
+    },
+    /// Run closed-loop Core 3 PersonHead-Nano -> SubjectHint -> 2D AF benchmark.
+    VisionAf {
+        /// Path to the `data/` directory containing `manifest.json` and `sensor_noise_calibration.json`.
+        #[arg(long, default_value = "data")]
+        data_dir: PathBuf,
+
+        /// Path to the self-trained `GRPHQ7` v1 `.q7` weights file.
+        #[arg(long, default_value = DEFAULT_VISION_WEIGHTS_PATH)]
+        weights: PathBuf,
+
+        /// Run only the offline zero-cache fixture + synthetic off-center steering smoke test.
+        #[arg(long)]
+        fixture_only: bool,
+
+        /// Skip loading and evaluating `locked_holdout` (for train/val iteration only).
+        #[arg(long)]
+        skip_holdout: bool,
+
+        /// Read-noise calibration mode: `ob` (raw optical-black, default) or `active` (post-NR).
+        #[arg(long, value_enum, default_value_t = CliNoiseMode::Ob)]
+        noise_mode: CliNoiseMode,
+
+        /// 1D PDAF phase-correlation metric: `zncc` (default) or `sad`.
+        #[arg(long, value_enum, default_value_t = CliCorrMode::Zncc)]
+        corr_mode: CliCorrMode,
+
+        /// Lens aperture f-number in `[2.8, 16.0]`.
+        #[arg(long, default_value_t = 2.8)]
+        aperture: f64,
+
+        /// Comma-separated EV ladder (default `12,6,2,0,-2,-4`).
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        evs: Option<Vec<f64>>,
+
+        /// Base trial PRNG seed.
+        #[arg(long, default_value_t = 20_261_224)]
+        base_seed: u64,
+
+        /// Parallel worker thread count (default 4).
+        #[arg(long, default_value_t = DEFAULT_RGBD_THREADS)]
+        threads: usize,
+
+        /// Optional path to write deterministic JSON report (excludes wall-clock timing).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+
+        /// Optional path to write deterministic Markdown scoreboard.
+        #[arg(long)]
+        md_out: Option<PathBuf>,
     },
 }
 
@@ -223,7 +275,10 @@ fn run_rgbd_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         md_out,
         diag_dir,
         per_regime,
-    } = cmd;
+    } = cmd
+    else {
+        return run_vision_af_cli(cmd);
+    };
 
     let t0 = Instant::now();
     if fixture_only {
@@ -343,6 +398,83 @@ fn run_rgbd_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(dir) = &diag_dir {
         export_diagnostics(&cfg, &report, dir)?;
         println!("Exported diagnostic crops to {}", dir.display());
+    }
+    Ok(())
+}
+
+fn run_vision_af_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+    let Command::VisionAf {
+        data_dir,
+        weights,
+        fixture_only,
+        skip_holdout,
+        noise_mode,
+        corr_mode,
+        aperture,
+        evs,
+        base_seed,
+        threads,
+        json_out,
+        md_out,
+    } = cmd
+    else {
+        unreachable!("dispatched only for Command::VisionAf");
+    };
+
+    let t0 = Instant::now();
+    if fixture_only {
+        let smoke = run_vision_af_fixture_smoke(&data_dir, &weights, noise_mode.into())?;
+        println!(
+            "=== gr-sim vision-af --fixture-only | {} | weights={} ({} B) | dets={} triggered={} ===",
+            smoke.fixture_id,
+            &smoke.weights_sha256[..16],
+            smoke.weights_bytes,
+            smoke.fixture_detections,
+            smoke.fixture_triggered,
+        );
+        print_header();
+        for b in &smoke.bodies {
+            let code = b.model.code();
+            print_row(&format!("{code} fx-cand"), &b.fixture_candidate);
+            print_row(&format!("{code} syn-center"), &b.synthetic_center_candidate);
+            print_row(&format!("{code} syn-hinted"), &b.synthetic_hinted_candidate);
+        }
+        println!(
+            "Vision-AF fixture smoke completed in {:.3} s",
+            t0.elapsed().as_secs_f64()
+        );
+        if let Some(path) = &json_out {
+            fs::write(path, serde_json::to_string_pretty(&smoke)?)?;
+        }
+        return Ok(());
+    }
+
+    let cfg = VisionAfConfig {
+        data_dir,
+        weights_path: weights,
+        ev_ladder: evs.unwrap_or_else(|| DEFAULT_EV_LADDER.to_vec()),
+        aperture_f: aperture,
+        noise_mode: noise_mode.into(),
+        corr_mode: corr_mode.into(),
+        base_seed,
+        threads,
+        eval_holdout: !skip_holdout,
+        ..VisionAfConfig::default()
+    };
+    let report = run_vision_af_benchmark(&cfg)?;
+    let md = format_vision_af_markdown(&report);
+    print!("{md}");
+    println!(
+        "\nVision-AF benchmark completed in {:.3} s",
+        t0.elapsed().as_secs_f64()
+    );
+    if let Some(path) = &json_out {
+        fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!("Wrote JSON report to {}", path.display());
+    }
+    if let Some(path) = &md_out {
+        fs::write(path, md)?;
+        println!("Wrote Markdown scoreboard to {}", path.display());
     }
     Ok(())
 }

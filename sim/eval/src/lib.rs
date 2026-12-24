@@ -5,6 +5,7 @@
 mod eval2d;
 mod metrics;
 mod optimize;
+mod vision_af;
 
 pub use eval2d::{
     default_candidate_params_2d, evaluate_rgbd_split, export_diagnostics,
@@ -20,4 +21,11 @@ pub use metrics::{
 };
 pub use optimize::{
     hill_climb, objective_score, HillClimbConfig, HillClimbReport, ObjectiveWeights,
+};
+pub use vision_af::{
+    format_vision_af_markdown, human_scene_depth_planes, run_vision_af_benchmark,
+    run_vision_af_fixture_smoke, subject_hint_from_target, HumanAnchorStats, HumanVisionBodyReport,
+    HumanVisionSplitReport, NonHumanBodyReport, NonHumanSplitReport, PersonHeadDetector,
+    VisionAfConfig, VisionAfError, VisionAfFixtureBody, VisionAfFixtureSmoke, VisionAfReport,
+    DEFAULT_VISION_WEIGHTS_PATH,
 };

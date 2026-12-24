@@ -158,22 +158,15 @@ struct DecodedRgbd {
     depth_m: Vec<f32>,
 }
 
-fn decode_rgbd_files(
+fn decode_png_u8(
     id: &str,
     img_path: &Path,
-    depth_path: &Path,
     exp_w: u32,
     exp_h: u32,
-    depth_bounds_m: [f64; 2],
-) -> Result<DecodedRgbd, RgbdError> {
+) -> Result<(Vec<u8>, usize), RgbdError> {
     if !img_path.is_file() {
         return Err(RgbdError::MissingCacheFile {
             path: img_path.display().to_string(),
-        });
-    }
-    if !depth_path.is_file() {
-        return Err(RgbdError::MissingCacheFile {
-            path: depth_path.display().to_string(),
         });
     }
 
@@ -237,6 +230,53 @@ fn decode_rgbd_files(
             });
         }
     };
+    Ok((buf, channels))
+}
+
+/// Decodes a PNG image of expected dimensions `exp_w x exp_h` into interleaved row-major `RGB8`.
+pub fn load_png_rgb8(
+    id: &str,
+    img_path: &Path,
+    exp_w: u32,
+    exp_h: u32,
+) -> Result<Vec<u8>, RgbdError> {
+    let (buf, channels) = decode_png_u8(id, img_path, exp_w, exp_h)?;
+    if channels == 3 {
+        return Ok(buf);
+    }
+    let n_px = (exp_w as usize) * (exp_h as usize);
+    let mut rgb = Vec::with_capacity(n_px * 3);
+    for i in 0..n_px {
+        let bi = i * channels;
+        if channels <= 2 {
+            let g = buf[bi];
+            rgb.extend_from_slice(&[g, g, g]);
+        } else {
+            rgb.extend_from_slice(&[buf[bi], buf[bi + 1], buf[bi + 2]]);
+        }
+    }
+    Ok(rgb)
+}
+
+fn decode_rgbd_files(
+    id: &str,
+    img_path: &Path,
+    depth_path: &Path,
+    exp_w: u32,
+    exp_h: u32,
+    depth_bounds_m: [f64; 2],
+) -> Result<DecodedRgbd, RgbdError> {
+    if !img_path.is_file() {
+        return Err(RgbdError::MissingCacheFile {
+            path: img_path.display().to_string(),
+        });
+    }
+    if !depth_path.is_file() {
+        return Err(RgbdError::MissingCacheFile {
+            path: depth_path.display().to_string(),
+        });
+    }
+    let (buf, channels) = decode_png_u8(id, img_path, exp_w, exp_h)?;
 
     let raw_depth = fs::read(depth_path).map_err(|source| RgbdError::Io {
         path: depth_path.display().to_string(),
@@ -774,6 +814,115 @@ fn synthesize_smoke_64x64() -> (Vec<u8>, Vec<u8>) {
         }
     }
     (rgb, depth)
+}
+
+/// Inputs for extracting a padded [`RgbdPatchData`] from an in-memory `RGB8` image paired with a
+/// per-pixel metric depth map (used by the closed-loop vision->AF benchmark and offline tests).
+pub struct PlanarPatchInput<'a> {
+    pub id: &'a str,
+    pub dataset: &'a str,
+    pub split: Option<DatasetSplit>,
+    pub rgb8: &'a [u8],
+    pub depth_m: &'a [f32],
+    pub width: usize,
+    pub height: usize,
+    pub center_norm: [f64; 2],
+    pub geom: PatchGeometry,
+    pub pdaf_zone: PdafZoneTag,
+    pub subject_depth_m: f64,
+    pub bg_depth_m: Option<f64>,
+    pub regime_tags: &'a [String],
+}
+
+/// Extracts a padded [`RgbdPatchData`] centered on `center_norm` (clamped so the active ROI stays
+/// inside `[0, 1]^2` when the image is at least `roi_w x roi_h`) from interleaved sRGB `RGB8` and
+/// a row-major metric depth map (meters).
+pub fn build_planar_patch(input: &PlanarPatchInput<'_>) -> RgbdPatchData {
+    let w = input.width.max(1);
+    let h = input.height.max(1);
+    let n_px = w * h;
+    assert_eq!(input.rgb8.len(), n_px * 3, "rgb8 length must equal w*h*3");
+    assert_eq!(input.depth_m.len(), n_px, "depth_m length must equal w*h");
+
+    let geom = input.geom;
+    let cx = (input.center_norm[0].clamp(0.0, 1.0) * (w as f64)).round() as isize;
+    let cy = (input.center_norm[1].clamp(0.0, 1.0) * (h as f64)).round() as isize;
+    let x0 = if w >= geom.roi_w {
+        (cx - (geom.roi_w as isize) / 2).clamp(0, (w - geom.roi_w) as isize)
+    } else {
+        0
+    };
+    let y0 = if h >= geom.roi_h {
+        (cy - (geom.roi_h as isize) / 2).clamp(0, (h - geom.roi_h) as isize)
+    } else {
+        0
+    };
+    let roi_bbox_norm = [
+        (x0 as f64 / w as f64).clamp(0.0, 1.0),
+        (y0 as f64 / h as f64).clamp(0.0, 1.0),
+        ((x0 as usize + geom.roi_w).min(w) as f64 / w as f64).clamp(0.0, 1.0),
+        ((y0 as usize + geom.roi_h).min(h) as f64 / h as f64).clamp(0.0, 1.0),
+    ];
+
+    let lut = build_srgb_lut();
+    let cw = geom.canvas_w();
+    let ch = geom.canvas_h();
+    let pad_x = geom.pad_x();
+    let pad_y = geom.pad_y();
+    let mut luma = vec![0.0f32; cw * ch];
+    let mut depth_m = vec![f32::NAN; cw * ch];
+    let ox = x0 - pad_x as isize;
+    let oy = y0 - pad_y as isize;
+    let mut peak = 0.0f32;
+    for py in 0..ch {
+        let sy = reflect_101(oy + py as isize, h);
+        let row_off = sy * w;
+        let in_y = py >= pad_y && py < pad_y + geom.roi_h;
+        for px in 0..cw {
+            let sx = reflect_101(ox + px as isize, w);
+            let si = row_off + sx;
+            let bi = si * 3;
+            let lin = [
+                lut[input.rgb8[bi] as usize],
+                lut[input.rgb8[bi + 1] as usize],
+                lut[input.rgb8[bi + 2] as usize],
+            ];
+            let (_, y) = apply_specular_boost(lin, DEFAULT_SPECULAR_THRESHOLD_LINEAR as f32, 1.0);
+            let di = py * cw + px;
+            luma[di] = y;
+            depth_m[di] = input.depth_m[si];
+            if in_y && px >= pad_x && px < pad_x + geom.roi_w && y > peak {
+                peak = y;
+            }
+        }
+    }
+
+    RgbdPatchData {
+        id: input.id.to_owned(),
+        dataset: input.dataset.to_owned(),
+        split: input.split,
+        geom,
+        roi_bbox_norm,
+        pdaf_zone: input.pdaf_zone,
+        subject_depth_m: input.subject_depth_m,
+        manifest_subject_depth_m: input.subject_depth_m,
+        bg_depth_m: input.bg_depth_m,
+        is_occluded_composite: false,
+        subject_rect_roi: [0, 0, geom.roi_w, geom.roi_h],
+        regime_tags: input.regime_tags.to_vec(),
+        specular_boost_linear: 1.0,
+        roi_peak_linear_luma: peak,
+        payload: PatchPayload::Single(CanvasPlane {
+            luma,
+            depth_m,
+            rgb: None,
+        }),
+    }
+}
+
+/// Returns the deterministic interleaved `RGB8` bytes (`64 * 64 * 3`) of `fixture_smoke_64x64`.
+pub fn ci_fixture_rgb8_64x64() -> Vec<u8> {
+    synthesize_smoke_64x64().0
 }
 
 /// Deterministically generates the offline 64x64 CI RGB-D smoke fixture (`fixture_smoke_64x64`)

@@ -34,6 +34,7 @@ export PATH="${HOME}/.local/bin:${PATH}"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 ARM_TARGET="armv7-unknown-linux-musleabihf"
 FW_DIR="${GR_FW_VERIFY_DIR:-/tmp/ricoh_gr_fw/unpacked}"
+DATA_DIR="${GR_VERIFY_DATA_DIR:-${ROOT_DIR}/data}"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gr_verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -58,6 +59,10 @@ cargo clippy -p gr-af-vision -p gr-core3-qemu --target "${ARM_TARGET}" --all-tar
 cargo clippy -p gr-fw --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features --target "${ARM_TARGET}" -- -D warnings
+cargo clippy -p gr-af-vision --no-default-features -- -D warnings
+cargo clippy -p gr-af-vision --no-default-features --features neon --target "${ARM_TARGET}" -- -D warnings
+cargo clippy -p gr-af-vision --no-default-features --features alloc,neon --target "${ARM_TARGET}" -- -D warnings
+PYTHONPYCACHEPREFIX="${TMP_DIR}/pycache" python3 -m py_compile train/*.py scripts/*.py
 
 echo "=== [3/8] cargo test --workspace & hermetic Unicorn/C++17-cave selftest (GR_FW_DIR unset) ==="
 python3 -B "${ROOT_DIR}/scripts/train_phase_conf_mlp.py" --check
@@ -131,7 +136,7 @@ for forbidden in ("sdot", "vsdot", "udot", "vudot"):
     assert c == 0, f"unexpected ARMv8.2+ opcode {forbidden} (count={c})"
 
 for fn in ("dwconv3x3_chw8_row_neon", "pwconv1x1_gemv_4xk_neon", "requantize_x8_neon"):
-    m = re.search(rf"^[0-9a-f]+ <gr_af_vision::q7x8::{fn}::[^>]+>:\n((?:.*\n){{1,4}})", dis, re.M)
+    m = re.search(rf"^[0-9a-f]+ <gr_af_vision::q7x8::{fn}(?:::[^>]+)?>:\n((?:.*\n){{1,4}})", dis, re.M)
     assert m is not None, f"missing symbol {fn}"
     assert "vpush\t{d8" in m.group(1), f"{fn} missing AAPCS-VFP vpush for d8+: {m.group(1)}"
 
@@ -143,6 +148,9 @@ print(
 print("NEON opcodes:", " ".join(f"{k}={v}" for k, v in counts.items()))
 print("AAPCS-VFP prologues: vpush {d8..} verified in all 3 NEON kernels; 0 ARMv8.2 dotprod ops")
 PY
+
+GR_VERIFY_DATA_DIR="${DATA_DIR}" QEMU_ARM="${QEMU_ARM}" OBJDUMP="${OBJDUMP}" \
+  "${ROOT_DIR}/scripts/verify_vision_arm.sh"
 
 echo "=== [6/8] 14-regime AF benchmark via gr-sim (14,000 holdout/camera, <5s, byte-identical) ==="
 cargo build --release -p gr-sim-eval --bin gr-sim
@@ -183,12 +191,34 @@ for m in data["models"]:
 print(f"BENCH OK: wall={dt:.3f}s (<5.0s), byte-identical JSON ({len(b1)} bytes), 0 safety violations, 0 clamped cmds")
 PY
 
-echo "=== [7/8] Dataset integrity & real-image 2D RGB-D forward-optics benchmark ==="
+echo "=== [7/8] Dataset integrity, leakage gate, 2D RGB-D & closed-loop vision->AF benchmark ==="
 python3 -B "${ROOT_DIR}/data/fetch_and_verify.py" --fixture-only --cache-dir /nonexistent
-python3 - "${BENCH_BIN}" "${ROOT_DIR}" "${TMP_DIR}" <<'PY'
+PROV_DIR="${GR_PROVENANCE_DIR:-${DATA_DIR}/cache/models/provenance}"
+if [[ -d "${PROV_DIR}" ]]; then
+  python3 -B "${ROOT_DIR}/train/leakage.py" \
+    --bench-manifest "${ROOT_DIR}/data/manifest.json" \
+    --train-tsv-dir "${PROV_DIR}" \
+    --self-test \
+    --json-out "${TMP_DIR}/leak.json"
+  python3 -B - "${TMP_DIR}/leak.json" "${ROOT_DIR}/train/leakage_report.json" <<'PY'
+import json, sys
+got = json.load(open(sys.argv[1]))
+pin = json.load(open(sys.argv[2]))
+assert got["blocklist"] == pin["blocklist"], "blocklist drifted vs train/leakage_report.json"
+assert got["tsv_check"] == pin["tsv_check"], "provenance TSVs drifted vs train/leakage_report.json"
+assert got["tsv_check"]["overlaps"] == 0
+print(
+    f"PROVENANCE PIN OK: {got['tsv_check']['checked_records']} records, "
+    f"{got['tsv_check']['shard_count']} shards, 0 overlaps"
+)
+PY
+else
+  python3 -B "${ROOT_DIR}/train/leakage.py" --bench-manifest "${ROOT_DIR}/data/manifest.json" --self-test
+fi
+python3 -B - "${BENCH_BIN}" "${ROOT_DIR}" "${TMP_DIR}" "${DATA_DIR}" <<'PY'
 import json, os, subprocess, sys, time
 
-bench, root, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+bench, root, tmp, data_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 max_pps_caps = {"kb588": 2000, "kb609": 1500, "kb636": 2500}
 
 def check_sc(key, label, sc, expected_trials):
@@ -209,17 +239,54 @@ for body in smoke["bodies"]:
     check_sc(k, "smoke_cand", body["candidate"], 6)
 print(f"RGBD FIXTURE SMOKE OK: byte-identical ({len(b1)} bytes), 3 bodies x 6 EV, 0 violations")
 
-cache_rgbd = os.path.join(root, "data", "cache", "rgbd")
+v1, v2 = os.path.join(tmp, "vaf_smoke1.json"), os.path.join(tmp, "vaf_smoke2.json")
+subprocess.run([bench, "vision-af", "--fixture-only", "--json-out", v1], check=True)
+subprocess.run([bench, "vision-af", "--fixture-only", "--json-out", v2], check=True, stdout=subprocess.DEVNULL)
+vb1, vb2 = open(v1, "rb").read(), open(v2, "rb").read()
+assert vb1 == vb2, "gr-sim vision-af --fixture-only JSON is not byte-identical"
+vsmoke = json.loads(vb1)
+assert not vsmoke["fixture_triggered"], "non-human smoke fixture triggered PersonHead-Nano"
+for body in vsmoke["bodies"]:
+    k = body["model"].lower()
+    check_sc(k, "vaf_fx", body["fixture_candidate"], 2)
+    check_sc(k, "vaf_syn_center", body["synthetic_center_candidate"], 2)
+    check_sc(k, "vaf_syn_hinted", body["synthetic_hinted_candidate"], 2)
+    assert (
+        body["synthetic_hinted_candidate"]["crit_coc"]["locked_hit_rate_1_0_coc"]
+        > body["synthetic_center_candidate"]["crit_coc"]["locked_hit_rate_1_0_coc"]
+    ), f"{k}: hinted did not beat center on synthetic off-center subject"
+print(f"VISION-AF FIXTURE SMOKE OK: byte-identical ({len(vb1)} bytes), 3 bodies x 2 EV, 0 violations")
+
+cache_dir = os.path.join(data_dir, "cache")
+cache_rgbd = os.path.join(cache_dir, "rgbd")
 if os.path.isdir(cache_rgbd):
     subprocess.run(
-        [sys.executable, "-B", os.path.join(root, "data", "fetch_and_verify.py"), "--verify-only"],
+        [
+            sys.executable,
+            "-B",
+            os.path.join(root, "data", "fetch_and_verify.py"),
+            "--verify-only",
+            "--cache-dir",
+            cache_dir,
+        ],
         check=True,
     )
     iters = os.environ.get("GR_RGBD_VERIFY_ITERS", "0")
     out = os.path.join(tmp, "rgbd_full.json")
     t0 = time.monotonic()
     subprocess.run(
-        [bench, "rgbd", "--hill-climb-iters", iters, "--threads", "4", "--json-out", out],
+        [
+            bench,
+            "rgbd",
+            "--data-dir",
+            data_dir,
+            "--hill-climb-iters",
+            iters,
+            "--threads",
+            "4",
+            "--json-out",
+            out,
+        ],
         check=True,
     )
     dt = time.monotonic() - t0
@@ -250,6 +317,34 @@ if os.path.isdir(cache_rgbd):
         ]:
             check_sc(k, label, sc, 450)
     print(f"RGBD FULL 150-SCENE OK: wall={dt:.3f}s (iters={iters}), 3 bodies x 45/30/75 x 6 EV, 15 regimes, 0 violations")
+    cache_human = os.path.join(cache_dir, "human")
+    if os.path.isdir(cache_human):
+        vout = os.path.join(tmp, "vision_af_full.json")
+        tv0 = time.monotonic()
+        subprocess.run(
+            [bench, "vision-af", "--data-dir", data_dir, "--threads", "4", "--json-out", vout],
+            check=True,
+        )
+        vdt = time.monotonic() - tv0
+        vrep = json.loads(open(vout, "rb").read())
+        for sp_key in ("human_train_val", "human_locked_holdout"):
+            sp = vrep[sp_key]
+            assert sp["anchors"]["scenes"] == 40
+            for b in sp["bodies"]:
+                k = b["model"].lower()
+                for mkey in ("center_stock", "center_candidate", "vision_candidate"):
+                    check_sc(k, f"{sp_key}_{mkey}", b[mkey]["overall"], 240)
+        nh_ho = vrep["rgbd_non_human_locked_holdout"]
+        assert nh_ho["scenes"] == 75
+        assert nh_ho["trigger_rate"] <= 0.10, f"non-human holdout trigger_rate={nh_ho['trigger_rate']}"
+        for b in nh_ho["bodies"]:
+            k = b["model"].lower()
+            check_sc(k, "nh_no_hint", b["candidate_no_hint"], 450)
+            check_sc(k, "nh_with_hint", b["candidate_with_hint"], 450)
+        print(
+            f"VISION-AF FULL OK: wall={vdt:.3f}s, 40+40 human, "
+            f"non-human holdout FP={nh_ho['triggered_scenes']}/75 ({nh_ho['trigger_rate']*100:.1f}% <= 10%), 0 violations"
+        )
 else:
     print("RGBD FULL 150-SCENE SKIPPED: data/cache/rgbd not present (offline fixture-only mode)")
 PY

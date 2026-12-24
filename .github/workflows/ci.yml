@@ -14,27 +14,33 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install ARMv7 freestanding C++17/NEON & Unicorn build tools
+      - name: Install ARMv7 freestanding C++17/NEON, Unicorn & QEMU build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev lld llvm
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev lld llvm qemu-user file
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
+          targets: wasm32-unknown-unknown, armv7-unknown-linux-musleabihf
           components: rustfmt, clippy
 
       - name: Format check
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p gr-af-vision -p gr-core3-qemu --target armv7-unknown-linux-musleabihf --all-targets -- -D warnings
 
-      - name: Check no_std af/core and fw model, wasm32 bridge & GPL-free isolation
+      - name: Check no_std af/core, af/vision & fw model, wasm32 bridge & GPL-free isolation
         run: |
           cargo clippy -p gr-fw --no-default-features -- -D warnings
           cargo clippy -p gr-af-core --no-default-features -- -D warnings
+          cargo clippy -p gr-af-core --no-default-features --target armv7-unknown-linux-musleabihf -- -D warnings
+          cargo clippy -p gr-af-vision --no-default-features -- -D warnings
+          cargo clippy -p gr-af-vision --no-default-features --features neon --target armv7-unknown-linux-musleabihf -- -D warnings
+          cargo clippy -p gr-af-vision --no-default-features --features alloc,neon --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-wasm --target wasm32-unknown-unknown -- -D warnings
           for pkg in gr-fw gr-wasm gr-cli gr-af-core gr-af-hooks gr-af-vision; do
             if cargo tree -p "$pkg" | grep -qi unicorn; then
@@ -43,10 +49,12 @@ jobs:
             fi
           done
 
-      - name: Verify dataset manifest, offline CI fixture & self-trained PhaseConf-MLP SHA-256
+      - name: Verify dataset manifest, offline CI fixture, PhaseConf-MLP SHA-256 & leakage self-test
         run: |
           python3 -B data/fetch_and_verify.py --fixture-only --cache-dir /nonexistent
           python3 -B scripts/train_phase_conf_mlp.py --check
+          python3 -B train/leakage.py --bench-manifest data/manifest.json --self-test
+          PYTHONPYCACHEPREFIX=/tmp/gr_pycache python3 -m py_compile train/*.py scripts/*.py
 
       - name: Test workspace (offline, no firmware binaries or dataset cache)
         run: env -u GR_FW_DIR cargo test --workspace
@@ -54,8 +62,13 @@ jobs:
       - name: Hermetic Unicorn ARM32+NEON + freestanding C++17 cave selftest
         run: env -u GR_FW_DIR cargo run -p gr-sim-cpu-rtos --bin gr-rtos-emu -- selftest
 
-      - name: Offline 2D forward-optics CLI smoke test
-        run: cargo run --bin gr-sim -- rgbd --fixture-only
+      - name: ARMv7 Cortex-A7 NEON PersonHead-Nano .q7 parity, ISA & <=15 ms gate
+        run: ./scripts/verify_vision_arm.sh
+
+      - name: Offline 2D forward-optics & vision-AF CLI smoke tests
+        run: |
+          cargo run --bin gr-sim -- rgbd --fixture-only
+          cargo run --bin gr-sim -- vision-af --fixture-only
 
       - name: Zero-proprietary-bytes & hygiene check
         run: python3 scripts/check_clean.py

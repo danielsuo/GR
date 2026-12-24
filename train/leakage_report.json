@@ -1,0 +1,75 @@
+{
+  "seed": 20261224,
+  "allow_nc": false,
+  "max_side": 256,
+  "blocklist": {
+    "manifest_sha256": "e189d0468c4abb95c1acf132c8ac0617535475e386cab85f42854301e4937668",
+    "split_lock_sha256": "a26103a9d642c133583b86dcf35a4d68b2f0951716f54ea4ebd53d48feafdcde",
+    "human_scene_count": 80,
+    "rgbd_scene_count": 150,
+    "blocked_image_id_tokens": 194,
+    "blocked_human_sha256s": 160,
+    "blocked_rgbd_sha256s": 150,
+    "blocked_flickr_photo_ids": 80,
+    "blocked_flickr_owners": 46,
+    "blocked_authors": 46,
+    "blocked_urls": 160
+  },
+  "jsonl_check": {
+    "checked_records": 24000,
+    "overlaps": 0,
+    "sha256_mode": "full_256bit",
+    "records_with_flickr_photo_id": 23986,
+    "records_with_flickr_owner": 8000,
+    "by_dataset": {
+      "coco_train2017_neg": 6000,
+      "coco_train2017_pos": 10000,
+      "open_images_v6_train": 8000
+    },
+    "by_license": {
+      "CC-BY-2.0": 18065,
+      "CC-BY-SA-2.0": 5684,
+      "Flickr-No-Known-Restrictions": 251
+    },
+    "index_sha256": "f23e0c4b5028091cb5d33df7ecae412aac390327861f03659c80abeaf73edfda"
+  },
+  "tsv_check": {
+    "checked_records": 24000,
+    "shard_count": 15,
+    "overlaps": 0,
+    "sha256_mode": "full_256bit",
+    "records_with_flickr_photo_id": 23986,
+    "records_with_flickr_owner": 8000,
+    "by_dataset": {
+      "coco_train2017_neg": 6000,
+      "coco_train2017_pos": 10000,
+      "open_images_v6_train": 8000
+    },
+    "by_license": {
+      "CC-BY-2.0": 18065,
+      "CC-BY-SA-2.0": 5684,
+      "Flickr-No-Known-Restrictions": 251
+    },
+    "shards_concat_sha256": "352e705448189540c3f14205e27e156bf26af60899c2baae43561eae7ae318c4"
+  },
+  "box_totals": {
+    "person": 67529,
+    "head": 56626,
+    "person_ignore": 1245,
+    "head_ignore": 23627
+  },
+  "splits": {
+    "train": 23000,
+    "val": 1000
+  },
+  "filtered_or_failed_counts": {
+    "oi_pre_author": 116,
+    "oi_pre_flickr_owner": 974
+  },
+  "provenance_notes": {
+    "coco_annotations_license": "CC-BY-4.0",
+    "open_images_annotations_license": "CC-BY-4.0",
+    "coco_flickr_owner_note": "COCO 2017 JSON supplies staticflickr photo IDs without owner IDs or author names; COCO records are checked by image ID, full 256-bit raw JPEG SHA-256, Flickr photo ID, and URLs.",
+    "open_images_flickr_owner_note": "Open Images V6 train records are checked by image ID, full 256-bit raw JPEG SHA-256, Flickr photo ID, Flickr owner slug (landing + profile URL), normalized author display name, and URLs."
+  }
+}

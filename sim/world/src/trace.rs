@@ -99,6 +99,7 @@ impl AfTraceRecord {
             coadded_frames: 1,
             gyro_rad_s: self.gyro_rad_s,
             aperture_f: self.aperture_f,
+            subject_hint: None,
         }
     }
 }

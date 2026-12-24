@@ -7,6 +7,7 @@
 //! - Worst-case sum of 4 products: `4 * 8064 = 32256`, strictly inside `[-32768, +32767]`.
 //!   (Note `-64` is deliberately excluded because `4 * (-128) * (-64) = +32768 > i16::MAX`.)
 
+use alloc::{borrow::ToOwned, format, string::String, vec, vec::Vec};
 use thiserror::Error;
 
 pub const Q7_MIN: i8 = -63;

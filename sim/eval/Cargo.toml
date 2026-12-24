@@ -9,6 +9,7 @@ description = "Locked 3-way train/val/holdout AF scorer, hill-climber, and gr-si
 [dependencies]
 clap.workspace = true
 gr-af-core = { path = "../../af/core" }
+gr-af-vision = { path = "../../af/vision" }
 gr-fw = { path = "../../fw" }
 gr-sim-camera = { path = "../camera" }
 gr-sim-world = { path = "../world" }

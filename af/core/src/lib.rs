@@ -21,6 +21,6 @@ mod types;
 pub use controller::{CandidateController, CandidateParams, StockController};
 pub use types::{
     plan_canonical_near_via, AfCommand, AfController, AfFrameRateTier, AfObservation, AfStatus,
-    CdafDetail, CdafSample, ControllerContext, FocusLimiter, MotorDir, PdafZoneSample,
-    NOMINAL_CDAF_SIGMA_HI_UM, NOMINAL_CDAF_SIGMA_LO_UM,
+    CdafDetail, CdafSample, ControllerContext, FocusLimiter, MotorDir, PdafZoneSample, SubjectHint,
+    SubjectKind, NOMINAL_CDAF_SIGMA_HI_UM, NOMINAL_CDAF_SIGMA_LO_UM,
 };

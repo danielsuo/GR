@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Zero-proprietary-bytes, crate-isolation, and Rust hygiene check for this repo."""
 
+import hashlib
 import json
 import os
 import re
@@ -15,14 +16,22 @@ FORBIDDEN_EXT = {
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico",
     ".ppm", ".pgm", ".exr", ".pfm", ".hdr",
     ".f32", ".f64", ".npy", ".npz",
+    ".pt", ".pth", ".onnx", ".safetensors", ".tsv",
 }
 MAX_FILE_BYTES = 256 * 1024
 # Explicit size overrides for large UTF-8 text metadata (still checked for NUL & hex blobs).
 MAX_FILE_BYTES_OVERRIDES = {
     "data/manifest.json": 1536 * 1024,
 }
+# Self-trained quantized INT8 weights are permitted ONLY under af/*/weights/*.q7 when
+# explicitly pinned in the companion weights_meta.json with self_trained_from_scratch == true.
+SELF_TRAINED_Q7_RE = re.compile(r"^af/[a-z0-9_-]+/weights/[a-z0-9_.-]+\.q7$")
+SELF_TRAINED_Q7_MAGIC = b"GRPHQ7"
+MAX_SELF_TRAINED_Q7_BYTES = 131072
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 HEX_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){16,}")
+INT_DUMP_RE = re.compile(r"(?:-?\d+\s*,\s*){64,}")
 LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{128,}")
 RUST_ROOTS = ("fw/", "af/", "sim/", "wasm/", "cli/")
 WEB_VA_RE = re.compile(r"\b0x[0-9a-fA-F]{8}\b")
@@ -36,16 +45,68 @@ HYGIENE_PATS = [
 ]
 
 
-def check_files(root: Path) -> int:
+def verify_self_trained_q7(rel: str, path: Path) -> None:
+    if not SELF_TRAINED_Q7_RE.match(rel):
+        raise SystemExit(
+            f"FAIL: .q7 weight file is only allowed under af/*/weights/: {rel}"
+        )
+    if path.is_symlink():
+        raise SystemExit(f"FAIL: .q7 weight file must not be a symlink: {rel}")
+    meta_path = path.parent / "weights_meta.json"
+    if not meta_path.is_file():
+        raise SystemExit(f"FAIL: missing companion weights_meta.json for {rel}")
+    meta = json.loads(meta_path.read_text("utf-8"))
+    if not isinstance(meta, dict):
+        raise SystemExit(f"FAIL: {meta_path} must be a JSON object")
+    entries = meta["weights"] if isinstance(meta.get("weights"), list) else [meta]
+    matches = [e for e in entries if isinstance(e, dict) and e.get("file") == path.name]
+    if len(matches) != 1:
+        raise SystemExit(
+            f"FAIL: {rel} must have exactly one explicit entry in {meta_path.name} (found {len(matches)})"
+        )
+    entry = matches[0]
+    if entry.get("self_trained_from_scratch") is not True:
+        raise SystemExit(
+            f"FAIL: {rel} must declare self_trained_from_scratch: true in {meta_path.name}"
+        )
+    if entry.get("third_party_pretrained_weights") is not False:
+        raise SystemExit(
+            f"FAIL: {rel} must declare third_party_pretrained_weights: false in {meta_path.name}"
+        )
+    raw = path.read_bytes()
+    if len(raw) > MAX_SELF_TRAINED_Q7_BYTES:
+        raise SystemExit(
+            f"FAIL: {rel} exceeds {MAX_SELF_TRAINED_Q7_BYTES} B limit ({len(raw)} B)"
+        )
+    expected_magic = SELF_TRAINED_Q7_MAGIC.decode("ascii")
+    if entry.get("magic") != expected_magic or not raw.startswith(SELF_TRAINED_Q7_MAGIC):
+        raise SystemExit(f"FAIL: {rel} must start with {expected_magic} magic")
+    byte_len = entry.get("byte_len")
+    if type(byte_len) is not int or byte_len != len(raw):
+        raise SystemExit(
+            f"FAIL: {rel} byte_len mismatch (meta={byte_len!r}, actual={len(raw)})"
+        )
+    expected_sha = entry.get("sha256")
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if not isinstance(expected_sha, str) or not SHA256_RE.match(expected_sha) or actual_sha != expected_sha:
+        raise SystemExit(
+            f"FAIL: {rel} SHA-256 mismatch (meta={expected_sha!r}, actual={actual_sha})"
+        )
+
+
+def check_files(root: Path) -> tuple[int, int]:
     out = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=root,
     )
     files = [f for f in out.decode("utf-8").split("\0") if f]
     checked = 0
+    verified_q7 = 0
     for rel in files:
         if rel.startswith("vendor/") or "/vendor/" in rel:
             raise SystemExit(f"FAIL: vendored files are forbidden (install deps instead): {rel}")
+        if rel.startswith("reports/") or "/reports/" in rel:
+            raise SystemExit(f"FAIL: generated reports/ artifacts are forbidden in git: {rel}")
         path = root / rel
         if not path.is_file():
             continue
@@ -54,8 +115,12 @@ def check_files(root: Path) -> int:
         _, ext = os.path.splitext(base)
         if base.startswith("fwdc"):
             raise SystemExit(f"FAIL: forbidden firmware filename: {rel}")
+        if ext == ".q7":
+            verify_self_trained_q7(rel, path)
+            verified_q7 += 1
+            continue
         if ext in FORBIDDEN_EXT:
-            raise SystemExit(f"FAIL: forbidden binary/image/depth/archive extension: {rel}")
+            raise SystemExit(f"FAIL: forbidden binary/image/depth/archive/shard extension: {rel}")
         raw = path.read_bytes()
         limit = MAX_FILE_BYTES_OVERRIDES.get(rel, MAX_FILE_BYTES)
         if len(raw) > limit:
@@ -68,6 +133,8 @@ def check_files(root: Path) -> int:
         if rel != "Cargo.lock" and LONG_HEX_RE.search(text):
             raise SystemExit(f"FAIL: long hex blob (>=128 chars) in {rel}")
         if rel.startswith(RUST_ROOTS) and rel.endswith(".rs"):
+            if INT_DUMP_RE.search(text):
+                raise SystemExit(f"FAIL: dumped integer array (>=64 items) in {rel}")
             for label, pat in HYGIENE_PATS:
                 if pat.search(text):
                     raise SystemExit(f"FAIL: hygiene violation ({label}) in {rel}")
@@ -77,7 +144,7 @@ def check_files(root: Path) -> int:
             for m in WEB_VA_RE.finditer(text):
                 if m.group(0).lower() not in WEB_VA_ALLOW:
                     raise SystemExit(f"FAIL: 32-bit hex address/VA literal {m.group(0)} in {rel}")
-    return checked
+    return checked, verified_q7
 
 
 def check_af_isolation(root: Path) -> None:
@@ -157,14 +224,15 @@ def check_head_commit_email(root: Path) -> None:
 
 def main() -> None:
     root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
-    checked = check_files(root)
+    checked, verified_q7 = check_files(root)
     check_af_isolation(root)
     check_self_trained_weights(root)
     check_no_git_tags(root)
     check_head_commit_email(root)
     print(
-        f"CLEAN OK: {checked} tracked/unignored files checked; "
-        "0 vendor/ or binary/image blobs, 0 hygiene hits, 0 tags, "
+        f"CLEAN OK: {checked} tracked/unignored files checked "
+        f"({verified_q7} pinned self-trained GRPHQ7 .q7 verified); "
+        "0 vendor/, reports/, or 3P binary/image/shard blobs, 0 hygiene hits, 0 tags, "
         "af/* & fw/* transitively GPL/sim-free, PhaseConf-MLP SHA OK, HEAD email OK"
     )
 

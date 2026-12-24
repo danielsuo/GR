@@ -359,10 +359,12 @@ dependencies = [
 name = "gr-core3-qemu"
 version = "0.1.0"
 dependencies = [
+ "clap",
  "gr-af-vision",
  "hex",
  "http",
  "http-range-header",
+ "png",
  "serde",
  "serde_json",
  "sha2",
@@ -417,6 +419,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "gr-af-core",
+ "gr-af-vision",
  "gr-fw",
  "gr-sim-camera",
  "gr-sim-world",

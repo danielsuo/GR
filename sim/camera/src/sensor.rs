@@ -298,5 +298,6 @@ pub fn sample_sensor_frame(
         coadded_frames: k,
         gyro_rad_s,
         aperture_f: stim.aperture_f,
+        subject_hint: None,
     }
 }

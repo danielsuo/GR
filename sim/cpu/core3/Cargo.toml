@@ -11,10 +11,12 @@ default = ["neon"]
 neon = ["gr-af-vision/neon"]
 
 [dependencies]
-gr-af-vision = { path = "../../../af/vision", default-features = false }
+clap.workspace = true
+gr-af-vision = { path = "../../../af/vision", default-features = false, features = ["std"] }
 hex.workspace = true
 http.workspace = true
 http-range-header.workspace = true
+png.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 sha2.workspace = true
@@ -22,6 +24,10 @@ sha2.workspace = true
 [[bin]]
 name = "gr-core3-parity"
 path = "src/bin/gr-core3-parity.rs"
+
+[[bin]]
+name = "gr-core3-vision"
+path = "src/bin/gr-core3-vision.rs"
 
 [lints]
 workspace = true

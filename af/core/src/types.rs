@@ -199,6 +199,139 @@ pub struct CdafSample {
     pub detail: Option<CdafDetail>,
 }
 
+/// Subject anchor class supplied by an optional Core 3 vision detector (e.g. `PersonHead-Nano`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubjectKind {
+    /// Head/face detection anchored at the eye/brow plane.
+    Head,
+    /// Full-body person detection anchored at the upper-torso/shoulder plane.
+    Person,
+}
+
+/// Optional normalized subject-detection hint from Core 3 vision (e.g. `PersonHead-Nano`),
+/// derived strictly from live-view pixels (zero ground-truth depth, mask, or label fields).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SubjectHint {
+    pub kind: SubjectKind,
+    /// Normalized full-frame bounding box `[x0, y0, x1, y1]` in `[0.0, 1.0]`.
+    pub bbox_norm: [f64; 4],
+    /// Normalized full-frame AF priority anchor `(x, y)` in `[0.0, 1.0]`.
+    pub anchor_norm: [f64; 2],
+    /// Detector confidence in `[0.0, 1.0]`.
+    pub confidence: f64,
+    /// Active AF ROI normalized full-frame bounds `[x0, y0, x1, y1]` in `[0.0, 1.0]`,
+    /// used to project `bbox_norm` onto the row-major 3x3 subwindow grid (`0..9`).
+    pub roi_bbox_norm: [f64; 4],
+}
+
+impl SubjectHint {
+    /// Minimum confidence required to steer 3x3 subwindow priority (matches frozen `head_thr`).
+    pub const MIN_CONFIDENCE: f64 = 0.50;
+    /// Bitmask covering all 9 tiles of the row-major 3x3 AF subwindow grid.
+    pub const ALL_TILES_MASK: u16 = 0x1ff;
+
+    /// Returns `true` when confidence and both bounding boxes are finite and well-formed.
+    pub fn is_valid(&self) -> bool {
+        let [bx0, by0, bx1, by1] = self.bbox_norm;
+        let [rx0, ry0, rx1, ry1] = self.roi_bbox_norm;
+        let [ax, ay] = self.anchor_norm;
+        self.confidence.is_finite()
+            && self.confidence >= Self::MIN_CONFIDENCE
+            && self.confidence <= 1.0
+            && [bx0, by0, bx1, by1, rx0, ry0, rx1, ry1, ax, ay]
+                .iter()
+                .all(|v| v.is_finite())
+            && bx0 < bx1
+            && by0 < by1
+            && rx0 < rx1
+            && ry0 < ry1
+    }
+
+    /// Projects `bbox_norm` onto the active ROI's row-major 3x3 subwindow grid (`0..9`).
+    ///
+    /// Returns `0` when invalid or disjoint from `roi_bbox_norm`, and `0x1ff` when every tile
+    /// overlaps by at least `50%` (majority-subject, so mostly-background border tiles are
+    /// suppressed). For small intersecting boxes where no tile reaches `50%`, selects the single
+    /// tile with the largest positive overlap area.
+    pub fn tile_mask_3x3(&self) -> u16 {
+        if !self.is_valid() {
+            return 0;
+        }
+        let [bx0, by0, bx1, by1] = self.bbox_norm;
+        let [rx0, ry0, rx1, ry1] = self.roi_bbox_norm;
+        if bx1 <= rx0 || bx0 >= rx1 || by1 <= ry0 || by0 >= ry1 {
+            return 0;
+        }
+        let tw = (rx1 - rx0) / 3.0;
+        let th = (ry1 - ry0) / 3.0;
+        let tile_area = tw * th;
+        if tile_area <= 0.0 {
+            return 0;
+        }
+        let mut mask = 0u16;
+        let mut best_tile = None;
+        let mut best_frac = 0.0f64;
+        for ty in 0..3usize {
+            let y0 = ry0 + (ty as f64) * th;
+            let y1 = y0 + th;
+            let iy = (by1.min(y1) - by0.max(y0)).max(0.0);
+            if iy <= 0.0 {
+                continue;
+            }
+            for tx in 0..3usize {
+                let x0 = rx0 + (tx as f64) * tw;
+                let x1 = x0 + tw;
+                let ix = (bx1.min(x1) - bx0.max(x0)).max(0.0);
+                if ix <= 0.0 {
+                    continue;
+                }
+                let ti = ty * 3 + tx;
+                let frac = (ix * iy) / tile_area;
+                if frac >= 0.50 {
+                    mask |= 1 << ti;
+                }
+                if frac > best_frac {
+                    best_frac = frac;
+                    best_tile = Some(ti);
+                }
+            }
+        }
+        if mask == 0 {
+            if let Some(ti) = best_tile {
+                mask = 1 << ti;
+            }
+        }
+        mask
+    }
+
+    /// Returns a non-zero bitmask only when the subject covers a strict subset of the 3x3 ROI
+    /// (so disjoint hints and full-ROI hints leave default near-subject clustering unchanged).
+    pub fn active_partial_mask(&self) -> u16 {
+        let m = self.tile_mask_3x3();
+        if m == Self::ALL_TILES_MASK {
+            0
+        } else {
+            m
+        }
+    }
+
+    /// Per-tile priority multipliers for the 3x3 grid (boosts subject tiles, suppresses
+    /// surrounding background tiles; returns `[1.0; 9]` when inactive or covering all 9 tiles).
+    pub fn tile_weights_3x3(&self) -> [f64; 9] {
+        let mask = self.active_partial_mask();
+        if mask == 0 {
+            return [1.0; 9];
+        }
+        let gain = match self.kind {
+            SubjectKind::Head => 1.5,
+            SubjectKind::Person => 1.0,
+        };
+        let fg_w = 1.0 + gain * self.confidence;
+        core::array::from_fn(|t| if (mask & (1 << t)) != 0 { fg_w } else { 0.15 })
+    }
+}
+
 /// Per-frame observable telemetry delivered to [`AfController`].
 ///
 /// Deliberately excludes true optical plane position, true backlash, true subject/background
@@ -225,6 +358,9 @@ pub struct AfObservation {
     /// SR-gyro angular velocity `[yaw, pitch]` in rad/s integrated over the exposure window.
     pub gyro_rad_s: [f64; 2],
     pub aperture_f: f64,
+    /// Optional Core 3 vision subject-detection hint (zero ground-truth fields).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_hint: Option<SubjectHint>,
 }
 
 impl AfObservation {

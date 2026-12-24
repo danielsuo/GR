@@ -11,7 +11,7 @@ use crate::metrics::{summarize_at_aperture, Scorecard, TrialOutcome};
 use crate::optimize::{objective_score, ObjectiveWeights};
 use gr_af_core::{
     AfCommand, AfController, AfStatus, CandidateController, CandidateParams, ControllerContext,
-    FocusLimiter, MotorDir, StockController,
+    FocusLimiter, MotorDir, StockController, SubjectHint,
 };
 use gr_fw::{CameraModel, CameraSpec};
 use gr_sim_camera::{
@@ -66,7 +66,7 @@ pub enum RgbdEvalError {
     InvalidConfig(&'static str),
 }
 
-fn load_verified_calibration(
+pub(crate) fn load_verified_calibration(
     data_dir: &Path,
     manifest: &DataManifest,
 ) -> Result<SensorNoiseCalibration, RgbdEvalError> {
@@ -91,7 +91,7 @@ fn load_verified_calibration(
 }
 
 /// Deterministic order-preserving parallel map using bounded `std::thread::scope` workers.
-fn par_map_indexed<T, R, F>(items: &[T], threads: usize, f: F) -> Vec<R>
+pub(crate) fn par_map_indexed<T, R, F>(items: &[T], threads: usize, f: F) -> Vec<R>
 where
     T: Sync,
     R: Send,
@@ -155,6 +155,8 @@ pub struct PreparedRgbdScene {
     pub bg_z_um: Option<f64>,
     pub is_occluded_composite: bool,
     pub subject_rect_roi: [usize; 4],
+    /// Optional pixel-derived Core 3 vision hint attached to every [`gr_af_core::AfObservation`].
+    pub subject_hint: Option<SubjectHint>,
     pub renderer: CachedPatchRenderer,
     mtf_ref: SubjectMtfReference,
     mtf_cache: Mutex<HashMap<i32, f64>>,
@@ -190,10 +192,17 @@ impl PreparedRgbdScene {
             bg_z_um,
             is_occluded_composite: patch.is_occluded_composite,
             subject_rect_roi: patch.subject_rect_roi,
+            subject_hint: None,
             renderer,
             mtf_ref,
             mtf_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Attaches an optional pixel-derived Core 3 [`SubjectHint`] to this prepared scene.
+    pub fn with_subject_hint(mut self, hint: Option<SubjectHint>) -> Self {
+        self.subject_hint = hint;
+        self
     }
 
     /// Cross-spectral rendered subject MTF50 retention ratio in `[0, 1]` at `optical_pulse`.
@@ -302,7 +311,7 @@ pub fn run_rgbd_trial(
     let dt = exposure.tier.frame_dt_ms();
     let mut observe = |plant: &LeadscrewPlant, t_ms: f64, coadd: u8, rng: &mut SimRng| {
         let frame = scene.renderer.frame_at_pulse(plant.optical_pulse());
-        sample_observation_2d(
+        let mut obs = sample_observation_2d(
             &frame,
             plant,
             &ReadoutParams {
@@ -317,7 +326,9 @@ pub fn run_rgbd_trial(
             },
             scratch,
             rng,
-        )
+        );
+        obs.subject_hint = scene.subject_hint;
+        obs
     };
 
     // Deliver 2 pre-half-press live-view preview frames identically to every controller.

@@ -1,0 +1,99 @@
+{
+  "weights_sha256": "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754",
+  "manifest_sha256": "e189d0468c4abb95c1acf132c8ac0617535475e386cab85f42854301e4937668",
+  "split_lock_sha256": "a26103a9d642c133583b86dcf35a4d68b2f0951716f54ea4ebd53d48feafdcde",
+  "calibrated_on_splits": [
+    "train",
+    "val"
+  ],
+  "holdout_scenes_touched": 0,
+  "max_calib_rgbd_fpr_used": 0.06,
+  "objective_formula": "0.45*af_hit_head_or_face + 0.25*af_hit_any_subject + 0.15*f1_person + 0.15*f1_head_or_face - 0.50*rgbd_tv_fpr",
+  "person_thr": 0.575,
+  "head_thr": 0.5,
+  "nms_thr": 0.5,
+  "person_thr_q16": 37683,
+  "head_thr_q16": 32768,
+  "nms_thr_q16": 32768,
+  "calib_summary": {
+    "person_thr": 0.575,
+    "head_thr": 0.5,
+    "nms_thr": 0.5,
+    "person_thr_q16": 37683,
+    "head_thr_q16": 32768,
+    "nms_thr_q16": 32768,
+    "objective": 0.53462,
+    "rgbd_tv_false_triggers": 2,
+    "rgbd_tv_n": 75,
+    "rgbd_tv_fpr": 0.0267,
+    "af_tv": {
+      "n_scenes": 40,
+      "triggered": 29,
+      "trigger_rate": 0.725,
+      "fallback_rate": 0.275,
+      "head_anchor_rate": 0.675,
+      "person_anchor_rate": 0.05,
+      "hit_head_or_face_count": 23,
+      "hit_head_or_face": 0.575,
+      "hit_head_strict": 0.55,
+      "hit_person_strict": 0.675,
+      "hit_any_subject_count": 27,
+      "hit_any_subject": 0.675,
+      "hit_primary_target": 0.325,
+      "background_grab_count": 2,
+      "background_grab_rate": 0.05,
+      "hit_head_or_face_when_triggered": 0.7931,
+      "hit_any_subject_when_triggered": 0.931
+    },
+    "person_op_tv": {
+      "tp": 36,
+      "fp": 2,
+      "fn": 109,
+      "n_gt": 145,
+      "precision": 0.9474,
+      "recall": 0.2483,
+      "f1": 0.3934,
+      "fppi": 0.05
+    },
+    "head_or_face_op_tv": {
+      "tp": 34,
+      "fp": 21,
+      "fn": 77,
+      "n_gt": 111,
+      "precision": 0.6182,
+      "recall": 0.3063,
+      "f1": 0.4096,
+      "fppi": 0.525
+    },
+    "person_pr_tv": {
+      "n_images": 40,
+      "n_gt": 145,
+      "ap50": 0.4521,
+      "recall_at_fppi": {
+        "0.1": 0.269,
+        "0.25": 0.2897,
+        "0.5": 0.3448,
+        "1.0": 0.4
+      }
+    },
+    "head_or_face_pr_tv": {
+      "n_images": 40,
+      "n_gt": 111,
+      "ap50": 0.311,
+      "recall_at_fppi": {
+        "0.1": 0.1802,
+        "0.25": 0.2613,
+        "0.5": 0.3063,
+        "1.0": 0.3514
+      }
+    }
+  },
+  "haar_fullres_calibrated": {
+    "min_neighbors": 3,
+    "min_level_weight": 5.5,
+    "rgbd_tv_false_triggers": 1,
+    "rgbd_tv_fpr": 0.0133,
+    "af_tv_hit_head_or_face": 0.225,
+    "af_tv_hit_any_subject": 0.275
+  }
+}

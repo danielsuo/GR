@@ -1,6 +1,6 @@
 use crate::cdaf2d::{
-    coarse_tile_status, fit_masked_peak, insert_sorted, select_near_tile_cluster, Cdaf2dPoint,
-    ClusterParams, PeakFitParams,
+    coarse_tile_status, fit_masked_peak, insert_sorted, masked_peak_snr, select_near_tile_cluster,
+    Cdaf2dPoint, ClusterParams, PeakFitParams, ALL_TILES_MASK,
 };
 #[cfg(not(feature = "std"))]
 use crate::math::FloatExt;
@@ -387,6 +387,7 @@ struct FusedPdaf {
     n_zones: usize,
     ok: bool,
     worth_coadd: bool,
+    subject_filtered: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -426,10 +427,12 @@ enum CandPhase {
     },
     /// 2D multi-tile monotonic `Near`-flank coarse CDAF sweep (when `CdafDetail` is present).
     Cdaf2dCoarse {
+        start_pulse: i32,
         step_pulses: i32,
         primary_max: i32,
         max_pulse: i32,
         allow_pdaf_handoff: bool,
+        can_fallback_far: bool,
         retries: u8,
     },
     /// 2D multi-tile monotonic `Near`-flank fine bracket over the selected near-subject tile mask.
@@ -440,6 +443,86 @@ enum CandPhase {
         step_pulses: i32,
         retries: u8,
     },
+}
+
+/// Running 2D CDAF signal-envelope tracker (includes `Far`-flank initial probe for fast
+/// noise-floor bailout and cold-start far-fallback decisions without polluting `Near`-flank fits).
+#[derive(Debug, Clone, Copy)]
+struct Cdaf2dProbeStats {
+    probes: u8,
+    max_lo_snr: f64,
+    max_hi_snr: f64,
+    max_tile_snr: f64,
+    min_z_um: f64,
+    max_z_um: f64,
+    init_z_um: f64,
+    init_tile_lo: [f64; 9],
+    has_init_tiles: bool,
+}
+
+impl Default for Cdaf2dProbeStats {
+    fn default() -> Self {
+        Self {
+            probes: 0,
+            max_lo_snr: 0.0,
+            max_hi_snr: 0.0,
+            max_tile_snr: 0.0,
+            min_z_um: f64::INFINITY,
+            max_z_um: f64::NEG_INFINITY,
+            init_z_um: 0.0,
+            init_tile_lo: [0.0; 9],
+            has_init_tiles: false,
+        }
+    }
+}
+
+impl Cdaf2dProbeStats {
+    fn record(&mut self, obs: &AfObservation, pt: &Cdaf2dPoint, z_est_um: f64, is_init: bool) {
+        if let Some(d) = obs.cdaf.detail.as_ref() {
+            let lo_snr =
+                (obs.cdaf.fv_lo - d.noise_floor_lo_est).max(0.0) / d.noise_sd_lo_est.max(1e-12);
+            let hi_snr =
+                (obs.cdaf.fv_hi - obs.cdaf.noise_floor_est).max(0.0) / d.noise_sd_hi_est.max(1e-12);
+            self.max_lo_snr = self.max_lo_snr.max(lo_snr);
+            self.max_hi_snr = self.max_hi_snr.max(hi_snr);
+            for t in 0..9 {
+                let ts = (pt.tile_lo[t] / pt.tile_sd_lo[t]).max(pt.tile_hi[t] / pt.tile_sd_hi[t]);
+                self.max_tile_snr = self.max_tile_snr.max(ts);
+            }
+        }
+        self.probes = self.probes.saturating_add(1);
+        self.min_z_um = self.min_z_um.min(z_est_um);
+        self.max_z_um = self.max_z_um.max(z_est_um);
+        if is_init {
+            self.init_z_um = z_est_um;
+            self.init_tile_lo = pt.tile_lo;
+            self.has_init_tiles = true;
+        }
+    }
+
+    fn span_um(&self) -> f64 {
+        if self.probes < 2 {
+            0.0
+        } else {
+            (self.max_z_um - self.min_z_um).max(0.0)
+        }
+    }
+
+    /// True if at least one tile in `mask` had clearly higher low-band contrast at the closer
+    /// `init_z_um` than at `pt` (indicating a possible nearer foreground plane beyond `pt`).
+    fn init_has_stronger_near_tile(&self, pt: &Cdaf2dPoint, mask: u16) -> bool {
+        if !self.has_init_tiles || self.init_z_um <= pt.z_um + 40.0 {
+            return false;
+        }
+        (0..9).any(|t| {
+            if (mask & (1 << t)) == 0 {
+                return false;
+            }
+            let iv = self.init_tile_lo[t];
+            let cv = pt.tile_lo[t];
+            iv > cv * 1.15 && (iv - cv) > 2.5 * pt.tile_sd_lo[t]
+        })
+    }
 }
 
 /// Candidate hybrid AF controller combining:
@@ -463,6 +546,8 @@ pub struct CandidateController {
     scan_pts: Vec<CdafPoint>,
     /// Collected 2D 3x3 multi-tile CDAF samples sorted by `pulse` (populated lazily on 2D `STAT`).
     scan_2d: Vec<Cdaf2dPoint>,
+    /// Running 2D CDAF signal envelope across probes (including initial `Far`-flank frame).
+    probe_2d: Cdaf2dProbeStats,
     /// Whether the controller has verified the lens is seated on the canonical `Near` flank.
     on_near_flank: bool,
 }
@@ -476,6 +561,7 @@ impl CandidateController {
             z_ring: VecDeque::with_capacity(Self::Z_RING_CAP),
             scan_pts: Vec::with_capacity(32),
             scan_2d: Vec::new(),
+            probe_2d: Cdaf2dProbeStats::default(),
             on_near_flank: true,
         }
     }
@@ -641,7 +727,55 @@ impl CandidateController {
                 n_zones: 0,
                 ok: false,
                 worth_coadd: marginal_count >= 2,
+                subject_filtered: false,
             };
+        }
+
+        // Apply optional Core 3 SubjectHint on 2D 3x3 subwindows (zone_id 0..9).
+        // When `subject_hint` is absent, invalid, disjoint, or covers all 9 tiles,
+        // `subj_mask == 0` and behavior is bit-identical to the unhinted path.
+        let subj_mask = if is_2d {
+            obs.subject_hint.map_or(0, |h| h.active_partial_mask())
+        } else {
+            0
+        };
+        let subj_weights = if subj_mask != 0 {
+            obs.subject_hint.map_or([1.0; 9], |h| h.tile_weights_3x3())
+        } else {
+            [1.0; 9]
+        };
+        let mut subject_filtered = false;
+        if subj_mask != 0 {
+            let mut subj_valid = [valid[0]; 16];
+            let mut ns = 0usize;
+            for &z in &valid[..n] {
+                if usize::from(z.zone_id) < 9 && (subj_mask & (1 << z.zone_id)) != 0 {
+                    subj_valid[ns] = z;
+                    ns += 1;
+                }
+            }
+            let strong_single = ns == 1
+                && subj_mask.count_ones() <= 4
+                && subj_valid[0].confidence >= 0.55
+                && subj_valid[0].pkr >= 0.30;
+            if ns >= 2 || strong_single {
+                valid[..ns].copy_from_slice(&subj_valid[..ns]);
+                n = ns;
+                subject_filtered = true;
+            } else {
+                // Suppress background-only PDAF lock while the hinted subject tiles are
+                // defocused, weak, or outside the PDAF box; let CDAF sweep onto the subject (and
+                // fall back to all-tile CDAF if the subject tiles are truly featureless).
+                return FusedPdaf {
+                    defocus_um: 0.0,
+                    sigma_um: 999.0,
+                    pkr: 0.0,
+                    n_zones: 0,
+                    ok: false,
+                    worth_coadd: marginal_count >= 2,
+                    subject_filtered: false,
+                };
+            }
         }
 
         // Sort by estimated defocus and group into 1D depth clusters.
@@ -667,6 +801,7 @@ impl CandidateController {
             n_zones: 0,
             ok: false,
             worth_coadd: marginal_count >= 2,
+            subject_filtered,
         };
 
         let mut i = 0;
@@ -689,7 +824,12 @@ impl CandidateController {
                 d_sum += w * z.phase_defocus_um;
                 let snr = z.contrast_l.min(z.contrast_r);
                 snr_sq += snr * snr;
-                pos_sum += z.roi_weight;
+                let tw = if subj_mask != 0 && usize::from(z.zone_id) < 9 {
+                    subj_weights[usize::from(z.zone_id)]
+                } else {
+                    1.0
+                };
+                pos_sum += z.roi_weight * tw;
                 pkr_sum += z.pkr;
             }
             let cnt = cluster.len();
@@ -711,7 +851,12 @@ impl CandidateController {
             let count_gate = if cnt >= 2 || n == 1 { 1.0 } else { 0.35 };
             let u = sat * fg_boost * w_pos * count_gate;
             let count_ok = if is_2d {
-                cnt >= 2 || (n == 1 && cluster[0].confidence >= 0.75 && cluster[0].pkr >= 0.35)
+                cnt >= 2
+                    || (n == 1 && cluster[0].confidence >= 0.75 && cluster[0].pkr >= 0.35)
+                    || (subject_filtered
+                        && cnt == 1
+                        && cluster[0].confidence >= 0.55
+                        && cluster[0].pkr >= 0.30)
             } else {
                 cnt >= 2 || n == 1
             };
@@ -727,6 +872,7 @@ impl CandidateController {
                     ok: sig_hat <= 38.0 && count_ok,
                     worth_coadd: sig_hat > self.params.pdaf_lock_sigma_dof * dz_crit
                         || marginal_count >= 2,
+                    subject_filtered,
                 };
             }
             i = j;
@@ -893,8 +1039,8 @@ impl CandidateController {
         let dz_crit = self.dz_crit();
         let step_um = if frame_dt_ms <= 40.0 {
             if cur_z_um < 400.0 * ap_scale {
-                // Fine-enough single-pass step across far/street/portrait so a 3-point
-                // log-Gaussian peak fits directly without a second fine-pass reversal pair.
+                // Fine-enough single-pass step across far/street/portrait to resolve ~50 um FG/BG
+                // separation and 25..40 um outdoor subjects without a second fine-pass reversal pair.
                 (1.9 * self.params.cdaf_step_dof * dz_crit).clamp(42.0 * ap_scale, 64.0 * ap_scale)
             } else if cur_z_um < 900.0 * ap_scale {
                 150.0 * ap_scale
@@ -902,24 +1048,52 @@ impl CandidateController {
                 185.0 * ap_scale
             }
         } else if frame_dt_ms <= 80.0 {
-            105.0 * ap_scale
+            if cur_z_um < 40.0 * ap_scale {
+                48.0 * ap_scale
+            } else if cur_z_um < 550.0 * ap_scale {
+                76.0 * ap_scale
+            } else {
+                135.0 * ap_scale
+            }
+        } else if cur_z_um < 450.0 * ap_scale {
+            92.0 * ap_scale
         } else {
-            120.0 * ap_scale
+            135.0 * ap_scale
         };
         ((step_um / self.ctx.um_per_pulse).round() as i32).max(4)
+    }
+
+    fn finish_cdaf2d_lock(
+        &mut self,
+        obs: &AfObservation,
+        peak_p: i32,
+        lo: i32,
+        hi: i32,
+    ) -> AfCommand {
+        let target = peak_p.clamp(lo, hi);
+        if obs.motor_dir == MotorDir::Near && target < obs.commanded_pulse {
+            let back_um = f64::from(obs.commanded_pulse - target) * self.ctx.um_per_pulse;
+            if back_um <= 0.50 * self.dz_crit() {
+                return AfCommand::Finish(AfStatus::Locked);
+            }
+        }
+        self.finish_canonical(obs, target, self.params.slew_pps, AfStatus::Locked)
     }
 
     fn enter_cdaf2d(&mut self, obs: &AfObservation, allow_pdaf_handoff: bool) -> AfCommand {
         let (lo, hi) = self.limiter_pulses();
         self.scan_2d.clear();
-        if obs.motor_dir == MotorDir::Near {
-            if let Ok(pt) = self.read_cdaf2d_point(obs, 0) {
+        self.probe_2d = Cdaf2dProbeStats::default();
+        let cur_z = self.est_optical_um(obs);
+        if let Ok(pt) = self.read_cdaf2d_point(obs, 0) {
+            self.probe_2d.record(obs, &pt, cur_z, true);
+            if obs.motor_dir == MotorDir::Near {
                 insert_sorted(&mut self.scan_2d, pt);
             }
         }
-        let cur_z = self.est_optical_um(obs);
         // At slow live-view frame rates (15 / 7.5 fps), only ~5-7 frames fit in the budget,
-        // so anchor the sweep near the current lens position when already focused close.
+        // so anchor the sweep near the current lens position when already focused close,
+        // keeping a one-shot far fallback if the curve falls monotonically from the anchor.
         let start_base = if obs.frame_dt_ms > 40.0 && cur_z > 380.0 {
             (((cur_z - 320.0) / self.ctx.um_per_pulse).round() as i32).clamp(lo, hi)
         } else {
@@ -931,10 +1105,12 @@ impl CandidateController {
         let primary_max = ((primary_um / self.ctx.um_per_pulse).ceil() as i32).clamp(lo, hi);
 
         self.phase = CandPhase::Cdaf2dCoarse {
+            start_pulse: start_base,
             step_pulses,
             primary_max,
             max_pulse: hi,
             allow_pdaf_handoff,
+            can_fallback_far: start_base > lo,
             retries: 0,
         };
         let start = if obs.motor_dir == MotorDir::Near && obs.commanded_pulse == start_base {
@@ -954,6 +1130,7 @@ impl CandidateController {
         let (lo, hi) = self.limiter_pulses();
         let dz_crit = self.dz_crit();
         let coarse_um = f64::from(coarse_step_pulses) * self.ctx.um_per_pulse;
+        let subject_mask = obs.subject_hint.map_or(0, |h| h.active_partial_mask());
         let cp = ClusterParams {
             cluster_gap_um: (0.95 * coarse_um).max(2.2 * dz_crit),
             fg_lambda: self.params.fg_lambda,
@@ -961,6 +1138,7 @@ impl CandidateController {
             z_cap_um: self.ctx.spec.optics.extension_um(0.30),
             max_clipped_frac: self.params.max_clipped_frac,
             min_tile_snr: (0.45 * self.params.cdaf_min_peak_snr).max(3.2),
+            subject_mask,
         };
         let Some(cl) = select_near_tile_cluster(&self.scan_2d, &cp) else {
             return self.smart_snap_or_fail(obs);
@@ -986,6 +1164,7 @@ impl CandidateController {
                 z_cap_um: self.ctx.spec.optics.extension_um(0.30),
                 max_clipped_frac: self.params.max_clipped_frac,
                 min_tile_snr: (0.55 * self.params.cdaf_min_peak_snr).max(3.8),
+                subject_mask,
             },
         )
         .filter(|c| (c.z_um - cl.z_um).abs() <= coarse_um && c.mask.count_ones() >= 2)
@@ -1001,15 +1180,25 @@ impl CandidateController {
             lo_bound_pulse: lo,
             min_peak_snr: self.params.cdaf_min_peak_snr,
             max_bracket_step_um: 2.9 * dz_crit,
+            max_bracket_step_lo_um: if obs.frame_dt_ms > 40.0 {
+                4.8 * dz_crit
+            } else {
+                2.9 * dz_crit
+            },
+            max_edge_step_um: 2.3 * dz_crit,
             um_per_pulse: self.ctx.um_per_pulse,
         };
         if let Some(peak_p) = fit_masked_peak(&self.scan_2d, &tight_fp) {
-            return self.finish_canonical(
-                obs,
-                peak_p.clamp(lo, hi),
-                self.params.scan_pps,
-                AfStatus::Locked,
-            );
+            return self.finish_cdaf2d_lock(obs, peak_p, lo, hi);
+        }
+
+        // Skip a doomed fine-pass reversal pair when the selected cluster lacks enough SNR to
+        // ever satisfy `fit_masked_peak`.
+        let (prom_snr, peak_snr) = masked_peak_snr(&self.scan_2d, cl.mask);
+        if peak_snr < 0.70 * self.params.cdaf_min_peak_snr
+            && prom_snr < 0.55 * self.params.cdaf_min_peak_snr
+        {
+            return self.smart_snap_or_fail(obs);
         }
 
         let step_mult = if obs.frame_dt_ms > 80.0 { 1.75 } else { 1.25 };
@@ -1055,6 +1244,7 @@ impl CandidateController {
         let dz_crit = self.dz_crit();
         // Re-cluster inside the refined samples so closely spaced FG/BG (40..100 um apart,
         // merged during the coarse sweep) separate cleanly onto the nearer foreground tiles.
+        let subject_mask = obs.subject_hint.map_or(0, |h| h.active_partial_mask());
         let refined_mask = select_near_tile_cluster(
             &self.scan_2d,
             &ClusterParams {
@@ -1064,6 +1254,7 @@ impl CandidateController {
                 z_cap_um: self.ctx.spec.optics.extension_um(0.30),
                 max_clipped_frac: self.params.max_clipped_frac,
                 min_tile_snr: (0.55 * self.params.cdaf_min_peak_snr).max(3.8),
+                subject_mask,
             },
         )
         .filter(|c| {
@@ -1072,7 +1263,12 @@ impl CandidateController {
         })
         .map_or(mask, |c| c.mask);
 
-        let max_step_um = (f64::from(fine_step) * self.ctx.um_per_pulse * 2.1).max(3.2 * dz_crit);
+        let max_step_um = (f64::from(fine_step) * self.ctx.um_per_pulse * 2.1).max(3.3 * dz_crit);
+        let max_step_lo_um = max_step_um.max(if obs.frame_dt_ms > 40.0 {
+            5.2 * dz_crit
+        } else {
+            3.8 * dz_crit
+        });
         let fp = PeakFitParams {
             mask: refined_mask,
             win_lo_pulse: win_lo,
@@ -1080,15 +1276,12 @@ impl CandidateController {
             lo_bound_pulse: lo,
             min_peak_snr: self.params.cdaf_min_peak_snr,
             max_bracket_step_um: max_step_um,
+            max_bracket_step_lo_um: max_step_lo_um,
+            max_edge_step_um: 2.3 * dz_crit,
             um_per_pulse: self.ctx.um_per_pulse,
         };
         if let Some(peak_p) = fit_masked_peak(&self.scan_2d, &fp) {
-            return self.finish_canonical(
-                obs,
-                peak_p.clamp(lo, hi),
-                self.params.scan_pps,
-                AfStatus::Locked,
-            );
+            return self.finish_cdaf2d_lock(obs, peak_p, lo, hi);
         }
         self.smart_snap_or_fail(obs)
     }
@@ -1289,6 +1482,7 @@ impl AfController for CandidateController {
         self.z_ring.clear();
         self.scan_pts.clear();
         self.scan_2d.clear();
+        self.probe_2d = Cdaf2dProbeStats::default();
         self.on_near_flank = false;
     }
 
@@ -1354,7 +1548,9 @@ impl AfController for CandidateController {
                 if p.ok && p.pkr >= self.params.min_pkr {
                     return self.handle_pdaf_initial(obs, p);
                 }
+                let allow_init_coadd = !(is_2d && obs.frame_dt_ms > 80.0 && p.n_zones == 0);
                 if !coadded
+                    && allow_init_coadd
                     && p.worth_coadd
                     && obs.timestamp_ms + coadd_extra * obs.frame_dt_ms < budget
                 {
@@ -1398,7 +1594,14 @@ impl AfController for CandidateController {
                                 false,
                             );
                         }
-                        if dx.abs() <= 0.35 * dz_crit && obs.motor_dir == MotorDir::Near {
+                        let in_place_ok = if is_2d {
+                            // Avoid a 2-reversal canonical pullback for a <= 0.55*dz_crit (~1-pulse)
+                            // backward nudge when already seated on the Near flank inside 1.0c.
+                            dx <= 0.35 * dz_crit && dx >= -0.55 * dz_crit
+                        } else {
+                            dx.abs() <= 0.35 * dz_crit
+                        };
+                        if in_place_ok && obs.motor_dir == MotorDir::Near {
                             return AfCommand::Finish(AfStatus::Locked);
                         }
                         let tgt_p =
@@ -1587,17 +1790,23 @@ impl AfController for CandidateController {
                 )
             }
             CandPhase::Cdaf2dCoarse {
+                start_pulse,
                 step_pulses,
                 primary_max,
                 max_pulse,
                 allow_pdaf_handoff,
+                can_fallback_far,
                 retries,
             } => {
+                let subj_mask = obs.subject_hint.map_or(0, |h| h.active_partial_mask());
                 if allow_pdaf_handoff {
                     let p = self.fuse_pdaf(obs);
-                    // Require broad >= 5-tile agreement so a 3-tile busy background cannot
-                    // hijack a coarse sweep before reaching a closer defocused foreground.
-                    if p.ok && p.pkr >= self.params.min_pkr && p.n_zones >= 5 {
+                    // Require broad >= 5-tile agreement so a 3-4 tile busy background cannot
+                    // hijack a coarse sweep before reaching a closer defocused foreground,
+                    // or verified agreement strictly inside an active SubjectHint mask.
+                    let subj_handoff = p.subject_filtered
+                        && (p.n_zones >= 2 || (p.n_zones == 1 && subj_mask.count_ones() <= 2));
+                    if p.ok && p.pkr >= self.params.min_pkr && (p.n_zones >= 5 || subj_handoff) {
                         return self.handle_pdaf_initial(obs, p);
                     }
                 }
@@ -1605,32 +1814,144 @@ impl AfController for CandidateController {
                     Ok(pt) => pt,
                     Err(()) if retries < 4 => {
                         self.phase = CandPhase::Cdaf2dCoarse {
+                            start_pulse,
                             step_pulses,
                             primary_max,
                             max_pulse,
                             allow_pdaf_handoff,
+                            can_fallback_far,
                             retries: retries + 1,
                         };
                         return AfCommand::Capture { frames: 1 };
                     }
                     Err(()) => return self.smart_snap_or_fail(obs),
                 };
-                insert_sorted(&mut self.scan_2d, pt);
-
                 let cur = obs.commanded_pulse;
                 let cur_z = f64::from(cur) * self.ctx.um_per_pulse;
-                let next_step = self.cdaf2d_step_pulses(cur_z, obs.frame_dt_ms);
-                let (dropped, rising) = coarse_tile_status(&self.scan_2d, cur);
-                let remaining_ms = budget - obs.timestamp_ms;
-                let fine_frames = if obs.frame_dt_ms > 80.0 { 2.2 } else { 2.8 };
-                let fine_reserve_ms = fine_frames * (obs.frame_dt_ms + 12.0) + 45.0;
+                self.probe_2d.record(obs, &pt, cur_z, false);
+                insert_sorted(&mut self.scan_2d, pt);
 
-                let all_done = rising == 0 && dropped >= 7;
-                let primary_done = cur >= primary_max && (dropped >= 1 || rising == 0);
+                // Early noise-floor bailout: if multi-position probes stay buried in sensor noise,
+                // bail directly to honest amber Smart Snap instead of sweeping to timeout.
+                let pr = self.probe_2d;
+                let noise_bail = if obs.frame_dt_ms > 40.0 {
+                    (pr.probes >= 2
+                        && pr.span_um() >= 90.0
+                        && pr.max_lo_snr < 3.6
+                        && pr.max_hi_snr < 3.6
+                        && pr.max_tile_snr < 3.4)
+                        || (pr.probes >= 3
+                            && pr.max_lo_snr < 4.2
+                            && pr.max_hi_snr < 4.2
+                            && pr.max_tile_snr < 3.6)
+                } else {
+                    pr.probes >= 3
+                        && pr.span_um() >= 180.0
+                        && pr.max_lo_snr < 2.8
+                        && pr.max_hi_snr < 2.8
+                        && pr.max_tile_snr < 3.1
+                };
+                if noise_bail {
+                    return self.smart_snap_or_fail(obs);
+                }
+
+                let next_step = self.cdaf2d_step_pulses(cur_z, obs.frame_dt_ms);
+                let focus_mask = if subj_mask != 0 {
+                    subj_mask
+                } else {
+                    ALL_TILES_MASK
+                };
+                let st = coarse_tile_status(&self.scan_2d, start_pulse, cur, focus_mask);
+                let near_hint = pr.init_has_stronger_near_tile(&pt, ALL_TILES_MASK);
+                let remaining_ms = budget - obs.timestamp_ms;
+
+                // One-shot far fallback when a slow-FPS close-anchored sweep starts strictly past
+                // the subject (broad >= 6-tile drop, avoiding 2-4 BG tiles pulling away from a
+                // closer defocused foreground).
+                if can_fallback_far
+                    && st.count == 2
+                    && st.roi_peak_at_start
+                    && st.falling >= 6
+                    && st.rising == 0
+                    && !near_hint
+                {
+                    let (lo, _) = self.limiter_pulses();
+                    if remaining_ms >= 2.2 * (obs.frame_dt_ms + 12.0) + 40.0 && lo < start_pulse {
+                        let far_step = self.cdaf2d_step_pulses(
+                            f64::from(lo) * self.ctx.um_per_pulse,
+                            obs.frame_dt_ms,
+                        );
+                        self.phase = CandPhase::Cdaf2dCoarse {
+                            start_pulse: lo,
+                            step_pulses: far_step,
+                            primary_max: start_pulse,
+                            max_pulse: start_pulse,
+                            allow_pdaf_handoff,
+                            can_fallback_far: false,
+                            retries: 0,
+                        };
+                        return self.move_canonical(obs, lo, self.params.slew_pps, true);
+                    }
+                }
+
+                let flat_bail = !near_hint
+                    && st.active == 0
+                    && st.rising == 0
+                    && ((st.count >= 4 && st.span_um >= 240.0 && st.roi_ratio < 1.15)
+                        || (obs.frame_dt_ms > 40.0
+                            && st.count >= 3
+                            && st.span_um >= 140.0
+                            && (st.roi_prom_snr < 2.5 || st.roi_ratio < 1.12)));
+                if flat_bail {
+                    return self.smart_snap_or_fail(obs);
+                }
+
+                let fine_frames = if obs.frame_dt_ms > 80.0 { 2.0 } else { 2.5 };
+                let fine_reserve_ms = fine_frames * (obs.frame_dt_ms + 12.0) + 40.0;
+
+                // Stop once textured tiles have peaked & dropped and no unpeaked/rising tile (or
+                // stronger closer initial probe) hints at a nearer foreground plane.
+                let base_done = st.rising == 0
+                    && !near_hint
+                    && (st.dropped >= 7
+                        || (st.dropped >= 6 && st.unpeaked_bright <= 1)
+                        || (st.dropped >= 3 && st.dropped >= st.active && st.unpeaked_bright == 0)
+                        || (st.dropped >= 2
+                            && st.dropped >= st.active
+                            && st.roi_dropped
+                            && st.unpeaked_bright == 0)
+                        || (st.roi_dropped
+                            && st.roi_past_um >= 180.0
+                            && st.dropped >= 3
+                            && st.unpeaked_bright <= 1));
+                let all_done = if subj_mask == 0 {
+                    base_done
+                } else {
+                    let subj_cnt = subj_mask.count_ones() as usize;
+                    let subj_near_hint = pr.init_has_stronger_near_tile(&pt, subj_mask);
+                    let subj_done = st.focus_rising == 0
+                        && !subj_near_hint
+                        && st.roi_dropped
+                        && st.roi_past_um >= 100.0
+                        && (st.focus_dropped >= subj_cnt
+                            || (st.focus_dropped >= 2 && st.focus_dropped >= st.focus_active));
+                    let subj_flat_fallback =
+                        st.focus_active == 0 && st.focus_rising == 0 && st.span_um >= 240.0;
+                    subj_done
+                        || (base_done
+                            && (st.focus_dropped >= 1 || st.roi_dropped || subj_flat_fallback))
+                };
+                let primary_done = cur >= primary_max && (st.dropped >= 1 || st.rising == 0);
                 let time_to_refine = remaining_ms <= fine_reserve_ms
                     && self.scan_2d.len() >= 3
-                    && (rising < 2 || remaining_ms <= 1.8 * (obs.frame_dt_ms + 12.0));
+                    && (st.rising < 2 || remaining_ms <= 1.8 * (obs.frame_dt_ms + 12.0));
                 if all_done || primary_done || time_to_refine || cur >= max_pulse {
+                    // Never lock onto a far background peak on budget exhaustion when the initial
+                    // probe already saw a clearly stronger tile at a closer focus position.
+                    if time_to_refine && !all_done && !primary_done && near_hint && cur < max_pulse
+                    {
+                        return self.smart_snap_or_fail(obs);
+                    }
                     return self.begin_cdaf2d_fine(obs, step_pulses, remaining_ms);
                 }
 
@@ -1643,10 +1964,12 @@ impl AfController for CandidateController {
                     return self.begin_cdaf2d_fine(obs, step_pulses, remaining_ms);
                 };
                 self.phase = CandPhase::Cdaf2dCoarse {
+                    start_pulse,
                     step_pulses: next_step,
                     primary_max,
                     max_pulse,
                     allow_pdaf_handoff,
+                    can_fallback_far,
                     retries: 0,
                 };
                 self.move_canonical(obs, next, self.params.slew_pps, true)

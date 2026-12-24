@@ -16,9 +16,10 @@ pub use manifest::{
     SplitCounts, SplitPolicy, TargetRoi, MANIFEST_SCHEMA_VERSION,
 };
 pub use rgbd::{
-    apply_specular_boost, fnv1a_64, linear_to_srgb_u8, load_ci_fixture_patch,
-    load_rgbd_scene_patch, rgbd_cache_present, srgb_u8_to_linear, write_rgb_png, RgbdError,
-    RgbdPatchData, DEFAULT_SPECULAR_THRESHOLD_LINEAR, DEPTH_FORMAT_F32_LE, TRANSFER_SRGB,
+    apply_specular_boost, build_planar_patch, ci_fixture_rgb8_64x64, fnv1a_64, linear_to_srgb_u8,
+    load_ci_fixture_patch, load_png_rgb8, load_rgbd_scene_patch, rgbd_cache_present,
+    srgb_u8_to_linear, write_rgb_png, PlanarPatchInput, RgbdError, RgbdPatchData,
+    DEFAULT_SPECULAR_THRESHOLD_LINEAR, DEPTH_FORMAT_F32_LE, TRANSFER_SRGB,
 };
 pub use scenario::{RegimeCategory, ScenarioKind, TrialScene};
 pub use trace::{

@@ -1,0 +1,9 @@
+# Permissive-license training & evaluation dependencies (zero GPL).
+# Training ran on Python 3.13 (CPU-only PyTorch wheel suffices);
+# OpenCV 4.x is pinned because OpenCV 5.x removed cv2.CascadeClassifier
+# from core (needed by eval.py's Haar frontalface baseline).
+torch==2.16.0                     # BSD-3-Clause
+numpy==2.5.5                      # BSD-3-Clause
+pillow==13.0.0                    # MIT-CMU
+opencv-python-headless==4.14.0.94 # Apache-2.0 (includes haarcascade_frontalface_default.xml)
+

@@ -744,6 +744,7 @@ pub fn sample_observation_2d(
         coadded_frames: k,
         gyro_rad_s: params.gyro_rad_s,
         aperture_f: params.exposure.aperture_f,
+        subject_hint: None,
     }
 }
 
