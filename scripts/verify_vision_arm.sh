@@ -26,7 +26,9 @@ cargo build --release -p gr-core3-qemu --target "${ARM_TARGET}" --bin gr-core3-v
 
 HOST_BIN="${TARGET_DIR}/release/gr-core3-vision"
 ARM_BIN="${TARGET_DIR}/${ARM_TARGET}/release/gr-core3-vision"
-file "${ARM_BIN}" | tee /dev/stderr | grep -q "statically linked"
+FILE_INFO="$(file "${ARM_BIN}")"
+echo "${FILE_INFO}" >&2
+grep -q "statically linked" <<<"${FILE_INFO}"
 
 # `infer` must fail closed when neither --weights nor --synthetic-seed is passed.
 if "${HOST_BIN}" infer >/dev/null 2>&1; then

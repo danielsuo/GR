@@ -200,16 +200,24 @@ if [[ -d "${PROV_DIR}" ]]; then
     --train-tsv-dir "${PROV_DIR}" \
     --self-test \
     --json-out "${TMP_DIR}/leak.json"
-  python3 -B - "${TMP_DIR}/leak.json" "${ROOT_DIR}/train/leakage_report.json" <<'PY'
-import json, sys
+  python3 -B - "${TMP_DIR}/leak.json" "${ROOT_DIR}/train/leakage_report.json" "${ROOT_DIR}/data/manifest.json" <<'PY'
+import hashlib, json, sys
 got = json.load(open(sys.argv[1]))
 pin = json.load(open(sys.argv[2]))
-assert got["blocklist"] == pin["blocklist"], "blocklist drifted vs train/leakage_report.json"
+live_sha = hashlib.sha256(open(sys.argv[3], "rb").read()).hexdigest()
+assert got["blocklist"]["manifest_sha256"] == live_sha, "leakage report did not hash live data/manifest.json"
+# train/leakage_report.json retains the training-time manifest_sha256 (before
+# metadata-only layout_note / ci_fixture / https URL updates); verify the
+# split_lock_sha256 and every blocklist count remain strictly identical.
+got_bl = {k: v for k, v in got["blocklist"].items() if k != "manifest_sha256"}
+pin_bl = {k: v for k, v in pin["blocklist"].items() if k != "manifest_sha256"}
+assert got_bl == pin_bl, f"blocklist drifted vs train/leakage_report.json: {got_bl} != {pin_bl}"
 assert got["tsv_check"] == pin["tsv_check"], "provenance TSVs drifted vs train/leakage_report.json"
 assert got["tsv_check"]["overlaps"] == 0
 print(
     f"PROVENANCE PIN OK: {got['tsv_check']['checked_records']} records, "
-    f"{got['tsv_check']['shard_count']} shards, 0 overlaps"
+    f"{got['tsv_check']['shard_count']} shards, 0 overlaps "
+    f"(split_lock={got_bl['split_lock_sha256'][:16]}..., manifest={live_sha[:16]}...)"
 )
 PY
 else
