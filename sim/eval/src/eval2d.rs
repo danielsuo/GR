@@ -522,7 +522,7 @@ where
         (0..regime_tags.len()).map(|_| Vec::new()).collect();
     let mut reg_scenes = vec![0usize; regime_tags.len()];
 
-    for (scene, s_trials) in scenes.iter().zip(per_scene.into_iter()) {
+    for (scene, s_trials) in scenes.iter().zip(per_scene) {
         let matching: Vec<usize> = regime_tags
             .iter()
             .enumerate()
