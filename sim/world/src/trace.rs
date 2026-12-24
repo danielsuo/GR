@@ -90,6 +90,7 @@ impl AfTraceRecord {
                 fv_lo: self.cdaf_fv_lo,
                 luma: self.cdaf_luma,
                 noise_floor_est: self.cdaf_noise_floor_est,
+                detail: None,
             },
             ev: self.ev,
             iso: self.iso,

@@ -10,11 +10,17 @@ from pathlib import Path
 
 FORBIDDEN_EXT = {
     ".bin", ".img", ".fw", ".elf", ".rom", ".so", ".o", ".a",
-    ".cpio", ".sqsh", ".squashfs", ".gz", ".xz", ".lz4",
-    ".dng", ".raw", ".zip", ".dat",
+    ".cpio", ".sqsh", ".squashfs", ".gz", ".xz", ".lz4", ".bz2", ".zst",
+    ".dng", ".raw", ".zip", ".tar", ".7z", ".dat",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".ppm", ".pgm", ".exr", ".pfm", ".hdr",
+    ".f32", ".f64", ".npy", ".npz",
 }
-IMAGE_EXT = {".jpg", ".jpeg", ".png"}
 MAX_FILE_BYTES = 256 * 1024
+# Explicit size overrides for large UTF-8 text metadata (still checked for NUL & hex blobs).
+MAX_FILE_BYTES_OVERRIDES = {
+    "data/manifest.json": 1536 * 1024,
+}
 
 HEX_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){16,}")
 LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{128,}")
@@ -36,10 +42,10 @@ def check_files(root: Path) -> int:
     files = [f for f in out.decode("utf-8").split("\0") if f]
     checked = 0
     for rel in files:
+        if rel.startswith("vendor/") or "/vendor/" in rel:
+            raise SystemExit(f"FAIL: vendored files are forbidden (install deps instead): {rel}")
         path = root / rel
         if not path.is_file():
-            continue
-        if rel.startswith("vendor/"):
             continue
         checked += 1
         base = os.path.basename(rel).lower()
@@ -47,15 +53,11 @@ def check_files(root: Path) -> int:
         if base.startswith("fwdc"):
             raise SystemExit(f"FAIL: forbidden firmware filename: {rel}")
         if ext in FORBIDDEN_EXT:
-            raise SystemExit(f"FAIL: forbidden binary/firmware extension: {rel}")
-        is_fixture_img = rel.startswith("data/fixtures/") and ext in IMAGE_EXT
-        if ext in IMAGE_EXT and not is_fixture_img:
-            raise SystemExit(f"FAIL: image outside data/fixtures/: {rel}")
+            raise SystemExit(f"FAIL: forbidden binary/image/depth/archive extension: {rel}")
         raw = path.read_bytes()
-        if len(raw) > MAX_FILE_BYTES:
-            raise SystemExit(f"FAIL: file exceeds 256 KiB: {rel} ({len(raw)} B)")
-        if is_fixture_img:
-            continue
+        limit = MAX_FILE_BYTES_OVERRIDES.get(rel, MAX_FILE_BYTES)
+        if len(raw) > limit:
+            raise SystemExit(f"FAIL: file exceeds {limit // 1024} KiB: {rel} ({len(raw)} B)")
         if b"\x00" in raw:
             raise SystemExit(f"FAIL: NUL byte (binary blob) in {rel}")
         text = raw.decode("utf-8")
@@ -106,7 +108,7 @@ def main() -> None:
     check_head_commit_email(root)
     print(
         f"CLEAN OK: {checked} tracked/unignored files checked; "
-        "0 proprietary blobs, 0 hygiene hits, af/* decoupled from sim/*, HEAD email OK"
+        "0 vendor/ or binary/image blobs, 0 hygiene hits, af/* decoupled from sim/*, HEAD email OK"
     )
 
 

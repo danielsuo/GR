@@ -30,8 +30,14 @@ jobs:
           cargo clippy -p gr-fw --no-default-features -- -D warnings
           cargo clippy -p gr-af-core --no-default-features -- -D warnings
 
-      - name: Test workspace (offline, no firmware binaries)
+      - name: Verify dataset manifest & offline CI fixture (no cache)
+        run: python3 -B data/fetch_and_verify.py --fixture-only --cache-dir /nonexistent
+
+      - name: Test workspace (offline, no firmware binaries or dataset cache)
         run: env -u GR_FW_DIR cargo test --workspace
+
+      - name: Offline 2D forward-optics CLI smoke test
+        run: cargo run --bin gr-sim -- rgbd --fixture-only
 
       - name: Zero-proprietary-bytes & hygiene check
         run: python3 scripts/check_clean.py

@@ -289,6 +289,7 @@ pub fn sample_sensor_frame(
             fv_lo,
             luma,
             noise_floor_est: stim.cdaf_noise_floor_est,
+            detail: None,
         },
         ev: stim.ev,
         iso: stim.iso,

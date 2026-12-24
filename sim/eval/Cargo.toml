@@ -12,8 +12,10 @@ gr-af-core = { path = "../../af/core" }
 gr-fw = { path = "../../fw" }
 gr-sim-camera = { path = "../camera" }
 gr-sim-world = { path = "../world" }
+hex.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [[bin]]

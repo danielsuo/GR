@@ -24,12 +24,16 @@ payloads, or debug unlock tokens are stored in this repository.
   CHW8) + pointwise 1×1 (`4×32`) + `vqrdmulh.s32`/`vrshl.s32` requantization kernels and scalar
   `i32` reference.
 - **`sim/camera/` (`gr-sim-camera`)** — Optics/MTF50, leadscrew stepper + backlash hysteresis
-  plant, IMX293/IMX571 noise model, 1D L/R PDAF + dual-band CDAF `STAT`, 4-tier LV FPS, SR gyro.
-- **`sim/world/` (`gr-sim-world`)** — 14-regime exhaustive scene generator,
-  `ForwardOpticsEvaluator` / `FocusBracketReplay`, `AfTraceRecord` & `DngBracketSweep` JSONL
-  replay/calibration, and `data/manifest.json` loader seam.
+  plant, DNG-calibrated IMX293/IMX571 noise model (`ob` raw optical-black & `active` post-NR),
+  2D depth-layered front-to-back occluded circular pillbox & horizontal split-pupil half-disc
+  forward optics, pixel-derived 1D PDAF (ZNCC/SAD) + 2D directional/3×3-tile CDAF `STAT`,
+  rendered-image subject MTF50, 4-tier LV FPS, and SR gyro.
+- **`sim/world/` (`gr-sim-world`)** — 14-regime parametric scene generator, real linearized RGB-D
+  patch loader with specular inverse-tonemap boost, `ForwardOpticsEvaluator` /
+  `FocusBracketReplay`, `AfTraceRecord` & `DngBracketSweep` JSONL replay/calibration, and
+  `data/manifest.json` v1.0.0 loader (with `split_lock_sha256` verification).
 - **`sim/eval/` (`gr-sim-eval`)** — Locked 3-way (`train` / `val` / `locked_holdout`) scorer,
-  deterministic hill-climber, and `gr-sim` CLI.
+  deterministic hill-climber, 2D real-image RGB-D benchmark (`gr-sim rgbd`), and `gr-sim` CLI.
 - **`sim/cpu/core3/` (`gr-core3-qemu`)** — Core 3 Linux ARMv7-A NEON parity runner and HTTP
   `Range`/`206`/`416` framing smoke test (`qemu-arm -cpu cortex-a7`).
 - **`data/`** — Dataset metadata and gitignored `data/cache/` (see [`data/README.md`](data/README.md)).
@@ -40,13 +44,19 @@ payloads, or debug unlock tokens are stored in this repository.
 # Optional: check/install user-space qemu-arm and armv7-unknown-linux-musleabihf (no sudo)
 ./scripts/bootstrap_qemu.sh
 
-# Offline tests & cleanliness check (no firmware binaries needed)
+# Offline tests, fixture-only 2D optics smoke & cleanliness check (no firmware or cache needed)
+python3 -B data/fetch_and_verify.py --fixture-only --cache-dir /nonexistent
 env -u GR_FW_DIR cargo test --workspace
+cargo run --bin gr-sim -- rgbd --fixture-only
 python3 scripts/check_clean.py
 
-# Per-regime 14-regime locked-holdout scoreboard (14,000 trials/camera)
+# Per-regime 14-regime parametric locked-holdout scoreboard (14,000 trials/camera)
 cargo run --release --bin gr-sim -- --per-regime --json-out /tmp/gr_bench.json
 
-# Full 7-stage verification gate (includes GR_FW_DIR check + ARMv7 NEON QEMU parity)
+# Real-image 2D RGB-D benchmark & hill-climb (150 scenes x 6 EV x 3 bodies; requires data/cache/)
+cargo run --release --bin gr-sim -- rgbd --hill-climb-iters 32 --noise-mode ob \
+  --json-out /tmp/gr_rgbd_ob.json --md-out /tmp/gr_rgbd_ob.md
+
+# Full 8-stage verification gate (includes GR_FW_DIR check, ARMv7 NEON QEMU parity & 2D RGB-D)
 GR_FW_VERIFY_DIR=/path/to/unpacked ./scripts/verify.sh
 ```

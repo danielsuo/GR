@@ -1,0 +1,494 @@
+//! `#![no_std]` scale-invariant, 3x3 multi-tile, near-subject-aware 2D CDAF helpers.
+//!
+//! Operates strictly on pixel-derived [`CdafDetail`] telemetry (zero ground-truth depth,
+//! mask, or regime inputs).
+
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt;
+use crate::types::{AfObservation, CdafDetail};
+use alloc::vec::Vec;
+
+/// Bitmask selecting all 9 tiles of the 3x3 CDAF subwindow grid.
+pub(crate) const ALL_TILES_MASK: u16 = 0x1ff;
+
+/// One noise-subtracted, specular-attenuated 3x3 CDAF sample recorded on the canonical `Near` flank.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Cdaf2dPoint {
+    pub pulse: i32,
+    pub z_um: f64,
+    pub tile_hi: [f64; 9],
+    pub tile_lo: [f64; 9],
+    pub tile_sd_hi: [f64; 9],
+    pub tile_sd_lo: [f64; 9],
+    pub tile_clip: [f64; 9],
+    pub use_lo_only: bool,
+}
+
+impl Cdaf2dPoint {
+    pub(crate) fn from_obs(
+        obs: &AfObservation,
+        d: &CdafDetail,
+        um_per_pulse: f64,
+        use_lo_only: bool,
+    ) -> Self {
+        let roi_nf_hi = obs.cdaf.noise_floor_est.max(1e-18);
+        let roi_nf_lo = d.noise_floor_lo_est.max(1e-18);
+        let roi_sig_hi = (obs.cdaf.fv_hi - roi_nf_hi).max(0.0);
+        let roi_sig_lo = (obs.cdaf.fv_lo - roi_nf_lo).max(0.0);
+        let den_hi = (roi_nf_hi * (roi_nf_hi + 2.0 * roi_sig_hi)).max(1e-30);
+        let den_lo = (roi_nf_lo * (roi_nf_lo + 2.0 * roi_sig_lo)).max(1e-30);
+
+        let mut tile_hi = [0.0; 9];
+        let mut tile_lo = [0.0; 9];
+        let mut tile_sd_hi = [0.0; 9];
+        let mut tile_sd_lo = [0.0; 9];
+        for t in 0..9 {
+            let nf = d.tile_noise_floor[t].max(1e-18);
+            let raw_hi = (d.tile_fv_hi[t] - nf).max(0.0);
+            let raw_lo = (d.tile_fv_lo[t] - nf).max(0.0);
+            let clip = d.tile_clipped_frac[t].clamp(0.0, 1.0);
+            // Penalize bloated ADC-clipped bokeh discs (which expand when defocused).
+            let w_clip = 1.0 / (1.0 + 4.0 * clip);
+            tile_hi[t] = raw_hi * w_clip;
+            tile_lo[t] = raw_lo * w_clip;
+
+            // Each tile covers 1/9 of the ROI, so sampling std-dev scales by 3x and by the
+            // tile's own (nf, signal) variance factor (keeps dark FG tiles visible next to
+            // bright backlit BG tiles).
+            let scale_hi = ((nf * (nf + 2.0 * raw_hi)) / den_hi)
+                .sqrt()
+                .clamp(0.02, 4.0);
+            let scale_lo = ((nf * (nf + 2.0 * raw_lo)) / den_lo)
+                .sqrt()
+                .clamp(0.02, 4.0);
+            tile_sd_hi[t] = (3.0 * d.noise_sd_hi_est * scale_hi * w_clip).max(1e-12);
+            tile_sd_lo[t] = (3.0 * d.noise_sd_lo_est * scale_lo * w_clip).max(1e-12);
+        }
+        Self {
+            pulse: obs.commanded_pulse,
+            z_um: f64::from(obs.commanded_pulse) * um_per_pulse,
+            tile_hi,
+            tile_lo,
+            tile_sd_hi,
+            tile_sd_lo,
+            tile_clip: d.tile_clipped_frac,
+            use_lo_only,
+        }
+    }
+
+    /// Mean `(signal, sd)` across tiles set in `mask` for either `hi` or `lo` band.
+    pub(crate) fn masked_band(&self, mask: u16, use_lo: bool) -> (f64, f64) {
+        let mut s = 0.0;
+        let mut v = 0.0;
+        let mut cnt = 0usize;
+        for t in 0..9 {
+            if (mask & (1 << t)) == 0 {
+                continue;
+            }
+            let (val, sd) = if use_lo {
+                (self.tile_lo[t], self.tile_sd_lo[t])
+            } else {
+                (self.tile_hi[t], self.tile_sd_hi[t])
+            };
+            s += val;
+            v += sd * sd;
+            cnt += 1;
+        }
+        if cnt == 0 {
+            return (0.0, 1.0);
+        }
+        let inv = 1.0 / (cnt as f64);
+        (s * inv, (v.sqrt() * inv).max(1e-12))
+    }
+}
+
+/// Inserts `pt` into `pts` sorted ascending by `pulse`, replacing an existing identical pulse.
+pub(crate) fn insert_sorted(pts: &mut Vec<Cdaf2dPoint>, pt: Cdaf2dPoint) {
+    match pts.binary_search_by_key(&pt.pulse, |p| p.pulse) {
+        Ok(i) => pts[i] = pt,
+        Err(i) => pts.insert(i, pt),
+    }
+}
+
+/// Counts `(peaked_and_dropped, rising)` tiles along the monotonic prefix `pts[..=cur_idx]`.
+pub(crate) fn coarse_tile_status(pts: &[Cdaf2dPoint], cur_pulse: i32) -> (usize, usize) {
+    let end = pts.partition_point(|p| p.pulse <= cur_pulse);
+    let prefix = &pts[..end];
+    if prefix.len() < 3 {
+        return (0, 0);
+    }
+    let last = &prefix[prefix.len() - 1];
+    let prev = &prefix[prefix.len() - 2];
+    let mut dropped = 0usize;
+    let mut rising = 0usize;
+
+    for t in 0..9 {
+        let mut tile_dropped = false;
+        for use_lo in [false, true] {
+            let mut best_v = 0.0f64;
+            let mut best_sd = 1e-12f64;
+            let mut min_v = f64::INFINITY;
+            let mut best_i = 0usize;
+            for (i, p) in prefix.iter().enumerate() {
+                let (v, sd) = if use_lo {
+                    (p.tile_lo[t], p.tile_sd_lo[t])
+                } else {
+                    (p.tile_hi[t], p.tile_sd_hi[t])
+                };
+                if v > best_v {
+                    best_v = v;
+                    best_sd = sd;
+                    best_i = i;
+                }
+                min_v = min_v.min(v);
+            }
+            let (lv, pv) = if use_lo {
+                (last.tile_lo[t], prev.tile_lo[t])
+            } else {
+                (last.tile_hi[t], prev.tile_hi[t])
+            };
+            let prom = best_v - min_v;
+            let has_peak = prom >= 4.0 * best_sd && best_v >= 1.35 * (min_v + best_sd);
+            let past_um = last.z_um - prefix[best_i].z_um;
+            if has_peak
+                && best_i + 1 < prefix.len()
+                && past_um >= 90.0
+                && pv <= 0.90 * best_v
+                && lv < 0.78 * best_v
+            {
+                tile_dropped = true;
+                break;
+            }
+        }
+        if tile_dropped {
+            dropped += 1;
+        }
+        let d_lo = last.tile_lo[t] - prev.tile_lo[t];
+        let sd_diff = last.tile_sd_lo[t].hypot(prev.tile_sd_lo[t]);
+        if d_lo > 2.2 * sd_diff && last.tile_lo[t] > prev.tile_lo[t] * 1.08 {
+            rising += 1;
+        }
+    }
+    (dropped, rising)
+}
+
+/// Selected coarse near-subject depth cluster and its contributing 3x3 tile bitmask.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TileCluster {
+    pub z_um: f64,
+    pub mask: u16,
+}
+
+/// Parameters for [`select_near_tile_cluster`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClusterParams {
+    pub cluster_gap_um: f64,
+    pub fg_lambda: f64,
+    pub dz_crit: f64,
+    pub z_cap_um: f64,
+    pub max_clipped_frac: f64,
+    pub min_tile_snr: f64,
+}
+
+#[derive(Clone, Copy)]
+struct TilePeak {
+    tile: usize,
+    z_um: f64,
+    snr: f64,
+    clipped: bool,
+}
+
+fn quad_peak_3(x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64) -> Option<f64> {
+    let h1 = x1 - x0;
+    let h2 = x2 - x1;
+    if h1 <= 1e-6 || h2 <= 1e-6 {
+        return None;
+    }
+    let s1 = (y1 - y0) / h1;
+    let s2 = (y2 - y1) / h2;
+    let a = (s2 - s1) / (h1 + h2);
+    if a >= -1e-18 {
+        return None;
+    }
+    let zp = 0.5 * (x0 + x1) - s1 / (2.0 * a);
+    Some(zp.clamp(x0, x2))
+}
+
+fn tile_peak_for_band(pts: &[Cdaf2dPoint], t: usize, use_lo: bool) -> (usize, f64, f64, f64) {
+    let mut best_i = 0usize;
+    let mut best_v = -1.0f64;
+    let mut best_sd = 1e-12f64;
+    let mut min_v = f64::INFINITY;
+    for (i, p) in pts.iter().enumerate() {
+        let (v, sd) = if use_lo {
+            (p.tile_lo[t], p.tile_sd_lo[t])
+        } else {
+            (p.tile_hi[t], p.tile_sd_hi[t])
+        };
+        if v > best_v {
+            best_v = v;
+            best_sd = sd;
+            best_i = i;
+        }
+        min_v = min_v.min(v);
+    }
+    let prom = (best_v - min_v).max(0.0);
+    let snr = prom / best_sd;
+    let ratio = best_v / (min_v + best_sd).max(1e-12);
+    let z_est = if best_i > 0 && best_i + 1 < pts.len() {
+        let v = |idx: usize| {
+            if use_lo {
+                pts[idx].tile_lo[t]
+            } else {
+                pts[idx].tile_hi[t]
+            }
+        };
+        quad_peak_3(
+            pts[best_i - 1].z_um,
+            v(best_i - 1),
+            pts[best_i].z_um,
+            v(best_i),
+            pts[best_i + 1].z_um,
+            v(best_i + 1),
+        )
+        .unwrap_or(pts[best_i].z_um)
+    } else {
+        pts[best_i].z_um
+    };
+    (best_i, z_est, snr, ratio)
+}
+
+/// Selects the winning near-subject 3x3 tile cluster using saturating-SNR closest-subject
+/// weighting (matching `CandidateController::fuse_pdaf`), preferring unclipped tiles when
+/// available and falling back to whole-ROI `lo` band in extreme low light.
+pub(crate) fn select_near_tile_cluster(
+    pts: &[Cdaf2dPoint],
+    cp: &ClusterParams,
+) -> Option<TileCluster> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut peaks = [TilePeak {
+        tile: 0,
+        z_um: 0.0,
+        snr: 0.0,
+        clipped: false,
+    }; 9];
+    let mut n = 0usize;
+    let mut n_unclipped = 0usize;
+
+    for t in 0..9 {
+        let (hi_i, hi_z, hi_snr, hi_rat) = tile_peak_for_band(pts, t, false);
+        let (lo_i, lo_z, lo_snr, lo_rat) = tile_peak_for_band(pts, t, true);
+        // Prefer hi-band when clearly resolved (sharper FG/BG separation), else wide lo-band.
+        // At high SNR, require a stronger peak/floor ratio so minor pillbox J_1 sidelobes or
+        // nearly flat tiles cannot masquerade as a nearer foreground plane.
+        let hi_min_rat = if hi_snr >= 12.0 { 1.55 } else { 1.25 };
+        let lo_min_rat = if lo_snr >= 12.0 { 1.40 } else { 1.20 };
+        let (bi, z_um, snr, rat, min_rat) =
+            if hi_snr >= cp.min_tile_snr.max(5.0) && hi_rat >= hi_min_rat {
+                (hi_i, hi_z, hi_snr, hi_rat, hi_min_rat)
+            } else {
+                (lo_i, lo_z, lo_snr, lo_rat, lo_min_rat)
+            };
+        if snr >= cp.min_tile_snr && rat >= min_rat {
+            let clipped = pts[bi].tile_clip[t] > cp.max_clipped_frac;
+            if !clipped {
+                n_unclipped += 1;
+            }
+            peaks[n] = TilePeak {
+                tile: t,
+                z_um,
+                snr,
+                clipped,
+            };
+            n += 1;
+        }
+    }
+
+    // Filter out heavily clipped specular tiles if >= 2 unclipped tiles have real peaks.
+    let mut filt = [peaks[0]; 9];
+    let mut nf = 0usize;
+    for &pk in &peaks[..n] {
+        if n_unclipped >= 2 && pk.clipped {
+            continue;
+        }
+        filt[nf] = pk;
+        nf += 1;
+    }
+
+    if nf >= 2 {
+        let slice = &mut filt[..nf];
+        slice.sort_by(|a, b| a.z_um.total_cmp(&b.z_um));
+        let mut best_u = -1.0;
+        let mut best_multi = false;
+        let mut best = None;
+        let mut i = 0;
+        while i < nf {
+            let mut j = i + 1;
+            while j < nf && (slice[j].z_um - slice[j - 1].z_um) <= cp.cluster_gap_um {
+                j += 1;
+            }
+            let cl = &slice[i..j];
+            let cnt = cl.len();
+            let is_multi = cnt >= 2;
+            let mut z_sum = 0.0;
+            let mut w_sum = 0.0;
+            let mut snr_sq = 0.0;
+            let mut mask = 0u16;
+            for pk in cl {
+                // Saturating weight prevents one super-busy tile from skewing the cluster mean.
+                let w = pk.snr.min(20.0);
+                z_sum += w * pk.z_um;
+                w_sum += w;
+                snr_sq += pk.snr * pk.snr;
+                mask |= 1 << pk.tile;
+            }
+            let z_g = z_sum / w_sum.max(1e-9);
+            let s_g = snr_sq.sqrt();
+            let sat = 1.0 - (-(s_g / 6.0).powi(2)).exp();
+            let fg_boost = 1.0 + cp.fg_lambda * (z_g.min(cp.z_cap_um) / cp.dz_crit.max(1.0));
+            // Strictly forbid a single lone tile from overriding any >= 2-tile coherent cluster,
+            // even at large near-focus `fg_boost`.
+            let u = sat * fg_boost;
+            if (is_multi && !best_multi) || (is_multi == best_multi && u > best_u) {
+                best_multi = is_multi;
+                best_u = u;
+                best = Some(TileCluster { z_um: z_g, mask });
+            }
+            i = j;
+        }
+        if best_multi {
+            return best;
+        }
+    }
+
+    // Whole-ROI fallback for very dim/low-contrast scenes where individual tiles are < threshold
+    // but pooling all 9 tiles gains 3x SNR.
+    for use_lo in [true, false] {
+        let mut best_i = 0usize;
+        let mut best_v = -1.0f64;
+        let mut best_sd = 1e-12f64;
+        let mut min_v = f64::INFINITY;
+        for (i, p) in pts.iter().enumerate() {
+            let (v, sd) = p.masked_band(ALL_TILES_MASK, use_lo);
+            if v > best_v {
+                best_v = v;
+                best_sd = sd;
+                best_i = i;
+            }
+            min_v = min_v.min(v);
+        }
+        if (best_v - min_v) >= cp.min_tile_snr * best_sd && best_v >= 1.15 * (min_v + best_sd) {
+            return Some(TileCluster {
+                z_um: pts[best_i].z_um,
+                mask: ALL_TILES_MASK,
+            });
+        }
+    }
+    None
+}
+
+/// Parameters for [`fit_masked_peak`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PeakFitParams {
+    pub mask: u16,
+    pub win_lo_pulse: i32,
+    pub win_hi_pulse: i32,
+    pub lo_bound_pulse: i32,
+    pub min_peak_snr: f64,
+    pub max_bracket_step_um: f64,
+    pub um_per_pulse: f64,
+}
+
+/// Fits a verified sub-step CDAF peak over `mask` within `[win_lo_pulse, win_hi_pulse]`,
+/// preferring `hi` band and falling back to `lo` band in dim light or under gyro shake.
+pub(crate) fn fit_masked_peak(pts: &[Cdaf2dPoint], fp: &PeakFitParams) -> Option<i32> {
+    if pts.len() < 3 {
+        return None;
+    }
+    let any_lo_only = pts
+        .iter()
+        .any(|p| p.pulse >= fp.win_lo_pulse && p.pulse <= fp.win_hi_pulse && p.use_lo_only);
+    let bands: &[bool] = if any_lo_only { &[true] } else { &[false, true] };
+
+    for &use_lo in bands {
+        let mut g_min = f64::INFINITY;
+        let mut best_i = None;
+        let mut best_v = -1.0f64;
+        let mut best_sd = 1e-12f64;
+        for (i, p) in pts.iter().enumerate() {
+            let (v, sd) = p.masked_band(fp.mask, use_lo);
+            g_min = g_min.min(v);
+            if p.pulse >= fp.win_lo_pulse && p.pulse <= fp.win_hi_pulse && v > best_v {
+                best_v = v;
+                best_sd = sd;
+                best_i = Some(i);
+            }
+        }
+        let Some(bi) = best_i else { continue };
+        let prom = best_v - g_min;
+        let min_ratio = if use_lo { 1.12 } else { 1.15 };
+        if prom < fp.min_peak_snr * best_sd || best_v < g_min * min_ratio {
+            continue;
+        }
+
+        // Infinity-boundary peak (e.g. 15-25 m subject sitting at pulse 0..1).
+        if bi == 0 && pts[0].pulse == fp.lo_bound_pulse {
+            let (v1, sd1) = pts[1].masked_band(fp.mask, use_lo);
+            let h = pts[1].z_um - pts[0].z_um;
+            if h <= fp.max_bracket_step_um && best_v > v1 + 1.5 * best_sd.hypot(sd1) {
+                let z_est = if v1 >= 0.88 * best_v {
+                    0.35 * (pts[0].z_um + pts[1].z_um)
+                } else {
+                    pts[0].z_um
+                };
+                return Some((z_est / fp.um_per_pulse).round() as i32);
+            }
+            continue;
+        }
+
+        if bi == 0 || bi + 1 >= pts.len() {
+            continue;
+        }
+        let p0 = &pts[bi - 1];
+        let p1 = &pts[bi];
+        let p2 = &pts[bi + 1];
+        let h1 = p1.z_um - p0.z_um;
+        let h2 = p2.z_um - p1.z_um;
+        if h1 > fp.max_bracket_step_um || h2 > fp.max_bracket_step_um {
+            continue;
+        }
+        let (v0, _) = p0.masked_band(fp.mask, use_lo);
+        let (v2, _) = p2.masked_band(fp.mask, use_lo);
+        if !(best_v > v0 && best_v > v2) {
+            continue;
+        }
+        // Require a statistically clear drop on at least one neighbor (or within 2 steps).
+        let min_left = pts[..bi]
+            .iter()
+            .rev()
+            .take(2)
+            .map(|p| p.masked_band(fp.mask, use_lo).0)
+            .fold(f64::INFINITY, f64::min);
+        let min_right = pts[bi + 1..]
+            .iter()
+            .take(2)
+            .map(|p| p.masked_band(fp.mask, use_lo).0)
+            .fold(f64::INFINITY, f64::min);
+        let drop_req = 2.5 * best_sd;
+        if (best_v - min_left) < drop_req * 0.5 || (best_v - min_right) < drop_req {
+            continue;
+        }
+
+        let eps = (0.05 * best_v).max(1e-12);
+        let z_peak = if v0 > eps && v2 > eps {
+            quad_peak_3(p0.z_um, v0.ln(), p1.z_um, best_v.ln(), p2.z_um, v2.ln())
+        } else {
+            quad_peak_3(p0.z_um, v0, p1.z_um, best_v, p2.z_um, v2)
+        }
+        .unwrap_or(p1.z_um);
+        return Some((z_peak / fp.um_per_pulse).round() as i32);
+    }
+    None
+}

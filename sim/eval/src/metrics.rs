@@ -462,8 +462,16 @@ fn percentile_sorted(sorted: &[f64], q: f64) -> f64 {
 }
 
 fn summarize(spec: &CameraSpec, outcomes: &[TrialOutcome]) -> Scorecard {
+    summarize_at_aperture(spec, spec.optics.max_aperture_f, outcomes)
+}
+
+pub(crate) fn summarize_at_aperture(
+    spec: &CameraSpec,
+    aperture_f: f64,
+    outcomes: &[TrialOutcome],
+) -> Scorecard {
     let n = outcomes.len();
-    let ap = spec.optics.max_aperture_f;
+    let ap = aperture_f;
     let crit_coc = summarize_coc(outcomes, ap, spec.optics.coc_crit_um);
     let std_coc = summarize_coc(outcomes, ap, spec.optics.coc_std_um);
     if n == 0 {

@@ -14,7 +14,7 @@ sim/camera/      gr-sim-camera  Optics/MTF50, stepper+backlash plant, IMX293/571
 sim/world/       gr-sim-world   14-regime scenes, FocusBracketReplay/DngBracketSweep, JSONL trace, manifest loader
 sim/eval/        gr-sim-eval    Locked 3-way scorer, deterministic hill-climber, `gr-sim` CLI
 sim/cpu/core3/   gr-core3-qemu  Core 3 Linux ARMv7/NEON parity & HTTP Range/206 runner (qemu-arm -cpu cortex-a7)
-sim/cpu/rtos/    (reserved)     Unicorn ARM32 A7RTOS execution harness (with vendor/unicorn/)
+sim/cpu/rtos/    (reserved)     Unicorn ARM32 A7RTOS execution harness (installed dep, not vendored)
 data/                           Dataset manifest, calibration & split metadata; large assets in gitignored cache/
 ```
 

@@ -12,6 +12,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+mod cdaf2d;
 mod controller;
 #[cfg(not(feature = "std"))]
 mod math;
@@ -20,6 +21,6 @@ mod types;
 pub use controller::{CandidateController, CandidateParams, StockController};
 pub use types::{
     plan_canonical_near_via, AfCommand, AfController, AfFrameRateTier, AfObservation, AfStatus,
-    CdafSample, ControllerContext, FocusLimiter, MotorDir, PdafZoneSample,
+    CdafDetail, CdafSample, ControllerContext, FocusLimiter, MotorDir, PdafZoneSample,
     NOMINAL_CDAF_SIGMA_HI_UM, NOMINAL_CDAF_SIGMA_LO_UM,
 };

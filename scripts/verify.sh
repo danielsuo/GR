@@ -37,7 +37,7 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 
-echo "=== [0/7] Toolchain ==="
+echo "=== [0/8] Toolchain ==="
 "${ROOT_DIR}/scripts/bootstrap_qemu.sh" --check
 QEMU_ARM="${QEMU_ARM:-$(command -v qemu-arm)}"
 OBJDUMP="${OBJDUMP:-$(command -v llvm-objdump-19 || command -v llvm-objdump)}"
@@ -46,20 +46,20 @@ echo "cargo    : $(cargo --version)"
 echo "objdump  : $("${OBJDUMP}" --version | head -n 1) (${OBJDUMP})"
 echo "jobs     : ${CARGO_BUILD_JOBS} | target_dir: ${TARGET_DIR}"
 
-echo "=== [1/7] cargo fmt --check ==="
+echo "=== [1/8] cargo fmt --check ==="
 cargo fmt --all -- --check
 
-echo "=== [2/7] cargo clippy (host + ${ARM_TARGET}) & no_std checks ==="
+echo "=== [2/8] cargo clippy (host + ${ARM_TARGET}) & no_std checks ==="
 cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p gr-af-vision -p gr-core3-qemu --target "${ARM_TARGET}" --all-targets -- -D warnings
 cargo clippy -p gr-fw --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features --target "${ARM_TARGET}" -- -D warnings
 
-echo "=== [3/7] cargo test --workspace (GR_FW_DIR unset) ==="
+echo "=== [3/8] cargo test --workspace (GR_FW_DIR unset) ==="
 env -u GR_FW_DIR cargo test --workspace
 
-echo "=== [4/7] cargo test --workspace (GR_FW_DIR=${FW_DIR}) ==="
+echo "=== [4/8] cargo test --workspace (GR_FW_DIR=${FW_DIR}) ==="
 if [[ ! -d "${FW_DIR}" ]]; then
   echo "ERROR: expected stock firmware directory ${FW_DIR} (override via GR_FW_VERIFY_DIR)" >&2
   exit 1
@@ -67,7 +67,7 @@ fi
 GR_FW_DIR="${FW_DIR}" cargo test --workspace -- --nocapture 2>&1 | tee "${TMP_DIR}/fw_test.log"
 grep -q "VERIFIED: GR3 " "${TMP_DIR}/fw_test.log"
 
-echo "=== [5/7] Core 3 ARMv7-A Cortex-A7 NEON + HTTP Range/206 parity ==="
+echo "=== [5/8] Core 3 ARMv7-A Cortex-A7 NEON + HTTP Range/206 parity ==="
 cargo test -p gr-af-vision -p gr-core3-qemu --target "${ARM_TARGET}"
 cargo test --release -p gr-af-vision --target "${ARM_TARGET}"
 cargo build --release -p gr-core3-qemu --bin gr-core3-parity
@@ -125,7 +125,7 @@ print("NEON opcodes:", " ".join(f"{k}={v}" for k, v in counts.items()))
 print("AAPCS-VFP prologues: vpush {d8..} verified in all 3 NEON kernels; 0 ARMv8.2 dotprod ops")
 PY
 
-echo "=== [6/7] 14-regime AF benchmark via gr-sim (14,000 holdout/camera, <5s, byte-identical) ==="
+echo "=== [6/8] 14-regime AF benchmark via gr-sim (14,000 holdout/camera, <5s, byte-identical) ==="
 cargo build --release -p gr-sim-eval --bin gr-sim
 BENCH_BIN="${TARGET_DIR}/release/gr-sim"
 python3 - "${BENCH_BIN}" "${TMP_DIR}/bench1.json" "${TMP_DIR}/bench2.json" <<'PY'
@@ -164,7 +164,78 @@ for m in data["models"]:
 print(f"BENCH OK: wall={dt:.3f}s (<5.0s), byte-identical JSON ({len(b1)} bytes), 0 safety violations, 0 clamped cmds")
 PY
 
-echo "=== [7/7] Zero-proprietary-bytes, isolation & hygiene check ==="
+echo "=== [7/8] Dataset integrity & real-image 2D RGB-D forward-optics benchmark ==="
+python3 -B "${ROOT_DIR}/data/fetch_and_verify.py" --fixture-only --cache-dir /nonexistent
+python3 - "${BENCH_BIN}" "${ROOT_DIR}" "${TMP_DIR}" <<'PY'
+import json, os, subprocess, sys, time
+
+bench, root, tmp = sys.argv[1], sys.argv[2], sys.argv[3]
+max_pps_caps = {"kb588": 2000, "kb609": 1500, "kb636": 2500}
+
+def check_sc(key, label, sc, expected_trials):
+    assert sc["trials"] == expected_trials, f"{key} {label} trials={sc['trials']} != {expected_trials}"
+    assert sc["safety_violations"] == 0, f"{key} {label} safety violation"
+    assert sc["clamped_cmds"] == 0, f"{key} {label} clamped_cmds={sc['clamped_cmds']}"
+    assert sc["max_applied_pps"] <= max_pps_caps[key], f"{key} {label} pps {sc['max_applied_pps']}"
+
+s1, s2 = os.path.join(tmp, "rgbd_smoke1.json"), os.path.join(tmp, "rgbd_smoke2.json")
+subprocess.run([bench, "rgbd", "--fixture-only", "--json-out", s1], check=True)
+subprocess.run([bench, "rgbd", "--fixture-only", "--json-out", s2], check=True, stdout=subprocess.DEVNULL)
+b1, b2 = open(s1, "rb").read(), open(s2, "rb").read()
+assert b1 == b2, "gr-sim rgbd --fixture-only JSON is not byte-identical"
+smoke = json.loads(b1)
+for body in smoke["bodies"]:
+    k = body["model"].lower()
+    check_sc(k, "smoke_stock", body["stock"], 6)
+    check_sc(k, "smoke_cand", body["candidate"], 6)
+print(f"RGBD FIXTURE SMOKE OK: byte-identical ({len(b1)} bytes), 3 bodies x 6 EV, 0 violations")
+
+cache_rgbd = os.path.join(root, "data", "cache", "rgbd")
+if os.path.isdir(cache_rgbd):
+    subprocess.run(
+        [sys.executable, "-B", os.path.join(root, "data", "fetch_and_verify.py"), "--verify-only"],
+        check=True,
+    )
+    iters = os.environ.get("GR_RGBD_VERIFY_ITERS", "0")
+    out = os.path.join(tmp, "rgbd_full.json")
+    t0 = time.monotonic()
+    subprocess.run(
+        [bench, "rgbd", "--hill-climb-iters", iters, "--threads", "4", "--json-out", out],
+        check=True,
+    )
+    dt = time.monotonic() - t0
+    rep = json.loads(open(out, "rb").read())
+    assert len(rep["models"]) == 3
+    for m in rep["models"]:
+        k = m["model"].lower()
+        assert m["stock_train"]["scenes"] == 45
+        assert m["stock_val"]["scenes"] == 30
+        ho = m["holdout"]
+        assert ho is not None and ho["stock"]["scenes"] == 75
+        assert len(ho["stock"]["per_regime"]) == 15
+        assert len(ho["candidate_selected"]["per_regime"]) == 15
+        for label, sc in [
+            ("stock_tr", m["stock_train"]["overall"]),
+            ("cand_tr", m["hill_climb"]["selected_train"]["overall"]),
+        ]:
+            check_sc(k, label, sc, 270)
+        for label, sc in [
+            ("stock_va", m["stock_val"]["overall"]),
+            ("cand_va", m["hill_climb"]["selected_val"]["overall"]),
+        ]:
+            check_sc(k, label, sc, 180)
+        for label, sc in [
+            ("stock_ho", ho["stock"]["overall"]),
+            ("cand_def_ho", ho["candidate_default"]["overall"]),
+            ("cand_sel_ho", ho["candidate_selected"]["overall"]),
+        ]:
+            check_sc(k, label, sc, 450)
+    print(f"RGBD FULL 150-SCENE OK: wall={dt:.3f}s (iters={iters}), 3 bodies x 45/30/75 x 6 EV, 15 regimes, 0 violations")
+else:
+    print("RGBD FULL 150-SCENE SKIPPED: data/cache/rgbd not present (offline fixture-only mode)")
+PY
+
+echo "=== [8/8] Zero-proprietary-bytes, isolation & hygiene check ==="
 python3 "${ROOT_DIR}/scripts/check_clean.py" "${ROOT_DIR}"
 
-echo "=== ALL 7 VERIFICATION STAGES PASSED ==="
+echo "=== ALL 8 VERIFICATION STAGES PASSED ==="

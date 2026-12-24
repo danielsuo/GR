@@ -3,19 +3,36 @@
 //! noise scaling, 1D L/R PDAF + dual-band CDAF `STAT` readout, 4-tier live-view FPS ladder,
 //! SR-gyro smear, and deterministic PRNG.
 
+mod noise;
 mod optics;
+mod optics2d;
 mod plant;
 mod rng;
 mod sensor;
+mod stats2d;
 
 pub use gr_af_core::{
     plan_canonical_near_via, AfCommand, AfController, AfFrameRateTier, AfObservation, AfStatus,
-    CdafSample, ControllerContext, FocusLimiter, MotorDir, PdafZoneSample,
+    CdafDetail, CdafSample, ControllerContext, FocusLimiter, MotorDir, PdafZoneSample,
+};
+pub use noise::{
+    CalibratedExposure, Log2IsoFit, NoiseCalibrationError, NoiseProvenance, ReadNoiseMode,
+    SensorNoiseCalibration, ADC_CLIP_THRESHOLD, DEFAULT_EV_LADDER, DEFAULT_WHITE_HEADROOM,
 };
 pub use optics::{AnalyticDefocusOptics, ForwardOpticsEvaluator, OpticsSample};
+pub use optics2d::{
+    inpaint_invalid, split_pupil_k_pd_um_per_px, CachedPatchRenderer, LayeredScenePatch,
+    NoiselessFrame, OccludedPatchInput, PatchGeometry, RenderedPupils2d, MAX_APERTURE_F,
+    MIN_APERTURE_F,
+};
 pub use plant::{LeadscrewPlant, MoveReceipt, PlantConfig, SafetyBoundsViolation};
 pub use rng::{SimRng, SplitMix64};
 pub use sensor::{
     live_view_exposure_and_iso, sample_sensor_frame, FrameStimulus, SensorNoiseModel,
     CDAF_SIGMA_HI_UM, CDAF_SIGMA_LO_UM, DEFAULT_SHUTTER_LAG_MS,
+};
+pub use stats2d::{
+    compute_cdaf_2d, correlate_1d_rows, roi_has_any_pdaf, roi_tile_centers_norm,
+    sample_observation_2d, CorrelationMode, PdafZoneInput, PhaseCorrelationResult, ReadoutParams,
+    ReadoutScratch, RenderedPatchEvaluator, SubjectMtfReference, PDAF_HALF_PUPIL_THROUGHPUT,
 };

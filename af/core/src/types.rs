@@ -149,6 +149,40 @@ pub struct PdafZoneSample {
     pub roi_weight: f64,
 }
 
+/// Optional 2D directional and 3x3 subwindow CDAF `STAT` telemetry derived strictly from
+/// noisy rendered/captured ROI pixels (no ground-truth depth, mask, or regime fields).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CdafDetail {
+    /// Horizontal-gradient high-band focus value (same noise-normalized units as `fv_hi`).
+    pub fv_hi_h: f64,
+    /// Vertical-gradient high-band focus value (sensitive to horizontal stripes).
+    pub fv_hi_v: f64,
+    /// Horizontal-gradient low-band focus value.
+    pub fv_lo_h: f64,
+    /// Vertical-gradient low-band focus value.
+    pub fv_lo_v: f64,
+    /// Estimated additive noise floor for `fv_lo` from the ISO/PTC model.
+    pub noise_floor_lo_est: f64,
+    /// Estimated 1-sigma sampling uncertainty of whole-ROI `fv_hi`.
+    pub noise_sd_hi_est: f64,
+    /// Estimated 1-sigma sampling uncertainty of whole-ROI `fv_lo`.
+    pub noise_sd_lo_est: f64,
+    /// Row-major 3x3 subwindow high-band focus values (enables near-subject multi-tile CDAF).
+    pub tile_fv_hi: [f64; 9],
+    /// Row-major 3x3 subwindow low-band focus values.
+    pub tile_fv_lo: [f64; 9],
+    /// Row-major 3x3 subwindow estimated additive noise floor (from noisy tile luma + PTC).
+    pub tile_noise_floor: [f64; 9],
+    /// Row-major 3x3 subwindow fraction of ADC-saturated pixels (`>= 0.98`).
+    pub tile_clipped_frac: [f64; 9],
+    /// 99th-percentile noisy ROI luminance in `[0.0, 1.0]` ADC units.
+    pub luma_p99: f64,
+    /// Estimated per-pixel noise standard deviation in `[0.0, 1.0]` ADC units.
+    pub noise_sigma_est: f64,
+    /// Whole-ROI fraction of ADC-saturated pixels (`>= 0.98`).
+    pub clipped_fraction: f64,
+}
+
 /// Dual-band SC2000A `STAT` CDAF contrast focus-value observation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CdafSample {
@@ -160,6 +194,9 @@ pub struct CdafSample {
     pub luma: f64,
     /// Estimated additive noise floor from ISO/gain model (not ground-truth scene signal).
     pub noise_floor_est: f64,
+    /// Optional 2D directional & 3x3 subwindow pixel-derived CDAF statistics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<CdafDetail>,
 }
 
 /// Per-frame observable telemetry delivered to [`AfController`].

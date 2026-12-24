@@ -1,22 +1,123 @@
-use clap::Parser;
+use clap::{Parser, Subcommand, ValueEnum};
 use gr_af_core::{CandidateController, CandidateParams, StockController};
 use gr_fw::CameraModel;
-use gr_sim_camera::AnalyticDefocusOptics;
+use gr_sim_camera::{AnalyticDefocusOptics, CorrelationMode, ReadNoiseMode, DEFAULT_EV_LADDER};
 use gr_sim_eval::{
-    evaluate_suite, hill_climb, HillClimbConfig, HillClimbReport, ObjectiveWeights,
-    RegimeScorecard, Scorecard, SeedRange, SeedSplit,
+    evaluate_suite, export_diagnostics, format_markdown_scoreboard, hill_climb,
+    run_fixture_smoke_2d, run_rgbd_benchmark, HillClimbConfig, HillClimbReport, ObjectiveWeights,
+    RegimeScorecard, RgbdEvalConfig, Scorecard, SeedRange, SeedSplit, DEFAULT_RGBD_THREADS,
 };
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliNoiseMode {
+    /// Raw pre-NR masked optical-black (OB) read noise + unattenuated Poisson shot scaling.
+    Ob,
+    /// Active-area post-NR PTC shot gain + empirical deep-shadow read-noise attenuation.
+    Active,
+}
+
+impl From<CliNoiseMode> for ReadNoiseMode {
+    fn from(m: CliNoiseMode) -> Self {
+        match m {
+            CliNoiseMode::Ob => Self::OpticalBlack,
+            CliNoiseMode::Active => Self::ActiveAreaPostNr,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCorrMode {
+    Zncc,
+    Sad,
+}
+
+impl From<CliCorrMode> for CorrelationMode {
+    fn from(m: CliCorrMode) -> Self {
+        match m {
+            CliCorrMode::Zncc => Self::Zncc,
+            CliCorrMode::Sad => Self::Sad,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the real-image 2D depth-layered split-pupil/CDAF RGB-D benchmark & hill-climber.
+    Rgbd {
+        /// Path to the `data/` directory containing `manifest.json` and `sensor_noise_calibration.json`.
+        #[arg(long, default_value = "data")]
+        data_dir: PathBuf,
+
+        /// Run only the offline generated `fixture_smoke_64x64` 2D smoke test (no cache).
+        #[arg(long)]
+        fixture_only: bool,
+
+        /// Skip loading and evaluating `locked_holdout` (for train/val iteration only).
+        #[arg(long)]
+        skip_holdout: bool,
+
+        /// Read-noise calibration mode: `ob` (raw optical-black, default) or `active` (post-NR).
+        #[arg(long, value_enum, default_value_t = CliNoiseMode::Ob)]
+        noise_mode: CliNoiseMode,
+
+        /// 1D PDAF phase-correlation metric: `zncc` (default) or `sad`.
+        #[arg(long, value_enum, default_value_t = CliCorrMode::Zncc)]
+        corr_mode: CliCorrMode,
+
+        /// Lens aperture f-number in `[2.8, 16.0]`.
+        #[arg(long, default_value_t = 2.8)]
+        aperture: f64,
+
+        /// Comma-separated EV ladder (default `12,6,2,0,-2,-4`).
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        evs: Option<Vec<f64>>,
+
+        /// Deterministic hill-climb iterations on `train` (45 scenes); 0 skips search.
+        #[arg(long, default_value_t = 24)]
+        hill_climb_iters: usize,
+
+        /// Base trial PRNG seed.
+        #[arg(long, default_value_t = 20_261_224)]
+        base_seed: u64,
+
+        /// Optimizer PRNG seed.
+        #[arg(long, default_value_t = 20_261_224)]
+        optimizer_seed: u64,
+
+        /// Parallel worker thread count (default 4).
+        #[arg(long, default_value_t = DEFAULT_RGBD_THREADS)]
+        threads: usize,
+
+        /// Optional path to write deterministic JSON report (excludes wall-clock timing).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+
+        /// Optional path to write deterministic Markdown scoreboard.
+        #[arg(long)]
+        md_out: Option<PathBuf>,
+
+        /// Optional directory to export representative rendered RGB crops + `diag.json`.
+        #[arg(long)]
+        diag_dir: Option<PathBuf>,
+
+        /// Print per-EV and 15-regime breakdown to stdout.
+        #[arg(long)]
+        per_regime: bool,
+    },
+}
+
 #[derive(Debug, Parser)]
 #[command(
     name = "gr-sim",
-    about = "Deterministic 14-regime closed-loop Ricoh GR AF benchmark & 3-way-split hill-climber"
+    about = "Deterministic closed-loop Ricoh GR AF benchmark & 3-way-split hill-climber"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
     /// Holdout trials per camera (default 14000 = 1000/regime across 14 regimes).
     #[arg(long, default_value_t = 14_000)]
     holdout_trials: u64,
@@ -85,8 +186,172 @@ fn print_row(label: &str, sc: &Scorecard) {
     );
 }
 
+fn print_header() {
+    println!(
+        "{:<22} {:>6} {:>7} {:>7} {:>7} {:>7} {:>6} {:>6} {:>6} {:>6} {:>9} {:>6} {:>5}",
+        "Model / Controller",
+        "N",
+        "<=0.5c",
+        "<=1.0c",
+        "<=1.0s",
+        "FL%",
+        "BG%",
+        "Noise%",
+        "P50ms",
+        "P95ms",
+        "Rev μ/p95",
+        "Pulses",
+        "MTF50"
+    );
+    println!("{}", "-".repeat(118));
+}
+
+fn run_rgbd_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+    let Command::Rgbd {
+        data_dir,
+        fixture_only,
+        skip_holdout,
+        noise_mode,
+        corr_mode,
+        aperture,
+        evs,
+        hill_climb_iters,
+        base_seed,
+        optimizer_seed,
+        threads,
+        json_out,
+        md_out,
+        diag_dir,
+        per_regime,
+    } = cmd;
+
+    let t0 = Instant::now();
+    if fixture_only {
+        let smoke = run_fixture_smoke_2d(&data_dir, noise_mode.into())?;
+        println!(
+            "=== gr-sim rgbd --fixture-only | {} | noise={} | EVs={:?} ===",
+            smoke.fixture_id,
+            smoke.noise_mode.label(),
+            smoke.ev_ladder
+        );
+        print_header();
+        for b in &smoke.bodies {
+            let code = b.model.code();
+            print_row(&format!("{code} stock"), &b.stock);
+            print_row(&format!("{code} cand-2d"), &b.candidate);
+        }
+        println!(
+            "Fixture smoke completed in {:.3} s",
+            t0.elapsed().as_secs_f64()
+        );
+        if let Some(path) = &json_out {
+            fs::write(path, serde_json::to_string_pretty(&smoke)?)?;
+        }
+        return Ok(());
+    }
+
+    let cfg = RgbdEvalConfig {
+        data_dir,
+        ev_ladder: evs.unwrap_or_else(|| DEFAULT_EV_LADDER.to_vec()),
+        aperture_f: aperture,
+        noise_mode: noise_mode.into(),
+        corr_mode: corr_mode.into(),
+        base_seed,
+        optimizer_seed,
+        hill_climb_iters,
+        threads: threads.max(1),
+        eval_holdout: !skip_holdout,
+        ..RgbdEvalConfig::default()
+    };
+    let report = run_rgbd_benchmark(&cfg)?;
+    let elapsed = t0.elapsed();
+
+    let mode_lbl = if skip_holdout {
+        "train/val ONLY (locked_holdout NOT loaded)"
+    } else {
+        "locked_holdout (75 scenes)"
+    };
+    println!(
+        "=== gr-sim rgbd | {} | f/{:.1} | noise={} | corr={:?} | threads={} | {mode_lbl} ===",
+        report.suite_name,
+        report.aperture_f,
+        report.noise_mode.label(),
+        report.corr_mode,
+        cfg.threads
+    );
+    print_header();
+    for m in &report.models {
+        let code = m.model.code();
+        let hc = &m.hill_climb;
+        if let Some(ho) = &m.holdout {
+            print_row(&format!("{code} stock"), &ho.stock.overall);
+            print_row(
+                &format!("{code} cand-default"),
+                &ho.candidate_default.overall,
+            );
+            print_row(
+                &format!("{code} cand-selected"),
+                &ho.candidate_selected.overall,
+            );
+        } else {
+            print_row(&format!("{code} stock [tr]"), &m.stock_train.overall);
+            print_row(&format!("{code} cand-sel [tr]"), &hc.selected_train.overall);
+            print_row(&format!("{code} stock [va]"), &m.stock_val.overall);
+            print_row(&format!("{code} cand-sel [va]"), &hc.selected_val.overall);
+        }
+        println!(
+            "  [{code} hc] iters={} acc={} train {:.2}->{:.2} val {:.2}->{:.2}",
+            hc.iterations,
+            hc.train_accepted_steps,
+            hc.initial_train_score,
+            hc.best_train_score,
+            hc.initial_val_score,
+            hc.selected_val_score,
+        );
+        if per_regime {
+            let (lbl, st, cd) = match &m.holdout {
+                Some(ho) => ("holdout", &ho.stock, &ho.candidate_selected),
+                None => ("train", &m.stock_train, &hc.selected_train),
+            };
+            println!("  --- {code} {lbl} per-EV ---");
+            for (se, ce) in st.per_ev.iter().zip(cd.per_ev.iter()) {
+                print_row(&format!("  S:EV{:+.0}", se.ev), &se.scorecard);
+                print_row(&format!("  C:EV{:+.0}", ce.ev), &ce.scorecard);
+            }
+            println!("  --- {code} {lbl} per-regime ---");
+            for (sr, cr) in st.per_regime.iter().zip(cd.per_regime.iter()) {
+                let short: String = sr.regime.chars().take(18).collect();
+                print_row(&format!("  S:{short}"), &sr.scorecard);
+                print_row(&format!("  C:{short}"), &cr.scorecard);
+            }
+        }
+        println!("{}", "-".repeat(118));
+    }
+    println!(
+        "Completed 2D RGB-D benchmark in {:.3} s",
+        elapsed.as_secs_f64()
+    );
+
+    if let Some(path) = &json_out {
+        fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!("Wrote JSON report to {}", path.display());
+    }
+    if let Some(path) = &md_out {
+        fs::write(path, format_markdown_scoreboard(&report))?;
+        println!("Wrote Markdown scoreboard to {}", path.display());
+    }
+    if let Some(dir) = &diag_dir {
+        export_diagnostics(&cfg, &report, dir)?;
+        println!("Exported diagnostic crops to {}", dir.display());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
+    if let Some(cmd) = args.command {
+        return run_rgbd_cli(cmd);
+    }
     let val_start = args.train_trials.max(5_000);
     let val_end = val_start
         .checked_add(args.val_trials)

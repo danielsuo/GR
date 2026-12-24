@@ -10,8 +10,11 @@ description = "14-regime AF scenes, DNG focus-bracket & telemetry JSONL replay, 
 gr-af-core = { path = "../../af/core" }
 gr-fw = { path = "../../fw" }
 gr-sim-camera = { path = "../camera" }
+hex.workspace = true
+png.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [lints]

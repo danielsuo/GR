@@ -10,6 +10,7 @@ description = "Ricoh GR III/IIIx/IV camera physics plant: optics, stepper+backla
 gr-af-core = { path = "../../af/core" }
 gr-fw = { path = "../../fw" }
 serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
 thiserror.workspace = true
 
 [lints]
