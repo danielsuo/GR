@@ -390,8 +390,8 @@ pub fn sum_u32_le(data: &[u8]) -> Result<u32, FwError> {
         return Err(FwError::UnalignedLength { actual: data.len() });
     }
     let mut acc = 0u32;
-    for chunk in data.chunks_exact(4) {
-        acc = acc.wrapping_add(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    for &chunk in data.as_chunks::<4>().0 {
+        acc = acc.wrapping_add(u32::from_le_bytes(chunk));
     }
     Ok(acc)
 }
