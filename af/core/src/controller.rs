@@ -1,0 +1,1222 @@
+#[cfg(not(feature = "std"))]
+use crate::math::FloatExt;
+use crate::types::{
+    plan_canonical_near_via, AfCommand, AfController, AfFrameRateTier, AfObservation, AfStatus,
+    ControllerContext, FocusLimiter, MotorDir, PdafZoneSample,
+    NOMINAL_CDAF_SIGMA_HI_UM as CDAF_SIGMA_HI_UM, NOMINAL_CDAF_SIGMA_LO_UM as CDAF_SIGMA_LO_UM,
+};
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use gr_fw::{CameraModel, CameraSpec};
+use serde::{Deserialize, Serialize};
+
+fn default_ctx() -> ControllerContext {
+    let spec = CameraModel::Kb588.spec();
+    ControllerContext {
+        spec,
+        um_per_pulse: spec.nominal_um_per_pulse(),
+        aperture_f: spec.optics.max_aperture_f,
+        snap_distance_m: 2.0,
+        macro_mode: false,
+        shutter_lag_ms: 45.0,
+    }
+}
+
+/// Estimates open-loop optical pulse from `commanded_pulse`, `motor_dir`, and nominal backlash.
+fn nominal_optical_pulse(obs: &AfObservation, nominal_lash: u16) -> i32 {
+    match obs.motor_dir {
+        MotorDir::Near => obs.commanded_pulse,
+        MotorDir::Far => obs.commanded_pulse + i32::from(nominal_lash),
+    }
+}
+
+/// Converts a desired optical pulse into a 1-leg motor target with nominal backlash compensation
+/// (no 2-rev canonical-flank seating, so unknown drift `ε_B` remains uncancelled).
+fn one_leg_nominal_motor_target(
+    ctx: &ControllerContext,
+    obs: &AfObservation,
+    desired_opt_pulse: i32,
+) -> i32 {
+    let lash = i32::from(ctx.spec.lens.backlash_pulses);
+    let cur_opt = nominal_optical_pulse(obs, ctx.spec.lens.backlash_pulses);
+    let raw = if desired_opt_pulse > cur_opt {
+        desired_opt_pulse
+    } else if desired_opt_pulse < cur_opt {
+        desired_opt_pulse - lash
+    } else {
+        obs.commanded_pulse
+    };
+    ctx.spec.lens.clamp_pulse(raw)
+}
+
+// =============================================================================
+// Stock-modeled Ricoh GR controller (baseline)
+// =============================================================================
+
+#[derive(Debug, Clone, Copy)]
+enum StockPhase {
+    Init,
+    FineConfirm {
+        dir: i32,
+        step_pulses: i32,
+        prev_fv: f64,
+        best_opt: i32,
+        iter: u32,
+        flipped: bool,
+    },
+    FullSweep {
+        best_fv: f64,
+        best_opt: i32,
+        drops: u32,
+        step_pulses: i32,
+        max_opt: i32,
+    },
+}
+
+/// Baseline controller modeling stock Ricoh GR `AfArbitrate` (`Zaf` -> mandatory `Caf` wobble):
+/// - Single-frame PDAF using the stock `480/69` dual-L/R contrast gate and raw contrast-argmax
+///   zone selection (no `pkr` alias gate, no specular clipping mask, no foreground clustering).
+/// - Undamped `α = 1.0` jump + 1-leg nominal backlash compensation (leaves `ε_B` residual).
+/// - Mandatory terminal CDAF hill-climb + 1-step reversal even on high-confidence PDAF.
+/// - No default `SwFocusLimiter`, no gyro CDAF veto, no reciprocal-defocus shutter-lag lead,
+///   and no Smart Snap fallback on failure (returns `AfStatus::Failed`).
+/// - Uses each model's actual `CafTable` `confirm_steps` / `contrast_thr` / `defoc_cap` ratios
+///   so GR IV's tighter stock low-light CAF tuning is faithfully reflected.
+#[derive(Debug, Clone)]
+pub struct StockController {
+    ctx: ControllerContext,
+    phase: StockPhase,
+}
+
+impl Default for StockController {
+    fn default() -> Self {
+        Self {
+            ctx: default_ctx(),
+            phase: StockPhase::Init,
+        }
+    }
+}
+
+impl StockController {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn pick_stock_pdaf<'a>(&self, obs: &'a AfObservation) -> Option<&'a PdafZoneSample> {
+        let gate = f64::from(self.ctx.spec.pdaf.corr_gate_num_primary)
+            / f64::from(self.ctx.spec.pdaf.corr_gate_den); // 480 / 69 ≈ 6.96
+        obs.pdaf_zones
+            .iter()
+            .filter(|z| {
+                z.in_pdaf_region
+                    && z.contrast_l >= gate
+                    && z.contrast_r >= gate
+                    && z.confidence >= 0.45
+                    && z.sigma_um <= 32.0
+            })
+            .max_by(|a, b| {
+                let ca = a.contrast_l.min(a.contrast_r);
+                let cb = b.contrast_l.min(b.contrast_r);
+                ca.total_cmp(&cb)
+            })
+    }
+
+    fn start_full_sweep(&mut self, obs: &AfObservation) -> AfCommand {
+        let tier = AfFrameRateTier::from_ev(obs.ev);
+        let row = tier.caf_row();
+        // GR IV's smaller defoc_cap trims worst-case sweep excursion in dim light.
+        let cap_ratio = (f64::from(self.ctx.spec.caf.defoc_cap[row]) / 9200.0).clamp(0.35, 1.0);
+        let full_max = i32::from(self.ctx.spec.lens.soft_max_pulse);
+        let max_opt = if self.ctx.macro_mode {
+            full_max
+        } else {
+            ((full_max as f64) * cap_ratio).round() as i32
+        }
+        .clamp(40, full_max);
+        let step_pulses = ((70.0 / self.ctx.um_per_pulse).round() as i32).max(3);
+        let cur_opt = nominal_optical_pulse(obs, self.ctx.spec.lens.backlash_pulses);
+        self.phase = StockPhase::FullSweep {
+            best_fv: -1.0,
+            best_opt: 0,
+            drops: 0,
+            step_pulses,
+            max_opt,
+        };
+        let start_target = if cur_opt > step_pulses {
+            0
+        } else {
+            step_pulses
+        };
+        AfCommand::MoveTo {
+            target_pulse: one_leg_nominal_motor_target(&self.ctx, obs, start_target),
+            max_pps: self.ctx.spec.lens.max_slew_pps,
+            flyby: true,
+        }
+    }
+}
+
+impl AfController for StockController {
+    fn name(&self) -> &str {
+        "stock"
+    }
+
+    fn reset(&mut self, ctx: &ControllerContext) {
+        self.ctx = *ctx;
+        self.phase = StockPhase::Init;
+    }
+
+    fn step(&mut self, obs: &AfObservation) -> AfCommand {
+        let lens = &self.ctx.spec.lens;
+        let cur_opt = nominal_optical_pulse(obs, lens.backlash_pulses);
+        let timeout_ms = if self.ctx.macro_mode { 1800.0 } else { 1200.0 };
+        if obs.timestamp_ms >= timeout_ms {
+            return AfCommand::Finish(AfStatus::Failed);
+        }
+
+        match self.phase {
+            StockPhase::Init => {
+                if let Some(z) = self.pick_stock_pdaf(obs) {
+                    let dp = (z.phase_defocus_um / self.ctx.um_per_pulse).round() as i32;
+                    let tgt_opt = (cur_opt + dp).clamp(0, i32::from(lens.soft_max_pulse));
+                    let step_pulses = ((24.0 / self.ctx.um_per_pulse).round() as i32).max(2);
+                    self.phase = StockPhase::FineConfirm {
+                        dir: 1,
+                        step_pulses,
+                        prev_fv: -1.0,
+                        best_opt: tgt_opt,
+                        iter: 0,
+                        flipped: false,
+                    };
+                    AfCommand::MoveTo {
+                        target_pulse: one_leg_nominal_motor_target(&self.ctx, obs, tgt_opt),
+                        max_pps: lens.max_slew_pps,
+                        flyby: false,
+                    }
+                } else {
+                    self.start_full_sweep(obs)
+                }
+            }
+            StockPhase::FineConfirm {
+                mut dir,
+                step_pulses,
+                mut prev_fv,
+                mut best_opt,
+                iter,
+                mut flipped,
+            } => {
+                let fv = obs.cdaf.fv_hi;
+                if prev_fv < 0.0 {
+                    prev_fv = fv;
+                    best_opt = cur_opt;
+                } else if fv < prev_fv * 0.96 {
+                    if iter == 1 && !flipped {
+                        dir = -dir;
+                        flipped = true;
+                    } else {
+                        let target_pulse = one_leg_nominal_motor_target(&self.ctx, obs, best_opt);
+                        return AfCommand::MoveAndFinish {
+                            via_pulse: None,
+                            target_pulse,
+                            max_pps: lens.scan_max_pps,
+                            status: AfStatus::Locked,
+                        };
+                    }
+                } else if fv > prev_fv {
+                    prev_fv = fv;
+                    best_opt = cur_opt;
+                }
+
+                if iter >= 10 {
+                    return AfCommand::Finish(AfStatus::Failed);
+                }
+                let next_opt =
+                    (cur_opt + dir * step_pulses).clamp(0, i32::from(lens.soft_max_pulse));
+                self.phase = StockPhase::FineConfirm {
+                    dir,
+                    step_pulses,
+                    prev_fv,
+                    best_opt,
+                    iter: iter + 1,
+                    flipped,
+                };
+                AfCommand::MoveTo {
+                    target_pulse: one_leg_nominal_motor_target(&self.ctx, obs, next_opt),
+                    max_pps: lens.scan_max_pps,
+                    flyby: false,
+                }
+            }
+            StockPhase::FullSweep {
+                mut best_fv,
+                mut best_opt,
+                mut drops,
+                step_pulses,
+                max_opt,
+            } => {
+                let tier = AfFrameRateTier::from_ev(obs.ev);
+                let row = tier.caf_row();
+                // GR III/IIIx confirm_steps drops to 9-10 in dim light -> weaker noise gate;
+                // GR IV keeps 18-19 -> stricter noise gate.
+                let confirm = f64::from(self.ctx.spec.caf.confirm_steps[row]);
+                let min_ratio = 1.10 + 0.015 * confirm;
+                let fv = 0.65 * obs.cdaf.fv_hi + 0.35 * obs.cdaf.fv_lo;
+                if fv > best_fv * 1.03 {
+                    best_fv = fv;
+                    best_opt = cur_opt;
+                    drops = 0;
+                } else if best_fv > 0.0 && fv < best_fv * 0.88 {
+                    drops += 1;
+                    if drops >= 2 && best_fv > obs.cdaf.noise_floor_est * min_ratio {
+                        let target_pulse = one_leg_nominal_motor_target(&self.ctx, obs, best_opt);
+                        return AfCommand::MoveAndFinish {
+                            via_pulse: None,
+                            target_pulse,
+                            max_pps: lens.scan_max_pps,
+                            status: AfStatus::Locked,
+                        };
+                    }
+                }
+                if cur_opt >= max_opt {
+                    return AfCommand::Finish(AfStatus::Failed);
+                }
+                let next_opt = (cur_opt + step_pulses).min(max_opt);
+                self.phase = StockPhase::FullSweep {
+                    best_fv,
+                    best_opt,
+                    drops,
+                    step_pulses,
+                    max_opt,
+                };
+                AfCommand::MoveTo {
+                    target_pulse: one_leg_nominal_motor_target(&self.ctx, obs, next_opt),
+                    max_pps: lens.scan_max_pps,
+                    flyby: true,
+                }
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Candidate hybrid AF controller
+// =============================================================================
+
+/// Tunable parameters for [`CandidateController`], always clamped to verified physical bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CandidateParams {
+    /// Under-damped first-jump gain factor in `[0.55, 0.96]`.
+    pub alpha1: f64,
+    /// Minimum PDAF peak-to-second-peak uniqueness ratio (`pkr`) to reject periodic aliasing.
+    pub min_pkr: f64,
+    /// Minimum horizontal-gradient ratio (`hv_ratio`) to accept 1D PDAF.
+    pub min_hv_ratio: f64,
+    /// Maximum zone clipped-pixel fraction before masking out specular/neon zones.
+    pub max_clipped_frac: f64,
+    /// Maximum fused PDAF `sigma_um` for direct zero-wobble PDAF lock (in units of `δz'_crit`).
+    pub pdaf_lock_sigma_dof: f64,
+    /// Saturating-SNR foreground-priority weight `λ_fg`.
+    pub fg_lambda: f64,
+    /// Extra pullback margin (pulses) beyond nominal backlash for 2-rev canonical-flank seating.
+    pub seat_margin_pulses: i32,
+    /// Rotational gyro smear threshold (px) above which a CDAF sample is vetoed.
+    pub gyro_veto_px: f64,
+    /// Minimum noise-subtracted CDAF peak SNR to emit green-box `AfStatus::Locked`.
+    pub cdaf_min_peak_snr: f64,
+    /// CDAF fine fly-by step size in units of `δz'_crit`.
+    pub cdaf_step_dof: f64,
+    /// Software focus limiter preset (auto-overridden when `macro_mode == true`).
+    pub limiter: FocusLimiter,
+    /// Search time budget (ms) before bounded Smart Snap fallback (non-macro).
+    pub budget_ms: f64,
+    /// Requested slew speed (pps) — always clamped to `<= spec.lens.max_slew_pps`.
+    pub slew_pps: u16,
+    /// Requested CDAF scan speed (pps) — always clamped to `<= spec.lens.scan_max_pps`.
+    pub scan_pps: u16,
+    /// Enable honest amber Smart Snap fallback on low-contrast/timeout instead of red fail.
+    pub smart_snap: bool,
+}
+
+impl CandidateParams {
+    pub fn for_spec(spec: &CameraSpec) -> Self {
+        Self {
+            alpha1: 0.84,
+            min_pkr: 0.22,
+            min_hv_ratio: 0.12,
+            max_clipped_frac: 0.15,
+            pdaf_lock_sigma_dof: 0.65,
+            fg_lambda: 0.35,
+            seat_margin_pulses: 6,
+            gyro_veto_px: 1.8,
+            cdaf_min_peak_snr: 8.0,
+            cdaf_step_dof: 1.15,
+            limiter: FocusLimiter::Street,
+            budget_ms: 480.0,
+            slew_pps: spec.lens.max_slew_pps,
+            scan_pps: spec.lens.scan_max_pps,
+            smart_snap: true,
+        }
+    }
+
+    /// Clamps every parameter to safe, physically valid bounds for `spec`.
+    pub fn clamped_for(mut self, spec: &CameraSpec) -> Self {
+        self.alpha1 = self.alpha1.clamp(0.55, 0.96);
+        self.min_pkr = self.min_pkr.clamp(0.18, 0.45);
+        self.min_hv_ratio = self.min_hv_ratio.clamp(0.10, 0.35);
+        self.max_clipped_frac = self.max_clipped_frac.clamp(0.05, 0.25);
+        self.pdaf_lock_sigma_dof = self.pdaf_lock_sigma_dof.clamp(0.35, 1.10);
+        self.fg_lambda = self.fg_lambda.clamp(0.05, 1.0);
+        self.seat_margin_pulses = self.seat_margin_pulses.clamp(2, 16);
+        self.gyro_veto_px = self.gyro_veto_px.clamp(1.0, 4.5);
+        self.cdaf_min_peak_snr = self.cdaf_min_peak_snr.clamp(6.0, 18.0);
+        self.cdaf_step_dof = self.cdaf_step_dof.clamp(0.8, 2.0);
+        self.budget_ms = self.budget_ms.clamp(220.0, 900.0);
+        self.slew_pps = self.slew_pps.clamp(500, spec.lens.max_slew_pps);
+        self.scan_pps = self.scan_pps.clamp(500, spec.lens.scan_max_pps);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FusedPdaf {
+    defocus_um: f64,
+    sigma_um: f64,
+    pkr: f64,
+    ok: bool,
+    worth_coadd: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CdafPoint {
+    pulse: i32,
+    z_um: f64,
+    sig_hi: f64,
+    sig_lo: f64,
+    use_lo: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CandPhase {
+    Init {
+        coadded: bool,
+    },
+    PdafRefine {
+        coadded: bool,
+        attempts: u8,
+    },
+    /// First DfD sample after seating inside the focus-limiter window on the `Near` flank.
+    DfdProbeA {
+        retries: u8,
+        recheck_pdaf: bool,
+    },
+    /// Second DfD sample separated by a DoF-scaled step on the `Near` flank.
+    DfdProbeB {
+        a: CdafPoint,
+        retries: u8,
+    },
+    /// Unidirectional `Near`-flank CDAF fly-by scan collecting 3-pt log-Gaussian brackets.
+    CdafScan {
+        step_pulses: i32,
+        max_pulse: i32,
+        retries: u8,
+        coarse: bool,
+    },
+}
+
+/// Candidate hybrid AF controller combining:
+/// - Specular-masked, `hv_ratio`- and `pkr`-gated multi-zone PDAF with saturating-SNR
+///   closest-subject clustering (`U(g)`) and adaptive `K = 4` temporal co-adding.
+/// - Reciprocal-defocus (`u = 1/z'`) weighted-regression axial predictor with `3.2σ` motion gate
+///   and leaf-shutter-lag lead.
+/// - Under-damped unidirectional first jump + 2-reversal canonical `Near`-flank seating
+///   (eliminating both nominal backlash and unknown drift `ε_B`).
+/// - `SwFocusLimiter` (with automatic `macro_mode` override), SR-gyro CDAF sample veto,
+///   2-frame dual-band DfD log-slope jump + DoF-scaled 3-point log-Gaussian peak fit.
+/// - Bounded honest amber Smart Snap fallback (`AfStatus::SnapFallback`).
+#[derive(Debug, Clone)]
+pub struct CandidateController {
+    params: CandidateParams,
+    ctx: ControllerContext,
+    phase: CandPhase,
+    /// Bounded ring buffer of `(t_ms, z_est_um, sigma_um)` for reciprocal-defocus velocity prediction.
+    z_ring: VecDeque<(f64, f64, f64)>,
+    /// Collected CDAF samples along the current monotonic `Near`-flank scan.
+    scan_pts: Vec<CdafPoint>,
+    /// Whether the controller has verified the lens is seated on the canonical `Near` flank.
+    on_near_flank: bool,
+}
+
+impl CandidateController {
+    pub fn new(params: CandidateParams) -> Self {
+        Self {
+            params,
+            ctx: default_ctx(),
+            phase: CandPhase::Init { coadded: false },
+            z_ring: VecDeque::with_capacity(Self::Z_RING_CAP),
+            scan_pts: Vec::with_capacity(32),
+            on_near_flank: true,
+        }
+    }
+
+    pub const fn params(&self) -> &CandidateParams {
+        &self.params
+    }
+
+    fn dz_crit(&self) -> f64 {
+        self.ctx
+            .spec
+            .optics
+            .half_dof_um(self.ctx.aperture_f, self.ctx.spec.optics.coc_crit_um)
+    }
+
+    fn limiter_pulses(&self) -> (i32, i32) {
+        let (lo_um, hi_um) = self
+            .params
+            .limiter
+            .bounds_um(&self.ctx.spec, self.ctx.macro_mode);
+        let max_p = i32::from(self.ctx.spec.lens.soft_max_pulse);
+        let lo = ((lo_um / self.ctx.um_per_pulse).floor() as i32).clamp(0, max_p);
+        let hi = ((hi_um / self.ctx.um_per_pulse).ceil() as i32).clamp(lo, max_p);
+        (lo, hi)
+    }
+
+    fn est_optical_um(&self, obs: &AfObservation) -> f64 {
+        let p = if self.on_near_flank && obs.motor_dir == MotorDir::Near {
+            obs.commanded_pulse
+        } else {
+            nominal_optical_pulse(obs, self.ctx.spec.lens.backlash_pulses)
+        };
+        f64::from(p) * self.ctx.um_per_pulse
+    }
+
+    fn move_canonical(
+        &mut self,
+        obs: &AfObservation,
+        target_opt: i32,
+        pps: u16,
+        flyby: bool,
+    ) -> AfCommand {
+        let lens = &self.ctx.spec.lens;
+        let target = lens.clamp_pulse(target_opt);
+        let pps = lens.clamp_pps(pps);
+        let via = plan_canonical_near_via(
+            lens,
+            obs.commanded_pulse,
+            obs.motor_dir,
+            target,
+            self.params.seat_margin_pulses,
+        );
+        self.on_near_flank = true;
+        match via {
+            Some(v) => AfCommand::MoveVia {
+                via_pulse: v,
+                target_pulse: target,
+                max_pps: pps,
+            },
+            None => AfCommand::MoveTo {
+                target_pulse: target,
+                max_pps: pps,
+                flyby,
+            },
+        }
+    }
+
+    fn finish_canonical(
+        &mut self,
+        obs: &AfObservation,
+        target_opt: i32,
+        pps: u16,
+        status: AfStatus,
+    ) -> AfCommand {
+        let lens = &self.ctx.spec.lens;
+        let target = lens.clamp_pulse(target_opt);
+        let pps = lens.clamp_pps(pps);
+        let via = plan_canonical_near_via(
+            lens,
+            obs.commanded_pulse,
+            obs.motor_dir,
+            target,
+            self.params.seat_margin_pulses,
+        );
+        self.on_near_flank = true;
+        if via.is_none() && target == obs.commanded_pulse {
+            AfCommand::Finish(status)
+        } else {
+            AfCommand::MoveAndFinish {
+                via_pulse: via,
+                target_pulse: target,
+                max_pps: pps,
+                status,
+            }
+        }
+    }
+
+    fn smart_snap_or_fail(&mut self, obs: &AfObservation) -> AfCommand {
+        if !self.params.smart_snap || self.ctx.macro_mode {
+            return AfCommand::Finish(AfStatus::Failed);
+        }
+        let h_std = self
+            .ctx
+            .spec
+            .optics
+            .hyperfocal_m(self.ctx.aperture_f, self.ctx.spec.optics.coc_std_um);
+        let s_snap = self.ctx.snap_distance_m.min(h_std);
+        let z_snap = self.ctx.spec.optics.extension_um(s_snap);
+        let (lo, hi) = self.limiter_pulses();
+        let snap_p = ((z_snap / self.ctx.um_per_pulse).round() as i32).clamp(lo, hi);
+        self.finish_canonical(obs, snap_p, self.params.slew_pps, AfStatus::SnapFallback)
+    }
+
+    /// Multi-zone PDAF fusion with specular mask, `hv_ratio`/`pkr` gating, and saturating-SNR
+    /// closest-subject clustering.
+    fn fuse_pdaf(&self, obs: &AfObservation) -> FusedPdaf {
+        let mut valid: [PdafZoneSample; 16] = [PdafZoneSample {
+            zone_id: 0,
+            in_pdaf_region: false,
+            phase_defocus_um: 0.0,
+            confidence: 0.0,
+            contrast_l: 0.0,
+            contrast_r: 0.0,
+            sigma_um: 999.0,
+            pkr: 0.0,
+            hv_ratio: 0.0,
+            clipped_fraction: 0.0,
+            roi_weight: 0.0,
+        }; 16];
+        let mut n = 0usize;
+        let mut marginal_count = 0usize;
+        let min_c = if obs.coadded_frames > 1 { 4.8 } else { 5.2 };
+
+        for &z in &obs.pdaf_zones {
+            if !z.in_pdaf_region
+                || z.hv_ratio < self.params.min_hv_ratio
+                || z.clipped_fraction > self.params.max_clipped_frac
+            {
+                continue;
+            }
+            let c_min = z.contrast_l.min(z.contrast_r);
+            if z.pkr >= self.params.min_pkr
+                && c_min >= min_c
+                && z.sigma_um <= 65.0
+                && z.confidence >= 0.20
+            {
+                if n < valid.len() {
+                    valid[n] = z;
+                    n += 1;
+                }
+            } else if c_min >= 3.2 && z.sigma_um <= 130.0 && z.sigma_um >= 18.0 && z.pkr >= 0.08 {
+                // Dim/noisy (not crisp periodic alias, which has low sigma_um & low pkr).
+                marginal_count += 1;
+            }
+        }
+
+        if n == 0 {
+            return FusedPdaf {
+                defocus_um: 0.0,
+                sigma_um: 999.0,
+                pkr: 0.0,
+                ok: false,
+                worth_coadd: marginal_count >= 2,
+            };
+        }
+
+        // Sort by estimated defocus and group into 1D depth clusters within 65 um.
+        let slice = &mut valid[..n];
+        slice.sort_by(|a, b| a.phase_defocus_um.total_cmp(&b.phase_defocus_um));
+
+        let z_lens = self.est_optical_um(obs);
+        let dz_crit = self.dz_crit();
+        let z_cap = self.ctx.spec.optics.extension_um(0.60);
+        let s0 = 4.0;
+
+        let mut best_u = -1.0;
+        let mut best = FusedPdaf {
+            defocus_um: 0.0,
+            sigma_um: 999.0,
+            pkr: 0.0,
+            ok: false,
+            worth_coadd: marginal_count >= 2,
+        };
+
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && (slice[j].phase_defocus_um - slice[j - 1].phase_defocus_um) <= 65.0 {
+                j += 1;
+            }
+            let cluster = &slice[i..j];
+            let mut w_sum = 0.0;
+            let mut d_sum = 0.0;
+            let mut snr_sq = 0.0;
+            let mut pos_sum = 0.0;
+            let mut pkr_sum = 0.0;
+            for z in cluster {
+                let w = 1.0 / (z.sigma_um * z.sigma_um).max(4.0);
+                w_sum += w;
+                d_sum += w * z.phase_defocus_um;
+                let snr = z.contrast_l.min(z.contrast_r);
+                snr_sq += snr * snr;
+                pos_sum += z.roi_weight;
+                pkr_sum += z.pkr;
+            }
+            let cnt = cluster.len();
+            let d_hat = d_sum / w_sum;
+            let sig_hat = (1.0 / w_sum).sqrt();
+            let s_g = snr_sq.sqrt();
+            let z_g = (z_lens + d_hat).max(0.0);
+            let w_pos = pos_sum / (cnt as f64);
+            let sat = 1.0 - (-(s_g / s0).powi(2)).exp();
+            let fg_boost = 1.0 + self.params.fg_lambda * (z_g.min(z_cap) / dz_crit);
+            let count_gate = if cnt >= 2 || n == 1 { 1.0 } else { 0.35 };
+            let u = sat * fg_boost * w_pos * count_gate;
+            if u > best_u {
+                best_u = u;
+                best = FusedPdaf {
+                    defocus_um: d_hat,
+                    sigma_um: sig_hat,
+                    pkr: pkr_sum / (cnt as f64),
+                    ok: sig_hat <= 38.0 && (cnt >= 2 || n == 1),
+                    worth_coadd: sig_hat > self.params.pdaf_lock_sigma_dof * dz_crit
+                        || marginal_count >= 2,
+                };
+            }
+            i = j;
+        }
+        best
+    }
+
+    const Z_RING_CAP: usize = 8;
+
+    fn push_z_sample(&mut self, t_ms: f64, z_um: f64, sigma_um: f64) {
+        if self.z_ring.len() >= Self::Z_RING_CAP {
+            self.z_ring.pop_front();
+        }
+        self.z_ring.push_back((t_ms, z_um, sigma_um));
+    }
+
+    /// Weighted linear regression in reciprocal defocus `u = 1/z'`.
+    /// Returns predicted target `z'(t_target_ms)` with a `3.2σ` motion gate and `±160 µm` cap.
+    fn predict_z_um(&self, fallback_z_um: f64, lead_ms: f64) -> f64 {
+        if self.z_ring.len() < 3 {
+            return fallback_z_um;
+        }
+        let mut sw = 0.0;
+        let mut st = 0.0;
+        let mut su = 0.0;
+        for &(t_ms, z_um, sig_um) in &self.z_ring {
+            let z = z_um.max(35.0);
+            let u = 1.0 / z;
+            let sig_u = sig_um / (z * z);
+            let w = 1.0 / (sig_u * sig_u).max(1e-14);
+            let t = t_ms * 1e-3;
+            sw += w;
+            st += w * t;
+            su += w * u;
+        }
+        if sw <= 0.0 {
+            return fallback_z_um;
+        }
+        let tm = st / sw;
+        let um = su / sw;
+        let mut sxx = 0.0;
+        let mut sxy = 0.0;
+        for &(t_ms, z_um, sig_um) in &self.z_ring {
+            let z = z_um.max(35.0);
+            let u = 1.0 / z;
+            let sig_u = sig_um / (z * z);
+            let w = 1.0 / (sig_u * sig_u).max(1e-14);
+            let dt = t_ms * 1e-3 - tm;
+            sxx += w * dt * dt;
+            sxy += w * dt * (u - um);
+        }
+        if sxx <= 1e-12 {
+            return fallback_z_um;
+        }
+        let u_dot = sxy / sxx;
+        let sd_u_dot = (1.0 / sxx).sqrt();
+        if u_dot.abs() / sd_u_dot <= 3.2 {
+            return fallback_z_um;
+        }
+        let z_now = fallback_z_um.max(35.0);
+        let u_now = 1.0 / z_now;
+        let u_pred = (u_now + u_dot * (lead_ms * 1e-3)).max(1.0 / 4500.0);
+        let z_pred = 1.0 / u_pred;
+        let delta = (z_pred - fallback_z_um).clamp(-160.0, 160.0);
+        fallback_z_um + delta
+    }
+
+    fn read_cdaf_point(&self, obs: &AfObservation, retries: u8) -> Result<CdafPoint, ()> {
+        let smear = obs.gyro_smear_px(self.ctx.spec.optics.px_per_rad());
+        let use_lo = if smear > self.params.gyro_veto_px {
+            if retries < 3 {
+                return Err(());
+            }
+            // After 3 vetoed frames, fall back to shake-tolerant low-frequency band only if
+            // smear is moderate (<= 5.0 px); otherwise reject the frame.
+            if smear > 5.0 {
+                return Err(());
+            }
+            true
+        } else {
+            false
+        };
+        let luma = obs.cdaf.luma.max(0.1);
+        let nf = obs.cdaf.noise_floor_est;
+        let sig_hi = (obs.cdaf.fv_hi / luma - nf).max(0.0);
+        let sig_lo = (obs.cdaf.fv_lo / luma - nf).max(0.0);
+        Ok(CdafPoint {
+            pulse: obs.commanded_pulse,
+            z_um: f64::from(obs.commanded_pulse) * self.ctx.um_per_pulse,
+            sig_hi,
+            sig_lo,
+            use_lo,
+        })
+    }
+
+    fn cdaf_noise_sd(&self, obs: &AfObservation) -> f64 {
+        (0.08 * obs.cdaf.noise_floor_est).max(0.25)
+    }
+
+    fn enter_cdaf_fallback(&mut self, obs: &AfObservation) -> AfCommand {
+        let (lo, hi) = self.limiter_pulses();
+        self.scan_pts.clear();
+
+        if self.ctx.macro_mode {
+            // Coarse monotonic sweep across full stroke (re-checks PDAF on every frame once
+            // inside PDAF capture range!).
+            let step = ((240.0 / self.ctx.um_per_pulse).round() as i32).max(12);
+            self.phase = CandPhase::CdafScan {
+                step_pulses: step,
+                max_pulse: hi,
+                retries: 0,
+                coarse: true,
+            };
+            let cur = nominal_optical_pulse(obs, self.ctx.spec.lens.backlash_pulses);
+            let start = if cur > hi / 2 {
+                lo
+            } else {
+                (cur + step).min(hi)
+            };
+            return self.move_canonical(obs, start, self.params.slew_pps, true);
+        }
+
+        // Seat cleanly inside the SwFocusLimiter window on the canonical Near flank for DfD.
+        let cur = nominal_optical_pulse(obs, self.ctx.spec.lens.backlash_pulses);
+        let probe_step = ((1.8 * self.dz_crit() / self.ctx.um_per_pulse).round() as i32).max(3);
+        let start = if cur >= lo && cur + probe_step <= hi && obs.motor_dir == MotorDir::Near {
+            cur
+        } else {
+            // Start near the middle-far third of the street window so DfD catches the target.
+            (lo + (hi - lo) / 3).min((hi - probe_step).max(lo))
+        };
+        if start == obs.commanded_pulse && obs.motor_dir == MotorDir::Near {
+            self.phase = CandPhase::DfdProbeA {
+                retries: 0,
+                recheck_pdaf: false,
+            };
+            self.step_dfd_a(obs, 0, false)
+        } else {
+            // Only re-check PDAF at DfD entry when slewing in from outside the limiter window
+            // (avoids PdafRefine <-> DfdProbeA ping-pong on borderline-sigma in-window PDAF).
+            self.phase = CandPhase::DfdProbeA {
+                retries: 0,
+                recheck_pdaf: cur < lo || cur > hi,
+            };
+            self.move_canonical(obs, start, self.params.slew_pps, false)
+        }
+    }
+
+    fn step_dfd_a(&mut self, obs: &AfObservation, retries: u8, recheck_pdaf: bool) -> AfCommand {
+        if recheck_pdaf {
+            let p = self.fuse_pdaf(obs);
+            if p.ok && p.pkr >= self.params.min_pkr {
+                return self.handle_pdaf_initial(obs, p);
+            }
+        }
+
+        let pt = match self.read_cdaf_point(obs, retries) {
+            Ok(pt) => pt,
+            Err(()) if retries < 4 => {
+                self.phase = CandPhase::DfdProbeA {
+                    retries: retries + 1,
+                    recheck_pdaf: false,
+                };
+                return AfCommand::Capture { frames: 1 };
+            }
+            Err(()) => return self.smart_snap_or_fail(obs),
+        };
+        let (lo, hi) = self.limiter_pulses();
+        let snr_lo = pt.sig_lo / self.cdaf_noise_sd(obs);
+        if snr_lo < 2.5 {
+            // Check one midpoint probe if we're far from the center of the street window
+            // (e.g. GR IIIx 880 um street range); otherwise early-exit to Smart Snap on flat wall!
+            let mid = lo + (hi - lo) / 2;
+            if (obs.commanded_pulse - mid).abs() > ((120.0 / self.ctx.um_per_pulse) as i32)
+                && obs.commanded_pulse < mid
+                && obs.ev >= 3.0
+            {
+                self.phase = CandPhase::DfdProbeA {
+                    retries: 0,
+                    recheck_pdaf: false,
+                };
+                return self.move_canonical(obs, mid, self.params.slew_pps, false);
+            }
+            return self.smart_snap_or_fail(obs);
+        }
+
+        let probe_step = ((1.8 * self.dz_crit() / self.ctx.um_per_pulse).round() as i32).max(3);
+        let next = (obs.commanded_pulse + probe_step).min(hi);
+        if next <= obs.commanded_pulse {
+            return self.smart_snap_or_fail(obs);
+        }
+        self.phase = CandPhase::DfdProbeB { a: pt, retries: 0 };
+        self.move_canonical(obs, next, self.params.scan_pps, true)
+    }
+
+    fn handle_pdaf_initial(&mut self, obs: &AfObservation, p: FusedPdaf) -> AfCommand {
+        let z_lens = self.est_optical_um(obs);
+        let z_obs = z_lens + p.defocus_um;
+        if obs.motor_dir == MotorDir::Near {
+            self.push_z_sample(obs.timestamp_ms, z_obs, p.sigma_um);
+        }
+
+        let (lo_p, hi_p) = self.limiter_pulses();
+        let dz_crit = self.dz_crit();
+        let z_tgt = self.predict_z_um(z_obs, 35.0 + self.ctx.shutter_lag_ms);
+        let e0 = z_tgt - z_lens;
+
+        if e0.abs() <= 0.35 * dz_crit
+            && p.sigma_um <= 0.40 * dz_crit
+            && obs.motor_dir == MotorDir::Near
+        {
+            return AfCommand::Finish(AfStatus::Locked);
+        }
+
+        // Gain-scheduled under-damped jump to avoid overshoot when moving Near.
+        let gain = if e0 >= 0.0 {
+            self.params.alpha1
+        } else {
+            // When reversing, slightly undershoot toward the far side so the refinement step
+            // stays strictly unidirectional (+1) with zero extra reversal!
+            (2.0 - self.params.alpha1).clamp(1.0, 1.15)
+        };
+        let tgt_um = z_lens + gain * e0;
+        let tgt_p = ((tgt_um / self.ctx.um_per_pulse).round() as i32).clamp(lo_p, hi_p);
+        self.phase = CandPhase::PdafRefine {
+            coadded: false,
+            attempts: 1,
+        };
+        self.move_canonical(obs, tgt_p, self.params.slew_pps, false)
+    }
+
+    /// Fits a 3-point log-Gaussian peak over the last 3 monotonic `Near`-flank CDAF samples.
+    fn try_fit_peak(&self, obs: &AfObservation) -> Option<i32> {
+        let n = self.scan_pts.len();
+        if n < 3 {
+            return None;
+        }
+        let p0 = self.scan_pts[n - 3];
+        let p1 = self.scan_pts[n - 2];
+        let p2 = self.scan_pts[n - 1];
+        let any_lo = p0.use_lo || p1.use_lo || p2.use_lo;
+        let (f0, f1, f2, expected_sigma) = if any_lo {
+            (p0.sig_lo, p1.sig_lo, p2.sig_lo, CDAF_SIGMA_LO_UM)
+        } else {
+            (p0.sig_hi, p1.sig_hi, p2.sig_hi, CDAF_SIGMA_HI_UM)
+        };
+        let noise_sd = self.cdaf_noise_sd(obs);
+        let snr = f1 / noise_sd;
+        if snr < self.params.cdaf_min_peak_snr || f0 <= 1e-3 || f2 <= 1e-3 {
+            return None;
+        }
+        // Require a genuine peak with significant post-peak drop (and clear pre-peak rise).
+        let drop_frac = if any_lo { 0.96 } else { 0.90 };
+        if !(f1 > f0 && f2 < (drop_frac * f1).min(f1 - 3.0 * noise_sd)) {
+            return None;
+        }
+        let (x0, x1, x2) = (p0.z_um, p1.z_um, p2.z_um);
+        let (y0, y1, y2) = (f0.ln(), f1.ln(), f2.ln());
+        let h1 = x1 - x0;
+        let h2 = x2 - x1;
+        if h1 <= 1e-6 || h2 <= 1e-6 {
+            return None;
+        }
+        // Exact quadratic through (x0, y0), (x1, y1), (x2, y2): y'' = -kappa = -1/sigma^2.
+        let s1 = (y1 - y0) / h1;
+        let s2 = (y2 - y1) / h2;
+        let a = (s2 - s1) / (h1 + h2); // 0.5 * y''
+        let kappa = -2.0 * a;
+        let k_nom = 1.0 / (expected_sigma * expected_sigma);
+        if kappa < 0.25 * k_nom || kappa > 3.5 * k_nom {
+            return None;
+        }
+        let z_peak = 0.5 * (x0 + x1) - s1 / (2.0 * a);
+        if z_peak < x0 || z_peak > x2 {
+            return None;
+        }
+        Some((z_peak / self.ctx.um_per_pulse).round() as i32)
+    }
+}
+
+impl AfController for CandidateController {
+    fn name(&self) -> &str {
+        "candidate"
+    }
+
+    fn reset(&mut self, ctx: &ControllerContext) {
+        self.ctx = *ctx;
+        self.params = self.params.clamped_for(&ctx.spec);
+        self.phase = CandPhase::Init { coadded: false };
+        self.z_ring.clear();
+        self.scan_pts.clear();
+        self.on_near_flank = false;
+    }
+
+    fn observe_preview(&mut self, obs: &AfObservation) {
+        // Only record velocity-ring samples on the canonical Near flank so an uncalibrated
+        // Far->Near backlash deadband shift is never mistaken for subject motion.
+        if obs.motor_dir != MotorDir::Near {
+            return;
+        }
+        let p = self.fuse_pdaf(obs);
+        if p.ok && p.sigma_um <= 25.0 {
+            let z_obs = self.est_optical_um(obs) + p.defocus_um;
+            self.push_z_sample(obs.timestamp_ms, z_obs, p.sigma_um);
+        }
+    }
+
+    fn step(&mut self, obs: &AfObservation) -> AfCommand {
+        let budget = if self.ctx.macro_mode {
+            1400.0
+        } else {
+            self.params.budget_ms
+        };
+        if obs.timestamp_ms >= budget {
+            return self.smart_snap_or_fail(obs);
+        }
+
+        match self.phase {
+            CandPhase::Init { coadded } => {
+                self.on_near_flank = obs.motor_dir == MotorDir::Near;
+                let p = self.fuse_pdaf(obs);
+                if p.ok && p.pkr >= self.params.min_pkr {
+                    return self.handle_pdaf_initial(obs, p);
+                }
+                if !coadded && p.worth_coadd && obs.timestamp_ms + 3.0 * obs.frame_dt_ms < budget {
+                    self.phase = CandPhase::Init { coadded: true };
+                    return AfCommand::Capture { frames: 4 };
+                }
+                self.enter_cdaf_fallback(obs)
+            }
+            CandPhase::PdafRefine { coadded, attempts } => {
+                let p = self.fuse_pdaf(obs);
+                let dz_crit = self.dz_crit();
+                let lock_sig = self.params.pdaf_lock_sigma_dof * dz_crit;
+                if p.ok && p.pkr >= self.params.min_pkr {
+                    let z_lens = self.est_optical_um(obs);
+                    let z_obs = z_lens + p.defocus_um;
+                    if obs.motor_dir == MotorDir::Near {
+                        self.push_z_sample(obs.timestamp_ms, z_obs, p.sigma_um);
+                    }
+
+                    if p.sigma_um <= lock_sig {
+                        let (lo_p, hi_p) = self.limiter_pulses();
+                        let est_move_ms = 22.0;
+                        let z_tgt = self.predict_z_um(z_obs, est_move_ms + self.ctx.shutter_lag_ms);
+                        let dx = z_tgt - z_lens;
+                        // If still far away (e.g. large K_pd error after macro jump), take one
+                        // more refinement step before locking.
+                        if dx.abs() > 140.0 && attempts < 3 {
+                            let tgt_p =
+                                ((z_lens + 0.90 * dx) / self.ctx.um_per_pulse).round() as i32;
+                            self.phase = CandPhase::PdafRefine {
+                                coadded: false,
+                                attempts: attempts + 1,
+                            };
+                            return self.move_canonical(
+                                obs,
+                                tgt_p.clamp(lo_p, hi_p),
+                                self.params.slew_pps,
+                                false,
+                            );
+                        }
+                        if dx.abs() <= 0.35 * dz_crit && obs.motor_dir == MotorDir::Near {
+                            return AfCommand::Finish(AfStatus::Locked);
+                        }
+                        let tgt_p =
+                            ((z_tgt / self.ctx.um_per_pulse).round() as i32).clamp(lo_p, hi_p);
+                        if (f64::from(tgt_p) * self.ctx.um_per_pulse - z_tgt).abs() > dz_crit {
+                            return self.smart_snap_or_fail(obs);
+                        }
+                        return self.finish_canonical(
+                            obs,
+                            tgt_p,
+                            self.params.slew_pps,
+                            AfStatus::Locked,
+                        );
+                    }
+                    if attempts < 3 && p.defocus_um.abs() > 60.0 {
+                        let (lo_p, hi_p) = self.limiter_pulses();
+                        let tgt_p =
+                            ((z_lens + 0.85 * p.defocus_um) / self.ctx.um_per_pulse).round() as i32;
+                        self.phase = CandPhase::PdafRefine {
+                            coadded: false,
+                            attempts: attempts + 1,
+                        };
+                        return self.move_canonical(
+                            obs,
+                            tgt_p.clamp(lo_p, hi_p),
+                            self.params.slew_pps,
+                            false,
+                        );
+                    }
+                }
+                if !coadded && p.worth_coadd && obs.timestamp_ms + 3.0 * obs.frame_dt_ms < budget {
+                    self.phase = CandPhase::PdafRefine {
+                        coadded: true,
+                        attempts,
+                    };
+                    return AfCommand::Capture { frames: 4 };
+                }
+                self.enter_cdaf_fallback(obs)
+            }
+            CandPhase::DfdProbeA {
+                retries,
+                recheck_pdaf,
+            } => self.step_dfd_a(obs, retries, recheck_pdaf),
+            CandPhase::DfdProbeB { a, retries } => {
+                let b = match self.read_cdaf_point(obs, retries) {
+                    Ok(pt) => pt,
+                    Err(()) if retries < 4 => {
+                        self.phase = CandPhase::DfdProbeB {
+                            a,
+                            retries: retries + 1,
+                        };
+                        return AfCommand::Capture { frames: 1 };
+                    }
+                    Err(()) => return self.smart_snap_or_fail(obs),
+                };
+                let (lo_p, hi_p) = self.limiter_pulses();
+                let noise_sd = self.cdaf_noise_sd(obs);
+                if a.sig_lo < 2.5 * noise_sd && b.sig_lo < 2.5 * noise_sd {
+                    return self.smart_snap_or_fail(obs);
+                }
+                // 2-frame Gaussian log-slope DfD estimate on the wide low-frequency band:
+                // ln(F_b / F_a) = (z_b - z_a) * (z* - 0.5*(z_a + z_b)) / sigma_lo^2.
+                let dz = (b.z_um - a.z_um).max(1.0);
+                let fa = a.sig_lo.max(noise_sd * 0.5);
+                let fb = b.sig_lo.max(noise_sd * 0.5);
+                let slope = (fb / fa).ln() / dz;
+                let z_mid = 0.5 * (a.z_um + b.z_um);
+                let z_dfd = z_mid + slope * CDAF_SIGMA_LO_UM * CDAF_SIGMA_LO_UM;
+
+                let dz_crit = self.dz_crit();
+                let step_pulses = ((self.params.cdaf_step_dof * dz_crit / self.ctx.um_per_pulse)
+                    .round() as i32)
+                    .max(2);
+                let start_um = z_dfd - 2.6 * dz_crit;
+                let start_p = ((start_um / self.ctx.um_per_pulse).round() as i32).clamp(lo_p, hi_p);
+                let max_p = (start_p + step_pulses * 12).min(hi_p);
+
+                self.scan_pts.clear();
+                self.phase = CandPhase::CdafScan {
+                    step_pulses,
+                    max_pulse: max_p,
+                    retries: 0,
+                    coarse: false,
+                };
+                // If already just before the bracket and rising, keep moving forward (0 rev!).
+                if start_p <= b.pulse
+                    && b.sig_hi > a.sig_hi
+                    && (b.pulse - start_p) <= step_pulses * 2
+                {
+                    self.scan_pts.push(a);
+                    self.scan_pts.push(b);
+                    let next = (b.pulse + step_pulses).min(max_p);
+                    self.move_canonical(obs, next, self.params.scan_pps, true)
+                } else {
+                    self.move_canonical(obs, start_p, self.params.slew_pps, false)
+                }
+            }
+            CandPhase::CdafScan {
+                step_pulses,
+                max_pulse,
+                retries,
+                coarse,
+            } => {
+                if coarse {
+                    let p = self.fuse_pdaf(obs);
+                    if p.ok && p.pkr >= self.params.min_pkr {
+                        return self.handle_pdaf_initial(obs, p);
+                    }
+                }
+                let pt = match self.read_cdaf_point(obs, retries) {
+                    Ok(pt) => pt,
+                    Err(()) if retries < 4 => {
+                        self.phase = CandPhase::CdafScan {
+                            step_pulses,
+                            max_pulse,
+                            retries: retries + 1,
+                            coarse,
+                        };
+                        return AfCommand::Capture { frames: 1 };
+                    }
+                    Err(()) => return self.smart_snap_or_fail(obs),
+                };
+
+                if coarse {
+                    let noise_sd = self.cdaf_noise_sd(obs);
+                    if pt.sig_lo > 6.0 * noise_sd {
+                        let (lo_p, hi_p) = self.limiter_pulses();
+                        let fine_step = ((self.params.cdaf_step_dof * self.dz_crit()
+                            / self.ctx.um_per_pulse)
+                            .round() as i32)
+                            .max(2);
+                        let start_p = (pt.pulse - step_pulses).clamp(lo_p, hi_p);
+                        let end_p = (pt.pulse + step_pulses).clamp(start_p, hi_p);
+                        self.scan_pts.clear();
+                        self.phase = CandPhase::CdafScan {
+                            step_pulses: fine_step,
+                            max_pulse: end_p,
+                            retries: 0,
+                            coarse: false,
+                        };
+                        return self.move_canonical(obs, start_p, self.params.slew_pps, false);
+                    }
+                } else {
+                    self.scan_pts.push(pt);
+                    if let Some(peak_p) = self.try_fit_peak(obs) {
+                        let (lo_p, hi_p) = self.limiter_pulses();
+                        let clamped = peak_p.clamp(lo_p, hi_p);
+                        // 2-reversal canonical Near-flank seating cancels backlash + drift.
+                        return self.finish_canonical(
+                            obs,
+                            clamped,
+                            self.params.scan_pps,
+                            AfStatus::Locked,
+                        );
+                    }
+                }
+
+                if obs.commanded_pulse >= max_pulse {
+                    return self.smart_snap_or_fail(obs);
+                }
+                let next = (obs.commanded_pulse + step_pulses).min(max_pulse);
+                self.phase = CandPhase::CdafScan {
+                    step_pulses,
+                    max_pulse,
+                    retries: 0,
+                    coarse,
+                };
+                self.move_canonical(
+                    obs,
+                    next,
+                    if coarse {
+                        self.params.slew_pps
+                    } else {
+                        self.params.scan_pps
+                    },
+                    true,
+                )
+            }
+        }
+    }
+}

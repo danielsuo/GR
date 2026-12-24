@@ -1,0 +1,19 @@
+[package]
+name = "gr-af-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "no_std (+ alloc) Ricoh GR autofocus interface, stock baseline, and candidate hybrid controllers"
+
+[features]
+default = ["std"]
+std = ["gr-fw/std", "serde/std"]
+
+[dependencies]
+gr-fw = { path = "../../fw", default-features = false }
+libm.workspace = true
+serde = { workspace = true, features = ["alloc"] }
+
+[lints]
+workspace = true

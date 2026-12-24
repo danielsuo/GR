@@ -1,0 +1,18 @@
+[package]
+name = "gr-sim-world"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "14-regime AF scenes, DNG focus-bracket & telemetry JSONL replay, and data/manifest.json loader seam"
+
+[dependencies]
+gr-af-core = { path = "../../af/core" }
+gr-fw = { path = "../../fw" }
+gr-sim-camera = { path = "../camera" }
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

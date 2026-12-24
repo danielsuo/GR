@@ -1,0 +1,8 @@
+# Large downloaded RGB-D, human-subject, and DNG evaluation corpora stay local.
+/cache/
+*.dng
+*.DNG
+*.raw
+*.RAW
+*.bin
+*.BIN

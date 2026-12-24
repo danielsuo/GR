@@ -1,0 +1,52 @@
+# Cargo / build outputs
+/target/
+**/target/
+*.rs.bk
+
+# Strictly forbid proprietary firmware images, archives, dumps, and camera blobs
+*.bin
+*.BIN
+*.zip
+*.ZIP
+*.fw
+*.rom
+*.img
+*.cpio
+*.sqsh
+*.squashfs
+*.dtb
+*.dts
+*.elf
+*.so
+*.so.*
+*.o
+*.a
+*.raw
+*.RAW
+*.dng
+*.DNG
+*.mod
+*.MOD
+*.ttl
+*.TTL
+*.dom
+*.DOM
+*.clm_blob
+fwdc*
+FWDC*
+gr3_full*
+gr3x_full*
+gr4_full*
+*rootfs*/
+unpacked/
+firmware/
+
+# Downloaded external dataset cache (fetched locally via data/manifest.json)
+/data/cache/
+
+# Local scratch / benchmark dumps / editor files
+*.tmp
+*.log
+*.swp
+.DS_Store
+.env

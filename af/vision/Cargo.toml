@@ -1,0 +1,19 @@
+[package]
+name = "gr-af-vision"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Core 3 ARMv7-A Cortex-A7 NEON q7x8 INT8 PersonHead-Nano conv kernels and scalar i32 reference"
+
+[features]
+default = ["neon"]
+# Enables the ARMv7-A Cortex-A7 NEON `core::arch::asm!` backend on `target_arch = "arm"`
+# (stable rustc 1.93 does not expose `cfg(target_feature = "neon")` on 32-bit ARM).
+neon = []
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true

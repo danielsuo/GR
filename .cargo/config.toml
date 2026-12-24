@@ -1,0 +1,11 @@
+[build]
+jobs = 4
+
+[target.armv7-unknown-linux-musleabihf]
+linker = "rust-lld"
+runner = ["qemu-arm", "-cpu", "cortex-a7"]
+rustflags = [
+    "-C", "target-cpu=cortex-a7",
+    "-C", "target-feature=+crt-static",
+    "-C", "link-self-contained=yes",
+]

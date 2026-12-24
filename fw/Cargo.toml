@@ -1,0 +1,20 @@
+[package]
+name = "gr-fw"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Read-only Ricoh GR III/IIIx/IV firmware validator, partition safety fence, and AF/lens parameter extractor"
+
+[features]
+default = ["std"]
+std = ["dep:hex", "dep:sha2", "dep:thiserror", "serde/std"]
+
+[dependencies]
+hex = { workspace = true, optional = true }
+serde.workspace = true
+sha2 = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[lints]
+workspace = true
