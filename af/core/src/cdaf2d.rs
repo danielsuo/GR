@@ -154,6 +154,9 @@ pub(crate) fn coarse_tile_status(
 ) -> CoarseStatus {
     let begin = pts.partition_point(|p| p.pulse < start_pulse);
     let end = pts.partition_point(|p| p.pulse <= cur_pulse);
+    if begin >= end {
+        return CoarseStatus::default();
+    }
     let prefix = &pts[begin..end];
     if prefix.len() < 2 {
         return CoarseStatus {

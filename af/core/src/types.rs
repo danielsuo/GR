@@ -241,7 +241,7 @@ impl SubjectHint {
             && self.confidence <= 1.0
             && [bx0, by0, bx1, by1, rx0, ry0, rx1, ry1, ax, ay]
                 .iter()
-                .all(|v| v.is_finite())
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
             && bx0 < bx1
             && by0 < by1
             && rx0 < rx1
