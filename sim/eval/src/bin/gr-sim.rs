@@ -3,11 +3,13 @@ use gr_af_core::{CandidateController, CandidateParams, StockController};
 use gr_fw::CameraModel;
 use gr_sim_camera::{AnalyticDefocusOptics, CorrelationMode, ReadNoiseMode, DEFAULT_EV_LADDER};
 use gr_sim_eval::{
-    evaluate_suite, export_diagnostics, format_markdown_scoreboard, format_vision_af_markdown,
-    hill_climb, run_fixture_smoke_2d, run_rgbd_benchmark, run_vision_af_benchmark,
-    run_vision_af_fixture_smoke, HillClimbConfig, HillClimbReport, ObjectiveWeights,
-    RegimeScorecard, RgbdEvalConfig, Scorecard, SeedRange, SeedSplit, VisionAfConfig,
-    DEFAULT_RGBD_THREADS, DEFAULT_VISION_WEIGHTS_PATH,
+    evaluate_suite, export_diagnostics, format_markdown_scoreboard, format_pareto_markdown,
+    format_vision_af_markdown, hill_climb, run_fixture_smoke_2d, run_gr4_pareto,
+    run_rgbd_benchmark, run_vision_af_benchmark, run_vision_af_fixture_smoke, HillClimbConfig,
+    HillClimbReport, ObjectiveWeights, ParetoBenchmark, ParetoConfig, ParetoSplit, RegimeScorecard,
+    RgbdEvalConfig, Scorecard, SeedRange, SeedSplit, VisionAfConfig, DEFAULT_FALSE_LOCK_CAP_PCT,
+    DEFAULT_REGIME_TOTAL_SEEDS, DEFAULT_RGBD_THREADS, DEFAULT_T_S2_CAPTURE_OVERHEAD_MS,
+    DEFAULT_VISION_WEIGHTS_PATH,
 };
 use serde::Serialize;
 use std::fs;
@@ -42,6 +44,41 @@ impl From<CliCorrMode> for CorrelationMode {
         match m {
             CliCorrMode::Zncc => Self::Zncc,
             CliCorrMode::Sad => Self::Sad,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliParetoSplit {
+    Train,
+    Val,
+    Holdout,
+}
+
+impl From<CliParetoSplit> for ParetoSplit {
+    fn from(s: CliParetoSplit) -> Self {
+        match s {
+            CliParetoSplit::Train => Self::Train,
+            CliParetoSplit::Val => Self::Val,
+            CliParetoSplit::Holdout => Self::Holdout,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliParetoBench {
+    #[value(name = "2d")]
+    Rgbd2d,
+    Regimes,
+    Both,
+}
+
+impl From<CliParetoBench> for ParetoBenchmark {
+    fn from(b: CliParetoBench) -> Self {
+        match b {
+            CliParetoBench::Rgbd2d => Self::Rgbd2d,
+            CliParetoBench::Regimes => Self::Regimes,
+            CliParetoBench::Both => Self::Both,
         }
     }
 }
@@ -159,6 +196,76 @@ enum Command {
         /// Optional path to write deterministic Markdown scoreboard.
         #[arg(long)]
         md_out: Option<PathBuf>,
+    },
+    /// Map the Ricoh GR IV (KB636, v1.21) AF speed-vs-accuracy Pareto frontier & physics ceiling.
+    Pareto {
+        /// Locked 30/20/50 split (`train`, `val`, or sealed `holdout`; sweeps/tuning refused on `holdout`).
+        #[arg(long, value_enum, default_value_t = CliParetoSplit::Val)]
+        split: CliParetoSplit,
+
+        /// Benchmark family: `2d` (150 real RGB-D scenes), `regimes` (14 stress regimes), or `both`.
+        #[arg(long, value_enum, default_value_t = CliParetoBench::Both)]
+        benchmark: CliParetoBench,
+
+        /// Path to `data/` containing `manifest.json` and `sensor_noise_calibration.json`.
+        #[arg(long, default_value = "data")]
+        data_dir: PathBuf,
+
+        /// Capture aperture f-number in `[2.8, 16.0]` for CoC evaluation (AF reads out at `f/2.8`).
+        #[arg(long, default_value_t = 2.8)]
+        aperture: f64,
+
+        /// Parameterized S2 capture-release overhead in ms added for `s1_to_shutter_p50_ms`.
+        #[arg(long, default_value_t = DEFAULT_T_S2_CAPTURE_OVERHEAD_MS)]
+        s2_overhead_ms: f64,
+
+        /// Catastrophic false-lock (`CoC > 30 um`) cap (%) for constrained 2D Pareto fronts.
+        #[arg(long, default_value_t = DEFAULT_FALSE_LOCK_CAP_PCT)]
+        false_lock_cap_pct: f64,
+
+        /// Comma-separated EV ladder for `2d` (default `12,6,2,0,-2,-4`).
+        #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
+        evs: Option<Vec<f64>>,
+
+        /// Read-noise calibration mode for `2d`: `ob` (default) or `active`.
+        #[arg(long, value_enum, default_value_t = CliNoiseMode::Ob)]
+        noise_mode: CliNoiseMode,
+
+        /// 1D PDAF phase-correlation metric for `2d`: `zncc` (default) or `sad`.
+        #[arg(long, value_enum, default_value_t = CliCorrMode::Zncc)]
+        corr_mode: CliCorrMode,
+
+        /// Total seeds per synthetic regime across 30/20/50 (`train`/`val`/`holdout`).
+        #[arg(long, default_value_t = DEFAULT_REGIME_TOTAL_SEEDS)]
+        regime_seeds: u64,
+
+        /// Base deterministic trial PRNG seed.
+        #[arg(long, default_value_t = 20_261_224)]
+        base_seed: u64,
+
+        /// Parallel worker thread count.
+        #[arg(long, default_value_t = DEFAULT_RGBD_THREADS)]
+        threads: usize,
+
+        /// Custom comma-separated `alpha` sweep in `[0, 1]` (`train`/`val` only; refused on `holdout`).
+        #[arg(long, value_delimiter = ',')]
+        alpha_grid: Option<Vec<f64>>,
+
+        /// Select tuned knee operating point per rung (`train`/`val` only; refused on `holdout`).
+        #[arg(long)]
+        tune: bool,
+
+        /// Named frozen presets to evaluate (e.g. `rapid,fast,snappy,canonical,strict,accurate,precision`).
+        #[arg(long, value_delimiter = ',')]
+        presets: Option<Vec<String>>,
+
+        /// Optional path to write deterministic JSON Pareto report.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+
+        /// Optional path to write Markdown Pareto report & per-regime gap-to-physics leaderboard.
+        #[arg(long)]
+        out_md: Option<PathBuf>,
     },
 }
 
@@ -479,10 +586,86 @@ fn run_vision_af_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+    let Command::Pareto {
+        split,
+        benchmark,
+        data_dir,
+        aperture,
+        s2_overhead_ms,
+        false_lock_cap_pct,
+        evs,
+        noise_mode,
+        corr_mode,
+        regime_seeds,
+        base_seed,
+        threads,
+        alpha_grid,
+        tune,
+        presets,
+        out_json,
+        out_md,
+    } = cmd
+    else {
+        unreachable!("run_pareto_cli called on non-pareto subcommand");
+    };
+
+    let cfg = ParetoConfig {
+        split: split.into(),
+        benchmark: benchmark.into(),
+        data_dir,
+        shooting_aperture_f: aperture,
+        t_s2_capture_overhead_ms: s2_overhead_ms,
+        false_lock_cap_pct,
+        ev_ladder: evs.unwrap_or_else(|| DEFAULT_EV_LADDER.to_vec()),
+        noise_mode: noise_mode.into(),
+        corr_mode: corr_mode.into(),
+        base_seed,
+        regime_total_seeds: regime_seeds,
+        threads,
+        custom_alpha_grid: alpha_grid,
+        tune_selection: tune,
+        frozen_preset_names: presets,
+        ..ParetoConfig::default()
+    };
+
+    let t0 = Instant::now();
+    let report = run_gr4_pareto(&cfg)?;
+    let md = format_pareto_markdown(&report);
+    print!("{md}");
+    println!(
+        "GR IV Pareto evaluation (split={}, benchmark={}) completed in {:.3} s",
+        cfg.split.slug(),
+        cfg.benchmark.slug(),
+        t0.elapsed().as_secs_f64()
+    );
+    if let Some(path) = &out_json {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!(
+            "Wrote deterministic JSON Pareto report to {}",
+            path.display()
+        );
+    }
+    if let Some(path) = &out_md {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, md)?;
+        println!("Wrote Markdown Pareto report to {}", path.display());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if let Some(cmd) = args.command {
-        return run_rgbd_cli(cmd);
+        return match cmd {
+            Command::Pareto { .. } => run_pareto_cli(cmd),
+            other => run_rgbd_cli(other),
+        };
     }
     let val_start = args.train_trials.max(5_000);
     let val_end = val_start

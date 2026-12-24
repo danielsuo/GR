@@ -27,7 +27,7 @@ const SOBEL_NORM_SQ: f64 = 3.0 / 16.0;
 /// Squared L2 norm of the low-band filter `0.5 * (box3x3(x+3) - box3x3(x-3))` (disjoint boxes).
 const LOW_BAND_NORM_SQ: f64 = 1.0 / 18.0;
 /// Symmetric 3x3 row-major ROI centrality weights (never encodes subject/background position).
-const TILE_WEIGHTS: [f64; 9] = [0.78, 0.90, 0.78, 0.92, 1.00, 0.92, 0.78, 0.90, 0.78];
+pub(crate) const TILE_WEIGHTS: [f64; 9] = [0.78, 0.90, 0.78, 0.92, 1.00, 0.92, 0.78, 0.90, 0.78];
 
 /// Primary 1D phase-correlation metric used to extract `disparity_px`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -573,9 +573,9 @@ pub fn roi_has_any_pdaf(spec: &CameraSpec, roi_bbox_norm: [f64; 4]) -> bool {
 /// Reusable scratch buffers for zero-allocation-per-frame noisy 2D readout.
 #[derive(Debug, Default)]
 pub struct ReadoutScratch {
-    noisy_full: Vec<f32>,
-    noisy_left: Vec<f32>,
-    noisy_right: Vec<f32>,
+    pub(crate) noisy_full: Vec<f32>,
+    pub(crate) noisy_left: Vec<f32>,
+    pub(crate) noisy_right: Vec<f32>,
 }
 
 /// Per-frame readout parameters for [`sample_observation_2d`].

@@ -3,6 +3,7 @@
 //! noise scaling, 1D L/R PDAF + dual-band CDAF `STAT` readout, 4-tier live-view FPS ladder,
 //! SR-gyro smear, and deterministic PRNG.
 
+pub mod gr4_plant;
 mod noise;
 mod optics;
 mod optics2d;

@@ -7,7 +7,9 @@ pub(crate) trait FloatExt {
     fn ceil(self) -> f64;
     fn sqrt(self) -> f64;
     fn exp(self) -> f64;
+    fn exp2(self) -> f64;
     fn ln(self) -> f64;
+    fn log2(self) -> f64;
     fn hypot(self, other: f64) -> f64;
     fn powi(self, n: i32) -> f64;
 }
@@ -35,8 +37,16 @@ impl FloatExt for f64 {
         libm::exp(self)
     }
     #[inline]
+    fn exp2(self) -> f64 {
+        libm::exp2(self)
+    }
+    #[inline]
     fn ln(self) -> f64 {
         libm::log(self)
+    }
+    #[inline]
+    fn log2(self) -> f64 {
+        libm::log2(self)
     }
     #[inline]
     fn hypot(self, other: f64) -> f64 {

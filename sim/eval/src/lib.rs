@@ -5,6 +5,7 @@
 mod eval2d;
 mod metrics;
 mod optimize;
+pub mod pareto;
 mod vision_af;
 
 pub use eval2d::{
@@ -21,6 +22,14 @@ pub use metrics::{
 };
 pub use optimize::{
     hill_climb, objective_score, HillClimbConfig, HillClimbReport, ObjectiveWeights,
+};
+pub use pareto::{
+    format_pareto_markdown, hypervolume_2d_normalized, hypervolume_3d_normalized,
+    pareto_front_2d_min, pareto_front_3d_min, run_gr4_pareto, BenchmarkParetoReport,
+    FamilyFrontierSummary, FrontierMember, Gr4ParetoReport, Headline67pRow, HypervolumeRef,
+    ParetoBenchmark, ParetoConfig, ParetoError, ParetoPoint, ParetoSplit, SliceGapRow,
+    DEFAULT_FALSE_LOCK_CAP_PCT, DEFAULT_REGIME_TOTAL_SEEDS, DEFAULT_T_S2_CAPTURE_OVERHEAD_MS,
+    FROZEN_PRESETS,
 };
 pub use vision_af::{
     format_vision_af_markdown, human_scene_depth_planes, run_vision_af_benchmark,

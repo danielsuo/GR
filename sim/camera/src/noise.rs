@@ -364,9 +364,38 @@ impl SensorNoiseCalibration {
         aperture_f: f64,
         mode: ReadNoiseMode,
     ) -> CalibratedExposure {
-        let n = aperture_f.clamp(spec.optics.max_aperture_f, 16.0);
         let tier = AfFrameRateTier::from_ev(ev);
         let max_exp_s = tier.frame_dt_ms() * 0.95 * 1e-3;
+        self.exposure_for_window(spec, ev, aperture_f, mode, tier, max_exp_s)
+    }
+
+    /// Computes calibrated Poisson-Gaussian PTC parameters with an explicit sensor frame-period
+    /// integration ceiling `T_exp <= max_exp_s` (e.g. `5.001 ms` in GR IV `SM=23` `199.96 Hz`,
+    /// `9.997 ms` in `SM=21` `100.03 Hz`, `2.500 ms` in `SM=26` `400.00 Hz`, or `16.675*(SVR+1) ms`
+    /// in `SM=9` still LiveView).
+    pub fn exposure_for_max_exp_s(
+        &self,
+        spec: &CameraSpec,
+        ev: f64,
+        aperture_f: f64,
+        mode: ReadNoiseMode,
+        max_exp_s: f64,
+    ) -> CalibratedExposure {
+        let tier = AfFrameRateTier::from_ev(ev);
+        let cap_s = max_exp_s.max(MIN_LV_EXPOSURE_S);
+        self.exposure_for_window(spec, ev, aperture_f, mode, tier, cap_s)
+    }
+
+    fn exposure_for_window(
+        &self,
+        spec: &CameraSpec,
+        ev: f64,
+        aperture_f: f64,
+        mode: ReadNoiseMode,
+        tier: AfFrameRateTier,
+        max_exp_s: f64,
+    ) -> CalibratedExposure {
+        let n = aperture_f.clamp(spec.optics.max_aperture_f, 16.0);
         let t_100_s = (n * n) / ev.exp2();
         let exp_s = t_100_s.clamp(MIN_LV_EXPOSURE_S, max_exp_s);
         let exposure_us = (exp_s * 1e6).round().max(1.0) as u32;
@@ -522,6 +551,18 @@ pub struct CalibratedExposure {
 }
 
 impl CalibratedExposure {
+    /// Returns a copy with input-referred read noise scaled by `read_noise_scale` (used for
+    /// per-trial domain randomization while keeping the unscaled instance for controller-visible
+    /// nominal noise-floor estimates).
+    #[inline]
+    pub fn with_read_noise_scale(mut self, read_noise_scale: f64) -> Self {
+        let s = read_noise_scale.max(0.05);
+        self.read_sigma_dn *= s;
+        self.read_sigma_e *= s;
+        self.read_var_norm *= s * s;
+        self
+    }
+
     /// Expected normalized-ADC pixel variance at mean signal `mu_norm` after averaging `coadd`
     /// independent frames.
     #[inline]

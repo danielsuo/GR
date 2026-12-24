@@ -164,6 +164,15 @@ pub struct PreparedRgbdScene {
 
 impl PreparedRgbdScene {
     pub fn new(patch: &RgbdPatchData, spec: &CameraSpec, aperture_f: f64) -> Self {
+        Self::new_with_um_per_pulse(patch, spec, aperture_f, spec.nominal_um_per_pulse())
+    }
+
+    pub fn new_with_um_per_pulse(
+        patch: &RgbdPatchData,
+        spec: &CameraSpec,
+        aperture_f: f64,
+        um_per_pulse: f64,
+    ) -> Self {
         let ap = aperture_f.clamp(MIN_APERTURE_F, MAX_APERTURE_F);
         let layered = patch.build_layered_patch(spec.optics);
         let subject_z_um = spec.optics.extension_um(patch.subject_depth_m);
@@ -177,8 +186,7 @@ impl PreparedRgbdScene {
             sigma0,
         );
         let need_pdaf = roi_has_any_pdaf(spec, patch.roi_bbox_norm);
-        let renderer =
-            CachedPatchRenderer::new(layered, ap, spec.nominal_um_per_pulse(), need_pdaf);
+        let renderer = CachedPatchRenderer::new(layered, ap, um_per_pulse, need_pdaf);
         Self {
             id: patch.id.clone(),
             dataset: patch.dataset.clone(),
@@ -742,7 +750,7 @@ pub struct RgbdBenchReport {
     pub models: Vec<RgbdModelReport>,
 }
 
-fn load_split_patches(
+pub(crate) fn load_split_patches(
     data_dir: &Path,
     manifest: &DataManifest,
     split: DatasetSplit,
