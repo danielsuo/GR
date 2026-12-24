@@ -9,10 +9,10 @@ import sys
 from pathlib import Path
 
 FORBIDDEN_EXT = {
-    ".bin", ".img", ".fw", ".elf", ".rom", ".so", ".o", ".a",
+    ".bin", ".img", ".fw", ".elf", ".rom", ".so", ".o", ".a", ".wasm",
     ".cpio", ".sqsh", ".squashfs", ".gz", ".xz", ".lz4", ".bz2", ".zst",
     ".dng", ".raw", ".zip", ".tar", ".7z", ".dat",
-    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff",
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico",
     ".ppm", ".pgm", ".exr", ".pfm", ".hdr",
     ".f32", ".f64", ".npy", ".npz",
 }
@@ -24,7 +24,9 @@ MAX_FILE_BYTES_OVERRIDES = {
 
 HEX_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){16,}")
 LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{128,}")
-RUST_ROOTS = ("fw/", "af/", "sim/")
+RUST_ROOTS = ("fw/", "af/", "sim/", "wasm/", "cli/")
+WEB_VA_RE = re.compile(r"\b0x[0-9a-fA-F]{8}\b")
+WEB_VA_ALLOW = {"0x00000000", "0xffffffff"}
 HYGIENE_PATS = [
     ("include_bytes!", re.compile(r"\binclude_bytes!")),
     ("allow(dead_code)", re.compile(r"allow\([^)]*dead_code")),
@@ -69,6 +71,12 @@ def check_files(root: Path) -> int:
             for label, pat in HYGIENE_PATS:
                 if pat.search(text):
                     raise SystemExit(f"FAIL: hygiene violation ({label}) in {rel}")
+        if rel.startswith("web/"):
+            if "load_va" in text:
+                raise SystemExit(f"FAIL: firmware load_va reference in {rel}")
+            for m in WEB_VA_RE.finditer(text):
+                if m.group(0).lower() not in WEB_VA_ALLOW:
+                    raise SystemExit(f"FAIL: 32-bit hex address/VA literal {m.group(0)} in {rel}")
     return checked
 
 
@@ -80,7 +88,7 @@ def check_af_isolation(root: Path) -> None:
         )
     )
     for pkg in meta["packages"]:
-        if pkg["name"] in ("gr-fw", "gr-af-core", "gr-af-vision"):
+        if pkg["name"] in ("gr-fw", "gr-wasm", "gr-cli", "gr-af-core", "gr-af-vision"):
             for dep in pkg["dependencies"]:
                 if dep["name"].startswith("gr-sim-") or dep["name"] == "gr-core3-qemu":
                     raise SystemExit(

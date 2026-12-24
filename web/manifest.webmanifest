@@ -1,0 +1,85 @@
+{
+  "name": "GR — Open Tools for Ricoh GR",
+  "short_name": "GR",
+  "description": "Verify official Ricoh GR III, GR IIIx, and GR IV firmware, save a checked stock backup, and stage a reversible SD trial pack locally in three steps.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#faf9f7",
+  "theme_color": "#faf9f7",
+  "categories": ["photo", "utilities"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Verify GR firmware",
+      "short_name": "Verify",
+      "description": "Verify an official Ricoh GR firmware .zip or fwdc*.bin locally",
+      "url": "./#prepare",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Patch dry-run",
+      "short_name": "Dry-run",
+      "description": "Inspect a patch manifest in RAM against the 8-partition safety fence",
+      "url": "./#dry-run",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "Restore factory firmware",
+      "short_name": "Restore",
+      "description": "Stage unmodified official Ricoh stock firmware to your SD card",
+      "url": "./#restore",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
+  ]
+}

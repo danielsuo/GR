@@ -17,6 +17,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
+          targets: wasm32-unknown-unknown
           components: rustfmt, clippy
 
       - name: Format check
@@ -25,10 +26,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Check no_std af/core and fw model
+      - name: Check no_std af/core, fw model & wasm32 bridge
         run: |
           cargo clippy -p gr-fw --no-default-features -- -D warnings
           cargo clippy -p gr-af-core --no-default-features -- -D warnings
+          cargo clippy -p gr-wasm --target wasm32-unknown-unknown -- -D warnings
 
       - name: Verify dataset manifest & offline CI fixture (no cache)
         run: python3 -B data/fetch_and_verify.py --fixture-only --cache-dir /nonexistent

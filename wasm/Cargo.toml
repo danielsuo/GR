@@ -1,0 +1,21 @@
+[package]
+name = "gr-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Thin #![forbid(unsafe_code)] wasm-bindgen bridge over gr-fw for the client-side GR web app / PWA"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gr-fw = { path = "../fw" }
+hex.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+wasm-bindgen.workspace = true
+
+[lints]
+workspace = true

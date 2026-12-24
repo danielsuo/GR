@@ -1,0 +1,20 @@
+[package]
+name = "gr-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Local Ricoh GR firmware verifier, stock backup, non-destructive SD stager, and patch dry-run CLI"
+
+[[bin]]
+name = "gr"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+gr-fw = { path = "../fw" }
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+
+[lints]
+workspace = true

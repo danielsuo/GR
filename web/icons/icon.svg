@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="GR app icon">
+  <rect width="512" height="512" rx="112" fill="#181715"/>
+  <!-- Compact matte top-plate & hairline seam -->
+  <path d="M56 124 C56 86.4 86.4 56 124 56 H388 C425.6 56 456 86.4 456 124 V142 H56 Z" fill="#262420"/>
+  <rect x="56" y="141" width="400" height="3" fill="#3A3730"/>
+  <!-- Vermilion accent indicator -->
+  <circle cx="404" cy="99" r="14" fill="#D94A24"/>
+  <!-- Signature GR interchangeable lens ring & 3:2 frame mark -->
+  <circle cx="256" cy="296" r="136" fill="none" stroke="#F6F4EF" stroke-width="12"/>
+  <circle cx="256" cy="296" r="112" fill="#201E1B" stroke="#D94A24" stroke-width="10"/>
+  <text x="256" y="330" text-anchor="middle" font-family="sans-serif" font-size="104" font-weight="700" letter-spacing="-4" fill="#F6F4EF">GR</text>
+</svg>

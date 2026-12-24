@@ -8,11 +8,22 @@ description = "Read-only Ricoh GR III/IIIx/IV firmware validator, partition safe
 
 [features]
 default = ["std"]
-std = ["dep:hex", "dep:sha2", "dep:thiserror", "serde/std"]
+std = [
+    "dep:crc32fast",
+    "dep:flate2",
+    "dep:hex",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:thiserror",
+    "serde/std",
+]
 
 [dependencies]
+crc32fast = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 

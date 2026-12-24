@@ -1,0 +1,1379 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'"
+    />
+    <meta name="theme-color" content="#faf9f7" />
+    <meta
+      name="description"
+      content="Verify official Ricoh GR III, GR IIIx, and GR IV firmware, save a checked stock backup, and stage a reversible SD trial pack locally in three steps."
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>GR — Open Tools for Ricoh GR</title>
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
+    <link rel="apple-touch-icon" href="./icons/icon-180.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <header class="site-header">
+      <div class="header-inner">
+        <div class="brand">
+          <span class="brand-mark">GR<span class="brand-dot">.</span></span>
+          <span class="brand-tagline">Ricoh GR III · IIIx · IV</span>
+        </div>
+        <div class="header-controls">
+          <span id="sd-pill" class="status-indicator" aria-live="polite" hidden>
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="sd-pill-text">Card ready</span>
+          </span>
+          <span id="offline-pill" class="status-indicator" aria-live="polite" hidden>
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="offline-pill-text">Offline</span>
+          </span>
+          <button
+            id="btn-sw-update"
+            class="nav-action nav-action-accent"
+            type="button"
+            hidden
+          >
+            Update available
+          </button>
+          <button id="btn-install-pwa" class="nav-action" type="button" hidden>
+            Install app
+          </button>
+          <button id="btn-open-help" class="nav-action" type="button">Feedback</button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" class="shell">
+      <section class="hero" aria-label="Overview">
+        <h1>Open tools for Ricoh&nbsp;GR</h1>
+        <p class="hero-lead">
+          Verify official firmware, save a checked stock backup, and stage a reversible SD trial
+          pack locally in three steps. Removing the card leaves your camera 100% stock.
+        </p>
+        <p class="hero-meta">
+          <span id="hero-supported-fw">GR III v2.21 · GR IIIx v1.71 · GR IV v1.21</span> · 100%
+          local &amp; offline-ready · <span id="hero-flash-status">On-camera flash gated</span>
+        </p>
+      </section>
+
+      <!-- Non-File-System-Access browser notice (Safari / Firefox / mobile) -->
+      <div id="browser-banner" class="callout global-banner" role="status" hidden>
+        <p class="callout-title">Download mode active in this browser</p>
+        <p>
+          Firmware verification, stock backups, patch dry-runs, and <code>.zip</code> SD pack
+          downloads all work here offline. For direct one-click SD card writing, readback
+          verification, and cleanup, open this page in desktop Chrome or Edge (macOS, Windows,
+          Linux, or ChromeOS) or use the matching <code>gr</code> CLI.
+        </p>
+        <div class="callout-actions">
+          <button id="btn-banner-copy-link" class="btn btn-sm" type="button">Copy link</button>
+          <a
+            id="link-banner-cli"
+            class="link-btn"
+            href="https://github.com/danielsuo/GR"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            View CLI on GitHub
+          </a>
+        </div>
+      </div>
+
+      <!-- Three-step architectural rail -->
+      <nav class="step-nav" aria-label="Setup steps">
+        <ol class="step-list">
+          <li>
+            <button
+              id="tab-prepare"
+              class="step-tab"
+              type="button"
+              data-step="prepare"
+              aria-current="step"
+              aria-controls="panel-prepare"
+            >
+              <span class="step-num">01</span>
+              <span class="step-title">Prepare</span>
+            </button>
+          </li>
+          <li>
+            <button
+              id="tab-stage"
+              class="step-tab"
+              type="button"
+              data-step="stage"
+              aria-controls="panel-stage"
+            >
+              <span class="step-num">02</span>
+              <span class="step-title">Stage</span>
+            </button>
+          </li>
+          <li>
+            <button
+              id="tab-ready"
+              class="step-tab"
+              type="button"
+              data-step="ready"
+              aria-controls="panel-ready"
+            >
+              <span class="step-num">03</span>
+              <span class="step-title">Ready</span>
+            </button>
+          </li>
+        </ol>
+      </nav>
+
+      <!-- ====================================================================== -->
+      <!-- STEP 1: PREPARE (MODEL + VERIFY FIRMWARE + STOCK BACKUP)               -->
+      <!-- ====================================================================== -->
+      <section id="panel-prepare" class="step-panel" aria-labelledby="heading-prepare">
+        <div class="sheet">
+          <div class="sheet-section">
+            <div class="section-head">
+              <h2 id="heading-prepare">Verify official firmware</h2>
+              <span id="fw-state-label" class="section-state">Not loaded</span>
+            </div>
+            <p class="section-copy">
+              Pick your camera and drop your own official Ricoh firmware download — either the
+              <code>.zip</code> archive or extracted <code>fwdc*.bin</code>. Everything is unpacked
+              and checked in WebAssembly inside this tab; nothing is ever uploaded.
+            </p>
+
+            <div class="model-grid" role="group" aria-label="Camera model">
+              <button
+                id="model-gr3"
+                class="model-card"
+                type="button"
+                data-model="gr3"
+                aria-pressed="true"
+              >
+                <span class="model-card-top">
+                  <span class="model-card-name">GR III</span>
+                  <span class="model-card-ver">v2.21</span>
+                </span>
+                <span class="model-card-meta">28&nbsp;mm · SD · DB&#8209;110</span>
+                <span class="model-card-meta">fwdc239b.bin · incl. HDF</span>
+              </button>
+              <button
+                id="model-gr3x"
+                class="model-card"
+                type="button"
+                data-model="gr3x"
+                aria-pressed="false"
+              >
+                <span class="model-card-top">
+                  <span class="model-card-name">GR IIIx</span>
+                  <span class="model-card-ver">v1.71</span>
+                </span>
+                <span class="model-card-meta">40&nbsp;mm · SD · DB&#8209;110</span>
+                <span class="model-card-meta">fwdc243b.bin · incl. HDF</span>
+              </button>
+              <button
+                id="model-gr4"
+                class="model-card"
+                type="button"
+                data-model="gr4"
+                aria-pressed="false"
+              >
+                <span class="model-card-top">
+                  <span class="model-card-name">GR IV</span>
+                  <span class="model-card-ver">v1.21</span>
+                </span>
+                <span class="model-card-meta">28&nbsp;mm · microSD · DB&#8209;120</span>
+                <span class="model-card-meta">fwdc248b.bin · incl. HDF</span>
+              </button>
+            </div>
+
+            <p id="model-hdf-note" class="model-note">
+              <strong>HDF &amp; editions:</strong> GR III HDF uses this same official unified
+              <code>fwdc239b.bin</code> package (alongside Street and Diary Editions).
+            </p>
+            <p id="model-release-note" class="field-hint"></p>
+
+            <div id="fw-dropzone" class="dropzone" aria-label="Firmware file drop zone">
+              <span id="fw-dropzone-title" class="dropzone-title">
+                Drop gr3_v221.zip or fwdc239b.bin here
+              </span>
+              <span id="fw-dropzone-hint" class="dropzone-hint">
+                Checks exact model, version, size, SHA-256, Type-2 LZSS unpacking, partition
+                sum32 checksums, and the 8-partition safety fence.
+              </span>
+              <div class="btn-row">
+                <button id="btn-choose-fw" class="btn btn-primary" type="button">
+                  Choose firmware file…
+                </button>
+                <a
+                  id="link-ricoh-download"
+                  class="btn"
+                  href="https://www.ricoh-imaging.co.jp/english/support/digital/gr3_s.html"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Official Ricoh GR III page ↗
+                </a>
+              </div>
+              <input
+                id="input-fw"
+                class="sr-only"
+                type="file"
+                tabindex="-1"
+                aria-hidden="true"
+                accept=".zip,.ZIP,.bin,.BIN,application/zip,application/octet-stream"
+              />
+            </div>
+
+            <div id="fw-progress" class="progress-block" hidden>
+              <div class="progress-meta">
+                <span id="fw-progress-label">Verifying firmware…</span>
+                <span id="fw-progress-pct">0%</span>
+              </div>
+              <progress
+                id="fw-progress-bar"
+                class="meter"
+                value="0"
+                max="1000"
+                aria-labelledby="fw-progress-label"
+              ></progress>
+            </div>
+
+            <!-- Verified firmware result -->
+            <div id="fw-verified" class="callout callout-ok" role="status" hidden>
+              <div class="fw-match-row">
+                <p id="fw-verified-title" class="callout-title">Official firmware verified</p>
+                <span id="fw-verified-badge" class="fw-match-badge"></span>
+              </div>
+              <p id="fw-verified-body"></p>
+              <p id="fw-verified-covers" class="field-hint"></p>
+              <div id="fw-fence-pills" class="fence-pills" aria-label="8-partition safety fence"></div>
+              <details id="fw-details" class="tech-details">
+                <summary>Partition table &amp; SHA-256 / sum32 checksums</summary>
+                <pre id="fw-digest-summary" class="code-preview"></pre>
+                <div class="part-table-wrap">
+                  <table class="part-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">Partition</th>
+                        <th scope="col">Policy</th>
+                        <th scope="col" class="num">Size</th>
+                        <th scope="col">sum32</th>
+                        <th scope="col">SHA-256</th>
+                      </tr>
+                    </thead>
+                    <tbody id="fw-part-tbody"></tbody>
+                  </table>
+                </div>
+              </details>
+            </div>
+
+            <!-- Model mismatch / unsupported / error result -->
+            <div id="fw-alert" class="callout callout-err" role="alert" hidden>
+              <div class="fw-match-row">
+                <p id="fw-alert-title" class="callout-title"></p>
+                <span id="fw-alert-code" class="err-code-badge"></span>
+              </div>
+              <p id="fw-alert-body"></p>
+              <pre id="fw-alert-report" class="code-preview" hidden></pre>
+              <div class="callout-actions">
+                <button id="btn-fw-switch-model" class="btn btn-sm btn-primary" type="button" hidden>
+                  Switch model &amp; re-verify
+                </button>
+                <button id="btn-fw-copy-report" class="btn btn-sm" type="button" hidden>
+                  Copy support report
+                </button>
+                <button id="btn-fw-request-support" class="btn btn-sm" type="button" hidden>
+                  Request support
+                </button>
+                <button id="btn-fw-report-issue" class="link-btn" type="button">
+                  Report issue
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sheet-section">
+            <div class="section-head">
+              <h3>Save a verified stock backup</h3>
+              <span id="backup-state-label" class="section-state">Required for flash builds</span>
+            </div>
+            <p class="section-copy">
+              Save an off-card <code>gr-backup-*.zip</code> containing your unmodified official
+              <code id="backup-fw-name">fwdc239b.bin</code>, <code>backup-manifest.json</code>, and
+              every fenced partition digest. Keep it on your computer before Ricoh rotates older
+              downloads — or re-verify a backup you already saved.
+            </p>
+            <div class="btn-row">
+              <button id="btn-save-backup" class="btn btn-primary" type="button" disabled>
+                Save stock backup (.zip)…
+              </button>
+              <button id="btn-download-backup" class="btn" type="button" disabled>
+                Download backup (.zip)
+              </button>
+              <button id="btn-verify-backup" class="link-btn" type="button">
+                Verify existing backup…
+              </button>
+              <input
+                id="input-backup"
+                class="sr-only"
+                type="file"
+                tabindex="-1"
+                aria-hidden="true"
+                accept=".zip,.ZIP,application/zip"
+              />
+            </div>
+
+            <div id="backup-progress" class="progress-block" hidden>
+              <div class="progress-meta">
+                <span id="backup-progress-label">Preparing backup…</span>
+                <span id="backup-progress-pct">0%</span>
+              </div>
+              <progress
+                id="backup-progress-bar"
+                class="meter"
+                value="0"
+                max="1000"
+                aria-labelledby="backup-progress-label"
+              ></progress>
+            </div>
+
+            <div id="backup-status" class="callout" role="status" hidden>
+              <p id="backup-status-title" class="callout-title"></p>
+              <p id="backup-status-body"></p>
+            </div>
+          </div>
+        </div>
+
+        <div class="step-next step-next-end">
+          <button id="btn-to-stage" class="btn btn-primary" type="button">
+            Continue to Stage →
+          </button>
+        </div>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- STEP 2: STAGE (STAGE A SD TRIAL PACK + GATED FLASH PROMOTION)          -->
+      <!-- ====================================================================== -->
+      <section id="panel-stage" class="step-panel" aria-labelledby="heading-stage" hidden>
+        <div class="sheet">
+          <div class="sheet-section">
+            <div class="section-head">
+              <h2 id="heading-stage">Stage A — reversible SD trial pack</h2>
+              <span id="stage-state-label" class="section-state">Not staged</span>
+            </div>
+            <p class="section-copy">
+              Writes an opt-in, non-destructive <code>GR/</code> manifest, AF/telemetry config, and
+              optional <code>GR_BACKUP/</code> stock copy to your
+              <span data-card-kind>SD</span> card — never a root <code>fwdc*.bin</code>, never
+              debug unlock tokens, and zero writes to camera flash. Every file is re-opened and
+              checked by SHA-256 after writing.
+            </p>
+
+            <ul id="gate-strip" class="gate-strip" aria-label="Pre-flight safety gates">
+              <li id="gate-fw" class="gate-chip">
+                <span class="gate-mark" aria-hidden="true">○</span>
+                <span>G1 Firmware</span>
+              </li>
+              <li id="gate-fence" class="gate-chip">
+                <span class="gate-mark" aria-hidden="true">○</span>
+                <span>G2 8-part fence</span>
+              </li>
+              <li id="gate-backup" class="gate-chip">
+                <span class="gate-mark" aria-hidden="true">○</span>
+                <span>G3 Stock backup</span>
+              </li>
+              <li id="gate-sd" class="gate-chip" data-staged-readback="false">
+                <span class="gate-mark" aria-hidden="true">○</span>
+                <span>G4 SD readback</span>
+              </li>
+              <li id="gate-safety" class="gate-chip">
+                <span class="gate-mark" aria-hidden="true">○</span>
+                <span>G5 Battery &amp; risk</span>
+              </li>
+              <li id="gate-flash" class="gate-chip is-locked">
+                <span class="gate-mark" aria-hidden="true">⊘</span>
+                <span>G6 Flash gated</span>
+              </li>
+            </ul>
+
+            <div class="config-grid">
+              <div>
+                <label class="field-label" for="cfg-focus-limiter">Software Focus Limiter</label>
+                <select id="cfg-focus-limiter" class="select-input">
+                  <option value="street08m_inf" selected>Street (0.8 m – ∞)</option>
+                  <option value="portrait05m3m">Portrait (0.5 m – 3.0 m)</option>
+                  <option value="mid15m_inf">Mid / zone (1.5 m – ∞)</option>
+                  <option value="off">Off (full range)</option>
+                </select>
+              </div>
+              <div>
+                <label class="field-label" for="cfg-af-profile">Hybrid AF profile</label>
+                <select id="cfg-af-profile" class="select-input">
+                  <option value="balanced" selected>Balanced hybrid PDAF + CDAF</option>
+                  <option value="zero_wobble">Zero-wobble PDAF (strict gate)</option>
+                  <option value="stock_compare">Stock baseline (A/B compare)</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="check-stack">
+              <label class="check-inline">
+                <input id="cfg-smart-snap" type="checkbox" checked />
+                <span>Smart Snap Focus fallback on low-confidence PDAF</span>
+              </label>
+              <label class="check-inline">
+                <input id="cfg-tel-af" type="checkbox" checked />
+                <span>Opt in to AF trace telemetry config (<code>GR/logs/</code>)</span>
+              </label>
+              <label class="check-inline">
+                <input id="cfg-tel-wifi" type="checkbox" />
+                <span>Opt in to parallel DNG Wi-Fi throughput probe config</span>
+              </label>
+              <label class="check-inline">
+                <input id="cfg-tel-power" type="checkbox" />
+                <span>Opt in to idle battery &amp; Core 3 power log config</span>
+              </label>
+              <label class="check-inline">
+                <input id="cfg-include-backup" type="checkbox" />
+                <span>
+                  Also copy unmodified stock firmware into <code>GR_BACKUP/</code> (off-root, safe)
+                </span>
+              </label>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-stage-sd" class="btn btn-primary" type="button" disabled>
+                Stage to SD card…
+              </button>
+              <button id="btn-download-pack" class="btn" type="button" disabled>
+                Download SD pack (.zip)
+              </button>
+              <button id="btn-verify-sd" class="link-btn" type="button">
+                Verify staged SD card…
+              </button>
+              <button id="btn-verify-manifest-file" class="link-btn" type="button" hidden>
+                Verify copied manifest.json…
+              </button>
+              <input
+                id="input-verify-manifest"
+                class="sr-only"
+                type="file"
+                tabindex="-1"
+                aria-hidden="true"
+                accept=".json,application/json"
+              />
+            </div>
+
+            <div id="stage-progress" class="progress-block" hidden>
+              <div class="progress-meta">
+                <span id="stage-progress-label">Staging SD card…</span>
+                <span id="stage-progress-pct">0%</span>
+              </div>
+              <progress
+                id="stage-progress-bar"
+                class="meter"
+                value="0"
+                max="1000"
+                aria-labelledby="stage-progress-label"
+              ></progress>
+            </div>
+
+            <div id="stage-status" class="callout" role="status" hidden>
+              <div class="fw-match-row">
+                <p id="stage-status-title" class="callout-title"></p>
+                <span id="stage-status-code" class="err-code-badge" hidden></span>
+              </div>
+              <p id="stage-status-body"></p>
+              <p id="stage-eject-note" class="field-hint" hidden></p>
+              <div id="stage-status-actions" class="callout-actions" hidden>
+                <button id="btn-stage-clean-retry" class="btn btn-sm btn-primary" type="button" hidden>
+                  Remove leftover fwdc*.bin &amp; stage
+                </button>
+                <button id="btn-stage-help" class="link-btn" type="button">Report issue</button>
+              </div>
+              <details id="stage-receipt-details" class="tech-details" hidden>
+                <summary>Readback SHA-256 receipts</summary>
+                <pre id="stage-receipt-pre" class="code-preview"></pre>
+              </details>
+            </div>
+          </div>
+
+          <div class="sheet-section">
+            <div class="section-head">
+              <h3>On-camera flash promotion</h3>
+              <span class="tag tag-warn">Gated · awaiting hardware sign-off</span>
+            </div>
+            <p class="section-copy">
+              Firmware patches are currently <strong>simulator- and emulator-verified only</strong>
+              (2D forward-optics AF simulation, ARM32 RTOS emulation, and QEMU Cortex-A7 NEON
+              parity). Modified flash builds stay locked off
+              (<code>flashInstallEnabled: false</code>, enforced in Rust/WASM and the CLI) until
+              physical-hardware verification and recovery sign-off complete.
+            </p>
+
+            <div class="battery-row">
+              <label for="input-battery">
+                <strong data-battery-model>DB-110</strong> battery charge (%):
+              </label>
+              <input
+                id="input-battery"
+                class="number-input"
+                type="number"
+                min="0"
+                max="100"
+                step="1"
+                value="100"
+                inputmode="numeric"
+              />
+              <span class="field-hint">
+                Minimum 80% gate; Ricoh recommends a fully charged battery (100%) for any update.
+              </span>
+            </div>
+
+            <label class="check-row">
+              <input id="chk-risk-ack" type="checkbox" />
+              <span>
+                <strong>Safety &amp; warranty checklist:</strong> I understand modifying camera
+                firmware is unofficial, may void my warranty, requires a verified off-card stock
+                backup and a camera-formatted <span data-card-kind>SD</span> card, and that I must
+                never power off or remove the battery/card during an update.
+              </span>
+            </label>
+
+            <div class="btn-row">
+              <button
+                id="btn-build-flash"
+                class="btn"
+                type="button"
+                disabled
+                aria-disabled="true"
+                title="Disabled while flashInstallEnabled is false pending physical-hardware sign-off"
+              >
+                Build &amp; stage flash image (gated)
+              </button>
+              <button id="btn-check-flash-gates" class="btn btn-sm" type="button">
+                Check flash gates
+              </button>
+              <button id="btn-open-dry-run" class="link-btn" type="button">
+                Inspect in-RAM patch dry-run →
+              </button>
+            </div>
+
+            <div id="flash-gate-status" class="callout callout-warn" role="status" hidden>
+              <div class="fw-match-row">
+                <p id="flash-gate-title" class="callout-title"></p>
+                <span id="flash-gate-code" class="err-code-badge is-warn"></span>
+              </div>
+              <p id="flash-gate-body"></p>
+            </div>
+          </div>
+        </div>
+
+        <div class="step-next">
+          <button id="btn-back-prepare" class="btn" type="button">← Back to Prepare</button>
+          <button id="btn-to-ready" class="btn btn-primary" type="button">
+            Continue to Ready →
+          </button>
+        </div>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- STEP 3: READY (NEXT STEPS, DIAGRAM, CARD ANATOMY, CLEANUP)             -->
+      <!-- ====================================================================== -->
+      <section id="panel-ready" class="step-panel" aria-labelledby="heading-ready" hidden>
+        <div class="sheet">
+          <div class="sheet-section">
+            <div class="section-head">
+              <h2 id="heading-ready">Ready for your Ricoh GR</h2>
+              <span id="ready-state-label" class="section-state">Awaiting staging</span>
+            </div>
+            <p id="ready-summary" class="section-copy">
+              Complete Step 1 and Step 2 to stage a non-destructive Stage A trial pack, or use
+              <strong>Restore factory firmware</strong> below to place unmodified official stock
+              firmware on your card.
+            </p>
+
+            <figure class="diagram-figure">
+              <svg
+                class="diagram-svg"
+                viewBox="0 0 560 210"
+                role="img"
+                aria-label="Ricoh GR rear-view diagram highlighting POWER on the top plate and MENU on the lower right for official firmware updates"
+              >
+                <!-- Compact GR body outline (rear view) -->
+                <rect
+                  x="130"
+                  y="42"
+                  width="300"
+                  height="142"
+                  rx="14"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                />
+                <!-- Hot shoe -->
+                <rect
+                  x="236"
+                  y="34"
+                  width="44"
+                  height="8"
+                  rx="2"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.3"
+                />
+                <!-- Mode dial -->
+                <rect
+                  x="306"
+                  y="34"
+                  width="36"
+                  height="8"
+                  rx="2"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.3"
+                />
+                <!-- POWER button (highlighted) -->
+                <rect
+                  x="356"
+                  y="33"
+                  width="22"
+                  height="9"
+                  rx="3"
+                  fill="#b83a14"
+                  fill-opacity="0.16"
+                  stroke="#b83a14"
+                  stroke-width="1.8"
+                />
+                <!-- Shutter button -->
+                <rect
+                  x="388"
+                  y="34"
+                  width="28"
+                  height="8"
+                  rx="2.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.3"
+                />
+                <!-- 3:2 rear LCD -->
+                <rect
+                  x="146"
+                  y="58"
+                  width="192"
+                  height="112"
+                  rx="5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.4"
+                />
+                <text
+                  x="242"
+                  y="110"
+                  text-anchor="middle"
+                  font-family="ui-monospace, monospace"
+                  font-size="11"
+                  fill="currentColor"
+                  fill-opacity="0.65"
+                >
+                  Stage A: normal boot
+                </text>
+                <text
+                  x="242"
+                  y="127"
+                  text-anchor="middle"
+                  font-family="ui-monospace, monospace"
+                  font-size="10"
+                  fill="currentColor"
+                  fill-opacity="0.5"
+                >
+                  0 bytes written to flash
+                </text>
+                <!-- ADJ / control dial -->
+                <circle
+                  cx="384"
+                  cy="112"
+                  r="22"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.3"
+                />
+                <circle
+                  cx="384"
+                  cy="112"
+                  r="8"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.1"
+                />
+                <!-- MENU button (highlighted) -->
+                <circle
+                  cx="362"
+                  cy="158"
+                  r="10"
+                  fill="#b83a14"
+                  fill-opacity="0.16"
+                  stroke="#b83a14"
+                  stroke-width="1.8"
+                />
+                <!-- Callout lines -->
+                <path d="M367 33 V18 H446" fill="none" stroke="#b83a14" stroke-width="1.2" />
+                <text
+                  x="452"
+                  y="22"
+                  font-family="ui-monospace, monospace"
+                  font-size="11"
+                  font-weight="600"
+                  fill="#b83a14"
+                >
+                  POWER
+                </text>
+                <path d="M372 158 H446" fill="none" stroke="#b83a14" stroke-width="1.2" />
+                <text
+                  x="452"
+                  y="162"
+                  font-family="ui-monospace, monospace"
+                  font-size="11"
+                  font-weight="600"
+                  fill="#b83a14"
+                >
+                  MENU
+                </text>
+                <text
+                  x="116"
+                  y="112"
+                  text-anchor="end"
+                  font-family="ui-monospace, monospace"
+                  font-size="10"
+                  fill="currentColor"
+                  fill-opacity="0.6"
+                >
+                  Remove card =
+                </text>
+                <text
+                  x="116"
+                  y="126"
+                  text-anchor="end"
+                  font-family="ui-monospace, monospace"
+                  font-size="10"
+                  fill="currentColor"
+                  fill-opacity="0.6"
+                >
+                  100% stock
+                </text>
+              </svg>
+              <figcaption class="diagram-caption">
+                For <strong>Stage A</strong>, power on normally (no updater runs). For an
+                <strong>official stock restore</strong> with <code>fwdc*.bin</code> at the card
+                root, hold <kbd>MENU</kbd> and press <kbd>POWER</kbd>, then confirm
+                <em>Execute</em>.
+              </figcaption>
+            </figure>
+
+            <ol class="steps-compact">
+              <li>
+                <span>
+                  <strong>Safely eject your <span data-card-kind>SD</span> card.</strong>
+                  <span id="ready-eject-text">
+                    Unmount it in your file manager before pulling it from the reader.
+                  </span>
+                </span>
+              </li>
+              <li>
+                <span>
+                  <strong>Insert into your camera with a charged <span data-battery-model>DB-110</span>.</strong>
+                  Stage A keeps all files inside <code>GR/</code> (and optional
+                  <code>GR_BACKUP/</code>) so the camera's firmware updater is never triggered.
+                </span>
+              </li>
+              <li>
+                <span>
+                  <strong>Return to stock anytime.</strong> Remove the card, or click
+                  <em>Clean SD card</em> to remove only managed <code>GR/</code> and root
+                  <code>fwdc*.bin</code> files while keeping <code>DCIM/</code> untouched.
+                </span>
+              </li>
+            </ol>
+
+            <div class="btn-row">
+              <button id="btn-ready-verify-sd" class="btn" type="button">
+                Re-verify SD card…
+              </button>
+              <button id="btn-ready-clean-sd" class="btn" type="button">
+                Clean SD card…
+              </button>
+              <button id="btn-ready-open-restore" class="link-btn" type="button">
+                Restore factory firmware →
+              </button>
+            </div>
+            <div id="ready-status" class="callout" role="status" hidden>
+              <p id="ready-status-title" class="callout-title"></p>
+              <p id="ready-status-body"></p>
+            </div>
+          </div>
+
+          <div class="sheet-section">
+            <h3>What is on your card</h3>
+            <dl class="spec-list">
+              <div class="spec-row">
+                <dt><code>GR/manifest.json</code></dt>
+                <dd>
+                  Schema <code>gr-stage-a-manifest/v1</code> with verified stock firmware SHA-256,
+                  optional backup receipt digest, and per-file SHA-256 for readback checks.
+                </dd>
+              </div>
+              <div class="spec-row">
+                <dt><code>GR/config.json</code></dt>
+                <dd>
+                  Your selected Software Focus Limiter preset, Hybrid AF profile, Smart Snap
+                  fallback, and opt-in telemetry flags (plain JSON, zero debug tokens).
+                </dd>
+              </div>
+              <div class="spec-row">
+                <dt><code>GR/README.txt</code> &amp; <code>logs/</code></dt>
+                <dd>
+                  Plain-text removal &amp; restore notes plus an empty diagnostic log directory
+                  (<code>GR/logs/README.txt</code>).
+                </dd>
+              </div>
+              <div class="spec-row">
+                <dt><code>GR_BACKUP/</code> (optional)</dt>
+                <dd>
+                  Unmodified official <code>fwdc*.bin</code> and <code>backup-manifest.json</code>
+                  stored safely off-root so it cannot trigger an accidental update.
+                </dd>
+              </div>
+              <div class="spec-row">
+                <dt>8-partition fence</dt>
+                <dd>
+                  <code>BOOTPARA</code>, <code>DRAMPARA</code>, <code>PARTPARA</code>,
+                  <code>M0</code>, <code>BOOT</code>, <code>CPU</code>, <code>SRIC</code>, and
+                  <code>FDRVPARA</code> are unconditionally write-forbidden in
+                  <code>gr-fw</code> (always byte-for-byte untouched).
+                </dd>
+              </div>
+            </dl>
+            <p class="subtle-note">
+              <strong>Photos stay untouched:</strong> <code>DCIM/</code>, <code>MISC/</code>, and
+              every non-managed file on your card are never modified or deleted by staging, restore,
+              or cleanup.
+            </p>
+          </div>
+        </div>
+
+        <div class="step-next">
+          <button id="btn-back-stage" class="btn" type="button">← Back to Stage</button>
+        </div>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- OPTIONAL TOOLS (COLLAPSIBLE HAIRLINE DRAWERS)                          -->
+      <!-- ====================================================================== -->
+      <section id="optional-tools" class="quiet-section" aria-labelledby="heading-optional">
+        <div class="quiet-header">
+          <h2 id="heading-optional" class="eyebrow">Optional tools</h2>
+        </div>
+        <div class="tool-list">
+          <!-- 1. In-RAM patch-manifest dry-run -->
+          <details id="drawer-dry-run" class="tool-drawer" data-drawer="dry-run">
+            <summary>
+              <span class="drawer-label">
+                <span class="drawer-title">In-RAM patch-manifest dry-run</span>
+                <span class="drawer-hint">8-partition fence &amp; sum32 recomputation</span>
+              </span>
+              <span class="drawer-icon" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer-body">
+              <p class="section-copy">
+                Validate a <code>gr-patch-manifest/v1</code> JSON descriptor strictly in memory
+                against your verified firmware. Checks base SHA-256, non-overlapping bounds,
+                preimage SHA-256, the hard 8-partition safety fence, and recomputes the trailing
+                <code>sum32 == 0</code> checksum. Never outputs or stages a flashable image.
+              </p>
+              <div class="field-block">
+                <label class="field-label" for="input-patch-manifest">
+                  Patch manifest JSON (leave blank for 0-record identity check)
+                </label>
+                <textarea
+                  id="input-patch-manifest"
+                  class="textarea-mono"
+                  spellcheck="false"
+                  placeholder='Verify firmware in Step 1, then click "Load identity template" or paste a gr-patch-manifest/v1 JSON…'
+                ></textarea>
+              </div>
+              <div class="btn-row">
+                <button id="btn-run-dry-run" class="btn btn-primary btn-sm" type="button" disabled>
+                  Dry-run in RAM
+                </button>
+                <button id="btn-fence-selftest" class="btn btn-sm" type="button">
+                  Run 8-partition fence self-test
+                </button>
+                <button id="btn-load-identity" class="link-btn" type="button" disabled>
+                  Load identity template
+                </button>
+                <button id="btn-load-boot-probe" class="link-btn" type="button" disabled>
+                  Test fenced BOOT probe
+                </button>
+                <button id="btn-pick-manifest" class="link-btn" type="button">
+                  Open JSON file…
+                </button>
+                <input
+                  id="input-manifest-file"
+                  class="sr-only"
+                  type="file"
+                  tabindex="-1"
+                  aria-hidden="true"
+                  accept=".json,application/json"
+                />
+              </div>
+              <div id="dryrun-status" class="callout" role="status" hidden>
+                <div class="fw-match-row">
+                  <p id="dryrun-status-title" class="callout-title"></p>
+                  <span id="dryrun-status-code" class="err-code-badge" hidden></span>
+                </div>
+                <p id="dryrun-status-body"></p>
+                <pre id="dryrun-output" class="code-preview" hidden></pre>
+              </div>
+            </div>
+          </details>
+
+          <!-- 2. Restore factory firmware -->
+          <details id="drawer-restore" class="tool-drawer" data-drawer="restore">
+            <summary>
+              <span class="drawer-label">
+                <span class="drawer-title">Restore factory firmware</span>
+                <span class="drawer-hint">Stage unmodified official <code>fwdc*.bin</code></span>
+              </span>
+              <span class="drawer-icon" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer-body">
+              <p class="section-copy">
+                Places an unmodified, SHA-256-verified official Ricoh <code>fwdc*.bin</code> at the
+                root of your <span data-card-kind>SD</span> card and removes any <code>GR/</code>
+                staging folder (keeping <code>DCIM/</code> untouched). Uses the firmware verified
+                in Step 1, or pick a saved <code>gr-backup-*.zip</code> / official Ricoh download.
+              </p>
+              <div class="cal-bar">
+                <span id="restore-source-label">No stock firmware loaded yet.</span>
+                <div class="cal-bar-actions">
+                  <button id="btn-pick-restore-source" class="link-btn" type="button">
+                    Choose backup or firmware…
+                  </button>
+                  <input
+                    id="input-restore-source"
+                    class="sr-only"
+                    type="file"
+                    tabindex="-1"
+                    aria-hidden="true"
+                    accept=".zip,.ZIP,.bin,.BIN,application/zip,application/octet-stream"
+                  />
+                </div>
+              </div>
+              <div class="check-stack">
+                <label class="check-inline">
+                  <input id="chk-restore-remove-backup" type="checkbox" />
+                  <span>Also remove <code>GR_BACKUP/</code> from the card</span>
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-restore-stage" class="btn btn-primary btn-sm" type="button" disabled>
+                  Stage stock firmware to SD root…
+                </button>
+                <button id="btn-restore-download" class="btn btn-sm" type="button" disabled>
+                  Download stock fwdc*.bin
+                </button>
+                <button id="btn-restore-verify-file" class="link-btn" type="button" disabled>
+                  Verify copied fwdc*.bin…
+                </button>
+                <input
+                  id="input-restore-readback"
+                  class="sr-only"
+                  type="file"
+                  tabindex="-1"
+                  aria-hidden="true"
+                  accept=".bin,.BIN,application/octet-stream"
+                />
+              </div>
+              <div id="restore-progress" class="progress-block" hidden>
+                <div class="progress-meta">
+                  <span id="restore-progress-label">Staging stock firmware…</span>
+                  <span id="restore-progress-pct">0%</span>
+                </div>
+                <progress
+                  id="restore-progress-bar"
+                  class="meter"
+                  value="0"
+                  max="1000"
+                  aria-labelledby="restore-progress-label"
+                ></progress>
+              </div>
+              <div id="restore-status" class="callout" role="status" hidden>
+                <p id="restore-status-title" class="callout-title"></p>
+                <p id="restore-status-body"></p>
+              </div>
+              <ol class="steps-compact">
+                <li>
+                  <span>
+                    Insert a <strong>fully charged</strong>
+                    <span data-battery-model>DB-110</span> battery and the safely ejected card.
+                  </span>
+                </li>
+                <li>
+                  <span>
+                    Hold <kbd>MENU</kbd> and press <kbd>POWER</kbd> to turn the camera on; follow
+                    Ricoh's on-screen prompt and select <strong>Execute</strong>.
+                  </span>
+                </li>
+                <li>
+                  <span>
+                    Wait until the update completes, power off, then run
+                    <strong>Clean SD card</strong> (or delete <code>fwdc*.bin</code>) so the
+                    updater does not run again.
+                  </span>
+                </li>
+              </ol>
+            </div>
+          </details>
+
+          <!-- 3. Clean SD card -->
+          <details id="drawer-clean" class="tool-drawer" data-drawer="clean">
+            <summary>
+              <span class="drawer-label">
+                <span class="drawer-title">Clean SD card</span>
+                <span class="drawer-hint">Removes managed files only · keeps <code>DCIM/</code></span>
+              </span>
+              <span class="drawer-icon" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer-body">
+              <p class="section-copy">
+                Removes only allowlisted managed entries at the card root: <code>fwdc*.bin</code>,
+                <code>GR/</code>, and (if checked) <code>GR_BACKUP/</code>. Your
+                <code>DCIM/</code> photos, DNGs, and all other files are never touched.
+              </p>
+              <div class="check-stack">
+                <label class="check-inline">
+                  <input id="chk-clean-remove-backup" type="checkbox" />
+                  <span>Also remove <code>GR_BACKUP/</code> (keep your off-card backup first)</span>
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-clean-sd" class="btn btn-primary btn-sm" type="button">
+                  Choose &amp; clean SD card…
+                </button>
+              </div>
+              <p id="clean-manual-hint" class="field-hint" hidden>
+                In browsers without direct folder access, delete <code>GR/</code> and any root
+                <code>fwdc*.bin</code> in your file manager (or run
+                <code>gr clean-sd /path/to/card</code>). Leave <code>DCIM/</code> intact.
+              </p>
+              <div id="clean-status" class="callout" role="status" hidden>
+                <p id="clean-status-title" class="callout-title"></p>
+                <p id="clean-status-body"></p>
+              </div>
+            </div>
+          </details>
+
+          <!-- 4. FAQ, safety & recovery -->
+          <details id="drawer-faq" class="tool-drawer" data-drawer="faq">
+            <summary>
+              <span class="drawer-label">
+                <span class="drawer-title">FAQ, safety &amp; recovery</span>
+                <span class="drawer-hint">HDF variants, 8-partition fence, CLI</span>
+              </span>
+              <span class="drawer-icon" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer-body">
+              <dl class="faq-list">
+                <div class="faq-item">
+                  <dt>Does this modify my camera's internal firmware today?</dt>
+                  <dd>
+                    No. On-camera flash promotion is gated off (<code>flashInstallEnabled: false</code>)
+                    in both the web app and Rust core until physical-hardware verification is
+                    signed off. Today you can verify official firmware, save a checked stock
+                    backup, stage/verify/clean a non-destructive Stage A SD pack, run in-RAM patch
+                    dry-runs, and stage unmodified official stock firmware for factory restore.
+                  </dd>
+                </div>
+                <div class="faq-item">
+                  <dt>Are GR III HDF, GR IIIx HDF, GR IV HDF, and GR IV Monochrome supported?</dt>
+                  <dd>
+                    Ricoh ships unified firmware packages for HDF models: GR III HDF uses
+                    <code>fwdc239b.bin</code> (v2.21), GR IIIx HDF uses <code>fwdc243b.bin</code>
+                    (v1.71), and GR IV HDF shares <code>fwdc248b.bin</code> (v1.21, listed in its
+                    variant table). Standalone HDF-only images and <strong>GR IV Monochrome</strong>
+                    (separate Ricoh download, v1.11) are not pinned and return
+                    <code>E_FW_UNSUPPORTED_VARIANT</code> rather than a generic corrupt-file error.
+                  </dd>
+                </div>
+                <div class="faq-item">
+                  <dt>Why does GR IV show 7/8 fenced partitions present?</dt>
+                  <dd>
+                    GR III and GR IIIx contain 14 partitions (all 8 fenced tags present). GR IV
+                    contains 13 partitions and omits <code>FDRVPARA</code>; all 7 present fenced
+                    partitions are verified, and all 8 tags remain unconditionally write-forbidden
+                    by policy.
+                  </dd>
+                </div>
+                <div class="faq-item">
+                  <dt>How do I recover or revert to factory firmware?</dt>
+                  <dd>
+                    For Stage A, simply remove the card or run <strong>Clean SD card</strong> — no
+                    camera flash is touched. To reinstall official Ricoh firmware, use
+                    <strong>Restore factory firmware</strong> with your saved
+                    <code>gr-backup-*.zip</code> or official download, insert a fully charged
+                    battery (<code>DB-110</code> for GR III/IIIx, <code>DB-120</code> for GR IV),
+                    and hold <kbd>MENU</kbd> + <kbd>POWER</kbd>.
+                  </dd>
+                </div>
+                <div class="faq-item">
+                  <dt>Is there a matching command-line tool?</dt>
+                  <dd>
+                    Yes. <code>gr</code> (<code>cli/</code>) shares the exact same
+                    <code>gr-fw</code> Rust crate as this page:
+                    <pre class="code-preview">cargo run --release -p gr-cli -- verify gr3_v221.zip
+cargo run --release -p gr-cli -- backup gr3_v221.zip --out gr-backup-gr3-v2.21.zip
+cargo run --release -p gr-cli -- stage-trial gr3_v221.zip --sd /path/to/card
+cargo run --release -p gr-cli -- verify-sd /path/to/card
+cargo run --release -p gr-cli -- restore-stage gr-backup-gr3-v2.21.zip --sd /path/to/card
+cargo run --release -p gr-cli -- clean-sd /path/to/card</pre>
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </details>
+        </div>
+      </section>
+
+      <!-- ====================================================================== -->
+      <!-- FEATURE STATUS & ROADMAP                                               -->
+      <!-- ====================================================================== -->
+      <section id="roadmap" class="future-section" aria-labelledby="heading-roadmap">
+        <div class="quiet-header">
+          <h2 id="heading-roadmap" class="eyebrow">Feature status &amp; roadmap</h2>
+          <button id="btn-future-suggest" class="link-btn link-arrow" type="button">
+            Suggest or vote →
+          </button>
+        </div>
+        <ul class="roadmap-list">
+          <li class="roadmap-row">
+            <div class="roadmap-main">
+              <span class="roadmap-title">Local verifier, stock backup &amp; Stage A SD stager</span>
+              <span class="roadmap-desc">
+                Official <code>.zip</code> / <code>fwdc*.bin</code> verification, 8-partition
+                fence, readback SHA-256, patch dry-run, restore &amp; cleanup (browser + CLI).
+              </span>
+            </div>
+            <span class="tag tag-ok">Live today</span>
+          </li>
+          <li class="roadmap-row">
+            <div class="roadmap-main">
+              <span class="roadmap-title">
+                Hybrid AF, zero-wobble PDAF &amp; Software Focus Limiter
+              </span>
+              <span class="roadmap-desc">
+                Confidence-gated PDAF/CDAF, Smart Snap fallback, and GR III/IIIx focus-limiter
+                backport (GR IV includes a stock limiter).
+              </span>
+            </div>
+            <span class="tag tag-warn">Sim &amp; emu verified</span>
+          </li>
+          <li class="roadmap-row">
+            <div class="roadmap-main">
+              <span class="roadmap-title">Core 3 INT8 PersonHead-Nano subject detection</span>
+              <span class="roadmap-desc">
+                Compact INT8 person/head detector on Cortex-A7 NEON <code>q7x8</code> kernels with
+                self-trained weights and exact scalar/NEON parity.
+              </span>
+            </div>
+            <span class="tag">In progress</span>
+          </li>
+          <li class="roadmap-row">
+            <div class="roadmap-main">
+              <span class="roadmap-title">Cold Boot 0.8&nbsp;s → 0.6&nbsp;s</span>
+              <span class="roadmap-desc">
+                Boot-path delay trimming and deferred non-critical initialization, respecting
+                mechanical lens-extension safety limits.
+              </span>
+            </div>
+            <span class="tag">Researched</span>
+          </li>
+          <li class="roadmap-row">
+            <div class="roadmap-main">
+              <span class="roadmap-title">Eco Battery Life &amp; on-demand Core 3</span>
+              <span class="roadmap-desc">
+                Tighter idle power states and keeping the auxiliary Linux core parked until Wi-Fi
+                or subject detection is active.
+              </span>
+            </div>
+            <span class="tag">Researched</span>
+          </li>
+          <li class="roadmap-row">
+            <div class="roadmap-main">
+              <span class="roadmap-title">Parallel DNG Wi-Fi Sync</span>
+              <span class="roadmap-desc">
+                Multi-stream HTTP <code>Range</code> / <code>206</code> transfers for faster
+                wireless DNG offload (framing verified under QEMU ARMv7).
+              </span>
+            </div>
+            <span class="tag">Prototype</span>
+          </li>
+        </ul>
+      </section>
+    </main>
+
+    <!-- Understated, complete legal, warranty & local-privacy disclaimers -->
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <div class="footer-disclaimers">
+          <p>
+            <strong>Independent project.</strong> GR is an unofficial, independent community
+            project and is not affiliated with, endorsed by, or sponsored by Ricoh Company, Ltd.,
+            Ricoh Imaging Company, Ltd., or Adobe Inc. RICOH, GR, GR III, GR IIIx, and GR IV are
+            trademarks or registered trademarks of Ricoh Company, Ltd. Adobe and DNG are trademarks
+            of Adobe Inc. All other trademarks are the property of their respective owners.
+          </p>
+          <p>
+            <strong>No proprietary firmware or unlock tokens.</strong> No Ricoh firmware bytes,
+            debug tokens, passwords, calibration data, or copyrighted assets are hosted or
+            distributed here. You supply your own official firmware download obtained directly from
+            Ricoh Imaging, verified 100% locally on your device.
+          </p>
+          <p>
+            <strong>No warranty — use at your own risk.</strong> This software is provided "as is",
+            without warranty of any kind, express or implied. On-camera flash writes remain gated
+            off pending physical-hardware sign-off. Modifying camera firmware may void your
+            manufacturer warranty and carries risk of malfunction, damage, or data loss. The
+            authors accept no liability for any claim, damages, or loss.
+          </p>
+          <p>
+            <strong>Local-only privacy.</strong> All processing runs locally in your browser with
+            zero uploads, cookies, analytics, or telemetry (enforced by a strict
+            <code>connect-src 'self'</code> Content Security Policy). Optional GitHub issue links
+            open only when you click them, with personal details, file paths, and serial numbers
+            excluded.
+          </p>
+        </div>
+        <div class="footer-links">
+          <button id="btn-footer-help" class="link-btn" type="button">Feedback</button>
+          <a
+            id="link-footer-repo"
+            href="https://github.com/danielsuo/GR"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Source &amp; CLI
+          </a>
+          <a
+            id="link-footer-spec"
+            href="https://github.com/danielsuo/GR/blob/main/SPEC.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            SPEC.md
+          </a>
+          <a
+            href="https://www.ricoh-imaging.co.jp/english/support/digital/gr3_s.html"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GR III firmware
+          </a>
+          <a
+            href="https://www.ricoh-imaging.co.jp/english/support/digital/gr3x_s.html"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GR IIIx firmware
+          </a>
+          <a
+            href="https://www.ricoh-imaging.co.jp/english/support/digital/gr4_s.html"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            GR IV firmware
+          </a>
+          <span id="footer-version" class="footer-version">GR · v0.1.0</span>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Privacy-first Feedback & Diagnostics modal -->
+    <dialog id="help-dialog" class="modal" aria-labelledby="help-dialog-title">
+      <div class="modal-inner">
+        <div class="modal-header">
+          <div>
+            <p class="eyebrow">Feedback · nothing sent automatically</p>
+            <h2 id="help-dialog-title">Send feedback or report an issue</h2>
+          </div>
+          <button id="btn-close-help" class="nav-action" type="button" aria-label="Close">
+            Close
+          </button>
+        </div>
+        <p class="modal-body-text">
+          Choose a topic below. Optional diagnostics include only model, browser, step, and status
+          codes — never your firmware, backup, photos, file paths, or camera serial number.
+        </p>
+
+        <div>
+          <label class="field-label" for="help-category-select">Topic</label>
+          <select id="help-category-select" class="select-input">
+            <option value="bug-report">Report a bug or setup issue</option>
+            <option value="general-feedback">Feedback, idea, or feature vote</option>
+            <option value="firmware-support">Request support for a firmware version</option>
+          </select>
+        </div>
+
+        <label class="check-row">
+          <input id="chk-include-diag" type="checkbox" checked />
+          <span>Include non-personal setup diagnostics (model, browser, step, and status code)</span>
+        </label>
+
+        <div id="help-preview-wrap">
+          <span class="field-label">Exact text attached</span>
+          <pre id="help-preview" class="code-preview" aria-live="polite"></pre>
+        </div>
+
+        <div class="btn-row">
+          <a
+            id="btn-github-diag"
+            class="btn btn-primary btn-sm"
+            href="https://github.com/danielsuo/GR/issues/new"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open GitHub issue
+          </a>
+          <button id="btn-copy-diag" class="btn btn-sm" type="button">Copy diagnostics</button>
+          <a
+            id="btn-fallback-diag"
+            class="link-btn"
+            href="#"
+            target="_blank"
+            rel="noopener noreferrer"
+            hidden
+          >
+            Send without GitHub
+          </a>
+        </div>
+        <p id="help-account-note" class="field-hint">
+          GitHub issues require a free account and are only sent when you click Create. No account?
+          Use <strong>Copy diagnostics</strong>.
+        </p>
+        <p id="help-offline-note" class="field-hint" hidden>
+          You are offline — <strong>Copy diagnostics</strong> works now; GitHub opens once you
+          reconnect.
+        </p>
+        <p id="help-copy-feedback" class="field-hint" role="status" aria-live="polite"></p>
+      </div>
+    </dialog>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

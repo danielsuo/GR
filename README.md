@@ -1,8 +1,16 @@
 # GR
 Explorations in Ricoh GR firmware
 
-Clean-room, device-free Rust workspace for firmware validation, closed-loop autofocus simulation,
-and Core 3 Linux ARMv7-A/NEON parity testing across:
+**Web app:** [https://danielsuo.com/GR](https://danielsuo.com/GR) — 100% client-side, offline-ready
+3-step WebAssembly PWA (adapted from [`danielsuo/x.5`](https://github.com/danielsuo/x.5)) to verify
+your own official Ricoh firmware download (`.zip` or `fwdc*.bin`), save a checked stock backup,
+stage/verify/clean a non-destructive Stage A SD trial pack, run safety-fenced in-RAM patch-manifest
+dry-runs, and stage unmodified official stock firmware for factory restore. On-camera flash writes
+remain gated off (`flashInstallEnabled: false` / `FLASH_INSTALL_ENABLED = false`) pending
+physical-hardware sign-off.
+
+Clean-room, device-free Rust workspace for firmware validation, local SD staging, closed-loop
+autofocus simulation, and Core 3 Linux ARMv7-A/NEON parity testing across:
 
 - **KB588** — Ricoh GR III `v2.21` (18.3 mm f/2.8, IMX293 26.35% 1D PDAF, BU24026GU, 2000 pps, lash = 28)
 - **KB609** — Ricoh GR IIIx `v1.71` (26.1 mm f/2.8, IMX293 26.35% 1D PDAF, BU24026GU, 1500 pps, lash = 28)
@@ -14,10 +22,20 @@ payloads, or debug unlock tokens are stored in this repository.
 
 ## Layout
 
-- **`fw/` (`gr-fw`)** — Read-only 16-byte tagged partition parser (`RES` archive + trailing
-  `sum_u32_le == 0`), SHA-256 verifier, `PartitionSafetyPolicy` / `PatchSpec` safety fence,
+- **`fw/` (`gr-fw`)** — Official `.zip` & Ricoh Type-2 LZSS `fwdc*.bin` unpacker/verifier,
+  read-only 16-byte tagged partition parser (`RES` archive + trailing `sum_u32_le == 0`), SHA-256
+  verifier, `PartitionSafetyPolicy` / `PatchSpec` 8-partition safety fence, stock backup `.zip`,
+  non-destructive Stage A SD pack & `DCIM`-safe cleanup, in-RAM patch-manifest dry-run builder,
   `no_std` clean-room `CameraSpec` tables, and AF/CAF/ZAF/Lens/Snap extractors (binary-backed
   tests skip when `GR_FW_DIR` is unset).
+- **`wasm/` (`gr-wasm`)** — Thin `#![forbid(unsafe_code)]` `wasm-bindgen` bridge over `gr-fw`
+  compiled to `wasm32-unknown-unknown` at build/deploy time (never checked into git).
+- **`cli/` (`gr-cli`, binary `gr`)** — Matching local CLI (`list-supported`, `verify`, `backup`,
+  `verify-backup`, `stage-trial`, `verify-sd`, `patch-dry-run`, `build-flash`, `restore-stage`,
+  `clean-sd`) sharing 100% of its logic with `gr-fw` and `gr-wasm`.
+- **`web/`** — Static 3-step PWA deployed to [https://danielsuo.com/GR](https://danielsuo.com/GR)
+  via `.github/workflows/pages.yml` (`./web/build.sh` builds `.wasm` and PNG icons into gitignored
+  `web/dist/`).
 - **`af/core/` (`gr-af-core`)** — `#![no_std]` (`+ alloc`) `AfController` interface, stock-modeled
   baseline, and candidate hybrid AF controller. Zero dependency on `sim/*`.
 - **`af/vision/` (`gr-af-vision`)** — ARMv7-A Cortex-A7 NEON `q7x8` INT8 depthwise 3×3 (`4+4+1`
@@ -56,6 +74,19 @@ cargo run --release --bin gr-sim -- --per-regime --json-out /tmp/gr_bench.json
 # Real-image 2D RGB-D benchmark & hill-climb (150 scenes x 6 EV x 3 bodies; requires data/cache/)
 cargo run --release --bin gr-sim -- rgbd --hill-climb-iters 32 --noise-mode ob \
   --json-out /tmp/gr_rgbd_ob.json --md-out /tmp/gr_rgbd_ob.md
+
+# Local firmware verifier, backup & SD stager CLI (supply your own official Ricoh download)
+cargo run --release -p gr-cli -- list-supported
+cargo run --release -p gr-cli -- verify gr3_v221.zip
+cargo run --release -p gr-cli -- backup gr3_v221.zip --out gr-backup-gr3-v2.21.zip
+cargo run --release -p gr-cli -- stage-trial gr3_v221.zip --sd /path/to/card
+cargo run --release -p gr-cli -- verify-sd /path/to/card
+cargo run --release -p gr-cli -- patch-dry-run gr3_v221.zip --fence-self-test
+cargo run --release -p gr-cli -- restore-stage gr-backup-gr3-v2.21.zip --sd /path/to/card
+cargo run --release -p gr-cli -- clean-sd /path/to/card
+
+# Build the static WebAssembly PWA into gitignored web/dist/
+./web/build.sh
 
 # Full 8-stage verification gate (includes GR_FW_DIR check, ARMv7 NEON QEMU parity & 2D RGB-D)
 GR_FW_VERIFY_DIR=/path/to/unpacked ./scripts/verify.sh

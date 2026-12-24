@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="GR maskable icon">
+  <rect width="512" height="512" fill="#181715"/>
+  <!-- Centered comfortably inside the 80% maskable safe zone -->
+  <circle cx="256" cy="256" r="136" fill="none" stroke="#F6F4EF" stroke-width="12"/>
+  <circle cx="256" cy="256" r="112" fill="#201E1B" stroke="#D94A24" stroke-width="10"/>
+  <circle cx="372" cy="140" r="11" fill="#D94A24"/>
+  <text x="256" y="290" text-anchor="middle" font-family="sans-serif" font-size="100" font-weight="700" letter-spacing="-4" fill="#F6F4EF">GR</text>
+</svg>

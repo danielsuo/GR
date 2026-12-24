@@ -1,0 +1,85 @@
+// Offline-first, subpath-safe Service Worker for the GR PWA.
+//
+// Invariants:
+// 1. All precached URLs are strictly relative (`./...`) so the identical bundle operates cleanly
+//    under a subpath (`https://www.danielsuo.com/GR/`) or a root origin.
+// 2. Never calls `skipWaiting()` automatically during `install`: a newly fetched revision stays in
+//    `waiting` state until the next idle launch or an explicit user click on "Update available"
+//    when zero firmware verification, backup, or SD-card work is active.
+// 3. Never caches firmware files, backups, photos, or cross-origin requests.
+
+const CACHE_PREFIX = "gr-pwa-";
+const CACHE_NAME = "gr-pwa-v0.1.0";
+
+const PRECACHE_ASSETS = [
+  "./",
+  "./index.html",
+  "./styles.css",
+  "./config.js",
+  "./app.js",
+  "./worker.js",
+  "./sd.js",
+  "./manifest.webmanifest",
+  "./icons/icon.svg",
+  "./icons/icon-maskable.svg",
+  "./icons/icon-180.png",
+  "./icons/icon-192.png",
+  "./icons/icon-512.png",
+  "./icons/icon-maskable-512.png",
+  "./pkg/gr_wasm.js",
+  "./pkg/gr_wasm_bg.wasm",
+];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then(async (cache) => {
+      const requests = PRECACHE_ASSETS.map(
+        (rel) => new Request(new URL(rel, self.registration.scope).toString(), { cache: "reload" }),
+      );
+      await cache.addAll(requests);
+    }),
+  );
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then(async (keys) => {
+      await Promise.all(
+        keys
+          .filter((key) => key.startsWith(CACHE_PREFIX) && key !== CACHE_NAME)
+          .map((key) => caches.delete(key)),
+      );
+      await self.clients.claim();
+    }),
+  );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    self.skipWaiting();
+  }
+});
+
+self.addEventListener("fetch", (event) => {
+  const { request } = event;
+  if (request.method !== "GET") return;
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (!url.href.startsWith(self.registration.scope)) return;
+
+  event.respondWith(
+    caches.open(CACHE_NAME).then(async (cache) => {
+      if (request.mode === "navigate") {
+        const indexUrl = new URL("./index.html", self.registration.scope).toString();
+        const cachedIndex = (await cache.match(indexUrl)) || (await cache.match(request));
+        if (cachedIndex) return cachedIndex;
+      }
+
+      const cached = await cache.match(request);
+      if (cached) return cached;
+
+      return fetch(request);
+    }),
+  );
+});

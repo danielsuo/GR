@@ -1,0 +1,71 @@
+name: Deploy Web App to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test & Build Static PWA
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run firmware, WASM & CLI safety checks
+        run: |
+          cargo clippy --locked -p gr-fw -p gr-wasm -p gr-cli --all-targets -- -D warnings
+          cargo clippy --locked -p gr-wasm --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p gr-fw --no-default-features -- -D warnings
+          env -u GR_FW_DIR -u GR_FW_ROOT cargo test --locked -p gr-fw -p gr-wasm -p gr-cli
+
+      - name: Install locked wasm-bindgen-cli
+        run: |
+          WB_VER="$(awk '$0 == "name = \"wasm-bindgen\"" { f=1; next } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
+          ARCHIVE="wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl"
+          curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/${ARCHIVE}.tar.gz" \
+            | tar -xz -C "${RUNNER_TEMP}"
+          install -m 0755 "${RUNNER_TEMP}/${ARCHIVE}/wasm-bindgen" "${HOME}/.cargo/bin/wasm-bindgen"
+
+      - name: Build static web bundle & verify repo cleanliness
+        run: |
+          ./web/build.sh
+          cmp -s web/index.html web/dist/index.html
+          python3 -B scripts/check_clean.py
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload static Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: web/dist
+
+  deploy:
+    name: Publish to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

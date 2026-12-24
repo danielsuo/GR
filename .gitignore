@@ -1,6 +1,9 @@
 # Cargo / build outputs
 /target/
 **/target/
+/web/dist/
+/web/pkg/
+*.wasm
 *.rs.bk
 
 # Strictly forbid proprietary firmware images, archives, dumps, and camera blobs
