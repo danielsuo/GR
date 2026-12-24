@@ -500,25 +500,39 @@ pub fn gr4_distance_to_pulses_from_inf(spec: &CameraSpec, distance_m: f64) -> i3
 }
 
 /// Closed-form GR IV BU24038GW stepper move duration (excluding `5.0 ms` post-stop settle):
-/// - `flyby == true` (continuous same-direction step): `Δp / v` (`16p` @ `1,500 pps` = `10.667 ms`).
-/// - `flyby == false` (start-to-stop move): instantaneous pull-in up to `GR4_CAF_SCAN_PPS`
-///   (`1,500 pps`: `16p` = `10.667 ms`), ramping smoothly onto the `5.0 ms` trapezoidal slew above
-///   pull-in (`Δp / v + 5.0 * (v - v_pull)/(v_max - v_pull)`), crossing at `Δp = 18.75p` and
-///   giving exact `31p -> 17.400 ms`, `67p -> 31.800 ms`, and `560p -> 229.000 ms` at `2,500 pps`.
-pub fn gr4_motor_drive_ms(pulses: u32, pps: u16, flyby: bool) -> f64 {
+/// - `continuous_same_dir == true` (already ramped and continuing in the same direction without
+///   stopping or reversing): `Δp / v`.
+/// - `continuous_same_dir == false` (starting from rest, reversing, or decelerating to a stop):
+///   instantaneous pull-in up to `GR4_CAF_SCAN_PPS` (`1,500 pps`: `16p` = `10.667 ms`), ramping
+///   smoothly onto the `5.0 ms` trapezoidal slew above pull-in
+///   (`Δp / v + 5.0 * (v - v_pull)/(v_max - v_pull)`), crossing at `Δp = 18.75p` and giving exact
+///   `31p -> 17.400 ms`, `67p -> 31.800 ms`, and `560p -> 229.000 ms` at `2,500 pps`.
+pub fn gr4_motor_drive_ms(pulses: u32, pps: u16, continuous_same_dir: bool) -> f64 {
+    gr4_motor_drive_profile(pulses, pps, continuous_same_dir).0
+}
+
+/// Returns `(drive_ms, achieved_cruise_pps)` for a GR IV BU24038GW move segment, tracking whether
+/// a short move remained at the `1,500 pps` pull-in rate or paid the full high-speed ramp.
+pub fn gr4_motor_drive_profile(pulses: u32, pps: u16, continuous_same_dir: bool) -> (f64, u16) {
     if pulses == 0 {
-        return 0.0;
+        return (0.0, 0);
     }
     let dp = f64::from(pulses);
     let clamped = pps.clamp(1, GR4_ZAF_SLEW_PPS);
     let v = f64::from(clamped) * 1e-3;
     let v_pull = f64::from(GR4_CAF_SCAN_PPS) * 1e-3;
-    if flyby || clamped <= GR4_CAF_SCAN_PPS {
-        return dp / v;
+    if continuous_same_dir || clamped <= GR4_CAF_SCAN_PPS {
+        return (dp / v, clamped);
     }
     let v_max = f64::from(GR4_ZAF_SLEW_PPS) * 1e-3;
     let ramp_ms = GR4_RAMP_MS * ((v - v_pull) / (v_max - v_pull));
-    (dp / v + ramp_ms).min(dp / v_pull)
+    let ramped_ms = dp / v + ramp_ms;
+    let pull_ms = dp / v_pull;
+    if ramped_ms <= pull_ms {
+        (ramped_ms, clamped)
+    } else {
+        (pull_ms, GR4_CAF_SCAN_PPS)
+    }
 }
 
 // =============================================================================

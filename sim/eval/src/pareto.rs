@@ -19,22 +19,22 @@ use crate::eval2d::{
 };
 use crate::metrics::{SeedRange, SeedSplit};
 use gr_af_core::{
-    gr4_idle_lv_mode, AfStatus, Gr4AfController, Gr4ControllerContext, Gr4Day0Rung,
-    Gr4LadderController, MotorDir, GR4_IMX571_READ_NOISE_E, GR4_INF_PULSE, GR4_SOFT_MAX_PULSE,
-    GR4_SOFT_MIN_PULSE, GR4_UM_PER_PULSE,
+    gr4_exposure_time_s, gr4_idle_lv_mode, AfStatus, Gr4AfController, Gr4ControllerContext,
+    Gr4Day0Rung, Gr4LadderController, MotorDir, GR4_IMX571_READ_NOISE_E, GR4_INF_PULSE,
+    GR4_MIN_COMPUTE_MS, GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE, GR4_UM_PER_PULSE,
 };
 use gr_fw::{CameraModel, CameraSpec};
 use gr_sim_camera::gr4_plant::{
-    gr4_coc_um, gr4_mode_exposures, render_gr4_frame_2d, run_gr4_regime_episode,
-    sample_gr4_frame_2d, Gr4EpisodeOpts, Gr4MultiRatePlant, Gr4PlantInit, Gr4PlantTolerance,
-    Gr4Readout2dParams, Gr4RegimeScene, OraclePreS1Mode, PhysicsOracleEnvelope, PhysicsOracleInput,
-    PlantRealism, GR4_COC_CRIT_UM, GR4_COC_DOF_UM, GR4_COC_FALSE_LOCK_UM,
+    gr4_coc_um, gr4_mode_exposures, gr4_regime_roi_bbox_norm, render_gr4_frame_2d,
+    run_gr4_regime_episode, sample_gr4_frame_2d, Gr4EpisodeOpts, Gr4MultiRatePlant, Gr4PlantInit,
+    Gr4PlantTolerance, Gr4Readout2dParams, Gr4RegimeScene, OraclePreS1Mode, PhysicsOracleEnvelope,
+    PhysicsOracleInput, PlantRealism, GR4_COC_CRIT_UM, GR4_COC_DOF_UM, GR4_COC_FALSE_LOCK_UM,
     GR4_V121_REF_STOCK_67P_MS,
 };
 use gr_sim_camera::{
-    roi_has_any_pdaf, AnalyticDefocusOptics, CorrelationMode, ForwardOpticsEvaluator,
-    PatchGeometry, ReadNoiseMode, ReadoutScratch, SensorNoiseCalibration, SimRng,
-    DEFAULT_EV_LADDER, MAX_APERTURE_F, MIN_APERTURE_F,
+    compute_cdaf_2d, roi_has_any_pdaf, roi_tile_centers_norm, AnalyticDefocusOptics,
+    CorrelationMode, ForwardOpticsEvaluator, PatchGeometry, ReadNoiseMode, ReadoutScratch,
+    SensorNoiseCalibration, SimRng, DEFAULT_EV_LADDER, MAX_APERTURE_F, MIN_APERTURE_F,
 };
 use gr_sim_world::{DataManifest, DatasetSplit, ScenarioKind};
 use serde::{Deserialize, Serialize};
@@ -61,7 +61,7 @@ pub const HV_REF_MISS_CRIT_PCT: f64 = 100.0;
 pub const HV_REF_FALSE_LOCK_PCT: f64 = 50.0;
 /// Maximum closed-loop steps per episode (hard termination safety cap).
 const MAX_EPISODE_STEPS: usize = 96;
-/// Default total seeds per synthetic stress regime across the 30/20/50 split (`90 / 60 / 150`).
+/// Default total seeds per synthetic stress regime across the 30/20/50 split (`60 / 40 / 100`).
 pub const DEFAULT_REGIME_TOTAL_SEEDS: u64 = 200;
 
 /// Immutable pre-registered named frozen presets across `alpha ∈ [0, 1]`.
@@ -233,6 +233,15 @@ impl ParetoConfig {
         }
         if self.ev_ladder.is_empty() {
             return Err(ParetoError::InvalidConfig("ev_ladder must not be empty"));
+        }
+        if self
+            .ev_ladder
+            .iter()
+            .any(|ev| !ev.is_finite() || !(-10.0..=22.0).contains(ev))
+        {
+            return Err(ParetoError::InvalidConfig(
+                "every EV in ev_ladder must be finite and within [-10.0, +22.0]",
+            ));
         }
         if self.regime_total_seeds < 10 {
             return Err(ParetoError::InvalidConfig(
@@ -1255,26 +1264,44 @@ fn generate_gr4_regime_trial(
         ScenarioKind::OffCenterRoi => {
             ev = rng.uniform(4.5, 12.5);
             dist_m = rng.uniform(0.85, 12.0);
-            // Strictly outside GR IV's central 63.1% x 62.9% PDAF rectangle (outer 37%).
-            roi_norm = if rng.uniform(0.0, 1.0) < 0.5 {
+            // Strictly outside GR IV's `IMX571_PDAF` rectangle (`87.79% W x 71.22% H = 62.53%`
+            // area: `x ∈ [0.0614, 0.9393]`, `y ∈ [0.1446, 0.8568]`) with `>= half_box` (`0.03`)
+            // clearance so 0/9 ROI tiles intersect PDAF (true outer-37% CDAF-only regime).
+            let dx = f64::from(spec.pdaf.x1_norm - spec.pdaf.x0_norm).max(1.0);
+            let dy = f64::from(spec.pdaf.y_last_norm - spec.pdaf.y0_norm).max(1.0);
+            let px0 = f64::from(spec.pdaf.x0_norm) * spec.pdaf.width_fraction() / dx;
+            let px1 = f64::from(spec.pdaf.x1_norm) * spec.pdaf.width_fraction() / dx;
+            let py0 = f64::from(spec.pdaf.y0_norm) * spec.pdaf.height_fraction() / dy;
+            let py1 = f64::from(spec.pdaf.y_last_norm) * spec.pdaf.height_fraction() / dy;
+            const MARGIN: f64 = 0.031;
+            let x_lo_max = px0 - MARGIN;
+            let x_hi_min = px1 + MARGIN;
+            let y_lo_max = py0 - MARGIN;
+            let y_hi_min = py1 + MARGIN;
+            let use_lr = x_lo_max > 0.025 && x_hi_min < 0.975 && rng.uniform(0.0, 1.0) < 0.20;
+            roi_norm = if use_lr {
                 [
                     if rng.uniform(0.0, 1.0) < 0.5 {
-                        rng.uniform(0.04, 0.13)
+                        rng.uniform(0.022, x_lo_max)
                     } else {
-                        rng.uniform(0.87, 0.96)
+                        rng.uniform(x_hi_min, 0.978)
                     },
-                    rng.uniform(0.08, 0.92),
+                    rng.uniform(0.06, 0.94),
                 ]
             } else {
                 [
-                    rng.uniform(0.08, 0.92),
+                    rng.uniform(0.06, 0.94),
                     if rng.uniform(0.0, 1.0) < 0.5 {
-                        rng.uniform(0.04, 0.13)
+                        rng.uniform(0.030, y_lo_max.max(0.031))
                     } else {
-                        rng.uniform(0.87, 0.96)
+                        rng.uniform(y_hi_min.min(0.969), 0.970)
                     },
                 ]
             };
+            debug_assert!(
+                !roi_has_any_pdaf(spec, gr4_regime_roi_bbox_norm(roi_norm)),
+                "OffCenterRoi {roi_norm:?} intersected IMX571_PDAF"
+            );
         }
         ScenarioKind::ApproachingWalker => {
             ev = rng.uniform(5.5, 12.5);
@@ -1391,6 +1418,7 @@ fn generate_gr4_regime_trial(
             post_s1_gyro_rms_rad_s: post_gyro,
             pre_s1_gyro_rad_s,
             pre_s1_pan_bias_um,
+            macro_mode: kind == ScenarioKind::MacroInfinityJump,
             subject_hint: None,
         },
         start_opt,
@@ -1399,19 +1427,26 @@ fn generate_gr4_regime_trial(
     }
 }
 
+struct RegimeEvalMeta {
+    base_seed: u64,
+    alpha: f64,
+    realism: PlantRealism,
+    t_s2_ms: f64,
+}
+
 fn eval_regime_ladder_trial(
     ts: &RegimeTrialSpec,
     spec: &CameraSpec,
     optics: &AnalyticDefocusOptics,
     rung: Gr4Day0Rung,
-    alpha: f64,
-    realism: PlantRealism,
-    t_s2_ms: f64,
+    meta: RegimeEvalMeta,
 ) -> RawTrial {
-    let key = mix64(ts.seed ^ ((ts.kind as u64 + 17).wrapping_mul(0x517c_c1b7_2722_0a95)));
-    let tol = Gr4PlantTolerance::sample(realism, key);
+    let key = mix64(
+        meta.base_seed ^ ts.seed ^ ((ts.kind as u64 + 17).wrapping_mul(0x517c_c1b7_2722_0a95)),
+    );
+    let tol = Gr4PlantTolerance::sample(meta.realism, key);
     let mut rng = SimRng::from_seed(key ^ 0xA7F0_6835_0001_BEEF);
-    let mut ctrl = Gr4LadderController::from_alpha(rung, alpha);
+    let mut ctrl = Gr4LadderController::from_alpha(rung, meta.alpha);
     let (plant, status) = run_gr4_regime_episode(
         &mut ctrl,
         &ts.scene,
@@ -1420,7 +1455,7 @@ fn eval_regime_ladder_trial(
             start_dir: ts.start_dir,
             s1_phase_u_ms: ts.s1_phase_u_ms,
             tol,
-            t_s2_capture_overhead_ms: t_s2_ms,
+            t_s2_capture_overhead_ms: meta.t_s2_ms,
             max_steps: MAX_EPISODE_STEPS,
         },
         &mut rng,
@@ -1456,22 +1491,31 @@ fn eval_regime_oracle_trial(
     spec: &CameraSpec,
     optics: &AnalyticDefocusOptics,
     mode: OraclePreS1Mode,
-    alpha: f64,
-    realism: PlantRealism,
+    meta: RegimeEvalMeta,
 ) -> RawTrial {
-    let key = mix64(ts.seed ^ ((ts.kind as u64 + 17).wrapping_mul(0x517c_c1b7_2722_0a95)));
-    let tol = Gr4PlantTolerance::sample(realism, key);
+    let key = mix64(
+        meta.base_seed ^ ts.seed ^ ((ts.kind as u64 + 17).wrapping_mul(0x517c_c1b7_2722_0a95)),
+    );
+    let tol = Gr4PlantTolerance::sample(meta.realism, key);
     let mut rng = SimRng::from_seed(key ^ 0x0FAC_1E00_6835_CAFE);
-    let in_pdaf = spec
-        .pdaf
-        .contains_normalized(ts.scene.roi_norm[0], ts.scene.roi_norm[1]);
-    let has_h = ts.scene.hv_ratio >= 0.12;
-    let n_eff = if in_pdaf && has_h {
-        432.0 * (2.0 * ts.scene.hv_ratio).clamp(0.2, 1.3)
+    // Match `sample_gr4_frame_regime`'s exact 3x3 subwindow `IMX571_PDAF` intersection.
+    let bbox = gr4_regime_roi_bbox_norm(ts.scene.roi_norm);
+    let in_pdaf = roi_has_any_pdaf(spec, bbox);
+    let in_tiles = if in_pdaf {
+        roi_tile_centers_norm(bbox)
+            .iter()
+            .filter(|&&[nx, ny]| spec.pdaf.contains_normalized(nx, ny))
+            .count() as f64
     } else {
         0.0
     };
-    let env = PhysicsOracleEnvelope::from_alpha(alpha);
+    let has_h = ts.scene.hv_ratio >= 0.12;
+    let n_eff = if in_tiles > 0.0 && has_h {
+        (48.0 * in_tiles) * (2.0 * ts.scene.hv_ratio).clamp(0.2, 1.3)
+    } else {
+        0.0
+    };
+    let env = PhysicsOracleEnvelope::from_alpha(meta.alpha);
     let res = env.evaluate(
         &PhysicsOracleInput {
             ev: ts.scene.ev,
@@ -1519,10 +1563,10 @@ fn run_regimes_pareto(
     spec: &CameraSpec,
     op_points: &[(String, f64)],
 ) -> Result<BenchmarkParetoReport, ParetoError> {
-    // Exact disjoint 30% train / 20% val / 50% sealed holdout seed partition.
+    // Exact disjoint 30% train / 20% val / 50% sealed holdout seed partition (overflow-safe).
     let n = cfg.regime_total_seeds;
-    let n_train = ((n * 3) / 10).max(1);
-    let n_val_end = ((n * 5) / 10).max(n_train + 1);
+    let n_train = (((u128::from(n) * 3) / 10) as u64).max(1);
+    let n_val_end = (((u128::from(n) * 5) / 10) as u64).max(n_train + 1);
     let split = SeedSplit::new(
         SeedRange::new(0, n_train),
         SeedRange::new(n_train, n_val_end),
@@ -1573,9 +1617,12 @@ fn run_regimes_pareto(
                         spec,
                         &optics,
                         rung,
-                        eff_alpha,
-                        realism,
-                        cfg.t_s2_capture_overhead_ms,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha: eff_alpha,
+                            realism,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                        },
                     )
                 });
                 let pt = summarize_trials(
@@ -1609,7 +1656,18 @@ fn run_regimes_pareto(
                     format!("crb_{oa:.3}")
                 };
                 let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
-                    eval_regime_oracle_trial(ts, spec, &optics, mode, oa, realism)
+                    eval_regime_oracle_trial(
+                        ts,
+                        spec,
+                        &optics,
+                        mode,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha: oa,
+                            realism,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                        },
+                    )
                 });
                 let pt = summarize_trials(
                     TrialSummaryMeta {
@@ -1708,21 +1766,46 @@ struct Rgbd2dTrialSetup {
     pre_s1_pan_bias_um: f64,
     post_s1_gyro_rms: f64,
     has_pdaf: bool,
-    is_horiz_only: bool,
+    pdaf_n_eff_px: f64,
     est_contrast: f64,
 }
 
 fn build_rgbd_setups(
     scenes: &[PreparedRgbdScene],
     spec: &CameraSpec,
+    cal: &SensorNoiseCalibration,
     ev_ladder: &[f64],
     base_seed: u64,
 ) -> Vec<Rgbd2dTrialSetup> {
     let af_ap = spec.optics.max_aperture_f;
+    // Low-noise EV +12 reference exposure strictly to measure each scene's noiseless in-focus
+    // horizontal-vs-vertical gradient fraction (`horizontal_dominant` attenuates horizontal PDAF).
+    let ref_exp =
+        cal.exposure_for_max_exp_s(spec, 12.0, af_ap, ReadNoiseMode::OpticalBlack, 0.016_675);
     let mut out = Vec::with_capacity(scenes.len() * ev_ladder.len());
     for (si, sc) in scenes.iter().enumerate() {
-        let has_pdaf = roi_has_any_pdaf(spec, sc.roi_bbox_norm);
-        let is_horiz_only = sc.regime_tags.iter().any(|t| t == "horizontal_only");
+        let bbox = sc.roi_bbox_norm;
+        let in_tiles = roi_tile_centers_norm(bbox)
+            .iter()
+            .filter(|&&[nx, ny]| spec.pdaf.contains_normalized(nx, ny))
+            .count();
+        let has_pdaf = in_tiles > 0;
+        let is_horiz_dom = sc.regime_tags.iter().any(|t| t == "horizontal_dominant");
+        let focus_rel = (sc.subject_z_um / GR4_UM_PER_PULSE).round() as i32;
+        let g = sc.renderer.patch().geom();
+        let in_focus = sc.renderer.frame_at_pulse(focus_rel);
+        let (_, tile_hv) = compute_cdaf_2d(&in_focus.full, g, &ref_exp, 1);
+        let mean_hv = tile_hv.iter().sum::<f64>() / (tile_hv.len() as f64);
+        let pdaf_n_eff_px = if !has_pdaf || mean_hv < 0.04 {
+            0.0
+        } else {
+            let hv_scale = if is_horiz_dom {
+                (2.0 * mean_hv).clamp(0.08, 1.0)
+            } else {
+                (2.0 * mean_hv).clamp(0.15, 1.2)
+            };
+            (48.0 * (in_tiles as f64)) * hv_scale
+        };
         let is_low_c = sc.regime_tags.iter().any(|t| t == "low_contrast");
         let est_contrast = if is_low_c { 0.22 } else { 0.48 };
 
@@ -1790,7 +1873,7 @@ fn build_rgbd_setups(
                 pre_s1_pan_bias_um,
                 post_s1_gyro_rms: post_gyro,
                 has_pdaf,
-                is_horiz_only,
+                pdaf_n_eff_px,
                 est_contrast,
             });
         }
@@ -1810,6 +1893,7 @@ fn eval_rgbd_2d_trial(
     ectx: Rgbd2dEvalCtx<'_>,
     setup: &Rgbd2dTrialSetup,
     scene: &PreparedRgbdScene,
+    mtf_scene: &PreparedRgbdScene,
     scratch: &mut ReadoutScratch,
     controller: &mut dyn Gr4AfController,
 ) -> RawTrial {
@@ -1840,20 +1924,29 @@ fn eval_rgbd_2d_trial(
     ctx.l1_fast_pdaf_unlocked = l1;
     controller.reset(&ctx);
 
+    struct RgbdFrameReq {
+        mode: gr_af_core::SensorModeRequest,
+        coadd: u8,
+        is_pre: bool,
+        t_mid_ms: f64,
+        true_blur_um: f64,
+        obs_blur_um: f64,
+        vel_pps: f64,
+    }
+
     let sample_at = |pl: &Gr4MultiRatePlant,
-                     mode: gr_af_core::SensorModeRequest,
-                     coadd: u8,
-                     is_pre: bool,
-                     blur_um: f64,
-                     vel_pps: f64,
+                     freq: RgbdFrameReq,
                      sc_buf: &mut ReadoutScratch,
                      r: &mut SimRng|
      -> gr_af_core::AfFrameObs {
         let (nom_exp, true_exp) =
-            gr4_mode_exposures(cal, spec, setup.ev, af_ap, cfg.noise_mode, mode, tol);
+            gr4_mode_exposures(cal, spec, setup.ev, af_ap, cfg.noise_mode, freq.mode, tol);
         let rel_pulse = pl.optical_pulse() - GR4_INF_PULSE;
-        let frame = render_gr4_frame_2d(&scene.renderer, rel_pulse, blur_um);
-        let gyro = if is_pre {
+        let frame = render_gr4_frame_2d(&scene.renderer, rel_pulse, freq.true_blur_um);
+        // Preserve pre-S1 pan gyro & parallax bias when an in-flight LV frame's exposure midpoint
+        // preceded S1 (`t_mid_ms < 0`, e.g. `WaitFrames { discard_inflight: false }`).
+        let in_pre_pan = freq.is_pre || freq.t_mid_ms < 0.0;
+        let gyro = if in_pre_pan {
             setup.pre_s1_gyro
         } else {
             [
@@ -1862,10 +1955,10 @@ fn eval_rgbd_2d_trial(
             ]
         };
         let exp_ms = f64::from(nom_exp.exposure_us) * 1e-3;
-        let age_ms = if is_pre {
-            pl.s1_phase_u_ms() + 0.5 * exp_ms
+        let age_ms = if freq.is_pre {
+            (-freq.t_mid_ms).max(0.5 * exp_ms)
         } else {
-            0.5 * exp_ms * f64::from(coadd.max(1))
+            0.5 * exp_ms * f64::from(freq.coadd.max(1))
         };
         sample_gr4_frame_2d(
             &frame,
@@ -1875,20 +1968,20 @@ fn eval_rgbd_2d_trial(
                 nominal_exposure: &nom_exp,
                 true_exposure: &true_exp,
                 roi_bbox_norm: scene.roi_bbox_norm,
-                mode,
-                timestamp_ms: if is_pre {
+                mode: freq.mode,
+                timestamp_ms: if freq.is_pre {
                     -pl.s1_phase_u_ms()
                 } else {
                     pl.time_ms
                 },
-                coadded_frames: coadd,
+                coadded_frames: freq.coadd,
                 corr_mode: cfg.corr_mode,
                 gyro_rad_s: gyro,
-                is_pre_s1_cached: is_pre,
+                is_pre_s1_cached: freq.is_pre,
                 frame_age_ms: age_ms,
-                in_motion_blur_um: blur_um,
-                lens_velocity_pps: vel_pps,
-                pan_parallax_bias_um: if is_pre {
+                in_motion_blur_um: freq.obs_blur_um,
+                lens_velocity_pps: freq.vel_pps,
+                pan_parallax_bias_um: if in_pre_pan {
                     setup.pre_s1_pan_bias_um
                 } else {
                     0.0
@@ -1901,13 +1994,52 @@ fn eval_rgbd_2d_trial(
     };
 
     let idle = plant.idle_lv_mode();
-    let mut pre_obs = sample_at(&plant, idle, 1, true, 0.0, 0.0, scratch, &mut rng);
-    if let Some(pre_cmd) = controller.observe_pre_s1(&pre_obs) {
-        plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
-        pre_obs = sample_at(&plant, idle, 1, true, 0.0, 0.0, scratch, &mut rng);
-    }
+    let pre_obs = sample_at(
+        &plant,
+        RgbdFrameReq {
+            mode: idle,
+            coadd: 1,
+            is_pre: true,
+            t_mid_ms: -plant.pre_s1_frame_age_ms(),
+            true_blur_um: 0.0,
+            obs_blur_um: 0.0,
+            vel_pps: 0.0,
+        },
+        scratch,
+        &mut rng,
+    );
+    let on_s1_cache = if let Some(pre_cmd) = controller.observe_pre_s1(&pre_obs) {
+        let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
+        if rec.motor_pulses_moved > 0 {
+            let t_lv = idle.period_ms();
+            let rem_before_s1 = plant.s1_phase_u_ms() - (GR4_MIN_COMPUTE_MS + rec.elapsed_ms);
+            if rem_before_s1 >= t_lv {
+                let exp_ms = gr4_exposure_time_s(setup.ev, af_ap, idle) * 1e3;
+                Some(sample_at(
+                    &plant,
+                    RgbdFrameReq {
+                        mode: idle,
+                        coadd: 1,
+                        is_pre: true,
+                        t_mid_ms: -(rem_before_s1 - t_lv + 0.5 * exp_ms),
+                        true_blur_um: 0.0,
+                        obs_blur_um: 0.0,
+                        vel_pps: 0.0,
+                    },
+                    scratch,
+                    &mut rng,
+                ))
+            } else {
+                None
+            }
+        } else {
+            Some(pre_obs)
+        }
+    } else {
+        Some(pre_obs)
+    };
 
-    let mut cmd = controller.on_s1(Some(&pre_obs));
+    let mut cmd = controller.on_s1(on_s1_cache.as_ref());
     let mut final_status = AfStatus::Failed;
     for _ in 0..MAX_EPISODE_STEPS {
         let tr = plant.execute(cmd);
@@ -1918,11 +2050,15 @@ fn eval_rgbd_2d_trial(
         let active = plant.active_mode();
         let fobs = sample_at(
             &plant,
-            active,
-            tr.coadd_frames,
-            false,
-            tr.in_motion_blur_um,
-            tr.lens_velocity_pps,
+            RgbdFrameReq {
+                mode: active,
+                coadd: tr.coadd_frames,
+                is_pre: false,
+                t_mid_ms: tr.integration_mid_ms,
+                true_blur_um: tr.in_motion_blur_um,
+                obs_blur_um: tr.obs_in_motion_blur_um,
+                vel_pps: tr.lens_velocity_pps,
+            },
             scratch,
             &mut rng,
         );
@@ -1932,7 +2068,7 @@ fn eval_rgbd_2d_trial(
     let final_rel = plant.optical_pulse() - GR4_INF_PULSE;
     let err_um = (plant.optical_extension_um() - scene.subject_z_um).abs();
     let coc_um = gr4_coc_um(err_um, cfg.shooting_aperture_f);
-    let mtf50_ratio = scene.mtf50_ratio_at_pulse(final_rel, coc_um);
+    let mtf50_ratio = mtf_scene.mtf50_ratio_at_pulse(final_rel, coc_um);
     let locked = final_status == AfStatus::Locked;
 
     RawTrial {
@@ -1956,19 +2092,17 @@ fn eval_rgbd_2d_trial(
 fn eval_rgbd_2d_oracle(
     setup: &Rgbd2dTrialSetup,
     scene: &PreparedRgbdScene,
-    spec: &CameraSpec,
-    cfg: &ParetoConfig,
+    mtf_scene: &PreparedRgbdScene,
+    ectx: Rgbd2dEvalCtx<'_>,
     mode: OraclePreS1Mode,
     alpha: f64,
-    realism: PlantRealism,
 ) -> RawTrial {
+    let Rgbd2dEvalCtx {
+        spec, cfg, realism, ..
+    } = ectx;
     let tol = Gr4PlantTolerance::sample(realism, setup.trial_seed);
     let mut rng = SimRng::from_seed(setup.trial_seed ^ 0x2D0F_AC1E_6835_CAFE);
-    let n_eff = if setup.has_pdaf && !setup.is_horiz_only {
-        432.0
-    } else {
-        0.0
-    };
+    let n_eff = setup.pdaf_n_eff_px;
     let env = PhysicsOracleEnvelope::from_alpha(alpha);
     let res = env.evaluate(
         &PhysicsOracleInput {
@@ -1988,7 +2122,7 @@ fn eval_rgbd_2d_oracle(
         &mut rng,
     );
     let final_rel = res.final_optical_pulse - GR4_INF_PULSE;
-    let mtf50_ratio = scene.mtf50_ratio_at_pulse(final_rel, res.coc_um);
+    let mtf50_ratio = mtf_scene.mtf50_ratio_at_pulse(final_rel, res.coc_um);
     RawTrial {
         latency_ms: res.latency_ms,
         locked: true,
@@ -2021,16 +2155,27 @@ fn run_rgbd_2d_pareto(
         cfg.geom,
         cfg.threads,
     )?;
-    // Always prepare 2D AF optics at GR IV's open-aperture AF f/2.8 and exact 7.320 um/p scale.
+    // Always prepare 2D AF optics at GR IV's open-aperture AF f/2.8 and exact 7.320 um/p scale;
+    // when stopped down (`--aperture > 2.8`), evaluate final capture MTF50 on a separate lazy
+    // capture-aperture renderer so `mtf50_ratio` matches the stopped-down `coc_um`.
+    let af_ap = spec.optics.max_aperture_f;
     let scenes = par_map_indexed(&patches, cfg.threads, |_, p| {
-        PreparedRgbdScene::new_with_um_per_pulse(
-            p,
-            spec,
-            spec.optics.max_aperture_f,
-            GR4_UM_PER_PULSE,
-        )
+        PreparedRgbdScene::new_with_um_per_pulse(p, spec, af_ap, GR4_UM_PER_PULSE)
     });
-    let setups = build_rgbd_setups(&scenes, spec, &cfg.ev_ladder, cfg.base_seed);
+    let stopped_mtf_scenes = if (cfg.shooting_aperture_f - af_ap).abs() > 1e-6 {
+        Some(par_map_indexed(&patches, cfg.threads, |_, p| {
+            PreparedRgbdScene::new_with_um_per_pulse(
+                p,
+                spec,
+                cfg.shooting_aperture_f,
+                GR4_UM_PER_PULSE,
+            )
+        }))
+    } else {
+        None
+    };
+    let mtf_scenes = stopped_mtf_scenes.as_deref().unwrap_or(&scenes);
+    let setups = build_rgbd_setups(&scenes, spec, cal, &cfg.ev_ladder, cfg.base_seed);
 
     let mut points = Vec::new();
     let mut total_safety_violations = 0u32;
@@ -2061,6 +2206,7 @@ fn run_rgbd_2d_pareto(
                         },
                         st,
                         &scenes[st.scene_idx],
+                        &mtf_scenes[st.scene_idx],
                         &mut scratch,
                         &mut ctrl,
                     )
@@ -2096,7 +2242,19 @@ fn run_rgbd_2d_pareto(
                     format!("crb_{oa:.3}")
                 };
                 let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
-                    eval_rgbd_2d_oracle(st, &scenes[st.scene_idx], spec, cfg, mode, oa, realism)
+                    eval_rgbd_2d_oracle(
+                        st,
+                        &scenes[st.scene_idx],
+                        &mtf_scenes[st.scene_idx],
+                        Rgbd2dEvalCtx {
+                            spec,
+                            cal,
+                            cfg,
+                            realism,
+                        },
+                        mode,
+                        oa,
+                    )
                 });
                 let pt = summarize_trials(
                     TrialSummaryMeta {
@@ -2264,6 +2422,7 @@ fn compute_headline_67p_anchor(spec: &CameraSpec, base_seed: u64) -> Vec<Headlin
             post_s1_gyro_rms_rad_s: 0.004,
             pre_s1_gyro_rad_s: [0.003, -0.002],
             pre_s1_pan_bias_um: 0.0,
+            macro_mode: false,
             subject_hint: None,
         };
         let mean_u = 0.5 * gr4_idle_lv_mode(ev, af_ap).period_ms();
@@ -2374,7 +2533,18 @@ pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError
         af_aperture_f: spec.optics.max_aperture_f,
         shooting_aperture_f: cfg.shooting_aperture_f,
         t_s2_capture_overhead_ms: cfg.t_s2_capture_overhead_ms,
-        t_s2_capture_overhead_provenance: S2_OVERHEAD_PROVENANCE.to_string(),
+        t_s2_capture_overhead_provenance: if (cfg.t_s2_capture_overhead_ms
+            - DEFAULT_T_S2_CAPTURE_OVERHEAD_MS)
+            .abs()
+            <= 1e-9
+        {
+            S2_OVERHEAD_PROVENANCE.to_string()
+        } else {
+            format!(
+                "caller_override_{:.3}ms_s2_capture_overhead",
+                cfg.t_s2_capture_overhead_ms
+            )
+        },
         false_lock_cap_pct: cfg.false_lock_cap_pct,
         hypervolume_reference: HypervolumeRef::default(),
         split_lock_sha256: split_sha,
@@ -2722,5 +2892,92 @@ mod tests {
                 ora.hv_3d
             );
         }
+    }
+
+    #[test]
+    fn p1_6_off_center_roi_never_intersects_imx571_pdaf_and_config_guards_work() {
+        let spec = CameraModel::Kb636.spec();
+        let mut saw_lr = false;
+        let mut saw_tb = false;
+        for seed in 0..512u64 {
+            let ts =
+                generate_gr4_regime_trial(&spec, ScenarioKind::OffCenterRoi, seed, 20_261_224, 2.8);
+            let [cx, cy] = ts.scene.roi_norm;
+            let bbox = gr4_regime_roi_bbox_norm(ts.scene.roi_norm);
+            assert!(
+                !spec.pdaf.contains_normalized(cx, cy),
+                "seed {seed}: OffCenterRoi center [{cx:.4}, {cy:.4}] fell inside IMX571_PDAF"
+            );
+            assert!(
+                !roi_has_any_pdaf(&spec, bbox),
+                "seed {seed}: OffCenterRoi 3x3 bbox {bbox:?} intersected IMX571_PDAF"
+            );
+            if !(0.05..=0.95).contains(&cx) {
+                saw_lr = true;
+            }
+            if !(0.13..=0.87).contains(&cy) {
+                saw_tb = true;
+            }
+        }
+        assert!(
+            saw_lr && saw_tb,
+            "OffCenterRoi must sample both left/right and top/bottom outer-37% strips"
+        );
+
+        let macro_ts =
+            generate_gr4_regime_trial(&spec, ScenarioKind::MacroInfinityJump, 0, 20_261_224, 2.8);
+        assert!(macro_ts.scene.macro_mode);
+
+        // Non-finite EV rejected; custom S2 overhead updates provenance; base_seed perturbs trials.
+        let mut bad = ParetoConfig {
+            ev_ladder: vec![12.0, f64::NAN],
+            ..ParetoConfig::default()
+        };
+        assert!(matches!(
+            bad.resolve_operating_points(),
+            Err(ParetoError::InvalidConfig(_))
+        ));
+        bad.ev_ladder = vec![12.0, f64::INFINITY];
+        assert!(matches!(
+            bad.resolve_operating_points(),
+            Err(ParetoError::InvalidConfig(_))
+        ));
+
+        let rep_custom = run_gr4_pareto(&ParetoConfig {
+            split: ParetoSplit::Val,
+            benchmark: ParetoBenchmark::Regimes,
+            t_s2_capture_overhead_ms: 12.5,
+            custom_alpha_grid: Some(vec![0.55]),
+            regime_total_seeds: 20,
+            threads: 2,
+            ..ParetoConfig::default()
+        })
+        .unwrap();
+        assert!(
+            rep_custom
+                .t_s2_capture_overhead_provenance
+                .starts_with("caller_override_12.500ms"),
+            "unexpected provenance: {}",
+            rep_custom.t_s2_capture_overhead_provenance
+        );
+
+        let rep_other_seed = run_gr4_pareto(&ParetoConfig {
+            split: ParetoSplit::Val,
+            benchmark: ParetoBenchmark::Regimes,
+            base_seed: 99_999_991,
+            t_s2_capture_overhead_ms: 12.5,
+            custom_alpha_grid: Some(vec![0.55]),
+            regime_total_seeds: 20,
+            threads: 2,
+            ..ParetoConfig::default()
+        })
+        .unwrap();
+        assert_ne!(
+            rep_custom.regimes_14.unwrap().points[0].p50_ms.to_bits(),
+            rep_other_seed.regimes_14.unwrap().points[0]
+                .p50_ms
+                .to_bits(),
+            "base_seed must deterministically perturb generated trials"
+        );
     }
 }

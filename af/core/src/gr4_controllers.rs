@@ -57,50 +57,72 @@ fn clamp_opt_pulse(ctx: &Gr4ControllerContext, opt_pulse: i32) -> i32 {
     opt_pulse.clamp(ctx.inf_pulse, GR4_SOFT_MAX_PULSE)
 }
 
-/// Extracts noise-subtracted, flicker-normalized high-band CDAF signal and noise-sd estimate.
-/// When 2D directional/tile `CdafDetail` is present, combines horizontal + vertical gradients
-/// (so pure horizontal stripes register full contrast) and weights by `tile_mask` if active.
-fn extract_cdaf_fv(obs: &AfObservation, include_vertical: bool, tile_mask: u16) -> (f64, f64) {
-    let luma = obs.cdaf.luma.max(0.08);
+/// Extracts noise-subtracted high-band CDAF signal and 1-sigma sampling uncertainty.
+///
+/// Honors [`crate::types::CdafDetail`]'s exact axis normalization (`E[fv_hi_h | noise] =
+/// E[fv_hi_v | noise] = noise_floor_est`, `fv_hi = 0.5 * (fv_hi_h + fv_hi_v)`) so flat pure-noise
+/// frames have zero-mean residual (`peak_snr ~ |N(0, 1)|`) regardless of `include_vertical`, ISO,
+/// sensor mode, or partial `tile_mask`.
+pub fn extract_cdaf_fv(obs: &AfObservation, include_vertical: bool, tile_mask: u16) -> (f64, f64) {
     if let Some(d) = &obs.cdaf.detail {
         if tile_mask != 0 && tile_mask != SubjectHint::ALL_TILES_MASK {
             let mut sig = 0.0_f64;
-            let mut var = 0.0_f64;
+            let mut sum_nf_sq = 0.0_f64;
             let mut n = 0.0_f64;
             for ti in 0..9usize {
                 if (tile_mask & (1 << ti)) != 0 && d.tile_clipped_frac[ti] < 0.35 {
-                    let nf = d.tile_noise_floor[ti].max(1e-9);
-                    let s = (d.tile_fv_hi[ti] - nf).max(0.0);
-                    sig += s;
-                    var += nf * nf;
+                    let nf = d.tile_noise_floor[ti].max(1e-12);
+                    sig += (d.tile_fv_hi[ti] - nf).max(0.0);
+                    sum_nf_sq += nf * nf;
                     n += 1.0;
                 }
             }
             if n > 0.0 {
-                let sd = (d.noise_sd_hi_est * (n / 9.0).sqrt())
-                    .max(var.sqrt() * 0.08)
-                    .max(1e-9);
-                return (sig / n, sd);
+                // Averaging `n` of 9 subwindows scales sampling SD by `sqrt(9 / n)`.
+                let sd_roi = d.noise_sd_hi_est * (9.0 / n).sqrt();
+                let sd_tiles = (sum_nf_sq.sqrt() / n) * 0.05;
+                return (sig / n, sd_roi.max(sd_tiles).max(1e-12));
             }
         }
-        let raw_fv = if include_vertical {
-            d.fv_hi_h + d.fv_hi_v
+        let (raw_fv, sd_scale) = if include_vertical {
+            (0.5 * (d.fv_hi_h + d.fv_hi_v), 1.0)
         } else {
-            // Stock `ContrastH1Data` is horizontal-band dominated with weaker vertical coupling.
-            d.fv_hi_h + 0.35 * d.fv_hi_v
+            // Stock `ContrastH1Data` is horizontal-band dominated with weaker vertical coupling;
+            // convex weights `(1, 0.35) / 1.35` preserve unit additive noise-floor expectation.
+            const W_H: f64 = 1.0 / 1.35;
+            const W_V: f64 = 0.35 / 1.35;
+            let sd_k = (2.0 * (W_H * W_H + W_V * W_V)).sqrt();
+            (W_H * d.fv_hi_h + W_V * d.fv_hi_v, sd_k)
         };
-        let nf_scale = if include_vertical { 1.0 } else { 0.675 };
-        let nf = (obs.cdaf.noise_floor_est * nf_scale).max(1e-9);
+        let nf = obs.cdaf.noise_floor_est.max(1e-12);
         let sig = (raw_fv - nf).max(0.0);
-        let sd = (d.noise_sd_hi_est * nf_scale).max(1e-9);
+        let sd = (d.noise_sd_hi_est * sd_scale).max(1e-12);
         (sig, sd)
     } else {
-        let nf = obs.cdaf.noise_floor_est.max(1e-6);
-        let raw = obs.cdaf.fv_hi / luma;
-        let sig = (raw - nf).max(0.0);
+        let nf = obs.cdaf.noise_floor_est.max(1e-12);
+        let sig = (obs.cdaf.fv_hi - nf).max(0.0);
         let sd =
-            ((0.085 * nf + 0.025 * sig) / f64::from(obs.coadded_frames.max(1)).sqrt()).max(1e-6);
+            ((0.085 * nf + 0.025 * sig) / f64::from(obs.coadded_frames.max(1)).sqrt()).max(1e-12);
         (sig, sd)
+    }
+}
+
+/// Rescales a pre-switch `SM=9` seed CDAF sample onto the post-switch CAF readout's brightness
+/// scale (`fv_sig ∝ luma²`) when shorter `T_VD(CAF)` underexposes past the ISO ceiling (e.g.
+/// `EV -4` `SM=9 SVR=3` -> `SM=20 SVR=1`). No-op when AE holds matched brightness across modes.
+#[inline]
+fn align_seed_caf_sample_luma(
+    samples: &mut [(i32, f64)],
+    seed_luma: &mut Option<f64>,
+    cur_luma: f64,
+) {
+    if let Some(l0) = seed_luma.take() {
+        if samples.len() == 1 && l0 > 1e-3 && cur_luma > 1e-4 {
+            let ratio = cur_luma / l0;
+            if !(0.92..=1.08).contains(&ratio) {
+                samples[0].1 *= (ratio * ratio).clamp(1e-3, 64.0);
+            }
+        }
     }
 }
 
@@ -284,6 +306,7 @@ pub struct StockGr4V121 {
     state: StockState,
     caf_mode: SensorModeRequest,
     caf_samples: Vec<(i32, f64)>,
+    seed_caf_luma: Option<f64>,
     last_noise_sd: f64,
     zaf_verified: bool,
 }
@@ -310,6 +333,7 @@ impl StockGr4V121 {
             state: StockState::Phase1Zaf,
             caf_mode: SensorModeRequest::new(Gr4SensorMode::Sm26Caf400, 0),
             caf_samples: Vec::with_capacity(MAX_CAF_SAMPLES),
+            seed_caf_luma: None,
             last_noise_sd: 1.0,
             zaf_verified: false,
         }
@@ -345,6 +369,11 @@ impl StockGr4V121 {
     }
 
     fn record_caf(&mut self, frame: &AfFrameObs) -> (i32, f64) {
+        align_seed_caf_sample_luma(
+            &mut self.caf_samples,
+            &mut self.seed_caf_luma,
+            frame.obs.cdaf.luma,
+        );
         let opt = nominal_opt_pulse(&frame.obs, self.ctx.base.spec.lens.backlash_pulses);
         let (fv, sd) = extract_cdaf_fv(&frame.obs, false, 0);
         self.last_noise_sd = sd;
@@ -388,7 +417,11 @@ impl StockGr4V121 {
     fn enter_pure_caf(&mut self, frame: &AfFrameObs) -> Gr4AfCommand {
         self.caf_mode = gr4_retail_caf_mode_from_gains(&frame.caf_gain_q13);
         self.caf_samples.clear();
+        self.seed_caf_luma = None;
         let (cur_opt, _) = self.record_caf(frame);
+        if self.caf_mode.normalized() != frame.active_mode().normalized() {
+            self.seed_caf_luma = Some(frame.obs.cdaf.luma);
+        }
         let row = self.caf_mode.mode.caf_table_row(self.caf_mode.svr);
         let cap_um = f64::from(self.ctx.base.spec.caf.defoc_cap[row]).max(1_200.0);
         let span_p = ((cap_um / self.ctx.base.um_per_pulse).round() as i32).clamp(160, 530);
@@ -434,6 +467,7 @@ impl Gr4AfController for StockGr4V121 {
         self.state = StockState::Phase1Zaf;
         self.caf_mode = SensorModeRequest::new(Gr4SensorMode::Sm26Caf400, 0);
         self.caf_samples.clear();
+        self.seed_caf_luma = None;
         self.last_noise_sd = 1.0;
         self.zaf_verified = false;
     }
@@ -503,7 +537,11 @@ impl Gr4AfController for StockGr4V121 {
                 // Mandatory Phase 2 CAF switch via retail Q13 gain ladder (ISO 6400 entry + ISO 1600 stepdown).
                 self.caf_mode = gr4_retail_caf_mode_from_gains(&frame.caf_gain_q13);
                 self.caf_samples.clear();
+                self.seed_caf_luma = None;
                 self.record_caf(frame);
+                if self.caf_mode.normalized() != frame.active_mode().normalized() {
+                    self.seed_caf_luma = Some(frame.obs.cdaf.luma);
+                }
                 // Probe 1 continues in `motor_dir` by exact `16p` (staying inside soft bounds).
                 let preferred = frame.obs.motor_dir.sign();
                 let next_motor = frame.obs.commanded_pulse + preferred * GR4_FINE_CAF_STEP_PULSES;
@@ -534,6 +572,11 @@ impl Gr4AfController for StockGr4V121 {
                 mut flipped,
                 mut drops,
             } => {
+                align_seed_caf_sample_luma(
+                    &mut self.caf_samples,
+                    &mut self.seed_caf_luma,
+                    frame.obs.cdaf.luma,
+                );
                 let anchor_opt = self.caf_samples.first().map_or(cur_opt, |s| s.0);
                 let prev_best = self.caf_samples.iter().map(|s| s.1).fold(0.0_f64, f64::max);
                 let (_, fv) = self.record_caf(frame);
@@ -591,6 +634,11 @@ impl Gr4AfController for StockGr4V121 {
                 max_opt,
                 flipped,
             } => {
+                align_seed_caf_sample_luma(
+                    &mut self.caf_samples,
+                    &mut self.seed_caf_luma,
+                    frame.obs.cdaf.luma,
+                );
                 let start_opt = self.caf_samples.first().map_or(cur_opt, |s| s.0);
                 let prev_best = self.caf_samples.iter().map(|s| s.1).fold(0.0_f64, f64::max);
                 let (_, fv) = self.record_caf(frame);
@@ -799,7 +847,7 @@ pub struct Gr4Day0Params {
     pub caf_min_peak_snr: f64,
     /// Gyro smear veto threshold (px) during CDAF sampling.
     pub caf_gyro_veto_px: f64,
-    /// Enable 2-frame stationary co-add in low light (`EV <= 0.5`) when single-frame PDAF is marginal.
+    /// Enable 2-frame stationary co-add in low light (`EV <= 1.5`) when single-frame PDAF is marginal.
     pub allow_low_light_coadd: bool,
     /// Search budget (ms) before failing cleanly rather than hunting indefinitely.
     pub budget_ms: f64,
@@ -823,8 +871,8 @@ impl Gr4Day0Params {
         Self {
             rung,
             alpha: a,
-            min_pdaf_conf: lerp(0.18, 0.58, a),
-            max_pdaf_sigma_um: lerp(72.0, 28.0, a),
+            min_pdaf_conf: lerp(0.18, 0.36, a),
+            max_pdaf_sigma_um: lerp(72.0, 58.0, a),
             max_lock_sigma_um: lerp(38.0, 13.5, a),
             min_pkr: lerp(0.13, 0.28, a),
             min_hv_ratio: 0.12,
@@ -909,6 +957,7 @@ pub struct Gr4Day0Controller {
     coadded_initial: bool,
     caf_mode: SensorModeRequest,
     caf_samples: Vec<(i32, f64)>,
+    seed_caf_luma: Option<f64>,
     last_noise_sd: f64,
 }
 
@@ -921,6 +970,7 @@ impl Gr4Day0Controller {
             coadded_initial: false,
             caf_mode: SensorModeRequest::new(Gr4SensorMode::Sm26Caf400, 0),
             caf_samples: Vec::with_capacity(MAX_CAF_SAMPLES),
+            seed_caf_luma: None,
             last_noise_sd: 1.0,
         }
     }
@@ -945,26 +995,14 @@ impl Gr4Day0Controller {
         if !frame.pdaf_enabled {
             return FusedPhase::invalid(false);
         }
-        let pdaf = &self.ctx.base.spec.pdaf;
-        let is_2d = frame.obs.cdaf.detail.is_some();
-        let gate = if is_2d {
-            if frame.obs.coadded_frames > 1 {
-                4.6
-            } else {
-                5.0
-            }
+        let gate = if frame.obs.coadded_frames > 1 {
+            4.6
         } else {
-            0.85 * f64::from(pdaf.corr_gate_num_primary) / f64::from(pdaf.corr_gate_den)
+            5.0
         };
-        let min_conf = if is_2d {
-            self.params.min_pdaf_conf.min(0.36)
-        } else {
-            self.params.min_pdaf_conf
-        };
+        let min_conf = self.params.min_pdaf_conf;
         let subj_mask = Self::subject_mask(frame);
-        let sigma_cap = if is_2d {
-            self.params.max_pdaf_sigma_um.max(58.0)
-        } else if is_verify {
+        let sigma_cap = if is_verify {
             self.params.max_pdaf_sigma_um * 1.15
         } else {
             self.params.max_pdaf_sigma_um
@@ -1012,7 +1050,7 @@ impl Gr4Day0Controller {
         }
 
         // Near-subject cluster selection: sort by descending `phase_defocus_um` (larger z' = closer)
-        // and prefer the nearest coherent cluster when foreground & background separate by > 42 µm.
+        // and prefer the nearest coherent cluster when foreground & background separate by > 55 µm.
         for i in 1..n {
             let mut j = i;
             while j > 0 && cands[j].0 > cands[j - 1].0 {
@@ -1286,6 +1324,7 @@ impl Gr4Day0Controller {
     fn enter_caf_fallback(&mut self, frame: &AfFrameObs, local_around_cur: bool) -> Gr4AfCommand {
         self.caf_mode = self.select_caf_mode(frame);
         self.caf_samples.clear();
+        self.seed_caf_luma = None;
         let cur_opt = nominal_opt_pulse(&frame.obs, self.ctx.base.spec.lens.backlash_pulses);
         let mask = Self::subject_mask(frame);
         let (fv, sd) = extract_cdaf_fv(&frame.obs, true, mask);
@@ -1298,14 +1337,18 @@ impl Gr4Day0Controller {
                 && frame.frame_age_ms <= self.params.pre_s1_max_age_ms);
         if pre_ok && smear <= self.params.caf_gyro_veto_px {
             self.caf_samples.push((cur_opt, fv));
+            if self.caf_mode.normalized() != frame.active_mode().normalized() {
+                self.seed_caf_luma = Some(frame.obs.cdaf.luma);
+            }
         }
 
         if local_around_cur {
-            // Post-PDAF local high-speed fine CDAF bracket (±2*step around the phase-landed pulse)
-            // instead of abandoning the verified PDAF neighborhood with a wide coarse sweep.
+            // Post-PDAF local symmetric 3-point fine CDAF bracket (`center - step`, `center`,
+            // `center + step`) instead of abandoning the verified PDAF neighborhood.
             let step_p = GR4_FINE_CAF_STEP_PULSES.max(4);
-            let start_opt = clamp_opt_pulse(&self.ctx, cur_opt - 2 * step_p);
+            let start_opt = clamp_opt_pulse(&self.ctx, cur_opt - step_p);
             self.caf_samples.clear();
+            self.seed_caf_luma = None;
             self.state = Day0State::CafFine {
                 center_opt: cur_opt,
                 step_p,
@@ -1373,6 +1416,7 @@ impl Gr4AfController for Gr4Day0Controller {
         self.coadded_initial = false;
         self.caf_mode = SensorModeRequest::new(Gr4SensorMode::Sm26Caf400, 0);
         self.caf_samples.clear();
+        self.seed_caf_luma = None;
         self.last_noise_sd = 1.0;
     }
 
@@ -1564,6 +1608,11 @@ impl Gr4AfController for Gr4Day0Controller {
                         discard_inflight: false,
                     };
                 }
+                align_seed_caf_sample_luma(
+                    &mut self.caf_samples,
+                    &mut self.seed_caf_luma,
+                    frame.obs.cdaf.luma,
+                );
                 let start_opt = self.caf_samples.first().map_or(cur_opt, |s| s.0);
                 let mask = Self::subject_mask(frame);
                 let (fv, sd) = extract_cdaf_fv(&frame.obs, true, mask);
