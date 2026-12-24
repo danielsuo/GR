@@ -18,7 +18,8 @@ import argparse
 import json
 import re
 import subprocess
-from collections import Counter
+from collections import Counter, deque
+from collections.abc import Iterable
 from pathlib import Path
 
 REQUIRED_OPS = (
@@ -78,6 +79,11 @@ CATS = (
 INSN_LINE_RE = re.compile(
     r"^0x([0-9a-f]+):\s+(?:[0-9a-f]{4,8}\s+)+([a-z][a-z0-9.]*)"
 )
+OBJD_ADDR_RE = re.compile(r"^0x([0-9a-f]+):\s*$")
+OBJD_HEX_RE = re.compile(r"^OBJD-T:\s*([0-9a-fA-F]+)\s*$")
+OBJDUMP_INSN_RE = re.compile(
+    r"^\s*([0-9a-f]+):\s+((?:[0-9a-f]{2,8}[ ]*)+)\t([a-z][a-z0-9.]*)"
+)
 TRACE_RE = re.compile(r"^Trace \d+: (0x[0-9a-f]+) \[[0-9a-f]+/([0-9a-f]+)/")
 
 
@@ -99,7 +105,7 @@ def classify_mnemonic(mn: str) -> str:
     return "scalar_alu_branch"
 
 
-def audit_static_isa(objdump: str, elf: Path) -> dict:
+def audit_static_isa(objdump: str, elf: Path) -> tuple[dict, dict[int, tuple[int, str]]]:
     dis = subprocess.check_output(
         [objdump, "-d", "--mcpu=cortex-a7", "--mattr=+neon,+vfp4", "--demangle", str(elf)],
         text=True,
@@ -131,13 +137,16 @@ def audit_static_isa(objdump: str, elf: Path) -> dict:
             raise SystemExit(f"ISA FAIL: {fn} missing AAPCS-VFP vpush for d8+: {m.group(1)}")
         aapcs_ok[fn] = True
 
-    # Count static instructions inside gr_af_vision::* symbols (and check 0 fp in hot path).
+    # Count static instructions inside gr_af_vision::* symbols (and check 0 fp in hot path),
+    # and index every static ELF instruction (addr -> (nbytes, mnemonic)) so QEMU builds
+    # compiled without capstone (which emit `OBJD-T:` raw TB hex) decode identically.
     in_vision = False
     in_hot = False
     cur_sym = ""
     vision_static_insns = 0
     hot_static_insns = 0
     hot_fp_hits = []
+    insn_map: dict[int, tuple[int, str]] = {}
     for line in dis.splitlines():
         if line and line[0] in "0123456789abcdef" and line.endswith(">:"):
             lt = line.find("<")
@@ -145,6 +154,12 @@ def audit_static_isa(objdump: str, elf: Path) -> dict:
             in_vision = cur_sym.startswith("gr_af_vision::")
             in_hot = in_vision and "prob_to_q16" not in cur_sym and "fmt::" not in cur_sym
             continue
+        if "\t" in line:
+            om = OBJDUMP_INSN_RE.match(line)
+            if om is not None:
+                addr = int(om.group(1), 16)
+                nbytes = len(om.group(2).replace(" ", "")) // 2
+                insn_map[addr] = (nbytes, om.group(3))
         if in_vision and "\t" in line:
             parts = line.split("\t")
             if len(parts) >= 2:
@@ -166,42 +181,63 @@ def audit_static_isa(objdump: str, elf: Path) -> dict:
         "gr_af_vision_static_insns": vision_static_insns,
         "gr_af_vision_hot_static_insns": hot_static_insns,
         "gr_af_vision_hot_fp_insns": 0,
-    }
+    }, insn_map
 
 
-def trace_iters(
-    qemu: str, elf: Path, iters: int, weights: Path | None = None
+def decode_objd_tb(
+    start_pc: int, nbytes: int, insn_map: dict[int, tuple[int, str]]
+) -> dict[str, int]:
+    """Decode a capstone-less QEMU `OBJD-T:` TB span against the static ELF disassembly."""
+    counts: dict[str, int] = {}
+    cur = start_pc
+    end_pc = start_pc + nbytes
+    while cur < end_pc:
+        entry = insn_map.get(cur)
+        if entry is None:
+            raise SystemExit(
+                f"TRACE FAIL: OBJD-T TB [0x{start_pc:x}, 0x{end_pc:x}) "
+                f"missing objdump insn at 0x{cur:x}"
+            )
+        sz, mn = entry
+        cat = classify_mnemonic(mn)
+        counts[cat] = counts.get(cat, 0) + 1
+        counts["total"] = counts.get("total", 0) + 1
+        cur += sz
+    if cur != end_pc:
+        raise SystemExit(
+            f"TRACE FAIL: OBJD-T TB [0x{start_pc:x}, 0x{end_pc:x}) "
+            f"ended mid-instruction at 0x{cur:x}"
+        )
+    return counts
+
+
+def parse_trace_lines(
+    lines: Iterable[str], insn_map: dict[int, tuple[int, str]]
 ) -> tuple[Counter, int, Counter]:
-    cmd = [qemu, "-cpu", "cortex-a7", "-d", "in_asm,exec,nochain", str(elf)]
-    if weights is not None:
-        cmd.extend(["--weights", str(weights)])
-    cmd.extend(["trace", "--iters", str(iters)])
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1 << 20,
-    )
-    assert proc.stderr is not None
     tb_by_ptr: dict[str, tuple[str, dict[str, int]]] = {}
     tb_by_pc: dict[int, tuple[str, dict[str, int]]] = {}
     pending_pc: int | None = None
     pending_sym = ""
     pending_counts: dict[str, int] | None = None
+    pending_objd_pc: int | None = None
+    pending_objd_bytes = 0
     in_block = False
     last_translated: tuple[int, str, dict[str, int]] | None = None
+    recent: deque[str] = deque(maxlen=12)
 
     totals: Counter = Counter()
     by_sym: Counter = Counter()
     tb_execs = 0
 
-    for line in proc.stderr:
+    for line in lines:
+        recent.append(line.rstrip("\n"))
         if line.startswith("IN:"):
             in_block = True
             pending_pc = None
             pending_sym = line[3:].strip() or "<anon>"
             pending_counts = {}
+            pending_objd_pc = None
+            pending_objd_bytes = 0
             continue
         if in_block:
             if line.startswith("0x"):
@@ -213,8 +249,22 @@ def trace_iters(
                     assert pending_counts is not None
                     pending_counts[cat] = pending_counts.get(cat, 0) + 1
                     pending_counts["total"] = pending_counts.get("total", 0) + 1
+                else:
+                    am = OBJD_ADDR_RE.match(line)
+                    if am and pending_pc is None and pending_objd_pc is None:
+                        pending_objd_pc = int(am.group(1), 16)
+                        pending_objd_bytes = 0
+                continue
+            if line.startswith("OBJD-T:") and pending_objd_pc is not None:
+                hm = OBJD_HEX_RE.match(line)
+                if hm is None or len(hm.group(1)) % 2 != 0:
+                    raise SystemExit(f"TRACE FAIL: malformed OBJD-T line: {line.rstrip()!r}")
+                pending_objd_bytes += len(hm.group(1)) // 2
                 continue
             in_block = False
+            if pending_pc is None and pending_objd_pc is not None and pending_objd_bytes > 0:
+                pending_pc = pending_objd_pc
+                pending_counts = decode_objd_tb(pending_objd_pc, pending_objd_bytes, insn_map)
             if pending_pc is not None and pending_counts is not None:
                 tb_by_pc[pending_pc] = (pending_sym, pending_counts)
                 last_translated = (pending_pc, pending_sym, pending_counts)
@@ -231,7 +281,10 @@ def trace_iters(
             if entry is None:
                 entry = tb_by_pc.get(pc)
                 if entry is None:
-                    raise SystemExit(f"TRACE FAIL: unknown TB ptr={ptr} pc=0x{pc:x}")
+                    ctx = "\n  ".join(recent)
+                    raise SystemExit(
+                        f"TRACE FAIL: unknown TB ptr={ptr} pc=0x{pc:x}\n  {ctx}"
+                    )
                 tb_by_ptr[ptr] = entry
             sym, cnts = entry
             for k, v in cnts.items():
@@ -239,6 +292,29 @@ def trace_iters(
             by_sym[sym] += cnts.get("total", 0)
             tb_execs += 1
 
+    return totals, tb_execs, by_sym
+
+
+def trace_iters(
+    qemu: str,
+    elf: Path,
+    iters: int,
+    insn_map: dict[int, tuple[int, str]],
+    weights: Path | None = None,
+) -> tuple[Counter, int, Counter]:
+    cmd = [qemu, "-cpu", "cortex-a7", "-d", "in_asm,exec,nochain", str(elf)]
+    if weights is not None:
+        cmd.extend(["--weights", str(weights)])
+    cmd.extend(["trace", "--iters", str(iters)])
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1 << 20,
+    )
+    assert proc.stderr is not None
+    totals, tb_execs, by_sym = parse_trace_lines(proc.stderr, insn_map)
     rc = proc.wait()
     if rc != 0:
         raise SystemExit(f"TRACE FAIL: qemu-arm exited {rc}")
@@ -255,7 +331,7 @@ def main() -> None:
     ap.add_argument("--skip-dynamic", action="store_true")
     args = ap.parse_args()
 
-    static = audit_static_isa(args.objdump, args.elf)
+    static, insn_map = audit_static_isa(args.objdump, args.elf)
     report: dict = {
         "elf_name": args.elf.name,
         "elf_bytes": args.elf.stat().st_size,
@@ -265,8 +341,8 @@ def main() -> None:
     }
 
     if not args.skip_dynamic:
-        c1, tb1, s1 = trace_iters(args.qemu, args.elf, 1, args.weights)
-        c2, tb2, s2 = trace_iters(args.qemu, args.elf, 2, args.weights)
+        c1, tb1, s1 = trace_iters(args.qemu, args.elf, 1, insn_map, args.weights)
+        c2, tb2, s2 = trace_iters(args.qemu, args.elf, 2, insn_map, args.weights)
         delta = {k: int(c2[k] - c1[k]) for k in CATS}
         if delta["total"] <= 0:
             raise SystemExit(f"TRACE FAIL: non-positive frame delta {delta}")
