@@ -9,6 +9,8 @@ description = "no_std (+ alloc) Ricoh GR autofocus interface, stock baseline, an
 [features]
 default = ["std"]
 std = ["gr-fw/std", "serde/std"]
+# Pure `core`-only bare-metal GR IV A7RTOS RO-cave profile (`0` heap / no `extern crate alloc`).
+cave = []
 
 [dependencies]
 gr-fw = { path = "../../fw", default-features = false }

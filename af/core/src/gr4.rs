@@ -6,9 +6,11 @@
 //! telemetry and open-loop motor state — never hidden true focal plane, unit tolerances, scene
 //! depth, or dataset split.
 
-#[cfg(not(feature = "std"))]
+#[cfg(any(not(feature = "std"), feature = "cave"))]
 use crate::math::FloatExt;
-use crate::types::{AfObservation, AfStatus, ControllerContext, SubjectHint};
+#[cfg(not(feature = "cave"))]
+use crate::types::AfObservation;
+use crate::types::{AfStatus, ControllerContext, SubjectHint};
 use gr_fw::{CameraModel, CameraSpec};
 use serde::{Deserialize, Serialize};
 
@@ -525,13 +527,483 @@ pub fn gr4_motor_drive_profile(pulses: u32, pps: u16, continuous_same_dir: bool)
         return (dp / v, clamped);
     }
     let v_max = f64::from(GR4_ZAF_SLEW_PPS) * 1e-3;
-    let ramp_ms = GR4_RAMP_MS * ((v - v_pull) / (v_max - v_pull));
-    let ramped_ms = dp / v + ramp_ms;
-    let pull_ms = dp / v_pull;
-    if ramped_ms <= pull_ms {
-        (ramped_ms, clamped)
+    // Constant ramp slope `GR4_RAMP_MS / (v_max - v_pull) = 5.0 ms / kpps`: on 12..=31p short
+    // moves the optimal triangular peak rate is `v_opt = (dp / ramp_slope_ms).sqrt().clamp(v_pull, v)`,
+    // making move duration strictly non-increasing in requested `pps` across `1..=2,500 pps` while
+    // preserving exact `67p -> 31.800 ms` and `560p -> 229.000 ms` at `2,500 pps`.
+    let ramp_slope_ms = GR4_RAMP_MS / (v_max - v_pull);
+    let v_opt = (dp / ramp_slope_ms).sqrt().clamp(v_pull, v);
+    let drive_ms = dp / v_opt + ramp_slope_ms * (v_opt - v_pull);
+    let achieved_pps = ((v_opt * 1_000.0 + 0.5) as u32).clamp(1, u32::from(clamped)) as u16;
+    (drive_ms, achieved_pps)
+}
+
+// =============================================================================
+// Byte-verified Ricoh GR IV v1.21 S2 shutter-open, Mode-0 pre-S1 & H1/H11 specs
+// =============================================================================
+
+/// Cold-temperature safe focus stepping cap (`T <= 5.0 C`, pulses/s).
+pub const GR4_COLD_MAX_PPS: u16 = 1_500;
+/// `ZafWaveData` raw L/R + `Gr` circular ring-buffer capacity (slots).
+pub const GR4_ZAF_WAVE_RING_SLOTS: usize = 8;
+/// Full `ZafCorrelation` integer-shift SAD/ZNCC tap count (`shift ∈ -24..=+24`, center tap `24`).
+pub const GR4_ZAF_CORR_TAPS: usize = 49;
+/// Primary GR IV `v1.21` A7RTOS RO-executable code-cave capacity (`0x53002200..0x53004000`, `AP=6`).
+pub const GR4_PRIMARY_RO_CAVE_BYTES: usize = 7_680;
+/// Secondary reserve GR IV `v1.21` A7RTOS RO-executable cave (`0x53000d50..0x53002000`, `AP=6`).
+pub const GR4_SECONDARY_RO_CAVE_BYTES: usize = 4_784;
+
+/// Warm open-aperture `AF lock -> exposure start` base latency (`ms`, `f/2.8`, `SM=9`, `SVR=0`,
+/// ND & AE sequence unchanged): `2.0 ms` IMX571 still-service ready polls + `15.0 ms` leaf-shutter
+/// `ShutterControl` actuation.
+pub const GR4_S2_OPEN_BASE_MS: f64 = 17.0;
+/// Additional warm still-stop reset sleep incurred whenever AF finishes with `SVR >= 1` (`ms`).
+pub const GR4_S2_SVR_PENALTY_MS: f64 = 18.0;
+/// Minimum cold SLVS-EC standby/re-init overhead incurred on stock `SM=19..28 -> SM=9` revert (`ms`).
+pub const GR4_S2_SLVSEC_REINIT_MS: f64 = 3.0;
+/// `ApertureControl` pulse table indexed by `min(16, round((max(Av, 3.0) - 3.0) * 3) + 1)`.
+pub const GR4_APERTURE_STOPDOWN_PULSES: [u8; 17] = [
+    0, 0, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72,
+];
+/// Exact `ApertureControl` stepping rate (`20_250_000 / (118 << 7) = 1,340.704 pps`).
+pub const GR4_APERTURE_STEP_PPS: f64 = 20_250_000.0 / ((118u32 << 7) as f64);
+/// `ApertureControl` pre- and post-step settle pauses (`10.0 ms` each, `20.0 ms` total when `Δ > 0`).
+pub const GR4_APERTURE_SETTLE_TOTAL_MS: f64 = 20.0;
+
+/// Focus-stepper coil active power in `SetFocusCtrlMode(0)` at `4.5 V` (`W`: low / typ / high;
+/// `0.0 W` post-settle hold, versus `1,000 ms` `+0.278 mWh` hold in `mode=1/3/4`).
+pub const GR4_PRE_S1_COIL_W_LOW: f64 = 0.6;
+pub const GR4_PRE_S1_COIL_W_TYP: f64 = 1.0;
+pub const GR4_PRE_S1_COIL_W_HIGH: f64 = 1.8;
+/// Hard rolling duty-cycle ceiling for opt-in `SetFocusCtrlMode(0)` pre-S1 tracking (`<= 2.5%`,
+/// i.e. `<= 250 ms` energized per `10,000 ms` window, `<= 1.0 Hz`, `>= 250 ms` cooldown).
+pub const GR4_PRE_S1_MAX_DUTY: f64 = 0.025;
+pub const GR4_PRE_S1_DUTY_WINDOW_MS: f64 = 10_000.0;
+pub const GR4_PRE_S1_MIN_PERIOD_MS: f64 = 1_000.0;
+pub const GR4_PRE_S1_MIN_COOLDOWN_MS: f64 = 250.0;
+pub const GR4_PRE_S1_MIN_STABLE_MS: f64 = 100.0;
+pub const GR4_PRE_S1_DEADBAND_PULSES: i32 = 4;
+/// Exact 6-step `BU24038GW` discrete accel table additive duration over flat `Δp / 2.5` (`ms`),
+/// yielding byte-exact `20p -> 20.77 ms` (`0.0058 mWh` @ `1.0 W`), `50p -> 32.77 ms`, `72p -> 41.57 ms`.
+pub const GR4_MODE0_6STEP_ACCEL_EXTRA_MS: f64 = 2.767;
+
+/// Core 3 -> A7RTOS dual-seqlock magic & protocol constants (`0x50ac0100`, `128 B` region).
+pub const GR4_CORE3_SEQLOCK_MAGIC: u32 = 0x4752_3456;
+pub const GR4_CORE3_SEQLOCK_VERSION: u32 = 1;
+pub const GR4_CORE3_SEQLOCK_MAX_BOXES: usize = 4;
+/// Maximum allowed RTOS `frame_id` lag before zero-wait stale-box rejection (`6` VDs = `100 ms` @ 60p).
+pub const GR4_CORE3_SEQLOCK_MAX_AGE_FRAMES: u32 = 6;
+/// Maximum seqlock read retries on torn write (`never spin`).
+pub const GR4_CORE3_SEQLOCK_MAX_RETRIES: u8 = 2;
+
+/// Expected `BreakColorProcess` VSYNC/PRO frame-done wait (`ms`, `0.5 * T_VD` avg) when exiting
+/// `ending_mode` into still capture (`0.0 ms` in `SM=9`; `+1.25/+2.50/+5.00/+10.00 ms` in `26/23/21/20`).
+#[inline]
+pub const fn gr4_s2_break_color_avg_ms(ending_mode: Gr4SensorMode) -> f64 {
+    match ending_mode {
+        Gr4SensorMode::Sm9Lv60 => 0.0,
+        Gr4SensorMode::Sm26Caf400
+        | Gr4SensorMode::Sm23Caf200
+        | Gr4SensorMode::Sm21Caf100
+        | Gr4SensorMode::Sm20Caf50 => 0.5 * ending_mode.period_ms(0),
+    }
+}
+
+/// Byte-verified GR IV `v1.21` `ApertureControl` stop-down duration (`ms`) from wide-open `f/2.8`
+/// AF to `shooting_aperture_f`: `f/2.8 -> 0.0 ms`, `f/3.2 -> 31.9 ms`, `f/4.0 -> 37.9 ms`,
+/// `f/5.6 -> 46.9 ms`, `f/8.0 -> 55.8 ms`, `f/11 -> 64.8 ms`, `f/16 -> 73.7 ms`.
+pub fn gr4_aperture_stopdown_ms(shooting_aperture_f: f64) -> f64 {
+    let f = if shooting_aperture_f.is_finite() {
+        shooting_aperture_f.clamp(2.8, 16.0)
     } else {
-        (pull_ms, GR4_CAF_SCAN_PPS)
+        2.8
+    };
+    if f <= 2.95 {
+        return 0.0;
+    }
+    let av = 2.0 * f.log2();
+    let av_clamped = av.max(3.0);
+    let idx = (((av_clamped - 3.0) * 3.0 + 0.5).floor() as usize + 1).min(16);
+    let pulses = GR4_APERTURE_STOPDOWN_PULSES[idx];
+    if pulses == 0 {
+        0.0
+    } else {
+        GR4_APERTURE_SETTLE_TOTAL_MS + 1_000.0 * f64::from(pulses) / GR4_APERTURE_STEP_PPS
+    }
+}
+
+/// Byte-verified GR IV `v1.21` `AF lock -> S2 shutter exposure start` mode + SVR + aperture chain (`ms`):
+/// - `SM=9` (`SVR=0`): `0.0 ms` mode handoff.
+/// - `SM=26/23/21/20` with H9 S2-held synthetic-ACK direct still handoff (`direct_s2_handoff = true`):
+///   warm SLVS-EC + `+1.25 / +2.50 / +5.00 / +10.00 ms` avg `BreakColorProcess` wait (no `SM->9` revert).
+/// - `SM=26/23/21/20` stock (`direct_s2_handoff = false`, `wait_unmasked_ae = false/true`):
+///   mandatory `SwitchLiveView(SM=9)` revert (`16.675 ms` unblock or `33.350 ms` 2-frame `[lvp+0x9c]`
+///   shift to first unmasked `OperateAeAwb`) + `BreakColorProcess` + `3.0 ms` cold SLVS-EC reset.
+/// - Ending with `SVR >= 1` adds `+18.0 ms` warm still-stop SVR reset regardless of mode.
+/// - Stopping down from `f/2.8` to `f/3.2..f/16` adds `31.9..73.7 ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Gr4S2LatencyBreakdown {
+    pub base_shutter_ms: f64,
+    pub break_color_ms: f64,
+    pub sm9_revert_ms: f64,
+    pub svr_reset_ms: f64,
+    pub aperture_stopdown_ms: f64,
+    pub total_lock_to_exposure_ms: f64,
+}
+
+pub fn gr4_s2_shutter_open_breakdown(
+    ending_mode: Gr4SensorMode,
+    ending_svr: u8,
+    shooting_aperture_f: f64,
+    direct_s2_handoff: bool,
+    wait_unmasked_ae: bool,
+) -> Gr4S2LatencyBreakdown {
+    let break_color_ms = gr4_s2_break_color_avg_ms(ending_mode);
+    let sm9_t_vd = Gr4SensorMode::Sm9Lv60.period_ms(0);
+    let sm9_revert_ms = if ending_mode == Gr4SensorMode::Sm9Lv60 || direct_s2_handoff {
+        0.0
+    } else {
+        let masked_vds = if wait_unmasked_ae { 2.0 } else { 1.0 };
+        masked_vds * sm9_t_vd + GR4_S2_SLVSEC_REINIT_MS
+    };
+    let svr_reset_ms = if ending_svr >= 1 {
+        GR4_S2_SVR_PENALTY_MS
+    } else {
+        0.0
+    };
+    let aperture_stopdown_ms = gr4_aperture_stopdown_ms(shooting_aperture_f);
+    let total_lock_to_exposure_ms =
+        GR4_S2_OPEN_BASE_MS + break_color_ms + sm9_revert_ms + svr_reset_ms + aperture_stopdown_ms;
+    Gr4S2LatencyBreakdown {
+        base_shutter_ms: GR4_S2_OPEN_BASE_MS,
+        break_color_ms,
+        sm9_revert_ms,
+        svr_reset_ms,
+        aperture_stopdown_ms,
+        total_lock_to_exposure_ms,
+    }
+}
+
+/// Computes `(t_on_ms, energy_mwh_typ)` for a `SetFocusCtrlMode(0)` + `cmd 0x590a(1)` 1-leg pre-S1
+/// focus move at `1.0 W` active `4.5 V` coil drive (`0.0 W` hold; `20p @ 2,500 pps -> 20.77 ms,
+/// 0.00577 mWh`, `50p -> 32.77 ms, 0.00910 mWh`, `72p -> 41.57 ms, 0.01155 mWh`).
+pub fn gr4_mode0_pre_s1_move_energy(pulses: u32, max_pps: u16) -> (f64, f64) {
+    if pulses == 0 {
+        return (0.0, 0.0);
+    }
+    let clamped = max_pps.clamp(1, GR4_ZAF_SLEW_PPS);
+    let dp = f64::from(pulses);
+    let v = f64::from(clamped) * 1e-3;
+    let accel_extra = if pulses <= 5 {
+        2.667
+    } else {
+        GR4_MODE0_6STEP_ACCEL_EXTRA_MS
+    };
+    let t_on_ms = GR4_RAMP_MS + dp / v + accel_extra + GR4_SETTLE_MS;
+    let energy_mwh = GR4_PRE_S1_COIL_W_TYP * t_on_ms / 3_600.0;
+    (t_on_ms, energy_mwh)
+}
+
+/// Wire-compatible `16 B` Core 3 `PersonHead-Nano` detection entry inside `0x50ac0100`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Core3SeqlockBox {
+    pub x0_q16: u16,
+    pub y0_q16: u16,
+    pub x1_q16: u16,
+    pub y1_q16: u16,
+    pub score_q15: u16,
+    /// `0` = head/eye-plane anchor, `1` = person/upper-torso anchor.
+    pub cls: u8,
+    pub track_id: u8,
+    /// Per-frame normalized box velocity (`Q15` signed fraction per 60p frame) for lead projection.
+    pub vx_q15: i16,
+    pub vy_q15: i16,
+}
+
+impl Core3SeqlockBox {
+    pub const ZERO: Self = Self {
+        x0_q16: 0,
+        y0_q16: 0,
+        x1_q16: 0,
+        y1_q16: 0,
+        score_q15: 0,
+        cls: 0,
+        track_id: 0,
+        vx_q15: 0,
+        vy_q15: 0,
+    };
+}
+
+/// Snapshot of a non-blocking `<= 2`-retry A7RTOS read of the `0x50ac0100` Core 3 seqlock block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Core3SeqlockRead {
+    pub seq_before: u32,
+    pub seq_after: u32,
+    pub magic: u32,
+    pub version: u32,
+    pub src_frame_id: u32,
+    pub n_boxes: u32,
+    pub flags: u32,
+    pub boxes: [Core3SeqlockBox; GR4_CORE3_SEQLOCK_MAX_BOXES],
+}
+
+/// Closed 5-mode zero-wait fallback reason when rejecting a `0x50ac0100` Core 3 seqlock snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Core3SeqlockFallback {
+    /// Mode 1: `seq` odd or `seq_before != seq_after` after at most 2 non-spinning attempts.
+    TornSequence,
+    /// Mode 2: `magic`/`version` mismatch (Core 3 booting, sleeping in `WFI`, or daemon inactive).
+    BadMagicOrVersion,
+    /// Mode 3: `(cur_frame_id - src_frame_id) > 6` (`> 100 ms` stale at `60 fps`).
+    StaleFrameAge,
+    /// Mode 4: `n_boxes == 0 || n_boxes > 4`, degenerate geometry, or all scores below threshold.
+    InvalidOrLowConfidence,
+    /// Mode 5: `AfPanDetect` flagged fast camera pan since `src_frame_id`.
+    FastPanInvalidated,
+}
+
+/// Validates up to [`GR4_CORE3_SEQLOCK_MAX_RETRIES`] non-blocking seqlock reads against all 5
+/// zero-wait failure modes and projects the highest-confidence valid box with `Δframe` velocity lead.
+/// Compact fixed-point (`Q0.16` / `Q0.15`, zero-float) decoded Core 3 subject anchor for the
+/// `7,680 B` bare-metal A7RTOS RO cave entrypoint (including precomputed `3×3` ROI tile mask).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Core3PriorQ16 {
+    pub bbox: Core3SeqlockBox,
+    pub tile_mask: u16,
+    pub age_frames: u8,
+}
+
+/// Pure-integer fixed-point `0x50ac0100` Core 3 seqlock decoder enforcing all 5 M2B `H11`
+/// fallback modes with bounded `<= 2` retries (`~180 B` Thumb-2, zero `f64`).
+pub fn decode_core3_seqlock_q16(
+    attempts: &[Core3SeqlockRead],
+    cur_frame_id: u32,
+    min_score_q15: u16,
+    fast_pan_since_src: bool,
+    roi_q16: [u16; 4],
+) -> Result<Core3PriorQ16, Core3SeqlockFallback> {
+    let max_tries = if attempts.len() < GR4_CORE3_SEQLOCK_MAX_RETRIES as usize {
+        attempts.len()
+    } else {
+        GR4_CORE3_SEQLOCK_MAX_RETRIES as usize
+    };
+    if max_tries == 0 {
+        return Err(Core3SeqlockFallback::BadMagicOrVersion);
+    }
+    let mut pkt_opt: Option<&Core3SeqlockRead> = None;
+    for s in attempts.iter().take(max_tries) {
+        if (s.seq_before & 1) == 0 && s.seq_before == s.seq_after {
+            pkt_opt = Some(s);
+            break;
+        }
+    }
+    let Some(pkt) = pkt_opt else {
+        return Err(Core3SeqlockFallback::TornSequence);
+    };
+    if pkt.magic != GR4_CORE3_SEQLOCK_MAGIC || pkt.version != GR4_CORE3_SEQLOCK_VERSION {
+        return Err(Core3SeqlockFallback::BadMagicOrVersion);
+    }
+    let age_frames = cur_frame_id.wrapping_sub(pkt.src_frame_id);
+    if age_frames > GR4_CORE3_SEQLOCK_MAX_AGE_FRAMES {
+        return Err(Core3SeqlockFallback::StaleFrameAge);
+    }
+    if fast_pan_since_src {
+        return Err(Core3SeqlockFallback::FastPanInvalidated);
+    }
+    let n = pkt.n_boxes as usize;
+    if n == 0 || n > GR4_CORE3_SEQLOCK_MAX_BOXES {
+        return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
+    }
+    let mut best: Option<Core3SeqlockBox> = None;
+    let mut best_rank = 0u32;
+    for &b in pkt.boxes.iter().take(n) {
+        if b.x0_q16 < b.x1_q16 && b.y0_q16 < b.y1_q16 && b.score_q15 >= min_score_q15 {
+            let rank = u32::from(b.score_q15) + if b.cls == 0 { 4_096 } else { 0 };
+            if rank > best_rank {
+                best_rank = rank;
+                best = Some(b);
+            }
+        }
+    }
+    let Some(b) = best else {
+        return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
+    };
+    let age_i = age_frames as i32;
+    let dx = i32::from(b.vx_q15) * 2 * age_i;
+    let dy = i32::from(b.vy_q15) * 2 * age_i;
+    let sat_q16 = |v: u16, d: i32| -> u32 {
+        let s = i32::from(v) + d;
+        if s < 0 {
+            0
+        } else if s > 65_535 {
+            65_535
+        } else {
+            s as u32
+        }
+    };
+    let (bx0, by0, bx1, by1) = (
+        sat_q16(b.x0_q16, dx),
+        sat_q16(b.y0_q16, dy),
+        sat_q16(b.x1_q16, dx),
+        sat_q16(b.y1_q16, dy),
+    );
+    if bx1 <= bx0 + 6 || by1 <= by0 + 6 {
+        return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
+    }
+    // 3x3 ROI tile overlap bitmask in pure u32 Q0.16 arithmetic (velocity-lead projected).
+    let [rx0, ry0, rx1, ry1] = roi_q16.map(u32::from);
+    let rw = rx1.saturating_sub(rx0);
+    let rh = ry1.saturating_sub(ry0);
+    let mut mask = 0u16;
+    if rw > 0 && rh > 0 {
+        let mut cy = 0u32;
+        while cy < 3 {
+            let mut cx = 0u32;
+            while cx < 3 {
+                if bx1 * 3 > rx0 * 3 + rw * cx
+                    && bx0 * 3 < rx0 * 3 + rw * (cx + 1)
+                    && by1 * 3 > ry0 * 3 + rh * cy
+                    && by0 * 3 < ry0 * 3 + rh * (cy + 1)
+                {
+                    mask |= 1u16 << (cy * 3 + cx);
+                }
+                cx += 1;
+            }
+            cy += 1;
+        }
+    }
+    Ok(Core3PriorQ16 {
+        bbox: b,
+        tile_mask: if mask == 0 { 0x01ff } else { mask },
+        age_frames: age_frames as u8,
+    })
+}
+
+pub fn decode_core3_seqlock_prior(
+    attempts: &[Core3SeqlockRead],
+    cur_frame_id: u32,
+    min_score_q15: u16,
+    fast_pan_since_src: bool,
+    roi_bbox_norm: [f64; 4],
+) -> Result<SubjectPrior, Core3SeqlockFallback> {
+    use crate::types::SubjectKind;
+    let to_q16 = |v: f64| (v.clamp(0.0, 1.0) * 65_535.0 + 0.5) as u16;
+    let q = decode_core3_seqlock_q16(
+        attempts,
+        cur_frame_id,
+        min_score_q15,
+        fast_pan_since_src,
+        roi_bbox_norm.map(to_q16),
+    )?;
+    let b = q.bbox;
+    let age_frames = q.age_frames;
+    let inv_q16 = 1.0 / 65_535.0;
+    let inv_q15 = 1.0 / 32_767.0;
+    let dx = f64::from(b.vx_q15) * inv_q15 * f64::from(age_frames);
+    let dy = f64::from(b.vy_q15) * inv_q15 * f64::from(age_frames);
+    let x0 = (f64::from(b.x0_q16) * inv_q16 + dx).clamp(0.0, 1.0);
+    let y0 = (f64::from(b.y0_q16) * inv_q16 + dy).clamp(0.0, 1.0);
+    let x1 = (f64::from(b.x1_q16) * inv_q16 + dx).clamp(0.0, 1.0);
+    let y1 = (f64::from(b.y1_q16) * inv_q16 + dy).clamp(0.0, 1.0);
+    if x1 <= x0 + 1e-4 || y1 <= y0 + 1e-4 {
+        return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
+    }
+    let (kind, ay_frac) = if b.cls == 0 {
+        (SubjectKind::Head, 0.42)
+    } else {
+        (SubjectKind::Person, 0.24)
+    };
+    Ok(SubjectPrior {
+        kind,
+        bbox_norm: [x0, y0, x1, y1],
+        anchor_norm: [0.5 * (x0 + x1), y0 + ay_frac * (y1 - y0)],
+        confidence: (f64::from(b.score_q15) * inv_q15).clamp(0.0, 1.0),
+        roi_bbox_norm,
+    })
+}
+
+/// Full 49-tap (`shift ∈ -24..=+24`, center tap `24` = zero lag) observable `ZafCorrelation`
+/// profile accumulated from `stacked_slots = min(target, valid_ring_slots)` (`1..=8`, non-stalling)
+/// compatible stationary `ZafWaveData` raw-strip slots (zero ground-truth or hidden tolerance fields).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ZafCorrProfile49 {
+    /// Fixed nominal defocus spacing between adjacent taps (`µm`; center tap `24` is `0.0 µm`).
+    pub lag_step_um: f32,
+    /// Normalized correlation response across shifts `-24..=+24` in `[-1.0, 1.0]` (higher = better
+    /// match; affine-inverted counterpart of the 49-entry `u32` `ZafCorrelation` SAD profile).
+    #[serde(with = "serde_taps_49")]
+    pub taps: [f32; GR4_ZAF_CORR_TAPS],
+    /// Bitmask of valid populated taps (`bit i` set iff `taps[i]` is inside correlation coverage).
+    pub valid_mask: u64,
+    /// Number of compatible stationary `ZafWaveData` ring slots currently valid (`0..=8`).
+    pub valid_ring_slots: u8,
+    /// Number of ring slots coadded into this profile (`1..=8`, `<= valid_ring_slots`).
+    pub stacked_slots: u8,
+    /// Observable off-peak tap noise std-dev estimate in ZNCC units (`> 0`).
+    pub tap_noise_sigma: f32,
+    /// Left/right strip brightness asymmetry `|L - R| / (L + R)` in `[0.0, 1.0]`.
+    pub lr_asymmetry: f32,
+    /// Fraction of saturated/clipped PDAF strip samples in `[0.0, 1.0]`.
+    pub sat_fraction: f32,
+    /// Ratio of strongest non-adjacent secondary local maximum (`|Δtap| >= 2`) to primary peak.
+    pub secondary_peak_ratio: f32,
+    /// Pooled raw-strip normalized contrast SNR across coadded slots & unclipped in-PDAF zones.
+    pub pooled_contrast: f32,
+    /// Sub-tap parabolic argmax defocus (`µm`, relative to current lens pose) of coadded `taps`.
+    pub pooled_defocus_um: f32,
+    /// Observable-only 1-sigma uncertainty (`µm`) of `pooled_defocus_um` (`999.0` if at boundary).
+    pub pooled_sigma_um: f32,
+    /// Elapsed time (`ms`) from mean exposure midpoint of the coadded ring slots to frame delivery.
+    pub effective_age_ms: f32,
+    /// Per-tile coadded sub-pixel defocus (`µm`, 3x3 ROI; `0.0` if tile invalid/out of coverage),
+    /// preserving spatial foreground-vs-background depth clusters under multi-frame raw coadding.
+    pub tile_defocus_um: [f32; 9],
+    /// Per-tile coadded raw-strip contrast SNR (`>= 0.0`; `0.0` if invalid/out of coverage).
+    pub tile_contrast: [f32; 9],
+    /// Per-tile coadded peak-to-second-peak uniqueness ratio in `[0.0, 1.0]`.
+    pub tile_pkr: [f32; 9],
+}
+
+mod serde_taps_49 {
+    use super::GR4_ZAF_CORR_TAPS;
+    use core::fmt;
+    use serde::de::{Error, SeqAccess, Visitor};
+    use serde::ser::SerializeTuple;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        taps: &[f32; GR4_ZAF_CORR_TAPS],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut tup = serializer.serialize_tuple(GR4_ZAF_CORR_TAPS)?;
+        for v in taps {
+            tup.serialize_element(v)?;
+        }
+        tup.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[f32; GR4_ZAF_CORR_TAPS], D::Error> {
+        struct TapsVisitor;
+        impl<'de> Visitor<'de> for TapsVisitor {
+            type Value = [f32; GR4_ZAF_CORR_TAPS];
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("49-element f32 correlation tap array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = [0.0f32; GR4_ZAF_CORR_TAPS];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| A::Error::invalid_length(i, &self))?;
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_tuple(GR4_ZAF_CORR_TAPS, TapsVisitor)
     }
 }
 
@@ -563,6 +1035,7 @@ pub struct PdafCorrCurve {
 ///
 /// Contains strictly camera-observable data (zero true focal plane, unit tolerance, depth, or
 /// split metadata) and exposes every slot required by both Day-0 and M2C controllers.
+#[cfg(not(feature = "cave"))]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AfFrameObs {
     /// Core zone-PDAF + H/V & 3x3 CDAF + gyro + AE + open-loop motor observation.
@@ -590,10 +1063,14 @@ pub struct AfFrameObs {
     pub caf_gain_q13: [u32; 4],
     /// Optional compact 1D phase-correlation curve window + secondary-peak ratio.
     pub corr_curve: Option<PdafCorrCurve>,
+    /// Optional full 49-tap `ZafCorrelation` curve + `1..=8`-slot `ZafWaveData` raw-strip coadd.
+    #[serde(default)]
+    pub zaf_profile: Option<ZafCorrProfile49>,
     /// Optional 0-ms async Core 3 subject-detection prior (mirrors `obs.subject_hint`).
     pub subject_prior: Option<SubjectPrior>,
 }
 
+#[cfg(not(feature = "cave"))]
 impl AfFrameObs {
     /// Gyro angular speed `hypot(yaw, pitch)` in rad/s during this frame's exposure.
     pub fn gyro_omega_rad_s(&self) -> f64 {
@@ -610,6 +1087,9 @@ impl AfFrameObs {
 /// separately in `extra_mwh_per_shot`). All Day-0 controllers return `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreS1MotorCmd {
+    /// Optional canonical `Near`-flank pullback pulse executed (and billed at `1.0 W` + duty)
+    /// immediately before `target_pulse` so unit backlash `±4p` cancels before `t_S1 = 0`.
+    pub via_pulse: Option<i32>,
     pub target_pulse: i32,
     pub max_pps: u16,
 }
@@ -708,12 +1188,31 @@ impl Gr4ControllerContext {
 }
 
 /// Pluggable `#![no_std]` Ricoh GR IV (`KB636`, `v1.21`) multi-rate AF controller seam.
+#[cfg(not(feature = "cave"))]
 pub trait Gr4AfController {
     /// Stable controller identifier.
     fn name(&self) -> &str;
 
     /// Whether this controller installs the 3-site A7RTOS L1 patch unlocking `SM=21/23` ZAF.
     fn supports_l1_fast_pdaf(&self) -> bool {
+        false
+    }
+
+    /// Maximum `ZafWaveData` raw-strip ring slots (`1..=8`) to coadd per stationary ZAF read
+    /// (clamped non-stallingly to `min(cap, valid_ring_slots)`). Stock and Day-0 use `1`.
+    fn zaf_wave_stack_cap(&self) -> u8 {
+        1
+    }
+
+    /// Whether this controller enables the S2-held direct `SM=26/23/21/20 -> still` handoff with
+    /// synthetic `LiveViewControl` ACK (skipping stock's mandatory `SwitchLiveView(SM=9)` revert).
+    fn supports_direct_s2_handoff(&self) -> bool {
+        false
+    }
+
+    /// Whether this controller enables opt-in gyro-gated `SetFocusCtrlMode(0)` pre-S1 tracking
+    /// (`<= 2.5%` rolling coil duty, accounted strictly on a separate non-zero-mWh frontier).
+    fn supports_pre_s1_mode0(&self) -> bool {
         false
     }
 

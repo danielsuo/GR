@@ -251,9 +251,13 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         alpha_grid: Option<Vec<f64>>,
 
-        /// Select tuned knee operating point per rung (`train`/`val` only; refused on `holdout`).
+        /// Fit `Gr4FrontierTune` via multi-objective Pareto hypervolume search (`--split train` only; refused on `val`/`holdout`).
         #[arg(long)]
         tune: bool,
+
+        /// Multi-objective hypervolume optimizer proposals when `--tune` is enabled (default 24).
+        #[arg(long, default_value_t = 24)]
+        tune_iters: usize,
 
         /// Named frozen presets to evaluate (e.g. `rapid,fast,snappy,canonical,strict,accurate,precision`).
         #[arg(long, value_delimiter = ',')]
@@ -602,6 +606,7 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         threads,
         alpha_grid,
         tune,
+        tune_iters,
         presets,
         out_json,
         out_md,
@@ -625,6 +630,7 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         threads,
         custom_alpha_grid: alpha_grid,
         tune_selection: tune,
+        tune_iters,
         frozen_preset_names: presets,
         ..ParetoConfig::default()
     };

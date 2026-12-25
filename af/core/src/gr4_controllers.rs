@@ -72,16 +72,17 @@ pub fn extract_cdaf_fv(obs: &AfObservation, include_vertical: bool, tile_mask: u
             for ti in 0..9usize {
                 if (tile_mask & (1 << ti)) != 0 && d.tile_clipped_frac[ti] < 0.35 {
                     let nf = d.tile_noise_floor[ti].max(1e-12);
-                    sig += (d.tile_fv_hi[ti] - nf).max(0.0);
+                    sig += d.tile_fv_hi[ti] - nf;
                     sum_nf_sq += nf * nf;
                     n += 1.0;
                 }
             }
             if n > 0.0 {
-                // Averaging `n` of 9 subwindows scales sampling SD by `sqrt(9 / n)`.
+                // Averaging `n` of 9 subwindows scales sampling SD by `sqrt(9 / n)`; clamp to
+                // non-negative after averaging so multi-tile masks have zero bias on pure noise.
                 let sd_roi = d.noise_sd_hi_est * (9.0 / n).sqrt();
                 let sd_tiles = (sum_nf_sq.sqrt() / n) * 0.05;
-                return (sig / n, sd_roi.max(sd_tiles).max(1e-12));
+                return ((sig / n).max(0.0), sd_roi.max(sd_tiles).max(1e-12));
             }
         }
         let (raw_fv, sd_scale) = if include_vertical {

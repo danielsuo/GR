@@ -18,37 +18,48 @@ use crate::eval2d::{
     PreparedRgbdScene, RgbdEvalError, DEFAULT_RGBD_THREADS,
 };
 use crate::metrics::{SeedRange, SeedSplit};
+use crate::vision_af::{PersonHeadDetector, VisionAfError, DEFAULT_VISION_WEIGHTS_PATH};
 use gr_af_core::{
-    gr4_exposure_time_s, gr4_idle_lv_mode, AfStatus, Gr4AfController, Gr4ControllerContext,
-    Gr4Day0Rung, Gr4LadderController, MotorDir, GR4_IMX571_READ_NOISE_E, GR4_INF_PULSE,
-    GR4_MIN_COMPUTE_MS, GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE, GR4_UM_PER_PULSE,
+    decode_core3_seqlock_prior, gr4_exposure_time_s, gr4_idle_lv_mode,
+    gr4_s2_shutter_open_breakdown, AfStatus, Core3SeqlockBox, Core3SeqlockRead, Gr4AfController,
+    Gr4ControllerContext, Gr4Day0Rung, Gr4FrontierController, Gr4FrontierParams, Gr4FrontierRung,
+    Gr4FrontierTune, Gr4LadderController, Gr4SensorMode, MotorDir, SubjectPrior,
+    GR4_CORE3_SEQLOCK_MAGIC, GR4_CORE3_SEQLOCK_MAX_BOXES, GR4_CORE3_SEQLOCK_VERSION,
+    GR4_IMX571_READ_NOISE_E, GR4_INF_PULSE, GR4_MIN_COMPUTE_MS, GR4_PRE_S1_DUTY_WINDOW_MS,
+    GR4_PRE_S1_MAX_DUTY, GR4_S2_OPEN_BASE_MS, GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE,
+    GR4_UM_PER_PULSE, GR4_ZAF_WAVE_RING_SLOTS,
 };
+use gr_af_vision::decode::SubjectClass;
 use gr_fw::{CameraModel, CameraSpec};
 use gr_sim_camera::gr4_plant::{
-    gr4_coc_um, gr4_mode_exposures, gr4_regime_roi_bbox_norm, render_gr4_frame_2d,
-    run_gr4_regime_episode, sample_gr4_frame_2d, Gr4EpisodeOpts, Gr4MultiRatePlant, Gr4PlantInit,
+    gr4_coc_um, gr4_mode_exposures, gr4_pre_s1_stationary_ring_slots, gr4_regime_roi_bbox_norm,
+    render_gr4_frame_2d, run_gr4_regime_episode, sample_gr4_frame_2d,
+    sample_gr4_frame_2d_with_ring, Gr4EpisodeOpts, Gr4MultiRatePlant, Gr4PlantInit,
     Gr4PlantTolerance, Gr4Readout2dParams, Gr4RegimeScene, OraclePreS1Mode, PhysicsOracleEnvelope,
-    PhysicsOracleInput, PlantRealism, GR4_COC_CRIT_UM, GR4_COC_DOF_UM, GR4_COC_FALSE_LOCK_UM,
-    GR4_V121_REF_STOCK_67P_MS,
+    PhysicsOracleInput, PlantRealism, ZafWave2dRing, GR4_COC_CRIT_UM, GR4_COC_DOF_UM,
+    GR4_COC_FALSE_LOCK_UM, GR4_V121_REF_STOCK_67P_MS, ZAF_RING_PAN_INVALIDATE_RAD_S,
 };
 use gr_sim_camera::{
     compute_cdaf_2d, roi_has_any_pdaf, roi_tile_centers_norm, AnalyticDefocusOptics,
     CorrelationMode, ForwardOpticsEvaluator, PatchGeometry, ReadNoiseMode, ReadoutScratch,
     SensorNoiseCalibration, SimRng, DEFAULT_EV_LADDER, MAX_APERTURE_F, MIN_APERTURE_F,
 };
-use gr_sim_world::{DataManifest, DatasetSplit, ScenarioKind};
+use gr_sim_world::{load_png_rgb8, DataManifest, DatasetSplit, ScenarioKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use thiserror::Error;
 
-/// Default parameterized S2 capture-release overhead (`ms`) added to S1->lock latency to report
-/// `s1_to_shutter_p50_ms` (placeholder pending M2B's exact byte-verified S2 release chain value).
-pub const DEFAULT_T_S2_CAPTURE_OVERHEAD_MS: f64 = 18.0;
-/// Provenance note stamped into every Pareto JSON and Markdown report for `t_s2_capture_overhead_ms`.
+/// Byte-verified GR IV `v1.21` open-aperture (`f/2.8`, `SM=9 SVR=0`) `AF lock -> S2 shutter open`
+/// baseline latency (`ms`; mode-specific `SM->9` revert vs H9 direct `SM=26/23/21/20->still`,
+/// `+18.0 ms` `SVR >= 1` warm reset @ `0x5387a954`, and `31.9..73.7 ms` `f/3.2..f/16` stopdown are
+/// computed per trial via [`gr4_s2_shutter_open_breakdown`] unless overridden by caller).
+pub const DEFAULT_T_S2_CAPTURE_OVERHEAD_MS: f64 = GR4_S2_OPEN_BASE_MS;
+/// Provenance note stamped into every Pareto JSON and Markdown report for the byte-verified GR IV
+/// `v1.21` S2 shutter-open model (`SM->9` revert vs H9 direct `SM->still`, `SVR>=1 +18ms`, Av table).
 pub const S2_OVERHEAD_PROVENANCE: &str =
-    "parameterized_placeholder_18ms_pending_m2b_byte_verified_s2_chain";
+    "gr4_v121_byte_verified_s2_model_sm9_revert_vs_h9_direct_svr18ms_av_stopdown";
 /// Strict green-box catastrophic false-lock (`CoC > 30 µm`) cap for primary 2D Pareto fronts (`%`).
 pub const DEFAULT_FALSE_LOCK_CAP_PCT: f64 = 1.0;
 /// Fixed dominated-hypervolume reference nadir for median latency `p50_ms` (`ms`).
@@ -159,6 +170,8 @@ pub enum ParetoError {
     Rgbd(#[from] RgbdEvalError),
     #[error("seed split error: {0}")]
     SeedSplit(String),
+    #[error(transparent)]
+    Vision(#[from] VisionAfError),
 }
 
 /// Complete configuration for a GR IV Pareto frontier run.
@@ -183,8 +196,17 @@ pub struct ParetoConfig {
     pub threads: usize,
     /// Optional custom `alpha` grid (`train`/`val` only — hard-rejected on `holdout`!).
     pub custom_alpha_grid: Option<Vec<f64>>,
-    /// If `true`, selects recommended knee configs per rung (`train`/`val` only — hard-rejected on `holdout`!).
+    /// If `true`, runs multi-objective Pareto hypervolume tuning over [`Gr4FrontierTune`] + knee
+    /// selection (`--split train` ONLY — hard-rejected on both `val` and `holdout`!).
     pub tune_selection: bool,
+    /// Number of multi-objective Pareto hypervolume candidate evaluations when `tune_selection` is
+    /// `true` (`0` = knee selection only).
+    pub tune_iters: usize,
+    /// Frozen [`Gr4FrontierTune`] parameters for [`Gr4FrontierController`] (`F1..=F6`).
+    pub frontier_tune: Gr4FrontierTune,
+    /// Path to shipped INT8 `PersonHead-Nano` `GRPHQ7` v1 weights (`.q7`) for 0.0-ms async Core 3
+    /// pixel-only detection on 2D RGB-D scenes (zero ground-truth labels).
+    pub vision_weights_path: PathBuf,
     /// Optional filter of named frozen presets (e.g. `["canonical"]` or all 7 [`FROZEN_PRESETS`]).
     pub frozen_preset_names: Option<Vec<String>>,
 }
@@ -207,12 +229,20 @@ impl Default for ParetoConfig {
             threads: DEFAULT_RGBD_THREADS,
             custom_alpha_grid: None,
             tune_selection: false,
+            tune_iters: 28,
+            frontier_tune: Gr4FrontierTune::DEFAULT,
+            vision_weights_path: PathBuf::from(DEFAULT_VISION_WEIGHTS_PATH),
             frozen_preset_names: None,
         }
     }
 }
 
 impl ParetoConfig {
+    /// `true` iff using the default byte-verified per-trial GR IV `v1.21` S2 release chain model.
+    #[inline]
+    pub fn uses_byte_verified_s2(&self) -> bool {
+        (self.t_s2_capture_overhead_ms - DEFAULT_T_S2_CAPTURE_OVERHEAD_MS).abs() <= 1e-9
+    }
     /// Validates config and enforces sealed 30/20/50 holdout discipline before any data is loaded.
     pub fn resolve_operating_points(&self) -> Result<Vec<(String, f64)>, ParetoError> {
         if !(MIN_APERTURE_F..=MAX_APERTURE_F).contains(&self.shooting_aperture_f) {
@@ -249,12 +279,17 @@ impl ParetoConfig {
             ));
         }
 
+        if self.tune_selection && self.split != ParetoSplit::Train {
+            return Err(ParetoError::HoldoutSweepForbidden(
+                if self.split == ParetoSplit::Holdout {
+                    "--tune optimization/selection is prohibited on locked holdout"
+                } else {
+                    "--tune hyperparameter optimization is permitted only on --split train (validate frozen params on val)"
+                },
+            ));
+        }
+
         if self.split == ParetoSplit::Holdout {
-            if self.tune_selection {
-                return Err(ParetoError::HoldoutSweepForbidden(
-                    "--tune selection is prohibited on locked holdout",
-                ));
-            }
             if self.custom_alpha_grid.is_some() {
                 return Err(ParetoError::HoldoutSweepForbidden(
                     "custom --alpha-grid sweeps are prohibited on locked holdout",
@@ -320,6 +355,7 @@ impl ParetoConfig {
 #[derive(Debug, Clone, Copy)]
 struct RawTrial {
     latency_ms: f64,
+    shutter_ms: f64,
     locked: bool,
     coc_um: f64,
     hit_crit: bool,
@@ -327,6 +363,7 @@ struct RawTrial {
     false_lock: bool,
     mtf50_ratio: f64,
     extra_mwh: f64,
+    pre_s1_duty_pct: f64,
     post_s1_mwh: f64,
     pulses: u32,
     reversals: u32,
@@ -362,6 +399,7 @@ pub struct ParetoPoint {
     pub p95_coc_um: f64,
     pub median_mtf50_ratio: f64,
     pub extra_mwh_per_shot: f64,
+    pub max_pre_s1_duty_pct: f64,
     pub post_s1_mwh_per_shot: f64,
     pub mean_pulses: f64,
     pub mean_reversals: f64,
@@ -394,6 +432,7 @@ pub struct FrontierMember {
     pub p95_coc_um: f64,
     pub median_mtf50_ratio: f64,
     pub extra_mwh_per_shot: f64,
+    pub max_pre_s1_duty_pct: f64,
 }
 
 impl From<&ParetoPoint> for FrontierMember {
@@ -412,6 +451,7 @@ impl From<&ParetoPoint> for FrontierMember {
             p95_coc_um: p.p95_coc_um,
             median_mtf50_ratio: p.median_mtf50_ratio,
             extra_mwh_per_shot: p.extra_mwh_per_shot,
+            max_pre_s1_duty_pct: p.max_pre_s1_duty_pct,
         }
     }
 }
@@ -479,6 +519,19 @@ pub struct SliceGapRow {
     pub day0_best_false_lock_pct: f64,
     pub day0_best_median_coc_um: f64,
     pub day0_best_mtf50: f64,
+    pub frontier_f5_p50_ms: f64,
+    pub frontier_f5_p95_ms: f64,
+    pub frontier_f5_shutter_p50_ms: f64,
+    pub frontier_f5_hit_crit_pct: f64,
+    pub frontier_f5_hit_dof_pct: f64,
+    pub frontier_f5_false_lock_pct: f64,
+    pub frontier_f5_median_coc_um: f64,
+    pub frontier_f5_mtf50: f64,
+    pub frontier_f5_pct_latency_gap_closed: f64,
+    pub frontier_f6_pres1_p50_ms: f64,
+    pub frontier_f6_pres1_hit_crit_pct: f64,
+    pub frontier_f6_pres1_false_lock_pct: f64,
+    pub frontier_f6_pres1_extra_mwh: f64,
     pub physics_no_pre_s1_p50_ms: f64,
     pub physics_with_pre_s1_p50_ms: f64,
     pub physics_with_pre_s1_hit_crit_pct: f64,
@@ -500,11 +553,19 @@ pub struct BenchmarkParetoReport {
     pub trials_per_point: usize,
     pub points: Vec<ParetoPoint>,
     pub families: Vec<FamilyFrontierSummary>,
-    /// Combined deployable (non-oracle) Pareto front per realism tier.
+    /// Combined `0.0-mWh` deployable (non-oracle, non-pre-S1-motor) Pareto front per realism tier.
     pub deployable_front_p50_capped_nominal: Vec<FrontierMember>,
     pub deployable_front_p50_capped_randomized: Vec<FrontierMember>,
     pub deployable_front_3d_nominal: Vec<FrontierMember>,
     pub deployable_front_3d_randomized: Vec<FrontierMember>,
+    /// Strictly separate opt-in `SetFocusCtrlMode(0)` pre-S1 (`+F6`) Pareto front per realism tier
+    /// (accounted with explicit `extra_mwh_per_shot` & `<= 2.5%` duty; never merged into `0-mWh`).
+    pub pre_s1_front_p50_capped_nominal: Vec<FrontierMember>,
+    pub pre_s1_front_p50_capped_randomized: Vec<FrontierMember>,
+    pub pre_s1_front_3d_nominal: Vec<FrontierMember>,
+    pub pre_s1_front_3d_randomized: Vec<FrontierMember>,
+    /// Paired `B = 1,000` bootstrap 95% CIs on DR `F5` vs `Day-0 +L4+L2+L1` and `Stock v1.21`.
+    pub paired_bootstrap_dr: Option<PairedFrontierBootstrap>,
     /// Per-regime (or per-tag) gap-to-physics leaderboard sorted by remaining headroom.
     pub regime_leaderboard: Vec<SliceGapRow>,
     /// Per-EV gap-to-physics breakdown (populated on `2d`).
@@ -523,8 +584,46 @@ pub struct Headline67pRow {
     pub sim_l4_p50_ms: f64,
     pub sim_l4_l2_p50_ms: f64,
     pub sim_l4_l2_l1_p50_ms: f64,
+    pub sim_frontier_f5_p50_ms: f64,
+    pub sim_frontier_f6_pres1_p50_ms: f64,
+    pub sim_stock_shutter_p50_ms: f64,
+    pub sim_frontier_f5_shutter_p50_ms: f64,
     pub physics_no_pre_s1_p50_ms: f64,
     pub physics_with_pre_s1_p50_ms: f64,
+}
+
+/// Paired trial-level bootstrap 95% confidence intervals (domain-randomized canonical operating point).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairedFrontierBootstrap {
+    pub n_trials: usize,
+    pub n_resamples: usize,
+    /// `F5 p50 - Day-0 best p50` (`ms`, negative = faster).
+    pub f5_vs_day0_delta_p50_ms: [f64; 3],
+    /// `F5 p95 - Day-0 best p95` (`ms`, negative = faster).
+    pub f5_vs_day0_delta_p95_ms: [f64; 3],
+    /// `F5 S1->S2 shutter p50 - Day-0 best S1->S2 shutter p50` (`ms`, negative = faster).
+    pub f5_vs_day0_delta_shutter_p50_ms: [f64; 3],
+    /// `F5 hit_crit - Day-0 best hit_crit` (`pp`, positive = sharper).
+    pub f5_vs_day0_delta_hit_crit_pp: [f64; 3],
+    /// `F5 false_lock - Day-0 best false_lock` (`pp`, negative = safer).
+    pub f5_vs_day0_delta_false_lock_pp: [f64; 3],
+    /// `F5 p50 - Stock v1.21 p50` (`ms`, negative = faster).
+    pub f5_vs_stock_delta_p50_ms: [f64; 3],
+    /// `F5 hit_crit - Stock v1.21 hit_crit` (`pp`, positive = sharper).
+    pub f5_vs_stock_delta_hit_crit_pp: [f64; 3],
+}
+
+/// Summary of a strict `--split train --tune` multi-objective Pareto hypervolume optimization run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrontierTuneReport {
+    pub evaluations: usize,
+    pub accepted_steps: usize,
+    pub initial_objective: f64,
+    pub best_objective: f64,
+    pub initial_tune: Gr4FrontierTune,
+    pub best_tune: Gr4FrontierTune,
+    pub train_regimes_hv_p50_dr: Option<f64>,
+    pub train_rgbd_hv_p50_dr: Option<f64>,
 }
 
 /// Top-level JSON/Markdown report returned by [`run_gr4_pareto`].
@@ -545,6 +644,10 @@ pub struct Gr4ParetoReport {
     pub split_lock_sha256: Option<String>,
     pub calibration_sha256: Option<String>,
     pub base_seed: u64,
+    pub frontier_tune: Gr4FrontierTune,
+    pub vision_weights_sha256: Option<String>,
+    pub vision_detected_scenes: Option<usize>,
+    pub tune_report: Option<FrontierTuneReport>,
     pub headline_67p_anchor: Vec<Headline67pRow>,
     pub rgbd_2d: Option<BenchmarkParetoReport>,
     pub regimes_14: Option<BenchmarkParetoReport>,
@@ -768,23 +871,32 @@ fn summarize_trials(meta: TrialSummaryMeta<'_>, trials: &[RawTrial]) -> ParetoPo
         uses_l1_fast_pdaf,
         t_s2_ms,
     } = meta;
+    let _ = t_s2_ms;
     let n = trials.len();
     let nf = n.max(1) as f64;
     let mut lats: Vec<f64> = trials.iter().map(|t| t.latency_ms).collect();
+    let mut shuts: Vec<f64> = trials.iter().map(|t| t.shutter_ms).collect();
     let mut cocs: Vec<f64> = trials.iter().map(|t| t.coc_um).collect();
     let mut mtfs: Vec<f64> = trials.iter().map(|t| t.mtf50_ratio).collect();
     lats.sort_by(f64::total_cmp);
+    shuts.sort_by(f64::total_cmp);
     cocs.sort_by(f64::total_cmp);
     mtfs.sort_by(f64::total_cmp);
 
     let p50_ms = quantile_sorted(&lats, 0.50);
     let p95_ms = quantile_sorted(&lats, 0.95);
+    let shutter_p50_ms = quantile_sorted(&shuts, 0.50);
+    let shutter_p95_ms = quantile_sorted(&shuts, 0.95);
     let mean_ms = trials.iter().map(|t| t.latency_ms).sum::<f64>() / nf;
     let hit_crit = 100.0 * (trials.iter().filter(|t| t.hit_crit).count() as f64) / nf;
     let hit_dof = 100.0 * (trials.iter().filter(|t| t.hit_dof).count() as f64) / nf;
     let false_lock = 100.0 * (trials.iter().filter(|t| t.false_lock).count() as f64) / nf;
     let lock_rate = 100.0 * (trials.iter().filter(|t| t.locked).count() as f64) / nf;
     let extra_mwh = trials.iter().map(|t| t.extra_mwh).sum::<f64>() / nf;
+    let max_pre_s1_duty_pct = trials
+        .iter()
+        .map(|t| t.pre_s1_duty_pct)
+        .fold(0.0_f64, f64::max);
     let post_mwh = trials.iter().map(|t| t.post_s1_mwh).sum::<f64>() / nf;
     let mean_pulses = trials.iter().map(|t| f64::from(t.pulses)).sum::<f64>() / nf;
     let mean_rev = trials.iter().map(|t| f64::from(t.reversals)).sum::<f64>() / nf;
@@ -810,8 +922,8 @@ fn summarize_trials(meta: TrialSummaryMeta<'_>, trials: &[RawTrial]) -> ParetoPo
         p50_ms,
         p95_ms,
         mean_ms,
-        s1_to_shutter_p50_ms: p50_ms + t_s2_ms,
-        s1_to_shutter_p95_ms: p95_ms + t_s2_ms,
+        s1_to_shutter_p50_ms: shutter_p50_ms,
+        s1_to_shutter_p95_ms: shutter_p95_ms,
         hit_crit_11_4um_pct: hit_crit,
         hit_dof_19um_pct: hit_dof,
         false_lock_30um_pct: false_lock,
@@ -820,6 +932,7 @@ fn summarize_trials(meta: TrialSummaryMeta<'_>, trials: &[RawTrial]) -> ParetoPo
         p95_coc_um: quantile_sorted(&cocs, 0.95),
         median_mtf50_ratio: quantile_sorted(&mtfs, 0.50),
         extra_mwh_per_shot: extra_mwh,
+        max_pre_s1_duty_pct,
         post_s1_mwh_per_shot: post_mwh,
         mean_pulses,
         mean_reversals: mean_rev,
@@ -834,11 +947,17 @@ fn build_family_summaries(
     false_lock_cap_pct: f64,
     tune_selection: bool,
 ) -> Vec<FamilyFrontierSummary> {
-    let ordered_ids: [&str; 6] = [
+    let ordered_ids: [&str; 12] = [
         Gr4Day0Rung::StockV121.id(),
         Gr4Day0Rung::L4SkipCaf.id(),
         Gr4Day0Rung::L4L2PreS1.id(),
         Gr4Day0Rung::L4L2L1FastVerify.id(),
+        Gr4FrontierRung::F1BayesSprt.id(),
+        Gr4FrontierRung::F2InfoStack.id(),
+        Gr4FrontierRung::F3FlybyCdaf.id(),
+        Gr4FrontierRung::F4KalmanFlyby.id(),
+        Gr4FrontierRung::F5VisionPrior.id(),
+        Gr4FrontierRung::F6PreS1Mode0.id(),
         OraclePreS1Mode::NoPreS1.id(),
         OraclePreS1Mode::WithPreS1.id(),
     ];
@@ -1048,14 +1167,20 @@ fn build_family_summaries(
     out
 }
 
-fn deployable_fronts(
+/// Builds a combined non-dominated front strictly over either `0.0-mWh` deployable points
+/// (`want_pre_s1_motor = false`) or opt-in `SetFocusCtrlMode(0)` pre-S1 points (`true`),
+/// guaranteeing pre-S1 motor energy is never mixed into the `0.0-mWh` deployable frontier.
+fn partition_fronts(
     points: &[ParetoPoint],
     realism: PlantRealism,
     false_lock_cap_pct: f64,
+    want_pre_s1_motor: bool,
 ) -> (Vec<FrontierMember>, Vec<FrontierMember>) {
     let dep: Vec<&ParetoPoint> = points
         .iter()
-        .filter(|p| !p.is_oracle && p.realism == realism)
+        .filter(|p| {
+            !p.is_oracle && p.uses_pre_s1_motor == want_pre_s1_motor && p.realism == realism
+        })
         .collect();
     let capped: Vec<&ParetoPoint> = dep
         .iter()
@@ -1081,10 +1206,127 @@ fn deployable_fronts(
     (f2, f3)
 }
 
+fn deployable_fronts(
+    points: &[ParetoPoint],
+    realism: PlantRealism,
+    false_lock_cap_pct: f64,
+) -> (Vec<FrontierMember>, Vec<FrontierMember>) {
+    partition_fronts(points, realism, false_lock_cap_pct, false)
+}
+
+fn pre_s1_fronts(
+    points: &[ParetoPoint],
+    realism: PlantRealism,
+    false_lock_cap_pct: f64,
+) -> (Vec<FrontierMember>, Vec<FrontierMember>) {
+    partition_fronts(points, realism, false_lock_cap_pct, true)
+}
+
+/// Computes deterministic paired trial-level bootstrap (`B = 1,000`) 95% confidence intervals
+/// `[point, ci_lo_2.5%, ci_hi_97.5%]` comparing DR `frontier_f5_vision_prior` against
+/// `day0_l4_l2_l1` and `stock_gr4_v121` on the exact same trial draws.
+fn compute_paired_bootstrap(
+    stock: &[RawTrial],
+    day0: &[RawTrial],
+    f5: &[RawTrial],
+    seed: u64,
+) -> Option<PairedFrontierBootstrap> {
+    let n = stock.len();
+    if n == 0 || day0.len() != n || f5.len() != n {
+        return None;
+    }
+    const B: usize = 1_000;
+    let nf = n as f64;
+    let point_stats = |xs: &[RawTrial]| -> (f64, f64, f64, f64, f64) {
+        let mut l: Vec<f64> = xs.iter().map(|t| t.latency_ms).collect();
+        let mut sh: Vec<f64> = xs.iter().map(|t| t.shutter_ms).collect();
+        l.sort_by(f64::total_cmp);
+        sh.sort_by(f64::total_cmp);
+        let hc = 100.0 * (xs.iter().filter(|t| t.hit_crit).count() as f64) / nf;
+        let fl = 100.0 * (xs.iter().filter(|t| t.false_lock).count() as f64) / nf;
+        (
+            quantile_sorted(&l, 0.50),
+            quantile_sorted(&l, 0.95),
+            quantile_sorted(&sh, 0.50),
+            hc,
+            fl,
+        )
+    };
+    let ps = point_stats(stock);
+    let pd = point_stats(day0);
+    let pf = point_stats(f5);
+
+    let mut rng = SimRng::from_seed(seed ^ 0xB007_57AA_6843_F5D0);
+    let mut d_p50 = Vec::with_capacity(B);
+    let mut d_p95 = Vec::with_capacity(B);
+    let mut d_sh = Vec::with_capacity(B);
+    let mut d_hc = Vec::with_capacity(B);
+    let mut d_fl = Vec::with_capacity(B);
+    let mut s_p50 = Vec::with_capacity(B);
+    let mut s_hc = Vec::with_capacity(B);
+    let mut ls = vec![0.0f64; n];
+    let mut ld = vec![0.0f64; n];
+    let mut lf = vec![0.0f64; n];
+    let mut shd = vec![0.0f64; n];
+    let mut shf = vec![0.0f64; n];
+
+    for _ in 0..B {
+        let mut hc_s = 0usize;
+        let mut hc_d = 0usize;
+        let mut hc_f = 0usize;
+        let mut fl_d = 0usize;
+        let mut fl_f = 0usize;
+        for j in 0..n {
+            let idx = (rng.next_u64() as usize) % n;
+            let ts = &stock[idx];
+            let td = &day0[idx];
+            let tf = &f5[idx];
+            ls[j] = ts.latency_ms;
+            ld[j] = td.latency_ms;
+            lf[j] = tf.latency_ms;
+            shd[j] = td.shutter_ms;
+            shf[j] = tf.shutter_ms;
+            hc_s += usize::from(ts.hit_crit);
+            hc_d += usize::from(td.hit_crit);
+            hc_f += usize::from(tf.hit_crit);
+            fl_d += usize::from(td.false_lock);
+            fl_f += usize::from(tf.false_lock);
+        }
+        ls.sort_by(f64::total_cmp);
+        ld.sort_by(f64::total_cmp);
+        lf.sort_by(f64::total_cmp);
+        shd.sort_by(f64::total_cmp);
+        shf.sort_by(f64::total_cmp);
+        let lf50 = quantile_sorted(&lf, 0.50);
+        d_p50.push(lf50 - quantile_sorted(&ld, 0.50));
+        d_p95.push(quantile_sorted(&lf, 0.95) - quantile_sorted(&ld, 0.95));
+        d_sh.push(quantile_sorted(&shf, 0.50) - quantile_sorted(&shd, 0.50));
+        d_hc.push(100.0 * ((hc_f as f64) - (hc_d as f64)) / nf);
+        d_fl.push(100.0 * ((fl_f as f64) - (fl_d as f64)) / nf);
+        s_p50.push(lf50 - quantile_sorted(&ls, 0.50));
+        s_hc.push(100.0 * ((hc_f as f64) - (hc_s as f64)) / nf);
+    }
+    let ci = |pt: f64, mut v: Vec<f64>| -> [f64; 3] {
+        v.sort_by(f64::total_cmp);
+        [pt, quantile_sorted(&v, 0.025), quantile_sorted(&v, 0.975)]
+    };
+    Some(PairedFrontierBootstrap {
+        n_trials: n,
+        n_resamples: B,
+        f5_vs_day0_delta_p50_ms: ci(pf.0 - pd.0, d_p50),
+        f5_vs_day0_delta_p95_ms: ci(pf.1 - pd.1, d_p95),
+        f5_vs_day0_delta_shutter_p50_ms: ci(pf.2 - pd.2, d_sh),
+        f5_vs_day0_delta_hit_crit_pp: ci(pf.3 - pd.3, d_hc),
+        f5_vs_day0_delta_false_lock_pp: ci(pf.4 - pd.4, d_fl),
+        f5_vs_stock_delta_p50_ms: ci(pf.0 - ps.0, s_p50),
+        f5_vs_stock_delta_hit_crit_pp: ci(pf.3 - ps.3, s_hc),
+    })
+}
+
 fn build_slice_row(
     slice_id: &str,
     realism: PlantRealism,
-    by_fam: &[(&str, &[RawTrial]); 6],
+    by_fam: &[(&str, &[RawTrial]); 8],
     t_s2_ms: f64,
 ) -> SliceGapRow {
     let sp = |idx: usize| -> ParetoPoint {
@@ -1095,10 +1337,10 @@ fn build_slice_row(
                 config_name: "canonical",
                 alpha: 0.55,
                 realism,
-                is_oracle: idx >= 4,
-                uses_pre_s1_cache: matches!(idx, 2 | 3 | 5),
-                uses_pre_s1_motor: false,
-                uses_l1_fast_pdaf: idx == 3,
+                is_oracle: idx >= 6,
+                uses_pre_s1_cache: matches!(idx, 2..=5 | 7),
+                uses_pre_s1_motor: idx == 5,
+                uses_l1_fast_pdaf: matches!(idx, 3..=5),
                 t_s2_ms,
             },
             by_fam[idx].1,
@@ -1108,13 +1350,20 @@ fn build_slice_row(
     let s1 = sp(1);
     let s2 = sp(2);
     let s3 = sp(3);
-    let on = sp(4);
-    let ow = sp(5);
-    let rem_ms = s3.p50_ms - ow.p50_ms;
-    let rem_hit = ow.hit_crit_11_4um_pct - s3.hit_crit_11_4um_pct;
+    let f5 = sp(4);
+    let f6 = sp(5);
+    let on = sp(6);
+    let ow = sp(7);
+    let rem_ms = f5.p50_ms - ow.p50_ms;
+    let rem_hit = ow.hit_crit_11_4um_pct - f5.hit_crit_11_4um_pct;
     let denom = s0.p50_ms - ow.p50_ms;
     let pct = if denom > 1e-6 {
         100.0 * (s0.p50_ms - s3.p50_ms) / denom
+    } else {
+        0.0
+    };
+    let f5_pct = if denom > 1e-6 {
+        100.0 * (s0.p50_ms - f5.p50_ms) / denom
     } else {
         0.0
     };
@@ -1134,6 +1383,19 @@ fn build_slice_row(
         day0_best_false_lock_pct: s3.false_lock_30um_pct,
         day0_best_median_coc_um: s3.median_coc_um,
         day0_best_mtf50: s3.median_mtf50_ratio,
+        frontier_f5_p50_ms: f5.p50_ms,
+        frontier_f5_p95_ms: f5.p95_ms,
+        frontier_f5_shutter_p50_ms: f5.s1_to_shutter_p50_ms,
+        frontier_f5_hit_crit_pct: f5.hit_crit_11_4um_pct,
+        frontier_f5_hit_dof_pct: f5.hit_dof_19um_pct,
+        frontier_f5_false_lock_pct: f5.false_lock_30um_pct,
+        frontier_f5_median_coc_um: f5.median_coc_um,
+        frontier_f5_mtf50: f5.median_mtf50_ratio,
+        frontier_f5_pct_latency_gap_closed: f5_pct,
+        frontier_f6_pres1_p50_ms: f6.p50_ms,
+        frontier_f6_pres1_hit_crit_pct: f6.hit_crit_11_4um_pct,
+        frontier_f6_pres1_false_lock_pct: f6.false_lock_30um_pct,
+        frontier_f6_pres1_extra_mwh: f6.extra_mwh_per_shot,
         physics_no_pre_s1_p50_ms: on.p50_ms,
         physics_with_pre_s1_p50_ms: ow.p50_ms,
         physics_with_pre_s1_hit_crit_pct: ow.hit_crit_11_4um_pct,
@@ -1419,7 +1681,13 @@ fn generate_gr4_regime_trial(
             pre_s1_gyro_rad_s,
             pre_s1_pan_bias_um,
             macro_mode: kind == ScenarioKind::MacroInfinityJump,
-            subject_hint: None,
+            subject_hint: synthesize_fallible_core3_regime_prior(
+                kind,
+                roi_norm,
+                dist_m,
+                pre_s1_gyro_rad_s,
+                mix64(base_seed ^ seed ^ ((kind as u64 + 71).wrapping_mul(0x94d0_49bb_1331_11eb))),
+            ),
         },
         start_opt,
         start_dir,
@@ -1427,18 +1695,150 @@ fn generate_gr4_regime_trial(
     }
 }
 
+/// Minimum `Q15` detector score (`0.38`) accepted by the non-blocking `0x50ac0100` Core 3 seqlock.
+const CORE3_SEQLOCK_MIN_SCORE_Q15: u16 = 12_452;
+
+/// Simulates a realistic fallible async Core 3 `PersonHead-Nano` packet over `0x50ac0100` on
+/// human/foreground-clutter 14-regime scenarios (22% false negatives, 8% stale `Δframe > 6`,
+/// 4% odd-sequence torn reads, 10% background-distractor false positives, ±35% scale scatter, and
+/// pan invalidation; carries strictly 2D box + score and zero ground-truth focus pulse).
+fn synthesize_fallible_core3_regime_prior(
+    kind: ScenarioKind,
+    roi_norm: [f64; 2],
+    dist_m: f64,
+    pre_s1_gyro: [f64; 2],
+    seed: u64,
+) -> Option<SubjectPrior> {
+    let has_person_prob = match kind {
+        ScenarioKind::ForegroundBusyBackground | ScenarioKind::ApproachingWalker => 0.78,
+        ScenarioKind::OffCenterRoi => 0.55,
+        ScenarioKind::BrightDaylight | ScenarioKind::PanAndGyroShake => 0.42,
+        ScenarioKind::HorizontalBlinds => 0.35,
+        ScenarioKind::DimIndoor => 0.30,
+        _ => 0.0,
+    };
+    if has_person_prob <= 0.0 {
+        return None;
+    }
+    let mut r = SimRng::from_seed(seed);
+    if r.uniform(0.0, 1.0) > has_person_prob {
+        return None;
+    }
+    let bbox = gr4_regime_roi_bbox_norm(roi_norm);
+    let fp_distractor = matches!(
+        kind,
+        ScenarioKind::ForegroundBusyBackground | ScenarioKind::OffCenterRoi
+    ) && r.uniform(0.0, 1.0) < 0.10;
+    let is_head = !fp_distractor && r.uniform(0.0, 1.0) < 0.65;
+    // GR IV pinhole scale (`f = 18.3 mm`, `H_sensor = 15.7 mm`): `h_norm = H_real * 1.166 / d_m`
+    // (`H_head ≈ 0.22 m`, `H_person ≈ 1.65 m`), with large `±35%` pose/crop/subject scatter and
+    // random wrong-scale false-positive boxes on `fp_distractor` trials.
+    let nom_h = if fp_distractor {
+        r.uniform(0.05, 0.55)
+    } else if is_head {
+        0.256 / dist_m.clamp(0.4, 15.0)
+    } else {
+        1.92 / dist_m.clamp(0.4, 15.0)
+    };
+    let h = (nom_h * (1.0 + 0.22 * r.standard_normal()).clamp(0.55, 1.65)).clamp(0.03, 0.72);
+    let w = (h * if is_head { 0.78 } else { 0.42 }).clamp(0.025, 0.65);
+    let rw = (bbox[2] - bbox[0]).max(0.04);
+    let rh = (bbox[3] - bbox[1]).max(0.04);
+    let (cx, cy) = if fp_distractor {
+        (
+            (bbox[0] + 0.78 * rw + 0.02 * r.standard_normal()).clamp(0.04, 0.96),
+            (bbox[1] + 0.78 * rh + 0.02 * r.standard_normal()).clamp(0.04, 0.96),
+        )
+    } else if matches!(kind, ScenarioKind::ForegroundBusyBackground) {
+        (
+            (bbox[0] + 0.24 * rw + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
+            (bbox[1] + 0.24 * rh + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
+        )
+    } else {
+        (
+            (roi_norm[0] + 0.10 * rw + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
+            (roi_norm[1] + 0.12 * rh + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
+        )
+    };
+    let q16 = |v: f64| (v.clamp(0.0, 1.0) * 65_535.0).round() as u16;
+    let score_q15 = (r.uniform(0.42, 0.88) * 32_767.0)
+        .round()
+        .clamp(1.0, 32_767.0) as u16;
+    let age_frames = if r.uniform(0.0, 1.0) < 0.08 {
+        8u32
+    } else {
+        2u32
+    };
+    let seq = if r.uniform(0.0, 1.0) < 0.04 {
+        11u32
+    } else {
+        12u32
+    };
+    let mut boxes = [Core3SeqlockBox::ZERO; GR4_CORE3_SEQLOCK_MAX_BOXES];
+    boxes[0] = Core3SeqlockBox {
+        x0_q16: q16(cx - 0.5 * w),
+        y0_q16: q16(cy - 0.5 * h),
+        x1_q16: q16(cx + 0.5 * w),
+        y1_q16: q16(cy + 0.5 * h),
+        score_q15,
+        cls: u8::from(!is_head),
+        track_id: 1,
+        vx_q15: 0,
+        vy_q15: 0,
+    };
+    let pkt = Core3SeqlockRead {
+        seq_before: seq,
+        seq_after: seq,
+        magic: GR4_CORE3_SEQLOCK_MAGIC,
+        version: GR4_CORE3_SEQLOCK_VERSION,
+        src_frame_id: 100,
+        n_boxes: 1,
+        flags: 0,
+        boxes,
+    };
+    let fast_pan = pre_s1_gyro[0].hypot(pre_s1_gyro[1]) > ZAF_RING_PAN_INVALIDATE_RAD_S;
+    decode_core3_seqlock_prior(
+        &[pkt],
+        100 + age_frames,
+        CORE3_SEQLOCK_MIN_SCORE_Q15,
+        fast_pan,
+        bbox,
+    )
+    .ok()
+}
+
+/// Computes per-trial `AF lock -> S2 shutter exposure start` delay (`ms`): exact byte-verified
+/// GR IV `v1.21` mode/SVR/aperture release chain by default, or caller's explicit override.
+#[inline]
+fn trial_s2_delay_ms(
+    plant: &Gr4MultiRatePlant,
+    direct_s2_handoff: bool,
+    t_s2_ms: f64,
+    byte_verified_s2: bool,
+) -> f64 {
+    if byte_verified_s2 {
+        plant
+            .s2_shutter_open(direct_s2_handoff, false)
+            .total_lock_to_exposure_ms
+    } else {
+        t_s2_ms
+    }
+}
+
+#[derive(Clone, Copy)]
 struct RegimeEvalMeta {
     base_seed: u64,
     alpha: f64,
     realism: PlantRealism,
     t_s2_ms: f64,
+    byte_verified_s2: bool,
 }
 
-fn eval_regime_ladder_trial(
+fn eval_regime_controller_trial(
     ts: &RegimeTrialSpec,
     spec: &CameraSpec,
     optics: &AnalyticDefocusOptics,
-    rung: Gr4Day0Rung,
+    ctrl: &mut dyn Gr4AfController,
     meta: RegimeEvalMeta,
 ) -> RawTrial {
     let key = mix64(
@@ -1446,9 +1846,10 @@ fn eval_regime_ladder_trial(
     );
     let tol = Gr4PlantTolerance::sample(meta.realism, key);
     let mut rng = SimRng::from_seed(key ^ 0xA7F0_6835_0001_BEEF);
-    let mut ctrl = Gr4LadderController::from_alpha(rung, meta.alpha);
+    let direct_s2 = ctrl.supports_direct_s2_handoff();
+    let uses_pre_motor = ctrl.supports_pre_s1_mode0();
     let (plant, status) = run_gr4_regime_episode(
-        &mut ctrl,
+        ctrl,
         &ts.scene,
         Gr4EpisodeOpts {
             start_optical_pulse: ts.start_opt,
@@ -1468,8 +1869,16 @@ fn eval_regime_ladder_trial(
         .evaluate_sharpness(&spec.optics, shoot_ap, err_um)
         .mtf50_ratio;
     let locked = status == AfStatus::Locked;
+    let s2_ms = trial_s2_delay_ms(&plant, direct_s2, meta.t_s2_ms, meta.byte_verified_s2);
+    let duty = plant.pre_s1_duty();
+    let duty_clean = if uses_pre_motor {
+        duty <= GR4_PRE_S1_MAX_DUTY + 1e-6
+    } else {
+        plant.extra_pre_s1_mwh == 0.0 && duty == 0.0
+    };
     RawTrial {
         latency_ms: plant.time_ms,
+        shutter_ms: plant.time_ms + s2_ms,
         locked,
         coc_um,
         hit_crit: locked && coc_um <= GR4_COC_CRIT_UM,
@@ -1477,13 +1886,38 @@ fn eval_regime_ladder_trial(
         false_lock: locked && coc_um > GR4_COC_FALSE_LOCK_UM,
         mtf50_ratio,
         extra_mwh: plant.extra_pre_s1_mwh,
+        pre_s1_duty_pct: 100.0 * duty,
         post_s1_mwh: plant.post_s1_mwh,
         pulses: plant.total_pulses,
         reversals: plant.reversals,
         mode_switches: plant.mode_switches,
         frames: plant.frames_read,
-        safety_clean: plant.safety().is_clean(),
+        safety_clean: plant.safety().is_clean() && duty_clean,
     }
+}
+
+fn eval_regime_ladder_trial(
+    ts: &RegimeTrialSpec,
+    spec: &CameraSpec,
+    optics: &AnalyticDefocusOptics,
+    rung: Gr4Day0Rung,
+    meta: RegimeEvalMeta,
+) -> RawTrial {
+    let mut ctrl = Gr4LadderController::from_alpha(rung, meta.alpha);
+    eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
+}
+
+fn eval_regime_frontier_trial(
+    ts: &RegimeTrialSpec,
+    spec: &CameraSpec,
+    optics: &AnalyticDefocusOptics,
+    rung: Gr4FrontierRung,
+    tune: Gr4FrontierTune,
+    meta: RegimeEvalMeta,
+) -> RawTrial {
+    let mut ctrl =
+        Gr4FrontierController::new(Gr4FrontierParams::from_alpha_tuned(rung, meta.alpha, tune));
+    eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
 }
 
 fn eval_regime_oracle_trial(
@@ -1540,8 +1974,21 @@ fn eval_regime_oracle_trial(
             res.residual_defocus_um,
         )
         .mtf50_ratio;
+    let oracle_s2 = if meta.byte_verified_s2 {
+        gr4_s2_shutter_open_breakdown(
+            Gr4SensorMode::Sm9Lv60,
+            0,
+            ts.scene.shooting_aperture_f,
+            true,
+            false,
+        )
+        .total_lock_to_exposure_ms
+    } else {
+        meta.t_s2_ms
+    };
     RawTrial {
         latency_ms: res.latency_ms,
+        shutter_ms: res.latency_ms + oracle_s2,
         locked: true,
         coc_um: res.coc_um,
         hit_crit: res.hit_crit,
@@ -1549,6 +1996,7 @@ fn eval_regime_oracle_trial(
         false_lock: res.false_lock,
         mtf50_ratio,
         extra_mwh: 0.0,
+        pre_s1_duty_pct: 0.0,
         post_s1_mwh: 0.0,
         pulses: (res.final_optical_pulse - ts.start_opt).unsigned_abs(),
         reversals: 0,
@@ -1603,6 +2051,7 @@ fn run_regimes_pareto(
         .position(|(n, _)| n == "canonical")
         .unwrap_or(op_points.len() / 2);
 
+    let byte_s2 = cfg.uses_byte_verified_s2();
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
         for rung in Gr4Day0Rung::ALL {
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
@@ -1622,6 +2071,7 @@ fn run_regimes_pareto(
                             alpha: eff_alpha,
                             realism,
                             t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
                         },
                     )
                 });
@@ -1648,6 +2098,47 @@ fn run_regimes_pareto(
             }
         }
 
+        for frung in Gr4FrontierRung::ALL {
+            for (pi, (cname, alpha)) in op_points.iter().enumerate() {
+                let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
+                    eval_regime_frontier_trial(
+                        ts,
+                        spec,
+                        &optics,
+                        frung,
+                        cfg.frontier_tune,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha: *alpha,
+                            realism,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
+                        },
+                    )
+                });
+                let pt = summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: frung.id(),
+                        family_label: frung.short_label(),
+                        config_name: cname,
+                        alpha: *alpha,
+                        realism,
+                        is_oracle: false,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: frung.has_f6(),
+                        uses_l1_fast_pdaf: frung.has_f2(),
+                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                    },
+                    &trials,
+                );
+                total_safety_violations += pt.safety_violations;
+                points.push(pt);
+                if pi == canonical_idx {
+                    canonical_trials.insert((realism, frung.id()), trials);
+                }
+            }
+        }
+
         for mode in [OraclePreS1Mode::NoPreS1, OraclePreS1Mode::WithPreS1] {
             for (oi, &oa) in PhysicsOracleEnvelope::DEFAULT_ALPHAS.iter().enumerate() {
                 let cname = if oi == 6 {
@@ -1666,6 +2157,7 @@ fn run_regimes_pareto(
                             alpha: oa,
                             realism,
                             t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
                         },
                     )
                 });
@@ -1697,18 +2189,20 @@ fn run_regimes_pareto(
     let per_reg = range.len() as usize;
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
         let mut rows = Vec::with_capacity(ScenarioKind::ALL.len());
-        let ids: [&str; 6] = [
+        let ids: [&str; 8] = [
             Gr4Day0Rung::StockV121.id(),
             Gr4Day0Rung::L4SkipCaf.id(),
             Gr4Day0Rung::L4L2PreS1.id(),
             Gr4Day0Rung::L4L2L1FastVerify.id(),
+            Gr4FrontierRung::F5VisionPrior.id(),
+            Gr4FrontierRung::F6PreS1Mode0.id(),
             OraclePreS1Mode::NoPreS1.id(),
             OraclePreS1Mode::WithPreS1.id(),
         ];
         for (ri, kind) in ScenarioKind::ALL.iter().enumerate() {
             let s = ri * per_reg;
             let e = s + per_reg;
-            let slices: [(&str, &[RawTrial]); 6] = std::array::from_fn(|fi| {
+            let slices: [(&str, &[RawTrial]); 8] = std::array::from_fn(|fi| {
                 let v = &canonical_trials[&(realism, ids[fi])][s..e];
                 (ids[fi], v)
             });
@@ -1733,6 +2227,26 @@ fn run_regimes_pareto(
         cfg.false_lock_cap_pct,
     );
 
+    let (pre2_nom, pre3_nom) =
+        pre_s1_fronts(&points, PlantRealism::Nominal, cfg.false_lock_cap_pct);
+    let (pre2_rnd, pre3_rnd) = pre_s1_fronts(
+        &points,
+        PlantRealism::DomainRandomized,
+        cfg.false_lock_cap_pct,
+    );
+    let paired_bootstrap_dr = compute_paired_bootstrap(
+        &canonical_trials[&(PlantRealism::DomainRandomized, Gr4Day0Rung::StockV121.id())],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            Gr4Day0Rung::L4L2L1FastVerify.id(),
+        )],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            Gr4FrontierRung::F5VisionPrior.id(),
+        )],
+        cfg.base_seed ^ 0x14,
+    );
+
     Ok(BenchmarkParetoReport {
         benchmark_id: "regimes_14".to_string(),
         split: cfg.split,
@@ -1744,6 +2258,11 @@ fn run_regimes_pareto(
         deployable_front_p50_capped_randomized: dep2_rnd,
         deployable_front_3d_nominal: dep3_nom,
         deployable_front_3d_randomized: dep3_rnd,
+        pre_s1_front_p50_capped_nominal: pre2_nom,
+        pre_s1_front_p50_capped_randomized: pre2_rnd,
+        pre_s1_front_3d_nominal: pre3_nom,
+        pre_s1_front_3d_randomized: pre3_rnd,
+        paired_bootstrap_dr,
         regime_leaderboard,
         ev_leaderboard: Vec::new(),
         total_safety_violations,
@@ -1907,6 +2426,12 @@ fn eval_rgbd_2d_trial(
     let mut rng = SimRng::from_seed(setup.trial_seed ^ 0x2D68_35AF_BEEF_1234);
     let af_ap = spec.optics.max_aperture_f;
     let l1 = controller.supports_l1_fast_pdaf();
+    let direct_s2 = controller.supports_direct_s2_handoff();
+    let uses_pre_motor = controller.supports_pre_s1_mode0();
+    let stack_cap = controller
+        .zaf_wave_stack_cap()
+        .clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
+    let mut zaf_ring = ZafWave2dRing::new();
 
     let mut plant = Gr4MultiRatePlant::new_engaged(Gr4PlantInit {
         start_optical_pulse: setup.start_opt,
@@ -1924,11 +2449,23 @@ fn eval_rgbd_2d_trial(
     ctx.l1_fast_pdaf_unlocked = l1;
     controller.reset(&ctx);
 
+    // Non-blocking `0x50ac0100` Core 3 seqlock read (`0.0 ms` post-S1 wait, 5-mode fallback:
+    // fast camera pan prior to S1 invalidates any stale Core 3 detection; zero ground truth).
+    let pre_pan_fast =
+        setup.pre_s1_gyro[0].hypot(setup.pre_s1_gyro[1]) > ZAF_RING_PAN_INVALIDATE_RAD_S;
+    let scene_prior_pre = if pre_pan_fast {
+        None
+    } else {
+        scene.subject_hint
+    };
+    let scene_prior_post = scene.subject_hint;
+
     struct RgbdFrameReq {
         mode: gr_af_core::SensorModeRequest,
         coadd: u8,
         is_pre: bool,
         t_mid_ms: f64,
+        delivery_ms: f64,
         true_blur_um: f64,
         obs_blur_um: f64,
         vel_pps: f64,
@@ -1936,6 +2473,7 @@ fn eval_rgbd_2d_trial(
 
     let sample_at = |pl: &Gr4MultiRatePlant,
                      freq: RgbdFrameReq,
+                     ring: Option<&mut ZafWave2dRing>,
                      sc_buf: &mut ReadoutScratch,
                      r: &mut SimRng|
      -> gr_af_core::AfFrameObs {
@@ -1956,87 +2494,247 @@ fn eval_rgbd_2d_trial(
         };
         let exp_ms = f64::from(nom_exp.exposure_us) * 1e-3;
         let age_ms = if freq.is_pre {
-            (-freq.t_mid_ms).max(0.5 * exp_ms)
+            (freq.delivery_ms - freq.t_mid_ms).max(0.5 * exp_ms)
         } else {
             0.5 * exp_ms * f64::from(freq.coadd.max(1))
         };
-        sample_gr4_frame_2d(
-            &frame,
-            pl,
-            &Gr4Readout2dParams {
-                geom: &cfg.geom,
-                nominal_exposure: &nom_exp,
-                true_exposure: &true_exp,
-                roi_bbox_norm: scene.roi_bbox_norm,
-                mode: freq.mode,
-                timestamp_ms: if freq.is_pre {
-                    -pl.s1_phase_u_ms()
-                } else {
-                    pl.time_ms
-                },
-                coadded_frames: freq.coadd,
-                corr_mode: cfg.corr_mode,
-                gyro_rad_s: gyro,
-                is_pre_s1_cached: freq.is_pre,
-                frame_age_ms: age_ms,
-                in_motion_blur_um: freq.obs_blur_um,
-                lens_velocity_pps: freq.vel_pps,
-                pan_parallax_bias_um: if in_pre_pan {
-                    setup.pre_s1_pan_bias_um
-                } else {
-                    0.0
-                },
-                subject_hint: scene.subject_hint,
+        let rd_params = Gr4Readout2dParams {
+            geom: &cfg.geom,
+            nominal_exposure: &nom_exp,
+            true_exposure: &true_exp,
+            roi_bbox_norm: scene.roi_bbox_norm,
+            mode: freq.mode,
+            timestamp_ms: freq.delivery_ms,
+            coadded_frames: freq.coadd,
+            corr_mode: cfg.corr_mode,
+            gyro_rad_s: gyro,
+            is_pre_s1_cached: freq.is_pre,
+            frame_age_ms: age_ms,
+            in_motion_blur_um: freq.obs_blur_um,
+            lens_velocity_pps: freq.vel_pps,
+            pan_parallax_bias_um: if in_pre_pan {
+                setup.pre_s1_pan_bias_um
+            } else {
+                0.0
             },
-            sc_buf,
-            r,
-        )
+            subject_hint: if in_pre_pan {
+                scene_prior_pre
+            } else {
+                scene_prior_post
+            },
+        };
+        if let Some(rg) = ring {
+            sample_gr4_frame_2d_with_ring(&frame, pl, &rd_params, sc_buf, Some(rg), stack_cap, r)
+        } else {
+            sample_gr4_frame_2d(&frame, pl, &rd_params, sc_buf, r)
+        }
     };
 
     let idle = plant.idle_lv_mode();
-    let pre_obs = sample_at(
-        &plant,
-        RgbdFrameReq {
-            mode: idle,
-            coadd: 1,
-            is_pre: true,
-            t_mid_ms: -plant.pre_s1_frame_age_ms(),
-            true_blur_um: 0.0,
-            obs_blur_um: 0.0,
-            vel_pps: 0.0,
-        },
-        scratch,
-        &mut rng,
-    );
-    let on_s1_cache = if let Some(pre_cmd) = controller.observe_pre_s1(&pre_obs) {
-        let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
-        if rec.motor_pulses_moved > 0 {
-            let t_lv = idle.period_ms();
-            let rem_before_s1 = plant.s1_phase_u_ms() - (GR4_MIN_COMPUTE_MS + rec.elapsed_ms);
-            if rem_before_s1 >= t_lv {
-                let exp_ms = gr4_exposure_time_s(setup.ev, af_ap, idle) * 1e3;
+    let t_lv = idle.period_ms();
+    let idle_exp_ms = gr4_exposure_time_s(setup.ev, af_ap, idle) * 1e3;
+
+    let on_s1_cache = if stack_cap > 1 && uses_pre_motor {
+        let lead_ms = plant.s1_phase_u_ms() + (6.0 * t_lv).min(120.0);
+        let mut pre_cmd_opt = None;
+        for back in [1u32, 0u32] {
+            let deliv = lead_ms + f64::from(back) * t_lv;
+            let mut lead_obs = sample_at(
+                &plant,
+                RgbdFrameReq {
+                    mode: idle,
+                    coadd: 1,
+                    is_pre: true,
+                    t_mid_ms: -(deliv + 0.5 * idle_exp_ms),
+                    delivery_ms: -deliv,
+                    true_blur_um: 0.0,
+                    obs_blur_um: 0.0,
+                    vel_pps: 0.0,
+                },
+                Some(&mut zaf_ring),
+                scratch,
+                &mut rng,
+            );
+            lead_obs.obs.timestamp_ms = -deliv;
+            lead_obs.frame_age_ms = deliv + 0.5 * idle_exp_ms;
+            pre_cmd_opt = controller.observe_pre_s1(&lead_obs);
+            if pre_cmd_opt.is_some() {
+                break;
+            }
+        }
+        if let Some(pre_cmd) = pre_cmd_opt {
+            let mut rem_lead = lead_ms;
+            let mut total_moved = 0u32;
+            let mut total_elapsed = 0.0f64;
+            if let Some(via) = pre_cmd.via_pulse {
+                let r1 = plant.apply_pre_s1_move_at(
+                    rem_lead,
+                    GR4_PRE_S1_DUTY_WINDOW_MS,
+                    via,
+                    pre_cmd.max_pps,
+                );
+                total_moved += r1.motor_pulses_moved;
+                total_elapsed += r1.elapsed_ms;
+                rem_lead = (rem_lead - (GR4_MIN_COMPUTE_MS + r1.elapsed_ms)).max(0.0);
+            }
+            let r2 = plant.apply_pre_s1_move_at(
+                rem_lead,
+                GR4_PRE_S1_DUTY_WINDOW_MS,
+                pre_cmd.target_pulse,
+                pre_cmd.max_pps,
+            );
+            total_moved += r2.motor_pulses_moved;
+            total_elapsed += r2.elapsed_ms;
+            if total_moved > 0 {
+                zaf_ring.clear();
+                let rem_before_s1 = lead_ms - (GR4_MIN_COMPUTE_MS + total_elapsed);
+                if rem_before_s1 >= t_lv {
+                    let completed_after = ((rem_before_s1 / t_lv).floor() as u32).clamp(1, 3);
+                    let last_u = (rem_before_s1 - f64::from(completed_after) * t_lv).max(0.0);
+                    let mut latest = None;
+                    for back in (0..completed_after).rev() {
+                        let slot_u = last_u + f64::from(back) * t_lv;
+                        let mut f = sample_at(
+                            &plant,
+                            RgbdFrameReq {
+                                mode: idle,
+                                coadd: 1,
+                                is_pre: true,
+                                t_mid_ms: -(slot_u + 0.5 * idle_exp_ms),
+                                delivery_ms: -slot_u,
+                                true_blur_um: 0.0,
+                                obs_blur_um: 0.0,
+                                vel_pps: 0.0,
+                            },
+                            Some(&mut zaf_ring),
+                            scratch,
+                            &mut rng,
+                        );
+                        f.frame_age_ms = slot_u + 0.5 * idle_exp_ms;
+                        latest = Some(f);
+                    }
+                    latest
+                } else {
+                    None
+                }
+            } else {
                 Some(sample_at(
                     &plant,
                     RgbdFrameReq {
                         mode: idle,
                         coadd: 1,
                         is_pre: true,
-                        t_mid_ms: -(rem_before_s1 - t_lv + 0.5 * exp_ms),
+                        t_mid_ms: -plant.pre_s1_frame_age_ms(),
+                        delivery_ms: -plant.s1_phase_u_ms(),
                         true_blur_um: 0.0,
                         obs_blur_um: 0.0,
                         vel_pps: 0.0,
                     },
+                    Some(&mut zaf_ring),
                     scratch,
                     &mut rng,
                 ))
+            }
+        } else {
+            Some(sample_at(
+                &plant,
+                RgbdFrameReq {
+                    mode: idle,
+                    coadd: 1,
+                    is_pre: true,
+                    t_mid_ms: -plant.pre_s1_frame_age_ms(),
+                    delivery_ms: -plant.s1_phase_u_ms(),
+                    true_blur_um: 0.0,
+                    obs_blur_um: 0.0,
+                    vel_pps: 0.0,
+                },
+                Some(&mut zaf_ring),
+                scratch,
+                &mut rng,
+            ))
+        }
+    } else {
+        let n_pre = gr4_pre_s1_stationary_ring_slots(
+            idle,
+            plant.s1_phase_u_ms(),
+            setup.pre_s1_gyro[0].hypot(setup.pre_s1_gyro[1]),
+            stack_cap,
+        );
+        if n_pre > 1 {
+            let mut pre_rng = SimRng::from_seed(rng.next_u64() ^ 0x5A41_4632_4452_4E47);
+            for back in (1..n_pre).rev() {
+                let slot_u = plant.s1_phase_u_ms() + f64::from(back) * t_lv;
+                let _ = sample_at(
+                    &plant,
+                    RgbdFrameReq {
+                        mode: idle,
+                        coadd: 1,
+                        is_pre: true,
+                        t_mid_ms: -(slot_u + 0.5 * idle_exp_ms),
+                        delivery_ms: -slot_u,
+                        true_blur_um: 0.0,
+                        obs_blur_um: 0.0,
+                        vel_pps: 0.0,
+                    },
+                    Some(&mut zaf_ring),
+                    scratch,
+                    &mut pre_rng,
+                );
+            }
+        }
+        let mut pre_obs = sample_at(
+            &plant,
+            RgbdFrameReq {
+                mode: idle,
+                coadd: 1,
+                is_pre: true,
+                t_mid_ms: -plant.pre_s1_frame_age_ms(),
+                delivery_ms: -plant.s1_phase_u_ms(),
+                true_blur_um: 0.0,
+                obs_blur_um: 0.0,
+                vel_pps: 0.0,
+            },
+            if stack_cap > 1 {
+                Some(&mut zaf_ring)
             } else {
                 None
+            },
+            scratch,
+            &mut rng,
+        );
+        pre_obs.frame_age_ms = plant.pre_s1_frame_age_ms();
+        if let Some(pre_cmd) = controller.observe_pre_s1(&pre_obs) {
+            let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
+            if rec.motor_pulses_moved > 0 {
+                zaf_ring.clear();
+                let rem_before_s1 = plant.s1_phase_u_ms() - (GR4_MIN_COMPUTE_MS + rec.elapsed_ms);
+                if rem_before_s1 >= t_lv {
+                    let post_u = (rem_before_s1 - t_lv).max(0.0);
+                    Some(sample_at(
+                        &plant,
+                        RgbdFrameReq {
+                            mode: idle,
+                            coadd: 1,
+                            is_pre: true,
+                            t_mid_ms: -(post_u + 0.5 * idle_exp_ms),
+                            delivery_ms: -post_u,
+                            true_blur_um: 0.0,
+                            obs_blur_um: 0.0,
+                            vel_pps: 0.0,
+                        },
+                        None,
+                        scratch,
+                        &mut rng,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                Some(pre_obs)
             }
         } else {
             Some(pre_obs)
         }
-    } else {
-        Some(pre_obs)
     };
 
     let mut cmd = controller.on_s1(on_s1_cache.as_ref());
@@ -2055,9 +2753,15 @@ fn eval_rgbd_2d_trial(
                 coadd: tr.coadd_frames,
                 is_pre: false,
                 t_mid_ms: tr.integration_mid_ms,
+                delivery_ms: plant.time_ms,
                 true_blur_um: tr.in_motion_blur_um,
                 obs_blur_um: tr.obs_in_motion_blur_um,
                 vel_pps: tr.lens_velocity_pps,
+            },
+            if stack_cap > 1 {
+                Some(&mut zaf_ring)
+            } else {
+                None
             },
             scratch,
             &mut rng,
@@ -2070,9 +2774,22 @@ fn eval_rgbd_2d_trial(
     let coc_um = gr4_coc_um(err_um, cfg.shooting_aperture_f);
     let mtf50_ratio = mtf_scene.mtf50_ratio_at_pulse(final_rel, coc_um);
     let locked = final_status == AfStatus::Locked;
+    let s2_ms = trial_s2_delay_ms(
+        &plant,
+        direct_s2,
+        cfg.t_s2_capture_overhead_ms,
+        cfg.uses_byte_verified_s2(),
+    );
+    let duty = plant.pre_s1_duty();
+    let duty_clean = if uses_pre_motor {
+        duty <= GR4_PRE_S1_MAX_DUTY + 1e-6
+    } else {
+        plant.extra_pre_s1_mwh == 0.0 && duty == 0.0
+    };
 
     RawTrial {
         latency_ms: plant.time_ms,
+        shutter_ms: plant.time_ms + s2_ms,
         locked,
         coc_um,
         hit_crit: locked && coc_um <= GR4_COC_CRIT_UM,
@@ -2080,12 +2797,13 @@ fn eval_rgbd_2d_trial(
         false_lock: locked && coc_um > GR4_COC_FALSE_LOCK_UM,
         mtf50_ratio,
         extra_mwh: plant.extra_pre_s1_mwh,
+        pre_s1_duty_pct: 100.0 * duty,
         post_s1_mwh: plant.post_s1_mwh,
         pulses: plant.total_pulses,
         reversals: plant.reversals,
         mode_switches: plant.mode_switches,
         frames: plant.frames_read,
-        safety_clean: plant.safety().is_clean(),
+        safety_clean: plant.safety().is_clean() && duty_clean,
     }
 }
 
@@ -2123,8 +2841,21 @@ fn eval_rgbd_2d_oracle(
     );
     let final_rel = res.final_optical_pulse - GR4_INF_PULSE;
     let mtf50_ratio = mtf_scene.mtf50_ratio_at_pulse(final_rel, res.coc_um);
+    let oracle_s2 = if cfg.uses_byte_verified_s2() {
+        gr4_s2_shutter_open_breakdown(
+            Gr4SensorMode::Sm9Lv60,
+            0,
+            cfg.shooting_aperture_f,
+            true,
+            false,
+        )
+        .total_lock_to_exposure_ms
+    } else {
+        cfg.t_s2_capture_overhead_ms
+    };
     RawTrial {
         latency_ms: res.latency_ms,
+        shutter_ms: res.latency_ms + oracle_s2,
         locked: true,
         coc_um: res.coc_um,
         hit_crit: res.hit_crit,
@@ -2132,6 +2863,7 @@ fn eval_rgbd_2d_oracle(
         false_lock: res.false_lock,
         mtf50_ratio,
         extra_mwh: 0.0,
+        pre_s1_duty_pct: 0.0,
         post_s1_mwh: 0.0,
         pulses: (res.final_optical_pulse - setup.start_opt).unsigned_abs(),
         reversals: 0,
@@ -2141,13 +2873,77 @@ fn eval_rgbd_2d_oracle(
     }
 }
 
+/// Runs the real shipped INT8 `PersonHead-Nano` (`GRPHQ7` v1) detector on every split scene's raw
+/// `RGB8` image and passes its output through a wire-true `0x50ac0100` [`Core3SeqlockRead`] packet
+/// and [`decode_core3_seqlock_prior`] (strictly pixel-only; zero ground-truth labels ever!).
+fn attach_real_core3_vision_priors(
+    cfg: &ParetoConfig,
+    manifest: &DataManifest,
+    scenes: &mut [PreparedRgbdScene],
+) -> Result<(Option<String>, usize), ParetoError> {
+    if !cfg.vision_weights_path.exists() {
+        return Ok((None, 0));
+    }
+    let detector = PersonHeadDetector::load_q7(&cfg.vision_weights_path)?;
+    let sha = detector.weights_sha256().to_string();
+    let entries: Vec<_> = manifest.rgbd_in_split(cfg.split.dataset_split()).collect();
+    debug_assert_eq!(entries.len(), scenes.len());
+    let rois: Vec<[f64; 4]> = scenes.iter().map(|s| s.roi_bbox_norm).collect();
+    let priors = par_map_indexed(&entries, cfg.threads, |idx, entry| {
+        let img_path = cfg.data_dir.join(&entry.image_path);
+        let rgb = load_png_rgb8(&entry.id, &img_path, entry.width, entry.height).ok()?;
+        let dec = detector
+            .detect_rgb8(&entry.id, &rgb, entry.width as usize, entry.height as usize)
+            .ok()?;
+        let dets = dec.detections();
+        let n = dets.len().min(GR4_CORE3_SEQLOCK_MAX_BOXES);
+        if n == 0 {
+            return None;
+        }
+        let mut boxes = [Core3SeqlockBox::ZERO; GR4_CORE3_SEQLOCK_MAX_BOXES];
+        for (bi, d) in dets.iter().take(n).enumerate() {
+            boxes[bi] = Core3SeqlockBox {
+                x0_q16: d.x0_q16,
+                y0_q16: d.y0_q16,
+                x1_q16: d.x1_q16,
+                y1_q16: d.y1_q16,
+                score_q15: d.score_q16 >> 1,
+                cls: u8::from(d.class != SubjectClass::Head),
+                track_id: (bi + 1) as u8,
+                vx_q15: 0,
+                vy_q15: 0,
+            };
+        }
+        // Async Core 3 publishes at ~32 Hz (`Δframe = 2` frames @ 60p, `0.0 ms` post-S1 blocking).
+        let pkt = Core3SeqlockRead {
+            seq_before: 2,
+            seq_after: 2,
+            magic: GR4_CORE3_SEQLOCK_MAGIC,
+            version: GR4_CORE3_SEQLOCK_VERSION,
+            src_frame_id: 100,
+            n_boxes: n as u32,
+            flags: 0,
+            boxes,
+        };
+        decode_core3_seqlock_prior(&[pkt], 102, CORE3_SEQLOCK_MIN_SCORE_Q15, false, rois[idx]).ok()
+    });
+    let mut detected = 0usize;
+    for (sc, pr) in scenes.iter_mut().zip(priors) {
+        if pr.is_some() {
+            detected += 1;
+        }
+        sc.subject_hint = pr;
+    }
+    Ok((Some(sha), detected))
+}
+
 fn run_rgbd_2d_pareto(
     cfg: &ParetoConfig,
     spec: &CameraSpec,
     manifest: &DataManifest,
     cal: &SensorNoiseCalibration,
     op_points: &[(String, f64)],
-) -> Result<BenchmarkParetoReport, ParetoError> {
+) -> Result<(BenchmarkParetoReport, Option<String>, usize), ParetoError> {
     let patches = load_split_patches(
         &cfg.data_dir,
         manifest,
@@ -2159,9 +2955,11 @@ fn run_rgbd_2d_pareto(
     // when stopped down (`--aperture > 2.8`), evaluate final capture MTF50 on a separate lazy
     // capture-aperture renderer so `mtf50_ratio` matches the stopped-down `coc_um`.
     let af_ap = spec.optics.max_aperture_f;
-    let scenes = par_map_indexed(&patches, cfg.threads, |_, p| {
+    let mut scenes = par_map_indexed(&patches, cfg.threads, |_, p| {
         PreparedRgbdScene::new_with_um_per_pulse(p, spec, af_ap, GR4_UM_PER_PULSE)
     });
+    let (vision_sha, vision_detected) =
+        attach_real_core3_vision_priors(cfg, manifest, &mut scenes)?;
     let stopped_mtf_scenes = if (cfg.shooting_aperture_f - af_ap).abs() > 1e-6 {
         Some(par_map_indexed(&patches, cfg.threads, |_, p| {
             PreparedRgbdScene::new_with_um_per_pulse(
@@ -2234,6 +3032,51 @@ fn run_rgbd_2d_pareto(
             }
         }
 
+        for frung in Gr4FrontierRung::ALL {
+            for (pi, (cname, alpha)) in op_points.iter().enumerate() {
+                let trials =
+                    par_map_indexed(&setups, cfg.threads, |_, st| {
+                        let mut scratch = ReadoutScratch::default();
+                        let mut ctrl = Gr4FrontierController::new(
+                            Gr4FrontierParams::from_alpha_tuned(frung, *alpha, cfg.frontier_tune),
+                        );
+                        eval_rgbd_2d_trial(
+                            Rgbd2dEvalCtx {
+                                spec,
+                                cal,
+                                cfg,
+                                realism,
+                            },
+                            st,
+                            &scenes[st.scene_idx],
+                            &mtf_scenes[st.scene_idx],
+                            &mut scratch,
+                            &mut ctrl,
+                        )
+                    });
+                let pt = summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: frung.id(),
+                        family_label: frung.short_label(),
+                        config_name: cname,
+                        alpha: *alpha,
+                        realism,
+                        is_oracle: false,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: frung.has_f6(),
+                        uses_l1_fast_pdaf: frung.has_f2(),
+                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                    },
+                    &trials,
+                );
+                total_safety_violations += pt.safety_violations;
+                points.push(pt);
+                if pi == canonical_idx {
+                    canonical_trials.insert((realism, frung.id()), trials);
+                }
+            }
+        }
+
         for mode in [OraclePreS1Mode::NoPreS1, OraclePreS1Mode::WithPreS1] {
             for (oi, &oa) in PhysicsOracleEnvelope::DEFAULT_ALPHAS.iter().enumerate() {
                 let cname = if oi == 6 {
@@ -2280,11 +3123,13 @@ fn run_rgbd_2d_pareto(
         }
     }
 
-    let ids: [&str; 6] = [
+    let ids: [&str; 8] = [
         Gr4Day0Rung::StockV121.id(),
         Gr4Day0Rung::L4SkipCaf.id(),
         Gr4Day0Rung::L4L2PreS1.id(),
         Gr4Day0Rung::L4L2L1FastVerify.id(),
+        Gr4FrontierRung::F5VisionPrior.id(),
+        Gr4FrontierRung::F6PreS1Mode0.id(),
         OraclePreS1Mode::NoPreS1.id(),
         OraclePreS1Mode::WithPreS1.id(),
     ];
@@ -2304,11 +3149,11 @@ fn run_rgbd_2d_pareto(
             if idxs.is_empty() {
                 continue;
             }
-            let bufs: [Vec<RawTrial>; 6] = std::array::from_fn(|fi| {
+            let bufs: [Vec<RawTrial>; 8] = std::array::from_fn(|fi| {
                 let src = &canonical_trials[&(realism, ids[fi])];
                 idxs.iter().map(|&i| src[i]).collect()
             });
-            let slices: [(&str, &[RawTrial]); 6] =
+            let slices: [(&str, &[RawTrial]); 8] =
                 std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
             tag_rows.push(build_slice_row(
                 tag,
@@ -2326,11 +3171,11 @@ fn run_rgbd_2d_pareto(
                 .map(|(i, _)| i)
                 .collect();
             if !idxs.is_empty() {
-                let bufs: [Vec<RawTrial>; 6] = std::array::from_fn(|fi| {
+                let bufs: [Vec<RawTrial>; 8] = std::array::from_fn(|fi| {
                     let src = &canonical_trials[&(realism, ids[fi])];
                     idxs.iter().map(|&i| src[i]).collect()
                 });
-                let slices: [(&str, &[RawTrial]); 6] =
+                let slices: [(&str, &[RawTrial]); 8] =
                     std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
                 tag_rows.push(build_slice_row(
                     label,
@@ -2353,11 +3198,11 @@ fn run_rgbd_2d_pareto(
             if idxs.is_empty() {
                 continue;
             }
-            let bufs: [Vec<RawTrial>; 6] = std::array::from_fn(|fi| {
+            let bufs: [Vec<RawTrial>; 8] = std::array::from_fn(|fi| {
                 let src = &canonical_trials[&(realism, ids[fi])];
                 idxs.iter().map(|&i| src[i]).collect()
             });
-            let slices: [(&str, &[RawTrial]); 6] =
+            let slices: [(&str, &[RawTrial]); 8] =
                 std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
             ev_leaderboard.push(build_slice_row(
                 &format!("EV{ev:+.0}"),
@@ -2376,26 +3221,58 @@ fn run_rgbd_2d_pareto(
         PlantRealism::DomainRandomized,
         cfg.false_lock_cap_pct,
     );
+    let (pre2_nom, pre3_nom) =
+        pre_s1_fronts(&points, PlantRealism::Nominal, cfg.false_lock_cap_pct);
+    let (pre2_rnd, pre3_rnd) = pre_s1_fronts(
+        &points,
+        PlantRealism::DomainRandomized,
+        cfg.false_lock_cap_pct,
+    );
+    let paired_bootstrap_dr = compute_paired_bootstrap(
+        &canonical_trials[&(PlantRealism::DomainRandomized, Gr4Day0Rung::StockV121.id())],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            Gr4Day0Rung::L4L2L1FastVerify.id(),
+        )],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            Gr4FrontierRung::F5VisionPrior.id(),
+        )],
+        cfg.base_seed ^ 0x2D,
+    );
 
-    Ok(BenchmarkParetoReport {
-        benchmark_id: "rgbd_2d".to_string(),
-        split: cfg.split,
-        n_scenes_or_regimes: scenes.len(),
-        trials_per_point: setups.len(),
-        points,
-        families,
-        deployable_front_p50_capped_nominal: dep2_nom,
-        deployable_front_p50_capped_randomized: dep2_rnd,
-        deployable_front_3d_nominal: dep3_nom,
-        deployable_front_3d_randomized: dep3_rnd,
-        regime_leaderboard,
-        ev_leaderboard,
-        total_safety_violations,
-    })
+    Ok((
+        BenchmarkParetoReport {
+            benchmark_id: "rgbd_2d".to_string(),
+            split: cfg.split,
+            n_scenes_or_regimes: scenes.len(),
+            trials_per_point: setups.len(),
+            points,
+            families,
+            deployable_front_p50_capped_nominal: dep2_nom,
+            deployable_front_p50_capped_randomized: dep2_rnd,
+            deployable_front_3d_nominal: dep3_nom,
+            deployable_front_3d_randomized: dep3_rnd,
+            pre_s1_front_p50_capped_nominal: pre2_nom,
+            pre_s1_front_p50_capped_randomized: pre2_rnd,
+            pre_s1_front_3d_nominal: pre3_nom,
+            pre_s1_front_3d_randomized: pre3_rnd,
+            paired_bootstrap_dr,
+            regime_leaderboard,
+            ev_leaderboard,
+            total_safety_violations,
+        },
+        vision_sha,
+        vision_detected,
+    ))
 }
 
 /// Evaluates the headline `67p` (`0.7 m -> ∞`, `f/2.8`) calibration anchor across `EV +12..−2`.
-fn compute_headline_67p_anchor(spec: &CameraSpec, base_seed: u64) -> Vec<Headline67pRow> {
+fn compute_headline_67p_anchor(
+    spec: &CameraSpec,
+    base_seed: u64,
+    tune: Gr4FrontierTune,
+) -> Vec<Headline67pRow> {
     let start_opt = GR4_INF_PULSE + 67;
     let af_ap = spec.optics.max_aperture_f;
     let n = 33u64;
@@ -2480,6 +3357,65 @@ fn compute_headline_67p_anchor(spec: &CameraSpec, base_seed: u64) -> Vec<Headlin
         };
 
         let s_ms = rung_p50(Gr4Day0Rung::StockV121);
+        let frontier_p50 = |frung: Gr4FrontierRung| -> (f64, f64) {
+            let mut ts = Vec::with_capacity(n as usize);
+            let mut shs = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let mut ctrl = Gr4FrontierController::new(Gr4FrontierParams::from_alpha_tuned(
+                    frung, 0.55, tune,
+                ));
+                let direct = ctrl.supports_direct_s2_handoff();
+                let mut rng = SimRng::from_seed(mix64(
+                    base_seed ^ i.wrapping_mul(131) ^ (ev as i64 + 32) as u64,
+                ));
+                let (p, _) = run_gr4_regime_episode(
+                    &mut ctrl,
+                    &scene,
+                    Gr4EpisodeOpts {
+                        start_optical_pulse: start_opt,
+                        start_dir: MotorDir::Far,
+                        s1_phase_u_ms: mean_u,
+                        tol: Gr4PlantTolerance::nominal(),
+                        t_s2_capture_overhead_ms: GR4_S2_OPEN_BASE_MS,
+                        max_steps: MAX_EPISODE_STEPS,
+                    },
+                    &mut rng,
+                );
+                let s2 = p.s2_shutter_open(direct, false).total_lock_to_exposure_ms;
+                ts.push(p.time_ms);
+                shs.push(p.time_ms + s2);
+            }
+            ts.sort_by(f64::total_cmp);
+            shs.sort_by(f64::total_cmp);
+            (ts[ts.len() / 2], shs[shs.len() / 2])
+        };
+        let stock_shutter_p50 = {
+            let mut shs = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let mut ctrl = Gr4LadderController::canonical(Gr4Day0Rung::StockV121);
+                let mut rng = SimRng::from_seed(mix64(
+                    base_seed ^ i.wrapping_mul(131) ^ (ev as i64 + 32) as u64,
+                ));
+                let (p, _) = run_gr4_regime_episode(
+                    &mut ctrl,
+                    &scene,
+                    Gr4EpisodeOpts {
+                        start_optical_pulse: start_opt,
+                        start_dir: MotorDir::Far,
+                        s1_phase_u_ms: mean_u,
+                        tol: Gr4PlantTolerance::nominal(),
+                        t_s2_capture_overhead_ms: 0.0,
+                        max_steps: MAX_EPISODE_STEPS,
+                    },
+                    &mut rng,
+                );
+                shs.push(p.time_ms + p.s2_shutter_open(false, false).total_lock_to_exposure_ms);
+            }
+            shs.sort_by(f64::total_cmp);
+            shs[shs.len() / 2]
+        };
+        let (f5_ms, f5_sh_ms) = frontier_p50(Gr4FrontierRung::F5VisionPrior);
+        let (f6_ms, _) = frontier_p50(Gr4FrontierRung::F6PreS1Mode0);
         rows.push(Headline67pRow {
             ev,
             ref_stock_ms: ref_ms,
@@ -2488,6 +3424,10 @@ fn compute_headline_67p_anchor(spec: &CameraSpec, base_seed: u64) -> Vec<Headlin
             sim_l4_p50_ms: rung_p50(Gr4Day0Rung::L4SkipCaf),
             sim_l4_l2_p50_ms: rung_p50(Gr4Day0Rung::L4L2PreS1),
             sim_l4_l2_l1_p50_ms: rung_p50(Gr4Day0Rung::L4L2L1FastVerify),
+            sim_frontier_f5_p50_ms: f5_ms,
+            sim_frontier_f6_pres1_p50_ms: f6_ms,
+            sim_stock_shutter_p50_ms: stock_shutter_p50,
+            sim_frontier_f5_shutter_p50_ms: f5_sh_ms,
             physics_no_pre_s1_p50_ms: ora_p50(OraclePreS1Mode::NoPreS1),
             physics_with_pre_s1_p50_ms: ora_p50(OraclePreS1Mode::WithPreS1),
         });
@@ -2495,61 +3435,388 @@ fn compute_headline_67p_anchor(spec: &CameraSpec, base_seed: u64) -> Vec<Headlin
     rows
 }
 
+struct TrainRgbdTuneCtx<'a> {
+    scenes: &'a [PreparedRgbdScene],
+    mtf_scenes: &'a [PreparedRgbdScene],
+    setups: &'a [Rgbd2dTrialSetup],
+    cal: &'a SensorNoiseCalibration,
+}
+
+/// Multi-objective Pareto hypervolume optimizer over [`Gr4FrontierTune`], strictly restricted to
+/// `--split train` (zero `val` or `holdout` access). Maximizes joint domain-randomized `F5`
+/// hypervolume `HV(p50) + 0.45*HV(p95) + 0.45*HV(p50, FL<=cap) + 0.35*HV(3D)` while requiring
+/// zero firmware safety violations.
+fn optimize_frontier_tune_on_train(
+    cfg: &ParetoConfig,
+    spec: &CameraSpec,
+    rgbd_ctx: Option<TrainRgbdTuneCtx<'_>>,
+) -> Result<FrontierTuneReport, ParetoError> {
+    assert_eq!(
+        cfg.split,
+        ParetoSplit::Train,
+        "optimize_frontier_tune_on_train must only execute on ParetoSplit::Train"
+    );
+    let n = cfg.regime_total_seeds;
+    let n_train = (((u128::from(n) * 3) / 10) as u64).max(1);
+    let mut reg_specs = Vec::new();
+    if matches!(
+        cfg.benchmark,
+        ParetoBenchmark::Regimes | ParetoBenchmark::Both
+    ) {
+        for kind in ScenarioKind::ALL {
+            for seed in 0..n_train {
+                reg_specs.push(generate_gr4_regime_trial(
+                    spec,
+                    kind,
+                    seed,
+                    cfg.base_seed,
+                    cfg.shooting_aperture_f,
+                ));
+            }
+        }
+    }
+    let optics = AnalyticDefocusOptics::default();
+    let byte_s2 = cfg.uses_byte_verified_s2();
+    let score_tune = |tune: Gr4FrontierTune| -> (f64, Option<f64>, Option<f64>) {
+        let mut obj = 0.0f64;
+        let mut wsum = 0.0f64;
+        let mut reg_hv = None;
+        let mut rgbd_hv = None;
+        let mut safe_ok = true;
+
+        let hv_bundle = |pts: &[ParetoPoint]| -> (f64, f64, bool) {
+            let ok = pts.iter().all(|p| p.safety_violations == 0);
+            let c50: Vec<_> = pts.iter().map(|p| (p.p50_ms, p.miss_crit_pct())).collect();
+            let c50c: Vec<_> = pts
+                .iter()
+                .filter(|p| p.false_lock_30um_pct <= cfg.false_lock_cap_pct + DOM_EPS)
+                .map(|p| (p.p50_ms, p.miss_crit_pct()))
+                .collect();
+            let c95: Vec<_> = pts.iter().map(|p| (p.p95_ms, p.miss_crit_pct())).collect();
+            let c3: Vec<_> = pts
+                .iter()
+                .map(|p| (p.p50_ms, p.miss_crit_pct(), p.false_lock_30um_pct))
+                .collect();
+            let h50 = hypervolume_2d_normalized(&c50, HV_REF_P50_MS, HV_REF_MISS_CRIT_PCT);
+            let h50c = hypervolume_2d_normalized(&c50c, HV_REF_P50_MS, HV_REF_MISS_CRIT_PCT);
+            let h95 = hypervolume_2d_normalized(&c95, HV_REF_P95_MS, HV_REF_MISS_CRIT_PCT);
+            let h3 = hypervolume_3d_normalized(
+                &c3,
+                HV_REF_P50_MS,
+                HV_REF_MISS_CRIT_PCT,
+                HV_REF_FALSE_LOCK_PCT,
+            );
+            // Penalize canonical false-lock above cap smoothly so `FL<=1%` dominates on regimes
+            // and `FL<=4%` dominates on 2D RGB-D without collapsing speed.
+            let can_fl = pts
+                .iter()
+                .find(|p| p.config_name == "canonical")
+                .map_or(0.0, |p| p.false_lock_30um_pct);
+            let fl_pen = 0.008 * (can_fl - cfg.false_lock_cap_pct).max(0.0);
+            (
+                h50,
+                (h50 + 0.45 * h95 + 0.45 * h50c + 0.35 * h3) / 2.25 - fl_pen,
+                ok,
+            )
+        };
+
+        if !reg_specs.is_empty() {
+            let mut pts = Vec::with_capacity(FROZEN_PRESETS.len());
+            for &(cname, alpha) in &FROZEN_PRESETS {
+                let trials = par_map_indexed(&reg_specs, cfg.threads, |_, ts| {
+                    eval_regime_frontier_trial(
+                        ts,
+                        spec,
+                        &optics,
+                        Gr4FrontierRung::F5VisionPrior,
+                        tune,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha,
+                            realism: PlantRealism::DomainRandomized,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
+                        },
+                    )
+                });
+                pts.push(summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: Gr4FrontierRung::F5VisionPrior.id(),
+                        family_label: Gr4FrontierRung::F5VisionPrior.short_label(),
+                        config_name: cname,
+                        alpha,
+                        realism: PlantRealism::DomainRandomized,
+                        is_oracle: false,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: false,
+                        uses_l1_fast_pdaf: true,
+                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                    },
+                    &trials,
+                ));
+            }
+            let (h50, bscore, ok) = hv_bundle(&pts);
+            reg_hv = Some(h50);
+            safe_ok &= ok;
+            obj += 1.0 * bscore;
+            wsum += 1.0;
+        }
+
+        if let Some(ref rc) = rgbd_ctx {
+            let (scenes, mtf_scenes, setups, cal) = (rc.scenes, rc.mtf_scenes, rc.setups, rc.cal);
+            let mut pts = Vec::with_capacity(FROZEN_PRESETS.len());
+            for &(cname, alpha) in &FROZEN_PRESETS {
+                let trials = par_map_indexed(setups, cfg.threads, |_, st| {
+                    let mut scratch = ReadoutScratch::default();
+                    let mut ctrl = Gr4FrontierController::new(Gr4FrontierParams::from_alpha_tuned(
+                        Gr4FrontierRung::F5VisionPrior,
+                        alpha,
+                        tune,
+                    ));
+                    eval_rgbd_2d_trial(
+                        Rgbd2dEvalCtx {
+                            spec,
+                            cal,
+                            cfg,
+                            realism: PlantRealism::DomainRandomized,
+                        },
+                        st,
+                        &scenes[st.scene_idx],
+                        &mtf_scenes[st.scene_idx],
+                        &mut scratch,
+                        &mut ctrl,
+                    )
+                });
+                pts.push(summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: Gr4FrontierRung::F5VisionPrior.id(),
+                        family_label: Gr4FrontierRung::F5VisionPrior.short_label(),
+                        config_name: cname,
+                        alpha,
+                        realism: PlantRealism::DomainRandomized,
+                        is_oracle: false,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: false,
+                        uses_l1_fast_pdaf: true,
+                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                    },
+                    &trials,
+                ));
+            }
+            let (h50, bscore, ok) = hv_bundle(&pts);
+            rgbd_hv = Some(h50);
+            safe_ok &= ok;
+            obj += 1.35 * bscore;
+            wsum += 1.35;
+        }
+        let final_obj = if safe_ok && wsum > 0.0 {
+            obj / wsum
+        } else {
+            -1.0
+        };
+        (final_obj, reg_hv, rgbd_hv)
+    };
+
+    let init = cfg.frontier_tune;
+    let (init_obj, mut best_reg_hv, mut best_rgbd_hv) = score_tune(init);
+    let mut best = init;
+    let mut best_obj = init_obj;
+    let mut accepted = 0usize;
+    let mut evals = 1usize;
+    let mut rng = SimRng::from_seed(cfg.base_seed ^ 0x70E0_6843_4856_0001);
+
+    let perturb =
+        |base: Gr4FrontierTune, idx: usize, scale: f32, r: &mut SimRng| -> Gr4FrontierTune {
+            let mut t = base;
+            let step = |v: f32, span: f32, lo: f32, hi: f32, rr: &mut SimRng| -> f32 {
+                (v + span * scale * (rr.standard_normal() as f32)).clamp(lo, hi)
+            };
+            // First 12 indices do focused single-coordinate proposals; remaining do 3-coord moves.
+            let mask: u16 = if idx < 12 {
+                1u16 << idx
+            } else {
+                let a = (r.next_u64() as usize) % 12;
+                let b = (r.next_u64() as usize) % 12;
+                let c = (r.next_u64() as usize) % 12;
+                (1u16 << a) | (1u16 << b) | (1u16 << c)
+            };
+            if (mask & (1 << 0)) != 0 {
+                t.sprt_lock_scale = step(t.sprt_lock_scale, 0.10, 0.35, 0.85, r);
+            }
+            if (mask & (1 << 1)) != 0 {
+                t.pooled_contrast_gate = step(t.pooled_contrast_gate, 0.65, 1.80, 5.50, r);
+            }
+            if (mask & (1 << 2)) != 0 {
+                t.tile_contrast_gate = step(t.tile_contrast_gate, 0.70, 2.80, 6.50, r);
+            }
+            if (mask & (1 << 3)) != 0 {
+                t.periodic_sec_gate = step(t.periodic_sec_gate, 0.10, 0.45, 0.90, r);
+            }
+            if (mask & (1 << 4)) != 0 {
+                t.fg_cluster_ratio = step(t.fg_cluster_ratio, 0.07, 0.16, 0.45, r);
+            }
+            if (mask & (1 << 5)) != 0 {
+                t.cdaf_prom_snr = step(t.cdaf_prom_snr, 1.10, 3.00, 9.00, r);
+            }
+            if (mask & (1 << 6)) != 0 {
+                t.flyby_step_pulses = step(t.flyby_step_pulses, 3.20, 10.0, 26.0, r);
+            }
+            if (mask & (1 << 7)) != 0 {
+                t.sm23_min_ev = step(t.sm23_min_ev, 0.90, 2.50, 6.80, r);
+            }
+            if (mask & (1 << 8)) != 0 {
+                t.kalman_innov_gate = step(t.kalman_innov_gate, 0.45, 1.10, 3.40, r);
+            }
+            if (mask & (1 << 9)) != 0 {
+                t.kalman_lead_gain = step(t.kalman_lead_gain, 0.18, 0.50, 1.25, r);
+            }
+            if (mask & (1 << 10)) != 0 {
+                t.initial_slew_damping = step(t.initial_slew_damping, 0.03, 0.92, 1.02, r);
+            }
+            if (mask & (1 << 11)) != 0 {
+                t.stack_target_scale = step(t.stack_target_scale, 0.18, 0.70, 1.55, r);
+            }
+            t
+        };
+
+    for it in 0..cfg.tune_iters {
+        let progress = (it as f32) / (cfg.tune_iters.max(1) as f32);
+        let scale = 1.0 - 0.60 * progress;
+        let cand = perturb(best, it, scale, &mut rng);
+        let (c_obj, c_reg, c_rgbd) = score_tune(cand);
+        evals += 1;
+        if c_obj > best_obj + 1e-5 {
+            best = cand;
+            best_obj = c_obj;
+            best_reg_hv = c_reg;
+            best_rgbd_hv = c_rgbd;
+            accepted += 1;
+        }
+    }
+
+    Ok(FrontierTuneReport {
+        evaluations: evals,
+        accepted_steps: accepted,
+        initial_objective: init_obj,
+        best_objective: best_obj,
+        initial_tune: init,
+        best_tune: best,
+        train_regimes_hv_p50_dr: best_reg_hv,
+        train_rgbd_hv_p50_dr: best_rgbd_hv,
+    })
+}
+
 /// Executes the full Ricoh GR IV (`KB636`, `v1.21`) Pareto frontier evaluation.
 pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError> {
     let op_points = cfg.resolve_operating_points()?;
     let spec = CameraModel::Kb636.spec();
-    let headline = compute_headline_67p_anchor(&spec, cfg.base_seed);
+    let mut eff_cfg = cfg.clone();
 
-    let (rgbd_2d, split_sha, cal_sha) = match cfg.benchmark {
+    let tune_report = if cfg.tune_selection && cfg.tune_iters > 0 {
+        let tr = match cfg.benchmark {
+            ParetoBenchmark::Rgbd2d | ParetoBenchmark::Both => {
+                let manifest = DataManifest::load(cfg.data_dir.join("manifest.json"))
+                    .map_err(RgbdEvalError::from)?;
+                let cal = load_verified_calibration(&cfg.data_dir, &manifest)?;
+                let patches = load_split_patches(
+                    &cfg.data_dir,
+                    &manifest,
+                    DatasetSplit::Train,
+                    cfg.geom,
+                    cfg.threads,
+                )?;
+                let af_ap = spec.optics.max_aperture_f;
+                let mut scenes = par_map_indexed(&patches, cfg.threads, |_, p| {
+                    PreparedRgbdScene::new_with_um_per_pulse(p, &spec, af_ap, GR4_UM_PER_PULSE)
+                });
+                let _ = attach_real_core3_vision_priors(cfg, &manifest, &mut scenes)?;
+                let stopped = if (cfg.shooting_aperture_f - af_ap).abs() > 1e-6 {
+                    Some(par_map_indexed(&patches, cfg.threads, |_, p| {
+                        PreparedRgbdScene::new_with_um_per_pulse(
+                            p,
+                            &spec,
+                            cfg.shooting_aperture_f,
+                            GR4_UM_PER_PULSE,
+                        )
+                    }))
+                } else {
+                    None
+                };
+                let mtf_scenes = stopped.as_deref().unwrap_or(&scenes);
+                let setups = build_rgbd_setups(&scenes, &spec, &cal, &cfg.ev_ladder, cfg.base_seed);
+                optimize_frontier_tune_on_train(
+                    cfg,
+                    &spec,
+                    Some(TrainRgbdTuneCtx {
+                        scenes: &scenes,
+                        mtf_scenes,
+                        setups: &setups,
+                        cal: &cal,
+                    }),
+                )?
+            }
+            ParetoBenchmark::Regimes => optimize_frontier_tune_on_train(cfg, &spec, None)?,
+        };
+        eff_cfg.frontier_tune = tr.best_tune;
+        Some(tr)
+    } else {
+        None
+    };
+
+    let headline = compute_headline_67p_anchor(&spec, eff_cfg.base_seed, eff_cfg.frontier_tune);
+
+    let (rgbd_2d, split_sha, cal_sha, vision_sha, vision_detected) = match eff_cfg.benchmark {
         ParetoBenchmark::Rgbd2d | ParetoBenchmark::Both => {
-            let manifest = DataManifest::load(cfg.data_dir.join("manifest.json"))
+            let manifest = DataManifest::load(eff_cfg.data_dir.join("manifest.json"))
                 .map_err(RgbdEvalError::from)?;
-            let cal = load_verified_calibration(&cfg.data_dir, &manifest)?;
-            let rep = run_rgbd_2d_pareto(cfg, &spec, &manifest, &cal, &op_points)?;
+            let cal = load_verified_calibration(&eff_cfg.data_dir, &manifest)?;
+            let (rep, vsha, vdet) =
+                run_rgbd_2d_pareto(&eff_cfg, &spec, &manifest, &cal, &op_points)?;
             (
                 Some(rep),
                 Some(manifest.split_policy.split_lock_sha256),
                 Some(manifest.sensor_noise_calibration.sha256),
+                vsha,
+                Some(vdet),
             )
         }
-        ParetoBenchmark::Regimes => (None, None, None),
+        ParetoBenchmark::Regimes => (None, None, None, None, None),
     };
 
-    let regimes_14 = match cfg.benchmark {
+    let regimes_14 = match eff_cfg.benchmark {
         ParetoBenchmark::Regimes | ParetoBenchmark::Both => {
-            Some(run_regimes_pareto(cfg, &spec, &op_points)?)
+            Some(run_regimes_pareto(&eff_cfg, &spec, &op_points)?)
         }
         ParetoBenchmark::Rgbd2d => None,
     };
 
     Ok(Gr4ParetoReport {
-        schema_version: "1.0.0".to_string(),
+        schema_version: "1.1.0".to_string(),
         camera_model: "KB636 (Ricoh GR IV, f=18.3mm f/2.8, Sony IMX571 25.7MP BSI)".to_string(),
         firmware_baseline: "v1.21 (fwdc248b)".to_string(),
-        split: cfg.split,
-        holdout_sealed: cfg.split == ParetoSplit::Holdout,
-        tune_selection: cfg.tune_selection,
+        split: eff_cfg.split,
+        holdout_sealed: eff_cfg.split == ParetoSplit::Holdout,
+        tune_selection: eff_cfg.tune_selection,
         af_aperture_f: spec.optics.max_aperture_f,
-        shooting_aperture_f: cfg.shooting_aperture_f,
-        t_s2_capture_overhead_ms: cfg.t_s2_capture_overhead_ms,
-        t_s2_capture_overhead_provenance: if (cfg.t_s2_capture_overhead_ms
-            - DEFAULT_T_S2_CAPTURE_OVERHEAD_MS)
-            .abs()
-            <= 1e-9
-        {
+        shooting_aperture_f: eff_cfg.shooting_aperture_f,
+        t_s2_capture_overhead_ms: eff_cfg.t_s2_capture_overhead_ms,
+        t_s2_capture_overhead_provenance: if eff_cfg.uses_byte_verified_s2() {
             S2_OVERHEAD_PROVENANCE.to_string()
         } else {
             format!(
                 "caller_override_{:.3}ms_s2_capture_overhead",
-                cfg.t_s2_capture_overhead_ms
+                eff_cfg.t_s2_capture_overhead_ms
             )
         },
-        false_lock_cap_pct: cfg.false_lock_cap_pct,
+        false_lock_cap_pct: eff_cfg.false_lock_cap_pct,
         hypervolume_reference: HypervolumeRef::default(),
         split_lock_sha256: split_sha,
         calibration_sha256: cal_sha,
-        base_seed: cfg.base_seed,
+        base_seed: eff_cfg.base_seed,
+        frontier_tune: eff_cfg.frontier_tune,
+        vision_weights_sha256: vision_sha,
+        vision_detected_scenes: vision_detected,
+        tune_report,
         headline_67p_anchor: headline,
         rgbd_2d,
         regimes_14,
@@ -2571,8 +3838,7 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
          - **S2 Capture Overhead:** `t_s2_capture_overhead_ms = {:.1} ms` (`{}`)\n\
          - **False-Lock Cap (2D Fronts):** `false_lock_30um_pct <= {:.1}%` (plus unconstrained 2D `p50`/`p95` and 3D `(p50, miss_crit, false_lock)` fronts)\n\
          - **Hypervolume Reference Nadir:** `p50 <= {:.0} ms`, `p95 <= {:.0} ms`, `miss_crit <= {:.0}%`, `false_lock <= {:.0}%` (normalized `[0, 1]`; higher is better)\n\
-         - **Domain Randomization:** `±12%` PDAF slope, `±4p` backlash (`6..=14p`), `0.8–1.4×` read noise, `±1.5p` (`±10.98 µm`) zero-point offset\n\
-         - **Split Discipline:** `holdout_sealed = {}`, `tune_selection = {}`, `base_seed = {}`{}\n",
+         - **Domain Randomization:** `±12%` PDAF slope, `±4p` backlash (`6..=14p`), `0.8–1.4×` read noise, `±1.5p` (`±10.98 µm`) zero-point offset",
         rep.camera_model,
         rep.firmware_baseline,
         rep.af_aperture_f,
@@ -2584,15 +3850,40 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
         rep.hypervolume_reference.ref_p95_ms,
         rep.hypervolume_reference.ref_miss_crit_pct,
         rep.hypervolume_reference.ref_false_lock_pct,
-        rep.holdout_sealed,
-        rep.tune_selection,
-        rep.base_seed,
-        rep.split_lock_sha256
-            .as_deref()
-            .map_or_else(String::new, |h| {
-                format!(", `split_lock_sha256 = {}`", &h[..16.min(h.len())])
-            })
     );
+    let _ = writeln!(
+        s,
+        "- **Split Discipline:** `holdout_sealed = {}`, `tune_selection = {}`, `base_seed = {}`{}{}\n",
+            rep.holdout_sealed,
+            rep.tune_selection,
+            rep.base_seed,
+            rep.split_lock_sha256
+                .as_deref()
+                .map_or_else(String::new, |h| {
+                    format!(", `split_lock_sha256 = {}`", &h[..16.min(h.len())])
+                }),
+            rep.vision_weights_sha256
+                .as_deref()
+                .map_or_else(String::new, |h| {
+                    format!(
+                        ", `person_head_nano_sha256 = {}` (`{}` scenes detected)",
+                        &h[..16.min(h.len())],
+                        rep.vision_detected_scenes.unwrap_or(0)
+                    )
+                }),
+        );
+    if let Some(tr) = &rep.tune_report {
+        let _ = writeln!(
+            s,
+            "- **Train-Only Multi-Objective HV Tune:** `{}` evals (`{}` accepted), objective `{:.4} -> {:.4}` (`train_regimes_hv_dr = {:?}`, `train_rgbd_hv_dr = {:?}`)\n",
+            tr.evaluations,
+            tr.accepted_steps,
+            tr.initial_objective,
+            tr.best_objective,
+            tr.train_regimes_hv_p50_dr,
+            tr.train_rgbd_hv_p50_dr,
+        );
+    }
 
     let _ = writeln!(
         s,
@@ -2600,20 +3891,22 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
     );
     let _ = writeln!(
         s,
-        "| EV_100 | Ref Stock (ms) | Sim Stock p50 | Δ (ms) | +L4 p50 | +L4+L2 p50 | +L4+L2+L1 p50 | Physics (no pre-S1) | Physics (pre-S1) |"
+        "| EV_100 | Ref Stock | Sim Stock p50 | Δ (ms) | +L4+L2+L1 | **F5 Frontier** | F6 Pre-S1 (opt-in) | S1->Shut Stock -> F5 | Physics (cold / pre-S1) |"
     );
     let _ = writeln!(s, "|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for r in &rep.headline_67p_anchor {
         let _ = writeln!(
             s,
-            "| `EV {:+.0}` | {:.1} | {:.1} | {:+.2} | {:.1} | {:.1} | **{:.1}** | {:.1} | {:.1} |",
+            "| `EV {:+.0}` | {:.1} | {:.1} | {:+.2} | {:.1} | **{:.1}** | {:.1} | {:.1} -> **{:.1}** | {:.1} / {:.1} |",
             r.ev,
             r.ref_stock_ms,
             r.sim_stock_p50_ms,
             r.stock_delta_ms,
-            r.sim_l4_p50_ms,
-            r.sim_l4_l2_p50_ms,
             r.sim_l4_l2_l1_p50_ms,
+            r.sim_frontier_f5_p50_ms,
+            r.sim_frontier_f6_pres1_p50_ms,
+            r.sim_stock_shutter_p50_ms,
+            r.sim_frontier_f5_shutter_p50_ms,
             r.physics_no_pre_s1_p50_ms,
             r.physics_with_pre_s1_p50_ms,
         );
@@ -2643,22 +3936,24 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
         for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
             let _ = writeln!(
                 s,
-                "### Day-0 Ablation Ladder & Hypervolume (`{}`)\n",
+                "### Day-0 + M2C Frontier Ablation Ladder & Hypervolume (`{}`, zero-pre-S1-motor; opt-in F6 separated below)\n",
                 realism.slug()
             );
             let _ = writeln!(
                 s,
-                "| Controller Curve | HV(p50) | Gap Closed% | HV(p50,FL<=cap) | HV(p95) | HV(3D) | 3D Gap% | Canon p50 / p95 (ms) | S1->Shut p50 | Hit<11.4% | Hit<19% | FL>30% | Med/p95 CoC (µm) | MTF50 | +mWh |"
+                "| Controller Curve | HV(p50) | Gap Closed% | HV(p50,FL<=cap) | HV(p95) | HV(3D) | 3D Gap% | Canon p50 / p95 (ms) | S1->Shut p50 | Hit<11.4% | Hit<19% | FL>30% | Med/p95 CoC (µm) | MTF50 | +mWh (duty%) |"
             );
             let _ = writeln!(
                 s,
                 "|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
             );
-            for f in bench.families.iter().filter(|f| f.realism == realism) {
+            for f in bench.families.iter().filter(|f| {
+                f.realism == realism && f.family_id != Gr4FrontierRung::F6PreS1Mode0.id()
+            }) {
                 let c = &f.canonical;
                 let _ = writeln!(
                     s,
-                    "| {} | {:.4} | {:+.1}% | {:.4} | {:.4} | {:.4} | {:+.1}% | {:.1} / {:.1} | {:.1} | {:.1}% | {:.1}% | {:.2}% | {:.1} / {:.1} | {:.3} | {:.4} |",
+                    "| {} | {:.4} | {:+.1}% | {:.4} | {:.4} | {:.4} | {:+.1}% | {:.1} / {:.1} | {:.1} | {:.1}% | {:.1}% | {:.2}% | {:.1} / {:.1} | {:.3} | {:.4} ({:.2}%) |",
                     f.family_label,
                     f.hv_2d_p50,
                     f.pct_gap_closed_p50,
@@ -2676,6 +3971,34 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
                     c.p95_coc_um,
                     c.median_mtf50_ratio,
                     c.extra_mwh_per_shot,
+                    c.max_pre_s1_duty_pct,
+                );
+            }
+            for f in bench.families.iter().filter(|f| {
+                f.realism == realism && f.family_id == Gr4FrontierRung::F6PreS1Mode0.id()
+            }) {
+                let c = &f.canonical;
+                let _ = writeln!(
+                    s,
+                    "| *[Opt-in Pre-S1]* {} | {:.4} | {:+.1}% | {:.4} | {:.4} | {:.4} | {:+.1}% | {:.1} / {:.1} | {:.1} | {:.1}% | {:.1}% | {:.2}% | {:.1} / {:.1} | {:.3} | {:.4} ({:.2}%) |",
+                    f.family_label,
+                    f.hv_2d_p50,
+                    f.pct_gap_closed_p50,
+                    f.hv_2d_p50_capped,
+                    f.hv_2d_p95,
+                    f.hv_3d,
+                    f.pct_gap_closed_3d,
+                    c.p50_ms,
+                    c.p95_ms,
+                    c.s1_to_shutter_p50_ms,
+                    c.hit_crit_11_4um_pct,
+                    c.hit_dof_19um_pct,
+                    c.false_lock_30um_pct,
+                    c.median_coc_um,
+                    c.p95_coc_um,
+                    c.median_mtf50_ratio,
+                    c.extra_mwh_per_shot,
+                    c.max_pre_s1_duty_pct,
                 );
             }
             let _ = writeln!(s);
@@ -2688,28 +4011,30 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
                 );
                 let _ = writeln!(
                     s,
-                    "| EV | N | Stock p50 (Hit%) | +L4 p50 | +L4+L2 p50 | +L4+L2+L1 p50 / p95 (Hit%, FL%) | Physics pre-S1 p50 (Hit%) | Rem Gap (ms / pp) | Closed% |"
+                    "| EV | N | Stock p50 (Hit%) | M2A +L4+L2+L1 p50 (Hit%, FL%) | **M2C F5 p50 / p95 (Hit%, FL%)** | Opt-in F6 p50 (Hit%, +mWh) | Physics pre-S1 | F5 Closed% |"
                 );
-                let _ = writeln!(s, "|:---|---:|---:|---:|---:|---:|---:|---:|---:|");
+                let _ = writeln!(s, "|:---|---:|---:|---:|---:|---:|---:|---:|");
                 for r in bench.ev_leaderboard.iter().filter(|r| r.realism == realism) {
                     let _ = writeln!(
                         s,
-                        "| `{}` | {} | {:.1} ({:.1}%) | {:.1} | {:.1} | {:.1} / {:.1} ({:.1}%, {:.2}%) | {:.1} ({:.1}%) | {:+.1} ms / {:+.1} pp | {:.1}% |",
+                        "| `{}` | {} | {:.1} ({:.1}%) | {:.1} ({:.1}%, {:.2}%) | **{:.1}** / {:.1} (**{:.1}%**, {:.2}%) | {:.1} ({:.1}%, {:.4}) | {:.1} ({:.1}%) | {:.1}% |",
                         r.slice_id,
                         r.n_trials,
                         r.stock_p50_ms,
                         r.stock_hit_crit_pct,
-                        r.l4_p50_ms,
-                        r.l4_l2_p50_ms,
                         r.day0_best_p50_ms,
-                        r.day0_best_p95_ms,
                         r.day0_best_hit_crit_pct,
                         r.day0_best_false_lock_pct,
+                        r.frontier_f5_p50_ms,
+                        r.frontier_f5_p95_ms,
+                        r.frontier_f5_hit_crit_pct,
+                        r.frontier_f5_false_lock_pct,
+                        r.frontier_f6_pres1_p50_ms,
+                        r.frontier_f6_pres1_hit_crit_pct,
+                        r.frontier_f6_pres1_extra_mwh,
                         r.physics_with_pre_s1_p50_ms,
                         r.physics_with_pre_s1_hit_crit_pct,
-                        r.remaining_p50_gap_ms,
-                        r.remaining_hit_crit_gap_pp,
-                        r.pct_latency_gap_closed,
+                        r.frontier_f5_pct_latency_gap_closed,
                     );
                 }
                 let _ = writeln!(s);
@@ -2722,9 +4047,9 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
             );
             let _ = writeln!(
                 s,
-                "| Regime | N | Stock p50 (Hit%, FL%) | +L4 p50 | +L4+L2 p50 | +L4+L2+L1 p50 / p95 (Hit%, FL%, MTF50) | Physics (cold / pre-S1) | Rem Gap (ms / pp) | Closed% |"
+                "| Regime | N | Stock p50 (Hit%, FL%) | M2A +L4+L2+L1 p50 (Hit%, FL%) | **M2C F5 p50 / p95 (Hit%, FL%, MTF50)** | Opt-in F6 p50 (Hit%, +mWh) | Physics pre-S1 | F5 Gap / Closed% |"
             );
-            let _ = writeln!(s, "|:---|---:|---:|---:|---:|---:|---:|---:|---:|");
+            let _ = writeln!(s, "|:---|---:|---:|---:|---:|---:|---:|---:|");
             for r in bench
                 .regime_leaderboard
                 .iter()
@@ -2732,24 +4057,26 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
             {
                 let _ = writeln!(
                     s,
-                    "| `{}` | {} | {:.1} ({:.1}%, {:.1}%) | {:.1} | {:.1} | {:.1} / {:.1} ({:.1}%, {:.2}%, {:.3}) | {:.1} / {:.1} | {:+.1} ms / {:+.1} pp | {:.1}% |",
+                    "| `{}` | {} | {:.1} ({:.1}%, {:.1}%) | {:.1} ({:.1}%, {:.2}%) | **{:.1}** / {:.1} (**{:.1}%**, {:.2}%, {:.3}) | {:.1} ({:.1}%, {:.4}) | {:.1} | {:+.1} ms ({:.1}%) |",
                     r.slice_id,
                     r.n_trials,
                     r.stock_p50_ms,
                     r.stock_hit_crit_pct,
                     r.stock_false_lock_pct,
-                    r.l4_p50_ms,
-                    r.l4_l2_p50_ms,
                     r.day0_best_p50_ms,
-                    r.day0_best_p95_ms,
                     r.day0_best_hit_crit_pct,
                     r.day0_best_false_lock_pct,
-                    r.day0_best_mtf50,
-                    r.physics_no_pre_s1_p50_ms,
+                    r.frontier_f5_p50_ms,
+                    r.frontier_f5_p95_ms,
+                    r.frontier_f5_hit_crit_pct,
+                    r.frontier_f5_false_lock_pct,
+                    r.frontier_f5_mtf50,
+                    r.frontier_f6_pres1_p50_ms,
+                    r.frontier_f6_pres1_hit_crit_pct,
+                    r.frontier_f6_pres1_extra_mwh,
                     r.physics_with_pre_s1_p50_ms,
-                    r.remaining_p50_gap_ms,
-                    r.remaining_hit_crit_gap_pp,
-                    r.pct_latency_gap_closed,
+                    r.frontier_f5_p50_ms - r.physics_with_pre_s1_p50_ms,
+                    r.frontier_f5_pct_latency_gap_closed,
                 );
             }
             let _ = writeln!(s);
@@ -2979,5 +4306,63 @@ mod tests {
                 .to_bits(),
             "base_seed must deterministically perturb generated trials"
         );
+    }
+
+    #[test]
+    fn m2c_frontier_outward_dominates_day0_and_strictly_separates_f6_pre_s1() {
+        let rep = run_gr4_pareto(&ParetoConfig {
+            split: ParetoSplit::Val,
+            benchmark: ParetoBenchmark::Regimes,
+            regime_total_seeds: 50,
+            threads: 4,
+            ..ParetoConfig::default()
+        })
+        .expect("val regimes pareto");
+        let reg = rep.regimes_14.expect("regimes");
+        assert!(reg.points.iter().all(|p| p.safety_violations == 0));
+
+        let fam = |id: &str| {
+            reg.families
+                .iter()
+                .find(|f| f.realism == PlantRealism::DomainRandomized && f.family_id == id)
+                .unwrap_or_else(|| panic!("missing DR family {id}"))
+        };
+        let d0 = fam("day0_l4_l2_l1");
+        let f3 = fam("frontier_f3_flyby_cdaf");
+        let f5 = fam("frontier_f5_vision_prior");
+        let f6 = fam("frontier_f6_pre_s1_mode0");
+        assert!(
+            f5.hv_2d_p50 > d0.hv_2d_p50 + 0.02,
+            "F5 must beat Day-0 HV(p50)"
+        );
+        assert!(
+            f5.hv_2d_p95 > d0.hv_2d_p95 + 0.06,
+            "F5 must beat Day-0 HV(p95)"
+        );
+        assert!(f5.hv_3d > d0.hv_3d + 0.04, "F5 must beat Day-0 HV(3D)");
+        assert!(f5.canonical.p50_ms < d0.canonical.p50_ms - 20.0);
+        assert!(f5.canonical.hit_crit_11_4um_pct > d0.canonical.hit_crit_11_4um_pct + 5.0);
+        assert!(f5.canonical.false_lock_30um_pct <= 1.0);
+        assert!(f3.canonical.extra_mwh_per_shot == 0.0 && f5.canonical.extra_mwh_per_shot == 0.0);
+
+        // Strict F6 isolation: never mixed into zero-mWh overall deployable fronts, and bounded
+        // within M2B H6 energy (`<= 0.025 mWh/shot`) and rolling duty (`<= 2.5%`).
+        assert!(f6.canonical.extra_mwh_per_shot > 0.0 && f6.canonical.extra_mwh_per_shot <= 0.025);
+        assert!(f6.canonical.max_pre_s1_duty_pct > 0.0 && f6.canonical.max_pre_s1_duty_pct <= 2.5);
+        assert!(f6.canonical.p50_ms <= 34.0);
+        assert!(!reg.pre_s1_front_p50_capped_randomized.is_empty());
+        for m in reg
+            .deployable_front_p50_capped_nominal
+            .iter()
+            .chain(reg.deployable_front_p50_capped_randomized.iter())
+            .chain(reg.deployable_front_3d_nominal.iter())
+            .chain(reg.deployable_front_3d_randomized.iter())
+        {
+            assert_ne!(
+                m.family_id, "frontier_f6_pre_s1_mode0",
+                "opt-in pre-S1 F6 must never leak into 0-mWh deployable fronts"
+            );
+            assert_eq!(m.extra_mwh_per_shot, 0.0);
+        }
     }
 }
