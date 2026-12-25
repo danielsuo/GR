@@ -312,14 +312,14 @@ echo "=== [4/4] Exact Cortex-A7 dynamic instruction count (qemu-arm -d in_asm,ex
 "${QEMU_ARM}" -cpu cortex-a7 -d in_asm,exec,nochain -D "${TMP_DIR}/f7f1.log" "${ARM_BENCH}" trace_f7_full 1 > "${TMP_DIR}/f7f1.out"
 "${QEMU_ARM}" -cpu cortex-a7 -d in_asm,exec,nochain -D "${TMP_DIR}/f7f2.log" "${ARM_BENCH}" trace_f7_full 2 > "${TMP_DIR}/f7f2.out"
 
-python3 -B - "${TMP_DIR}" "${JSON_OUT}" "${OBJDUMP}" <<'PY'
+python3 -B - "${TMP_DIR}" "${JSON_OUT}" "${LLVM_MC}" <<'PY'
 import json, re, subprocess, sys
 from collections import Counter
 from pathlib import Path
 
 tmp = Path(sys.argv[1])
 json_out = sys.argv[2]
-objdump = sys.argv[3]
+llvm_mc = sys.argv[3]
 
 def parse_sections(path: Path):
     sizes, addrs = {}, {}
@@ -442,18 +442,23 @@ assert arm["wall_us_per_step"] <= 500.0, f"QEMU wall us/step {arm['wall_us_per_s
 
 # 5. Exact per-step dynamic Cortex-A7 instruction count (supports both Capstone & capstone-less OBJD-T/A QEMU).
 objd_cache = {}
+mc_insn_re = re.compile(r"^\s+([a-zA-Z][a-zA-Z0-9_.]*)(?:\s|$)")
+
 def decode_objd_blob(mode: str, hex_blob: str):
     key = (mode, hex_blob)
     if key in objd_cache:
         return objd_cache[key]
-    bin_p = tmp / "_objd_tb.bin"
-    bin_p.write_bytes(bytes.fromhex(hex_blob))
+    raw = bytes.fromhex(hex_blob)
     triple = "thumbv7a-none-eabi" if mode == "T" else "armv7a-none-eabi"
-    out = subprocess.check_output(
-        [objdump, "-D", "-b", "binary", f"--triple={triple}", "--mcpu=cortex-a7", "--mattr=+vfp4,+neon,+hwdiv-arm", str(bin_p)],
+    res = subprocess.run(
+        [llvm_mc, "--disassemble", f"--triple={triple}", "--mcpu=cortex-a7", "--mattr=+vfp4,+neon,+hwdiv-arm"],
+        input=" ".join(f"0x{b:02x}" for b in raw) + "\n",
         text=True,
+        capture_output=True,
+        check=True,
     )
-    ops = [m.group(1).lower() for ln in out.splitlines() if (m := insn_re.match(ln))]
+    ops = [m.group(1).lower() for ln in res.stdout.splitlines() if (m := mc_insn_re.match(ln))]
+    assert ops, f"llvm-mc decoded 0 insns for OBJD-{mode}: {hex_blob}"
     objd_cache[key] = ops
     return ops
 
