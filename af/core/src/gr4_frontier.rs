@@ -3395,26 +3395,27 @@ impl Gr4FrontierController {
     }
 
     #[inline(never)]
-    fn push_sw(&mut self, fr: &Gr4FrontierFrame<'_>) -> (u32, u32) {
+    fn push_sw(&mut self, fr: &Gr4FrontierFrame<'_>) {
         // Always use full-ROI CDAF across both `start_sw` seed `idx=0` and `step_sw` `idx>=1`.
-        let (hi, sd) = (fr.cdaf_hi, fr.cdaf_sd);
         let idx = self.sweep_len as usize;
         if idx == 0 {
             self.sweep_lo0 = fr.cdaf_lo;
         } else if idx == 1 && self.sweep_seed_luma_q14 > 0 {
-            let l = fr.cdaf_luma_q14;
-            let sl0 = self.sweep_seed_luma_q14;
+            let (sl0, l) = (self.sweep_seed_luma_q14, fr.cdaf_luma_q14);
             self.sweep_hi[0] = push_sw_luma(self.sweep_hi[0], sl0, l);
             self.sweep_lo0 = push_sw_luma(self.sweep_lo0, sl0, l);
             self.sweep_seed_luma_q14 = 0;
         }
         if idx < MAX_SWEEP_SAMPLES {
-            (self.sweep_hi[idx], self.sweep_p[idx]) = (hi, Self::cur_opt(fr) as i16);
-            self.sweep_near =
-                (self.sweep_near & !(1u32 << idx)) | (u32::from(fr.motor_near) << idx);
+            (self.sweep_hi[idx], self.sweep_p[idx]) = (fr.cdaf_hi, Self::cur_opt(fr) as i16);
+            let b = 1u32 << idx;
+            self.sweep_near = if fr.motor_near {
+                self.sweep_near | b
+            } else {
+                self.sweep_near & !b
+            };
             self.sweep_len = (idx + 1) as u8;
         }
-        (hi, sd)
     }
 
     #[inline(never)]
@@ -3444,7 +3445,7 @@ impl Gr4FrontierController {
             pack_mode(1, u8::from(evs < -8))
         };
         if fr.gyro_q8 <= 26 && (!fr.is_pre_s1_cached || (f3 && fr.cdaf_luma_q14 >= 256)) {
-            let _ = self.push_sw(fr);
+            self.push_sw(fr);
             self.sweep_seed_luma_q14 = fr.cdaf_luma_q14;
         }
         let (co, inf) = (Self::cur_opt(fr), i32::from(self.ctx.inf_pulse));
@@ -3492,7 +3493,8 @@ impl Gr4FrontierController {
             self.track(fr);
             return self.slew(fr, 1);
         }
-        let (hi, sd) = self.push_sw(fr);
+        self.push_sw(fr);
+        let (hi, sd) = (fr.cdaf_hi, fr.cdaf_sd);
         let (n, co, inf) = (
             (self.sweep_len as usize).min(MAX_SWEEP_SAMPLES),
             Self::cur_opt(fr),
@@ -3749,8 +3751,10 @@ impl Gr4FrontierController {
         self.pre_s1_duty_q2 += tq as i16;
         (self.pre_s1_last_q2, self.pre_s1_agree, self.pre_s1_prev_tgt) =
             (fr.timestamp_q2, 0, CAVE_NO_VIA);
-        for lp in &mut self.log_post {
-            *lp = ((*lp as i32 * 3) >> 3) as i16;
+        let mut i = 0usize;
+        while i < FRONTIER_POST_BINS {
+            self.log_post[i] = ((i32::from(self.log_post[i]) * 3) >> 3) as i16;
+            i += 1;
         }
         cmd
     }
@@ -4467,11 +4471,7 @@ mod cave_abi {
         roi_q16: &[u16; 4],
         out: &mut Core3PriorQ16,
     ) -> u8 {
-        let slice = match n_attempts {
-            0 => &attempts[..0],
-            1 => &attempts[..1],
-            _ => &attempts[..2],
-        };
+        let slice = &attempts[..usize::from(n_attempts.min(2))];
         match decode_core3_seqlock_q16(slice, cur_frame_id, min_score_q15, fast_pan, *roi_q16) {
             Ok(p) => {
                 *out = p;
