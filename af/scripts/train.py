@@ -273,46 +273,27 @@ def _params_to_layers(np: Any, arch: ModelArch, params: Mapping[str, Any]) -> di
     return layers
 
 
-def train_jax(
+_TRAIN_STEP_CACHE: dict[tuple[Any, ...], Any] = {}
+
+
+def _get_train_step(
     rt: JaxRuntime,
-    arch: ModelArch,
-    train_data: Sequence[AfSample],
     *,
-    epochs: int,
-    batch_size: int,
-    lr: float,
-    min_lr_ratio: float,
-    weight_decay: float,
-    grad_clip: float,
-    qat_start_epoch: int,
+    is_moe: bool,
+    num_experts: int,
+    top_k: int,
     quant_mode: QuantMode,
-    moe_aux_weight: float,
-    seed: int,
-) -> tuple[dict[str, LinearLayer], list[float], list[int], int]:
-    """Run deterministic `jax.jit` + `jax.sharding` data-parallel QAT training."""
-    jax, jnp, lax, np = rt.jax, rt.jnp, rt.lax, rt.np
-    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    decay_mask: Mapping[str, Any],
+    replicated: Any,
+) -> Any:
+    """Return a cached `jax.jit` training step for a given topology, quant mode, and device set."""
+    cache_key = (is_moe, num_experts, top_k, quant_mode, tuple(rt.devices))
+    cached = _TRAIN_STEP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
 
-    n_dev = len(rt.devices)
-    mesh = Mesh(np.asarray(rt.devices), axis_names=("data",))
-    replicated = NamedSharding(mesh, P())
-    data_sharding = NamedSharding(mesh, P("data"))
-    padded_bs = ((batch_size + n_dev - 1) // n_dev) * n_dev
-    steps_per_epoch = (len(train_data) + padded_bs - 1) // padded_bs
-    total_steps = max(1, epochs * steps_per_epoch)
-    min_lr = lr * min_lr_ratio
-
+    jax, jnp, lax = rt.jax, rt.jnp, rt.lax
     fq_w, fq_b = make_ste_quantizers(jax, jnp)
-    root_key = jax.random.key(seed)
-    init_key, shuffle_key = jax.random.split(root_key)
-    params, decay_mask = _init_params_jax(rt, arch, init_key)
-    opt_state = (
-        jnp.array(0, dtype=jnp.int32),
-        jax.tree.map(jnp.zeros_like, params),
-        jax.tree.map(jnp.zeros_like, params),
-    )
-    params = jax.device_put(params, replicated)
-    opt_state = jax.device_put(opt_state, replicated)
 
     def qmax_for(layer_name: str) -> float:
         return 127.0 if bits_for_layer(layer_name, quant_mode) == 8 else 7.0
@@ -334,11 +315,13 @@ def train_jax(
         cnt = jnp.sum(mask)
         return jnp.where(cnt > 0.0, jnp.sum(vals * mask) / jnp.maximum(cnt, 1.0), 0.0)
 
-    def forward_and_loss(p: Mapping[str, Any], batch: Mapping[str, Any], use_qat: bool) -> tuple[Any, Any]:
+    def forward_and_loss(
+        p: Mapping[str, Any], batch: Mapping[str, Any], moe_aux_w: Any, use_qat: bool
+    ) -> tuple[Any, Any]:
         sw, sb = maybe_fq(p["stem"], "stem", use_qat)
         h1 = jax.nn.relu(batch["x"] @ sw.T + sb)
         sv = batch["sample_valid"]
-        if not arch.is_moe:
+        if not is_moe:
             bw, bb = maybe_fq(p["body"], "body", use_qat)
             h2 = jax.nn.relu(h1 @ bw.T + bb)
             aux = jnp.array(0.0, dtype=jnp.float32)
@@ -346,20 +329,25 @@ def train_jax(
         else:
             rw, rb = maybe_fq(p["router"], "router", use_qat)
             probs = jax.nn.softmax(h1 @ rw.T + rb, axis=-1)
-            top_v, top_i = lax.top_k(probs, arch.top_k)
-            gates = top_v / jnp.maximum(jnp.sum(top_v, axis=-1, keepdims=True), 1e-12)
+            top_v, top_i = lax.top_k(probs, top_k)
+            # Keep Switch-Transformer unnormalized gate at top_k=1 so d(gates)/d(router) != 0.
+            gates = (
+                top_v
+                if top_k == 1
+                else top_v / jnp.maximum(jnp.sum(top_v, axis=-1, keepdims=True), 1e-12)
+            )
             e1w, e1b = maybe_fq(p["experts_fc1"], "expert_0_fc1", use_qat)
             e2w, e2b = maybe_fq(p["experts_fc2"], "expert_0_fc2", use_qat)
             # Sparse dispatch: execute only the selected top-k experts per sample.
             mid = jax.nn.relu(jnp.einsum("bh,bkeh->bke", h1, e1w[top_i]) + e1b[top_i])
             eo = jnp.einsum("bke,bkhe->bkh", mid, e2w[top_i]) + e2b[top_i]
             h2 = h1 + jnp.einsum("bk,bkh->bh", gates, eo)
-            one_hot = jax.nn.one_hot(top_i, arch.num_experts, dtype=jnp.float32)
+            one_hot = jax.nn.one_hot(top_i, num_experts, dtype=jnp.float32)
             slot_counts = jnp.sum(one_hot * sv[:, None, None], axis=(0, 1))
             valid_n = jnp.maximum(jnp.sum(sv), 1.0)
-            f_frac = lax.stop_gradient(slot_counts / (valid_n * float(arch.top_k)))
+            f_frac = lax.stop_gradient(slot_counts / (valid_n * float(top_k)))
             p_mean = jnp.sum(probs * sv[:, None], axis=0) / valid_n
-            aux = moe_aux_weight * float(arch.num_experts) * jnp.sum(f_frac * p_mean)
+            aux = moe_aux_w * float(num_experts) * jnp.sum(f_frac * p_mean)
 
         hw, hb = maybe_fq(p["head"], "head", use_qat)
         y = h2 @ hw.T + hb
@@ -389,32 +377,99 @@ def train_jax(
         )
         return loss, slot_counts
 
-    def adamw_step(p: Any, grads: Any, state: tuple[Any, Any, Any]) -> tuple[Any, tuple[Any, Any, Any]]:
+    def adamw_step(
+        p: Any, grads: Any, state: tuple[Any, Any, Any], hparams: tuple[Any, ...]
+    ) -> tuple[Any, tuple[Any, Any, Any]]:
+        lr_max, lr_min, wd_val, g_clip, _aux_w, step_denom = hparams
         step, m, v = state
         b1, b2, eps = 0.9, 0.999, 1e-8
         sq_norm = sum(jnp.sum(g * g) for g in jax.tree.leaves(grads))
-        clip = jnp.minimum(1.0, grad_clip / jnp.sqrt(sq_norm + 1e-12))
+        clip = jnp.minimum(1.0, g_clip / jnp.sqrt(sq_norm + 1e-12))
         grads = jax.tree.map(lambda g: g * clip, grads)
         t = step + 1
         tf = t.astype(jnp.float32)
-        prog = jnp.clip(step.astype(jnp.float32) / float(max(total_steps - 1, 1)), 0.0, 1.0)
-        lr_t = min_lr + 0.5 * (lr - min_lr) * (1.0 + jnp.cos(math.pi * prog))
+        prog = jnp.clip(step.astype(jnp.float32) / step_denom, 0.0, 1.0)
+        lr_t = lr_min + 0.5 * (lr_max - lr_min) * (1.0 + jnp.cos(math.pi * prog))
         m_new = jax.tree.map(lambda mi, gi: b1 * mi + (1.0 - b1) * gi, m, grads)
         v_new = jax.tree.map(lambda vi, gi: b2 * vi + (1.0 - b2) * (gi * gi), v, grads)
         bc1, bc2 = 1.0 - b1 ** tf, 1.0 - b2 ** tf
         p_new = jax.tree.map(
             lambda pi, mi, vi, wd: pi - lr_t * (
-                (mi / bc1) / (jnp.sqrt(vi / bc2) + eps) + (weight_decay * pi if wd else 0.0)
+                (mi / bc1) / (jnp.sqrt(vi / bc2) + eps) + (wd_val * pi if wd else 0.0)
             ),
             p, m_new, v_new, decay_mask,
         )
         return p_new, (t, m_new, v_new)
 
     @functools.partial(jax.jit, static_argnames=("use_qat",), out_shardings=replicated)
-    def train_step(p: Any, state: Any, batch: Any, use_qat: bool) -> tuple[Any, Any, Any, Any]:
-        (loss, counts), grads = jax.value_and_grad(forward_and_loss, has_aux=True)(p, batch, use_qat)
-        p_new, state_new = adamw_step(p, grads, state)
+    def train_step(
+        p: Any, state: Any, batch: Any, hparams: tuple[Any, ...], use_qat: bool
+    ) -> tuple[Any, Any, Any, Any]:
+        (loss, counts), grads = jax.value_and_grad(forward_and_loss, has_aux=True)(
+            p, batch, hparams[4], use_qat
+        )
+        p_new, state_new = adamw_step(p, grads, state, hparams)
         return p_new, state_new, loss, counts
+
+    _TRAIN_STEP_CACHE[cache_key] = train_step
+    return train_step
+
+
+def train_jax(
+    rt: JaxRuntime,
+    arch: ModelArch,
+    train_data: Sequence[AfSample],
+    *,
+    epochs: int,
+    batch_size: int,
+    lr: float,
+    min_lr_ratio: float,
+    weight_decay: float,
+    grad_clip: float,
+    qat_start_epoch: int,
+    quant_mode: QuantMode,
+    moe_aux_weight: float,
+    seed: int,
+) -> tuple[dict[str, LinearLayer], list[float], list[int], int]:
+    """Run deterministic `jax.jit` + `jax.sharding` data-parallel QAT training."""
+    jax, jnp, np = rt.jax, rt.jnp, rt.np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    n_dev = len(rt.devices)
+    mesh = Mesh(np.asarray(rt.devices), axis_names=("data",))
+    replicated = NamedSharding(mesh, P())
+    data_sharding = NamedSharding(mesh, P("data"))
+    padded_bs = ((batch_size + n_dev - 1) // n_dev) * n_dev
+    steps_per_epoch = (len(train_data) + padded_bs - 1) // padded_bs
+    total_steps = max(1, epochs * steps_per_epoch)
+    min_lr = lr * min_lr_ratio
+
+    root_key = jax.random.key(seed)
+    init_key, shuffle_key = jax.random.split(root_key)
+    params, decay_mask = _init_params_jax(rt, arch, init_key)
+    opt_state = (
+        jnp.array(0, dtype=jnp.int32),
+        jax.tree.map(jnp.zeros_like, params),
+        jax.tree.map(jnp.zeros_like, params),
+    )
+    params = jax.device_put(params, replicated)
+    opt_state = jax.device_put(opt_state, replicated)
+    hparams = jax.device_put(
+        tuple(
+            np.float32(v)
+            for v in (lr, min_lr, weight_decay, grad_clip, moe_aux_weight, float(max(total_steps - 1, 1)))
+        ),
+        replicated,
+    )
+    train_step = _get_train_step(
+        rt,
+        is_moe=arch.is_moe,
+        num_experts=arch.num_experts,
+        top_k=arch.top_k,
+        quant_mode=quant_mode,
+        decay_mask=decay_mask,
+        replicated=replicated,
+    )
 
     packed = _pack_dataset_np(np, train_data, arch.in_dim)
     n_train = len(train_data)
@@ -430,7 +485,7 @@ def train_jax(
             sl = order[b_idx * padded_bs : (b_idx + 1) * padded_bs]
             batch_np = _slice_padded_batch(np, packed, sl, padded_bs)
             batch_dev = jax.tree.map(lambda a: jax.device_put(a, data_sharding), batch_np)
-            params, opt_state, loss_val, counts_val = train_step(params, opt_state, batch_dev, use_qat)
+            params, opt_state, loss_val, counts_val = train_step(params, opt_state, batch_dev, hparams, use_qat)
             ep_loss += float(loss_val)
             if ep == epochs - 1:
                 for e, c in enumerate(np.asarray(counts_val).tolist()):
@@ -692,6 +747,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.data_dir is None or args.out_dir is None:
             raise ValueError("--data-dir and --out-dir are required unless --verify-export is set")
+        if not all(
+            math.isfinite(v)
+            for v in (args.lr, args.min_lr_ratio, args.weight_decay, args.grad_clip, args.moe_aux_weight)
+        ):
+            raise ValueError("--lr, --min-lr-ratio, --weight-decay, --grad-clip, --moe-aux-weight must be finite")
         if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0.0 or args.weight_decay < 0.0:
             raise ValueError("--epochs >= 1, --batch-size >= 1, --lr > 0, --weight-decay >= 0 required")
         if not (0.0 <= args.min_lr_ratio <= 1.0) or args.grad_clip <= 0.0 or args.moe_aux_weight < 0.0:

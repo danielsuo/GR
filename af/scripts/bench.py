@@ -31,6 +31,7 @@ import argparse
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 import random
 import shutil
@@ -241,8 +242,14 @@ def summarize_pareto(
     ref_lock_ms: float = HV_REF_LOCK_MS,
     ref_energy_mj: float = HV_REF_ENERGY_MJ,
 ) -> dict[str, Any]:
-    """Compute deployable (non-oracle) 2D & 3D Pareto fronts and HV."""
-    dep = [p for p in points if not p.get("is_oracle", False)]
+    """Compute deployable (non-oracle, 0-mWh non-pre-S1-motor) 2D & 3D Pareto fronts and HV.
+
+    Opt-in `uses_pre_s1_motor` points are strictly partitioned into `pre_s1_motor`
+    and never merged into the primary 0-mWh deployable fronts or HV.
+    """
+    non_oracle = [p for p in points if not p.get("is_oracle", False)]
+    dep = [p for p in non_oracle if not p.get("uses_pre_s1_motor", False)]
+    pre_s1 = [p for p in non_oracle if p.get("uses_pre_s1_motor", False)]
     capped = [p for p in dep if p["false_lock_pct"] <= false_lock_cap_pct]
 
     def build_2d(pool: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], float, float]:
@@ -269,10 +276,30 @@ def summarize_pareto(
     coords_p95 = [(100.0 - p["hit_crit_pct"], p["p95_lock_ms"]) for p in dep]
     hv_p95_norm = hypervolume_2d(coords_p95, ref_miss_pct, HV_REF_P95_MS) / (ref_miss_pct * HV_REF_P95_MS)
 
+    pre_s1_summary: dict[str, Any] | None = None
+    if pre_s1:
+        pre_cap = [p for p in pre_s1 if p["false_lock_pct"] <= false_lock_cap_pct]
+        pf2, _, phv2 = build_2d(pre_s1)
+        pf2c, _, phv2c = build_2d(pre_cap)
+        p3 = [(100.0 - p["hit_crit_pct"], p["p50_lock_ms"], p["energy_mj"]) for p in pre_s1]
+        phv3 = hypervolume_3d(p3, ref_miss_pct, ref_lock_ms, ref_energy_mj) / (
+            ref_miss_pct * ref_lock_ms * ref_energy_mj
+        )
+        pre_s1_summary = {
+            "n_points": len(pre_s1),
+            "n_capped_points": len(pre_cap),
+            "hv_2d_norm": phv2,
+            "hv_2d_capped_norm": phv2c,
+            "hv_3d_norm": round(phv3, 6),
+            "front_2d": pf2,
+            "front_2d_capped": pf2c,
+        }
+
     return {
         "n_deployable_points": len(dep),
         "n_capped_points": len(capped),
-        "n_oracle_excluded": len(points) - len(dep),
+        "n_oracle_excluded": len(points) - len(non_oracle),
+        "n_pre_s1_excluded": len(pre_s1),
         "false_lock_cap_pct": false_lock_cap_pct,
         "hv_2d_raw": hv2_raw,
         "hv_2d_norm": hv2_norm,
@@ -286,6 +313,7 @@ def summarize_pareto(
         "front_2d": f2_all,
         "front_2d_capped": f2_cap,
         "front_3d": [_member_view(dep[k]) for k in idx3],
+        "pre_s1_motor": pre_s1_summary,
     }
 
 
@@ -349,10 +377,12 @@ def _run_analytic_episode(
     pd = profile.phase_detect
 
     if is_dr:
-        gain = rng.uniform(0.88, 1.12)
-        lash = max(0.0, act.backlash_steps * rng.uniform(0.60, 1.40))
-        read_scale = rng.uniform(0.80, 1.40)
-        cal_offset_steps = rng.uniform(-1.5, 1.5)
+        # Isolated PRNG stream so DR never perturbs scene/noise draws.
+        dr_rng = random.Random(seed ^ 2654435761)
+        gain = dr_rng.uniform(0.88, 1.12)
+        lash = max(0.0, act.backlash_steps * dr_rng.uniform(0.60, 1.40))
+        read_scale = dr_rng.uniform(0.80, 1.40)
+        cal_offset_steps = dr_rng.uniform(-1.5, 1.5)
     else:
         gain, lash, read_scale, cal_offset_steps = 1.0, act.backlash_steps, 1.0, 0.0
 
@@ -389,9 +419,11 @@ def _run_analytic_episode(
 
     def move_to(raw_target: float, use_anti_lash: bool) -> None:
         nonlocal cmd_step, opt_step, last_dir, total_ms, move_ms, total_steps, reversals, anti_lash_moves, safety_violations
-        tgt = max(float(act.pos_min), min(float(act.pos_max), raw_target))
-        if tgt < act.pos_min or tgt > act.pos_max:
+        if not math.isfinite(raw_target):
             safety_violations += 1
+            return
+        # Enforce actuator soft-stop bounds before issuing any leg.
+        tgt = max(float(act.pos_min), min(float(act.pos_max), raw_target))
         legs = [tgt]
         # Canonical positive-flank seat only when nominal backlash exceeds threshold.
         if use_anti_lash and act.backlash_steps > ANTI_LASH_THRESHOLD_STEPS and tgt < cmd_step - 0.5:
@@ -482,12 +514,12 @@ def _run_analytic_episode(
         lv_ms = max(1000.0 / s.lv_rate_hz, min(50.0, 4.0 * (2.0 ** max(0.0, (2.0 - ev_eff) * 0.6))))
         n_probes = (3 + int(round(alpha * 3))) if is_cand else (6 + int(round(alpha * 4)))
         probe_step = max(2.0, half_dof_steps * (1.8 if is_cand else 2.5))
-        cdaf_sig = (
+        cdaf_sig_est = (
             max(0.4, (1.1 if is_cand else 1.7) / max(regime.contrast, 0.12))
-            * read_scale
             * (1.0 + 0.35 * max(0.0, -ev_eff))
             * (1.0 + 0.6 * regime.gyro_rad_s * stab_res)
         )
+        cdaf_sig = cdaf_sig_est * read_scale
         for p_idx in range(n_probes):
             cur_tgt = dist_to_step(dist_m + regime.vel_m_s * (total_ms / 1000.0))
             total_ms += lv_ms + 1.8 + ois_bus_ms
@@ -500,7 +532,7 @@ def _run_analytic_episode(
                 if abs(err) <= max(0.6, half_dof_steps * (1.1 - 0.5 * alpha)):
                     break
                 move_to(cmd_step + frac * err, use_anti_lash=(is_cand and p_idx == n_probes - 1))
-        if is_cand and alpha >= 0.65 and cdaf_sig > 4.0 * half_dof_steps:
+        if is_cand and alpha >= 0.65 and cdaf_sig_est > 4.0 * half_dof_steps:
             locked = False
 
     # Evaluate oracle blur at exposure midpoint (t_finish + shutter_lag).
@@ -517,8 +549,8 @@ def _run_analytic_episode(
     return {
         "lock_ms": total_ms,
         "coc_um": coc_um,
-        "hit_crit": 1.0 if coc_um <= s.coc_crit_um else 0.0,
-        "hit_std": 1.0 if coc_um <= s.coc_std_um else 0.0,
+        "hit_crit": 1.0 if (locked and coc_um <= s.coc_crit_um) else 0.0,
+        "hit_std": 1.0 if (locked and coc_um <= s.coc_std_um) else 0.0,
         "false_lock": 1.0 if (locked and coc_um > 1.5 * s.coc_std_um) else 0.0,
         "locked": 1.0 if locked else 0.0,
         "mtf50": mtf50,
@@ -655,10 +687,12 @@ def _resolve_gr_sim_cmd(
     if explicit_bin is not None:
         if not explicit_bin.is_file():
             raise FileNotFoundError(f"--gr-sim-bin not found: {explicit_bin}")
-        return [str(explicit_bin)]
+        if not os.access(explicit_bin, os.X_OK):
+            raise ValueError(f"--gr-sim-bin is not executable: {explicit_bin}")
+        return [str(explicit_bin.resolve())]
     for cand in (repo_root / "target" / "release" / "gr-sim", repo_root / "target" / "debug" / "gr-sim"):
-        if cand.is_file():
-            return [str(cand)]
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return [str(cand.resolve())]
     found = shutil.which("gr-sim")
     if found:
         return [found]
@@ -682,25 +716,39 @@ def _gr_sim_supports_camera(base_cmd: Sequence[str], repo_root: Path) -> bool:
     return proc.returncode == 0 and "--camera" in proc.stdout
 
 
-def _parse_gr_sim_pareto_json(raw: Mapping[str, Any], benchmark: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, Any]:
-    sec = None
+def _parse_gr_sim_pareto_json(
+    raw: Mapping[str, Any], benchmark: str
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int, Any, dict[str, Any]]:
+    parse_warnings: list[str] = []
     if benchmark == "2d":
-        sec = raw.get("rgbd_2d")
+        sec_name, sec = "rgbd_2d", raw.get("rgbd_2d")
     elif benchmark == "regimes":
-        sec = raw.get("regimes_14")
+        sec_name, sec = "regimes_14", raw.get("regimes_14")
+    elif isinstance(raw.get("rgbd_2d"), Mapping):
+        sec_name, sec = "rgbd_2d", raw["rgbd_2d"]
+        if isinstance(raw.get("regimes_14"), Mapping):
+            parse_warnings.append(
+                "--benchmark both returned rgbd_2d and regimes_14; primary Pareto uses rgbd_2d "
+                "(regimes_14 preserved in closed_loop.secondary_regimes_14)"
+            )
     else:
-        sec = raw.get("rgbd_2d") or raw.get("regimes_14")
+        sec_name, sec = "regimes_14", raw.get("regimes_14")
     if not isinstance(sec, Mapping):
         raise ValueError(f"gr-sim pareto JSON missing expected section for benchmark='{benchmark}'")
 
     points: list[dict[str, Any]] = []
+    used_legacy_11_4 = False
     for pt in sec.get("points", []):
         if "energy_mj" in pt:
             energy_mj = float(pt["energy_mj"])
         else:
             mwh = float(pt.get("post_s1_mwh_per_shot", 0.0)) + float(pt.get("extra_mwh_per_shot", 0.0))
             energy_mj = mwh * MWH_TO_MJ
-        hit_crit = pt["hit_crit_pct"] if "hit_crit_pct" in pt else pt["hit_crit_11_4um_pct"]
+        if "hit_crit_pct" in pt:
+            hit_crit = pt["hit_crit_pct"]
+        else:
+            hit_crit = pt["hit_crit_11_4um_pct"]
+            used_legacy_11_4 = True
         hit_std = pt["hit_std_pct"] if "hit_std_pct" in pt else pt["hit_dof_19um_pct"]
         fl = pt["false_lock_pct"] if "false_lock_pct" in pt else pt["false_lock_30um_pct"]
         points.append({
@@ -709,6 +757,7 @@ def _parse_gr_sim_pareto_json(raw: Mapping[str, Any], benchmark: str) -> tuple[l
             "alpha": float(pt["alpha"]),
             "realism": str(pt["realism"]),
             "is_oracle": bool(pt.get("is_oracle", False)),
+            "uses_pre_s1_motor": bool(pt.get("uses_pre_s1_motor", False)),
             "n_trials": int(pt["n_trials"]),
             "hit_crit_pct": round(float(hit_crit), 3),
             "hit_std_pct": round(float(hit_std), 3),
@@ -740,7 +789,12 @@ def _parse_gr_sim_pareto_json(raw: Mapping[str, Any], benchmark: str) -> tuple[l
             "stock_hit_crit_pct": round(float(row.get("stock_hit_crit_pct", 0.0)), 2),
         })
     viol = int(sec.get("total_safety_violations", sum(p["safety_violations"] for p in points)))
-    return points, per_regime, viol, sec.get("paired_bootstrap_dr")
+    meta = {
+        "section": sec_name,
+        "hit_crit_coc_um": 11.4 if used_legacy_11_4 else None,
+        "warnings": parse_warnings,
+    }
+    return points, per_regime, viol, sec.get("paired_bootstrap_dr"), meta
 
 
 def run_gr_sim_closed_loop(
@@ -771,7 +825,7 @@ def run_gr_sim_closed_loop(
             "pareto",
             "--split", split,
             "--benchmark", benchmark,
-            "--data-dir", str(data_dir),
+            "--data-dir", str(data_dir.resolve()),
             "--aperture", str(capture_aperture_f),
             "--false-lock-cap-pct", str(false_lock_cap_pct),
             "--regime-seeds", str(regime_total),
@@ -780,7 +834,10 @@ def run_gr_sim_closed_loop(
             "--out-json", str(out_json),
         ]
         if supports_camera:
-            cmd.extend(["--camera", camera_arg])
+            cam_spec = camera_arg.strip()
+            if cam_spec.endswith(".toml") or "/" in cam_spec or "\\" in cam_spec:
+                cam_spec = str(Path(cam_spec).resolve())
+            cmd.extend(["--camera", cam_spec])
         if alpha_grid_csv:
             cmd.extend(["--alpha-grid", alpha_grid_csv])
         if presets_csv:
@@ -796,19 +853,31 @@ def run_gr_sim_closed_loop(
             raise RuntimeError("gr-sim pareto succeeded without writing --out-json")
         raw = json.loads(out_json.read_text("utf-8"))
 
-    points, per_regime, viol, bootstrap = _parse_gr_sim_pareto_json(raw, benchmark)
-    return {
+    points, per_regime, viol, bootstrap, meta = _parse_gr_sim_pareto_json(raw, benchmark)
+    out: dict[str, Any] = {
         "backend": "gr-sim",
         "is_rust_workspace_sim": True,
         "command": " ".join(cmd),
         "gr_sim_schema_version": raw.get("schema_version"),
         "gr_sim_camera_model": raw.get("camera_model", profile.camera_id),
+        "gr_sim_section": meta["section"],
+        "hit_crit_coc_um": meta["hit_crit_coc_um"] if meta["hit_crit_coc_um"] is not None else profile.sensor.coc_crit_um,
         "capture_aperture_f": capture_aperture_f,
         "points": points,
         "per_regime": per_regime,
         "paired_bootstrap_dr": bootstrap,
         "total_safety_violations": viol,
     }
+    if meta["warnings"]:
+        out["parse_warnings"] = meta["warnings"]
+    if benchmark == "both" and meta["section"] == "rgbd_2d" and isinstance(raw.get("regimes_14"), Mapping):
+        s_pts, s_reg, s_viol, _, _ = _parse_gr_sim_pareto_json(raw, "regimes")
+        out["secondary_regimes_14"] = {
+            "points": s_pts,
+            "per_regime": s_reg,
+            "total_safety_violations": s_viol,
+        }
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -874,10 +943,29 @@ def benchmark_model(
         if not checkpoint_path.is_file():
             raise FileNotFoundError(f"checkpoint file not found: {checkpoint_path}")
         ckpt = json.loads(checkpoint_path.read_text("utf-8"))
+        if not isinstance(ckpt, dict):
+            raise ValueError(f"checkpoint must be a JSON object: {checkpoint_path}")
+        ckpt_sha = ckpt.get("weights_sha256")
+        if ckpt_sha is not None and ckpt_sha != model.sha256:
+            raise ValueError(
+                f"checkpoint weights_sha256 '{ckpt_sha}' != {weights_path} '{model.sha256}'"
+            )
         if isinstance(ckpt.get("fp32_layers"), dict):
-            fp_layers = {
-                n: LinearLayer(v["w"], v["b"]) for n, v in ckpt["fp32_layers"].items()
-            }
+            fp_raw = ckpt["fp32_layers"]
+            if set(fp_raw.keys()) != set(q_layers.keys()):
+                raise ValueError(
+                    f"checkpoint fp32_layers keys {sorted(fp_raw)} != model layers {sorted(q_layers)}"
+                )
+            fp_layers: dict[str, LinearLayer] = {}
+            for n, v in fp_raw.items():
+                if not isinstance(v, dict) or not isinstance(v.get("w"), list) or not isinstance(v.get("b"), list):
+                    raise ValueError(f"checkpoint layer '{n}' must be an object with 'w' and 'b' lists")
+                ql = q_layers[n]
+                if len(v["w"]) != len(ql.w) or len(v["b"]) != len(ql.b) or any(
+                    not isinstance(ra, list) or len(ra) != len(rb) for ra, rb in zip(v["w"], ql.w)
+                ):
+                    raise ValueError(f"checkpoint layer '{n}' shape does not match model weights")
+                fp_layers[n] = LinearLayer(v["w"], v["b"])
             w_diffs = [
                 abs(a - b)
                 for n in fp_layers
@@ -955,7 +1043,12 @@ def benchmark_model(
 
 
 def _pick_canonical(points: Sequence[Mapping[str, Any]], realism: str, want_baseline: bool) -> Mapping[str, Any] | None:
-    pool = [p for p in points if p["realism"] == realism and not p.get("is_oracle", False)]
+    pool = [
+        p for p in points
+        if p["realism"] == realism
+        and not p.get("is_oracle", False)
+        and not p.get("uses_pre_s1_motor", False)
+    ]
     if not pool:
         return None
     if want_baseline:
@@ -990,7 +1083,7 @@ def build_regression_diff(
             b_par = (baseline_report.get("pareto") or {}).get(realism)
             c_par = pareto.get(realism)
             if b_par and c_par:
-                for metric in ("hv_2d_norm", "hv_2d_capped_norm", "hv_3d_norm"):
+                for metric in ("hv_2d_norm", "hv_2d_capped_norm", "hv_3d_norm", "hv_3d_capped_norm"):
                     bv, cv = float(b_par[metric]), float(c_par[metric])
                     delta = round(cv - bv, 6)
                     reg = delta < -max_hv_regression
@@ -1079,6 +1172,17 @@ def format_bench_markdown(rep: Mapping[str, Any]) -> str:
                     f"{p['hv_2d_norm']:.4f} | {p['hv_2d_capped_norm']:.4f} | "
                     f"{p['hv_2d_p95_norm']:.4f} | {p['hv_3d_norm']:.4f} |"
                 )
+        pre_notes = [
+            f"`{r}`: {pareto[r]['n_pre_s1_excluded']} pts (HV 2D capped `{pareto[r]['pre_s1_motor']['hv_2d_capped_norm']:.4f}`)"
+            for r in ("nominal", "domain_randomized")
+            if pareto.get(r) and pareto[r].get("pre_s1_motor")
+        ]
+        if pre_notes:
+            lines.append("")
+            lines.append(
+                "*(Opt-in `uses_pre_s1_motor` points excluded from 0-mWh fronts above — "
+                + "; ".join(pre_notes) + ".)*"
+            )
         lines.append("")
 
     diff = rep.get("regression_diff")
@@ -1243,49 +1347,57 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         closed_loop: dict[str, Any] | None = None
         if args.sim_backend in ("auto", "gr-sim"):
-            base_cmd = _resolve_gr_sim_cmd(args.gr_sim_bin, REPO_ROOT, args.no_build)
-            if base_cmd is not None:
-                supports_cam = _gr_sim_supports_camera(base_cmd, REPO_ROOT)
-                can_run = (
-                    (supports_cam or profile.camera_id == "ricoh_gr4")
-                    and not args.nd_engaged
-                    and args.lens is None
-                    and args.focal_length_mm is None
-                )
-                if can_run:
-                    closed_loop = run_gr_sim_closed_loop(
-                        base_cmd, profile, args.camera,
-                        repo_root=REPO_ROOT,
-                        split=args.split,
-                        benchmark=args.benchmark,
-                        data_dir=args.data_dir,
-                        seed=args.seed,
-                        trials_per_regime=args.trials_per_regime,
-                        threads=args.threads,
-                        capture_aperture_f=cap_ap,
-                        false_lock_cap_pct=args.false_lock_cap_pct,
-                        alpha_grid_csv=args.alpha_grid,
-                        presets_csv=args.presets,
-                        tune=args.tune,
-                        supports_camera=supports_cam,
-                    )
-                elif args.sim_backend == "gr-sim":
+            has_override = args.nd_engaged or args.lens is not None or args.focal_length_mm is not None
+            if has_override:
+                if args.sim_backend == "gr-sim":
                     raise RuntimeError(
-                        f"gr-sim pareto does not support --camera '{profile.camera_id}' "
-                        f"(supports_camera={supports_cam}, lens={args.lens}, nd_engaged={args.nd_engaged})"
+                        f"gr-sim pareto does not support lens/focal-length/ND overrides "
+                        f"(lens={args.lens}, focal_length_mm={args.focal_length_mm}, nd_engaged={args.nd_engaged})"
                     )
-                else:
-                    warnings.append(
-                        f"gr-sim pareto lacks --camera/lens/ND support for '{profile.camera_id}'; "
-                        "using analytic_reference closed-loop simulator"
-                    )
-            elif args.sim_backend == "gr-sim":
-                raise RuntimeError("gr-sim binary not found (and cargo unavailable or --no-build set)")
-            else:
                 warnings.append(
-                    "prebuilt gr-sim unavailable (--no-build or cargo absent); "
+                    f"gr-sim pareto lacks lens/focal-length/ND override support for '{profile.camera_id}'; "
                     "using analytic_reference closed-loop simulator"
                 )
+            else:
+                base_cmd = _resolve_gr_sim_cmd(args.gr_sim_bin, REPO_ROOT, args.no_build)
+                if base_cmd is not None:
+                    supports_cam = _gr_sim_supports_camera(base_cmd, REPO_ROOT)
+                    can_run = supports_cam or args.camera.strip() == "ricoh_gr4"
+                    if can_run:
+                        closed_loop = run_gr_sim_closed_loop(
+                            base_cmd, profile, args.camera,
+                            repo_root=REPO_ROOT,
+                            split=args.split,
+                            benchmark=args.benchmark,
+                            data_dir=args.data_dir,
+                            seed=args.seed,
+                            trials_per_regime=args.trials_per_regime,
+                            threads=args.threads,
+                            capture_aperture_f=cap_ap,
+                            false_lock_cap_pct=args.false_lock_cap_pct,
+                            alpha_grid_csv=args.alpha_grid,
+                            presets_csv=args.presets,
+                            tune=args.tune,
+                            supports_camera=supports_cam,
+                        )
+                        warnings.extend(closed_loop.pop("parse_warnings", []))
+                    elif args.sim_backend == "gr-sim":
+                        raise RuntimeError(
+                            f"gr-sim pareto does not support --camera '{args.camera}' "
+                            f"(supports_camera={supports_cam})"
+                        )
+                    else:
+                        warnings.append(
+                            f"gr-sim pareto lacks --camera support for '{args.camera}'; "
+                            "using analytic_reference closed-loop simulator"
+                        )
+                elif args.sim_backend == "gr-sim":
+                    raise RuntimeError("gr-sim binary not found (and cargo unavailable or --no-build set)")
+                else:
+                    warnings.append(
+                        "prebuilt gr-sim unavailable (--no-build or cargo absent); "
+                        "using analytic_reference closed-loop simulator"
+                    )
 
         if closed_loop is None and args.sim_backend in ("auto", "analytic"):
             if args.tune:

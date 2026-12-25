@@ -21,7 +21,7 @@ controller-blind oracle:
 
 | Metric | Definition | Direction / Gate |
 |---|---|---|
-| `hit_crit_pct` (CoC) | `CoC = abs(Δz') / N_eff <= c_crit` (also `hit_std_pct`) | Maximize (`miss_pct = 100 - hit_crit_pct`) |
+| `hit_crit_pct` (CoC) | Emits `Lock` with `CoC = abs(Δz') / N_eff <= c_crit` (also `hit_std_pct`) | Maximize (`miss_pct = 100 - hit_crit_pct`) |
 | `mtf50_ratio` | `MTF50(t_eval) / MTF50(peak)` on 2D defocused image | Maximize (catches focus shift & PSF asymmetry) |
 | `false_lock_pct` | Controller emits `Lock` while `CoC > c_fail` (catastrophic blur) | Hard safety cap (default `<= 1.0%`) |
 | `hunt` / reversals | Mean direction reversals & excess motor travel per trial | Minimize (visible viewfinder pumping & wear) |

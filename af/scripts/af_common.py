@@ -213,7 +213,7 @@ ALLOWED_OBS_KEYS = frozenset({
 FORBIDDEN_ORACLE_RE = re.compile(
     r"(?:^|_)(?:gt|ground_truth|oracle|target|label|true|subj_p|subject_pulse|"
     r"subject_depth|subject_box|bg_depth|defocus_um|defocus_steps|depth_m|"
-    r"inv_depth|tol|tolerance|phase_gain_scale|backlash_delta|cal_offset|"
+    r"inv_depth|tol|tolerance|phase_gain|backlash_delta|cal_offset|"
     r"read_noise_scale|regime|scenario|teacher|fg_mask|fg_prob|fg9|reliable|"
     r"is_in_focus|split|holdout|optical_pulse|optical_step)(?:_|$)",
     re.IGNORECASE,
@@ -1131,19 +1131,21 @@ def load_camera_profile(
 # ---------------------------------------------------------------------------
 
 
-def assert_no_oracle_leakage(obs: Mapping[str, Any], *, context: str = "obs") -> None:
+def assert_no_oracle_leakage(
+    obs: Mapping[str, Any], *, context: str = "obs", top_level: bool = True
+) -> None:
     """Fail closed if any oracle/ground-truth or unapproved key appears in `obs`."""
     for key, val in obs.items():
         if not isinstance(key, str):
             raise OracleLeakageError(f"{context}: non-string key {key!r}")
         if FORBIDDEN_ORACLE_RE.search(key):
             raise OracleLeakageError(f"{context}: forbidden oracle/GT field '{key}' in obs")
-        if context == "obs" and key not in ALLOWED_OBS_KEYS:
+        if top_level and key not in ALLOWED_OBS_KEYS:
             raise OracleLeakageError(
                 f"{context}: unapproved key '{key}' in obs (move labels/metadata to 'gt' or top-level)"
             )
         if isinstance(val, Mapping):
-            assert_no_oracle_leakage(val, context=f"{context}.{key}")
+            assert_no_oracle_leakage(val, context=f"{context}.{key}", top_level=False)
 
 
 def _phase_max_lag(profile: CameraProfile) -> int:
@@ -1578,10 +1580,13 @@ def _parse_record(
     scale = profile.defocus_scale_um()
     defocus_norm = 0.0
     if mask & ValidMask.DEFOCUS:
-        dv = _finite_float(gt.get("defocus_um"))
-        if dv is None and "defocus_steps" in gt:
-            ds = _finite_float(gt.get("defocus_steps"))
+        if "defocus_um" in gt:
+            dv = _finite_float(gt["defocus_um"])
+        elif "defocus_steps" in gt:
+            ds = _finite_float(gt["defocus_steps"])
             dv = None if ds is None else ds * profile.lens.um_per_step
+        else:
+            dv = None
         if dv is None:
             return SkipReason.NAN_OR_INF
         defocus_norm = dv / scale
@@ -2165,6 +2170,9 @@ def encode_afqw(
 def load_afqw(path: Path) -> AfqwModel:
     if not path.is_file():
         raise FileNotFoundError(f"weights file not found: {path}")
+    st_size = path.stat().st_size
+    if st_size < AFQW_HEADER_BYTES or st_size > AFQW_MAX_BYTES:
+        raise ContainerError(f"{path}: invalid AFQW byte length {st_size}")
     raw = path.read_bytes()
     if len(raw) < AFQW_HEADER_BYTES or len(raw) > AFQW_MAX_BYTES:
         raise ContainerError(f"{path}: invalid AFQW byte length {len(raw)}")
@@ -2314,8 +2322,12 @@ def forward_reference(
         return _matvec(layers["head"], h2, relu=False), [0]
     probs = softmax(_matvec(layers["router"], h1, relu=False))
     ranked = sorted(range(arch.num_experts), key=lambda i: (-probs[i], i))[: arch.top_k]
-    w_sum = sum(probs[i] for i in ranked)
-    inv_w = 1.0 / w_sum if w_sum > 1e-12 else 1.0 / len(ranked)
+    if arch.top_k == 1:
+        # Switch-Transformer unnormalized gate keeps top-1 router differentiable.
+        inv_w = 1.0
+    else:
+        w_sum = sum(probs[i] for i in ranked)
+        inv_w = 1.0 / w_sum if w_sum > 1e-12 else 1.0 / len(ranked)
     h2 = list(h1)  # residual skip stabilizes sparse expert routing
     for e in ranked:
         gate = probs[e] * inv_w
@@ -2414,7 +2426,8 @@ def generate_smoke_shards(
         coc1_px = abs(defocus_um - delta_step * profile.lens.um_per_step) / (ap * profile.sensor.pixel_pitch_um)
         f0 = _render_smoke_frame(rng, fw, fh, min(4.0, coc0_px * 0.25), freq, ph, noise_std, cx, cy)
         f1 = _render_smoke_frame(rng, fw, fh, min(4.0, coc1_px * 0.25), freq, ph, noise_std, cx, cy)
-        cmd_step = rng.randint(act.pos_min + 5, act.pos_max - 5)
+        margin = 5 if (act.pos_max - act.pos_min) >= 10 else 0
+        cmd_step = rng.randint(act.pos_min + margin, act.pos_max - margin)
         gyro = rng.uniform(0.0, 0.08)
 
         obs: dict[str, Any] = {

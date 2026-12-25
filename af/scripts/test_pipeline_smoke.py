@@ -94,8 +94,8 @@ LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{128,}")
 HYGIENE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("internal-corp-domain", re.compile(r"\.(?:corp|internal)\.[a-z]{2,}\b", re.I)),
     ("internal-home-path", re.compile(r"/usr/local/[^/\s]+/home/")),
-    ("internal-depot-path", re.compile(r"/(?:/depot|google/(?:src|bin|data))/")),
-    ("internal-monorepo-ref", re.compile(r"\bgoogle\d+\b|\bgoogle(?:rs|plex)\.com\b", re.I)),
+    ("internal-depot-path", re.compile(r"/(?:/depot)/|/[a-z0-9_-]+/(?:src/files/head|src/cloud|bin/releases|data/r[ow])/")),
+    ("internal-workstation-host", re.compile(r"\.c\.[a-z]{3,}\.com\b", re.I)),
     ("internal-shortlink", re.compile(r"\b(?:cl|b)/\d{4,}\b|\bgo/[a-z0-9_-]+")),
     ("internal-uri", re.compile(r"\baux:(?://)|\bartifact:(?://)")),
     ("internal-ticket-id", re.compile(r"\b(?:task|post|kn|goal)-\d{4,}\b")),
@@ -341,6 +341,7 @@ class TestProfilesAndShards(unittest.TestCase):
             nan_rec = json.loads(json.dumps(valid_rec))
             nan_rec["sample_id"] = "nan_sample"
             nan_rec["gt"]["defocus_um"] = float("nan")
+            nan_rec["gt"]["defocus_steps"] = 5.0  # must not mask NaN defocus_um
             nan_rec["valid_mask"] = int(ac.ValidMask.DEFOCUS | ac.ValidMask.PHASE_OBS)
             with shard_p.open("a", encoding="utf-8") as fh:
                 fh.write("{not valid json\n")
@@ -420,11 +421,31 @@ class TestProfilesAndShards(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads((o4 / "train_report.json").read_text("utf-8"))["status"], "skipped")
 
+            # Custom context still enforces top-level allowlist & phase_gain; NaN --lr rejected.
+            with self.assertRaises(ac.OracleLeakageError):
+                ac.assert_no_oracle_leakage({"unapproved_field": 1.0}, context="custom")
+            with self.assertRaises(ac.OracleLeakageError):
+                ac.assert_no_oracle_leakage({"phase_gain": 1.0}, context="nested", top_level=False)
+            rc_nan, _, err_nan = _call_main(train.main, [
+                "--camera", "ricoh_gr4", "--lr", "nan",
+                "--data-dir", str(d), "--out-dir", str(Path(td) / "o5"), "--quiet",
+            ])
+            self.assertEqual(rc_nan, 2, err_nan)
+
     def test_afqw_codec_parity_and_crc_rejection(self) -> None:
         prof = ac.load_camera_profile("ricoh_gr4")
         arch = ac.size_model_arch(prof, ac.ModelFamily.MOE, active_params=2000, experts=3, top_k=1)
         fp = _make_random_layers(arch, seed=42)
         x = [math.sin(i * 0.3) for i in range(arch.in_dim)]
+        # top_k=1 uses unnormalized Switch gate (router confidence scales output).
+        y_base, [e_top] = ac.forward_reference(arch, fp, x)
+        fp_boost = dict(fp)
+        rb = list(fp["router"].b)
+        rb[e_top] += 2.0
+        fp_boost["router"] = ac.LinearLayer(w=fp["router"].w, b=rb)
+        y_boost, [e_top2] = ac.forward_reference(arch, fp_boost, x)
+        self.assertEqual(e_top, e_top2)
+        self.assertNotEqual(y_base, y_boost)
         with tempfile.TemporaryDirectory(prefix="af_afqw_") as td:
             for qm in (ac.QuantMode.INT8, ac.QuantMode.INT4, ac.QuantMode.MIXED):
                 raw, ql = ac.encode_afqw(prof, arch, qm, fp)
@@ -558,6 +579,17 @@ class TestJaxTraining(unittest.TestCase):
                     self.assertEqual(rc2, 0, err2)
                     rep2 = json.loads((odir2 / "train_report.json").read_text("utf-8"))
                     self.assertEqual(rep2["weights_sha256"], rep["weights_sha256"])
+                    # top_k=1 router must receive non-zero task-loss gradient
+                    # even with zero Switch aux loss and zero weight decay.
+                    odir3 = root / "out_gr4_noaux"
+                    argv3 = [
+                        *(str(odir3) if a == str(odir) else a for a in argv),
+                        "--moe-aux-weight", "0", "--weight-decay", "0",
+                    ]
+                    rc3, _, err3 = _call_main(train.main, argv3)
+                    self.assertEqual(rc3, 0, err3)
+                    ckpt3 = json.loads((odir3 / "checkpoint.json").read_text("utf-8"))
+                    self.assertGreater(max(abs(v) for v in ckpt3["fp32_layers"]["router"]["b"]), 0.0)
                 if cam == "ref_compact_cdaf":
                     self.assertEqual(rep["family"], "defocus")
                     self.assertFalse(rep["phase_channel_present"])
@@ -597,6 +629,8 @@ class TestJaxTraining(unittest.TestCase):
                 ])
                 self.assertEqual(rc, 0, err)
             self.assertEqual((oa / "model.afqw").read_bytes(), (ob / "model.afqw").read_bytes())
+            ckpt_a = json.loads((oa / "checkpoint.json").read_text("utf-8"))
+            self.assertEqual(ckpt_a["fp32_layers"]["head"]["b"][2], 0.0)
 
 
 class TestParetoAndBench(unittest.TestCase):
@@ -615,6 +649,68 @@ class TestParetoAndBench(unittest.TestCase):
         )
         self.assertEqual(bench.hypervolume_2d([], 10.0, 10.0), 0.0)
         self.assertEqual(bench.hypervolume_3d([(10.0, 1.0, 1.0)], 10.0, 10.0, 10.0), 0.0)
+
+    def test_pre_s1_partition_and_lock_gated_hits(self) -> None:
+        # uses_pre_s1_motor points stay strictly out of 0-mWh fronts & _pick_canonical.
+        raw = {
+            "rgbd_2d": {
+                "points": [
+                    {
+                        "family_id": "stock", "config_name": "canonical", "alpha": 0.5,
+                        "realism": "nominal", "is_oracle": False, "uses_pre_s1_motor": False,
+                        "n_trials": 100, "hit_crit_11_4um_pct": 70.0, "hit_dof_19um_pct": 85.0,
+                        "false_lock_30um_pct": 2.0, "p50_ms": 200.0, "p95_ms": 400.0,
+                        "post_s1_mwh_per_shot": 0.03, "extra_mwh_per_shot": 0.0,
+                    },
+                    {
+                        "family_id": "frontier_f5", "config_name": "canonical", "alpha": 0.5,
+                        "realism": "nominal", "is_oracle": False, "uses_pre_s1_motor": False,
+                        "n_trials": 100, "hit_crit_11_4um_pct": 90.0, "hit_dof_19um_pct": 96.0,
+                        "false_lock_30um_pct": 0.5, "p50_ms": 100.0, "p95_ms": 250.0,
+                        "post_s1_mwh_per_shot": 0.02, "extra_mwh_per_shot": 0.0,
+                    },
+                    {
+                        "family_id": "frontier_f6", "config_name": "canonical", "alpha": 0.5,
+                        "realism": "nominal", "is_oracle": False, "uses_pre_s1_motor": True,
+                        "n_trials": 100, "hit_crit_11_4um_pct": 99.0, "hit_dof_19um_pct": 99.5,
+                        "false_lock_30um_pct": 0.0, "p50_ms": 10.0, "p95_ms": 30.0,
+                        "post_s1_mwh_per_shot": 0.01, "extra_mwh_per_shot": 0.05,
+                    },
+                ],
+            },
+            "regimes_14": {"points": []},
+        }
+        pts, _, _, _, meta = bench._parse_gr_sim_pareto_json(raw, "both")
+        self.assertEqual(meta["section"], "rgbd_2d")
+        self.assertEqual(meta["hit_crit_coc_um"], 11.4)
+        self.assertTrue(meta["warnings"])
+        par = bench.summarize_pareto(pts, false_lock_cap_pct=1.0)
+        self.assertEqual(par["n_deployable_points"], 2)
+        self.assertEqual(par["n_pre_s1_excluded"], 1)
+        self.assertEqual([m["family_id"] for m in par["front_2d"]], ["frontier_f5"])
+        self.assertAlmostEqual(par["hv_2d_norm"], (90.0 * 400.0) / (100.0 * 500.0))
+        self.assertEqual(par["pre_s1_motor"]["n_points"], 1)
+        self.assertEqual(par["pre_s1_motor"]["front_2d"][0]["family_id"], "frontier_f6")
+        picked = bench._pick_canonical(pts, "nominal", want_baseline=False)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked["family_id"], "frontier_f5")
+
+        # Unlocked (abstained) analytic episodes never earn hit_crit/hit_std/false_lock.
+        for cam, nd_ev in (("ref_compact_cdaf", 0.0), ("fuji_x100vi", 4.0)):
+            prof = ac.load_camera_profile(cam)
+            unlocked = 0
+            for reg in bench.REGIMES_14:
+                for sd in range(1000, 1020):
+                    ep = bench._run_analytic_episode(
+                        prof, reg, family_id="candidate", alpha=0.86, is_dr=True,
+                        capture_aperture_f=prof.lens.min_f_number, nd_ev=nd_ev, seed=sd,
+                    )
+                    if ep["locked"] == 0.0:
+                        unlocked += 1
+                        self.assertEqual(ep["hit_crit"], 0.0)
+                        self.assertEqual(ep["hit_std"], 0.0)
+                        self.assertEqual(ep["false_lock"], 0.0)
+            self.assertGreater(unlocked, 0, f"expected abstentions on {cam}")
 
     def test_bench_e2e_and_guards(self) -> None:
         bench_sh = str(SCRIPT_DIR / "bench.sh")
@@ -732,6 +828,20 @@ class TestParetoAndBench(unittest.TestCase):
             self.assertEqual(rc, 2)
             rc, _, _ = _call_main(bench.main, ["--camera", "fuji_x100vi", "--weights", str(wp), "--sim-backend", "none"])
             self.assertEqual(rc, 2)  # camera mismatch
+            bad_cp = root / "bad_ckpt.json"
+            bad_cp.write_text(json.dumps({"weights_sha256": "0" * 64, "quant_error": {}}), "utf-8")
+            rc, _, err = _call_main(bench.main, [
+                "--camera", "ricoh_gr4", "--weights", str(wp),
+                "--checkpoint", str(bad_cp), "--sim-backend", "none",
+            ])
+            self.assertEqual(rc, 2)
+            self.assertIn("weights_sha256", err)
+            rc, _, err = _call_main(bench.main, [
+                "--camera", "fuji_x100vi", "--nd-engaged", "--sim-backend", "gr-sim",
+                "--gr-sim-bin", str(root / "must_not_probe"),
+            ])
+            self.assertEqual(rc, 2)
+            self.assertIn("overrides", err)
             self.assertEqual(_run_cmd([bench_sh, "--smoke"]).returncode, 2)  # missing --out-dir
 
 

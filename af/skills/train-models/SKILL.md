@@ -49,9 +49,11 @@ the model learns to widen `sigma` when SNR drops or strips clip.
 ### Sparse-MoE Load Balancing & Data-per-Expert Floor
 
 - **Sparse top-`k` dispatch:** Route via `probs = softmax(router(h))`,
-  `top_v, top_i = lax.top_k(probs, k)`, renormalize `gates = top_v / sum(top_v)`,
-  and execute only the `k` selected experts (`e_w[top_i]`) with residual
-  `h2 = h1 + sum_k gates_k * expert_k(h1)`.
+  `top_v, top_i = lax.top_k(probs, k)`. Keep `gates = top_v` when `k == 1`
+  (Switch-Transformer unnormalized gate so `∂gates/∂router != 0`; normalizing
+  `top_v / top_v == 1` kills the router's task-loss gradient) and renormalize
+  `gates = top_v / sum(top_v)` for `k > 1`. Execute only the `k` selected
+  experts (`e_w[top_i]`) with residual `h2 = h1 + sum_k gates_k * expert_k(h1)`.
 - **Switch auxiliary loss:**
   `L_aux = λ * E * sum_e (stop_gradient(f_e) * p_e)`, where `f_e` is the
   fraction of valid routed slots sent to expert `e` and `p_e` is its mean
@@ -112,8 +114,8 @@ XLA_FLAGS=--xla_force_host_platform_device_count=2 python3 -B af/scripts/train.p
   --camera ref_ff_dualpixel --family split_pupil --num-devices 2 \
   --data-dir /tmp/af_smoke_ff --out-dir /tmp/run_ff
 
-# Offline CRC-32 & schema check on exported weights (no JAX required)
-python3 -B af/scripts/train.py --verify-export /tmp/run_gr4/model.afqw
+# Offline CRC-32 & schema check on exported weights (no JAX; pass --camera <id>)
+python3 -B af/scripts/train.py --camera ricoh_gr4 --verify-export /tmp/run_gr4/model.afqw
 ```
 
 ## Worked Examples
