@@ -723,6 +723,104 @@ pub struct Gr4RawPyramidEst {
     pub n_valid_tiles: u8,
     /// Coherently stacked raw `ZafWaveData` ring slots (`1..=8`, `0` = empty).
     pub stack_n: u8,
+    /// Observable clipped-sample fraction propagated from [`Gr4ZafRawStrips::sat_q8`] (`0..=255`).
+    pub sat_q8: u8,
+}
+
+#[inline(never)]
+fn copy_taps49(dst: &mut [i16; GR4_ZAF_CORR_TAPS], src: &[i16; GR4_ZAF_CORR_TAPS]) {
+    let mut i = 0usize;
+    while i < GR4_ZAF_CORR_TAPS {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn to_zaf49_into<'a>(
+    e: &Gr4RawPyramidEst,
+    base: Option<&Gr4FrontierZaf49>,
+    allow_base_fb: bool,
+    out: &'a mut core::mem::MaybeUninit<Gr4FrontierZaf49>,
+) -> &'a mut Gr4FrontierZaf49 {
+    let gate_ok = e.valid() && e.pkr_q8 >= 30 && e.z_peak_q5 >= 99 && e.z_prom_q5 >= 86;
+    let (mut sat_q8, mut asym_q8, mut sec0) = (e.sat_q8, 0u8, 0u8);
+    if let Some(b) = base {
+        (sat_q8, asym_q8, sec0) = (b.sat_q8, b.asym_q8, b.sec_q8);
+    }
+    let mut sec_q8 = e.sec_q8;
+    if e.periodic_alias() {
+        sec_q8 = sec_q8.max(sec0).max(212);
+    } else if sec0 >= 205 && sec0 > sec_q8 {
+        sec_q8 = sec0;
+    }
+    if allow_base_fb && !gate_ok && sec_q8 < 224 {
+        if let Some(zp) = base {
+            let st = zp.stacked_slots & 0x0f;
+            if (zp.pooled_c_q6 >= 184 || (st >= 3 && zp.pooled_c_q6 >= 96))
+                && zp.sec_q8 < 220
+                && zp.sat_q8 < 120
+            {
+                return out.write(*zp);
+            }
+        }
+    }
+    let ml = e.max_lag.min(24) as u32;
+    let (vlo, vhi) = if ml >= 8 {
+        (!0u32 << (24 - ml), (1u32 << (ml - 7)) - 1)
+    } else {
+        (0, 0)
+    };
+    let zp_c = i32::from(e.z_peak_q5) * 3;
+    let eff_c = if gate_ok {
+        iclamp(
+            imin(
+                zp_c,
+                imin(
+                    (i32::from(e.z_prom_q5) * 7) >> 1,
+                    i32::from(e.pkr_q8) * 6 + 228,
+                ),
+            ),
+            0,
+            65_000,
+        ) as u16
+    } else {
+        iclamp(zp_c, 0, 296) as u16
+    };
+    let fl = ZAF49_FLAG_RAW_PYR
+        | if gate_ok { ZAF49_FLAG_RAW_VALID } else { 0 }
+        | if e.near_used() {
+            ZAF49_FLAG_RAW_NEAR
+        } else {
+            0
+        }
+        | if e.selected_b >= 2 {
+            ZAF49_FLAG_RAW_COARSE
+        } else {
+            0
+        };
+    let z = out.write(Gr4FrontierZaf49 {
+        taps_q10: [0; GR4_ZAF_CORR_TAPS],
+        valid_lo: vlo,
+        valid_hi: vhi,
+        tap_sd_q10: e.tap_sd_q10,
+        lag_step_q2: e.lag_step_q2,
+        pooled_dz_q2: e.defocus_q2,
+        pooled_sig_q2: e.sigma_q2,
+        pooled_c_q6: eff_c,
+        sec_q8,
+        sat_q8,
+        asym_q8,
+        stacked_slots: (e.stack_n.min(8) & 0x0f) | fl,
+        tile_dz_q2: [0; 9],
+        tile_c_q6: [0; 9],
+        tile_pkr_q8: [0; 9],
+    });
+    copy_taps49(&mut z.taps_q10, &e.taps_q10);
+    if let Some(b) = base {
+        (z.tile_dz_q2, z.tile_c_q6, z.tile_pkr_q8) = (b.tile_dz_q2, b.tile_c_q6, b.tile_pkr_q8);
+    }
+    z
 }
 
 impl Gr4RawPyramidEst {
@@ -743,6 +841,7 @@ impl Gr4RawPyramidEst {
         flags: 2,
         n_valid_tiles: 0,
         stack_n: 0,
+        sat_q8: 0,
     };
 
     #[inline]
@@ -764,79 +863,10 @@ impl Gr4RawPyramidEst {
 
     /// Packs this `+F7` multi-scale raw-pyramid estimate into a wire-compatible
     /// [`Gr4FrontierZaf49`] (preserving any `sat_q8`/`asym_q8` + `tile_*` from `base`).
-    #[inline(always)]
+    #[inline]
     pub fn to_zaf49(&self, base: Option<&Gr4FrontierZaf49>) -> Gr4FrontierZaf49 {
-        let ml = self.max_lag.min(24) as u32;
-        let (vlo, vhi) = if ml >= 8 {
-            (!0u32 << (24 - ml), (1u32 << (ml - 7)) - 1)
-        } else {
-            (0, 0)
-        };
-        let (z_min, zm_min, pk_min): (u16, u16, u8) = (99, 86, 30);
-        let gate_ok = self.valid()
-            && self.pkr_q8 >= pk_min
-            && self.z_peak_q5 >= z_min
-            && self.z_prom_q5 >= zm_min;
-        // Studentized `Q6` confidence mapping `(z_peak, z_prom, pkr)` smoothly across `α`:
-        // `α = 0.00 -> pc >= 348` (`z >= 3.63, prom >= 3.11, pkr >= 0.08`),
-        // `α = 0.55 -> pc >= 385` (`z >= 4.01, prom >= 3.44, pkr >= 0.12`, `0.0%` white-noise FP),
-        // `α = 1.00 -> pc >= 416` (`z >= 4.33, prom >= 3.71, pkr >= 0.125`); sub-threshold frames
-        // still pass `min(z*3, 296)` so `step_acq` executes `stack_abort_z_after_2` (`z < 1.85`).
-        let zp_c = i32::from(self.z_peak_q5) * 3;
-        let zm_c = (i32::from(self.z_prom_q5) * 7) >> 1;
-        let pk_c = i32::from(self.pkr_q8) * 6;
-        let eff_c = if gate_ok {
-            iclamp(imin(zp_c, imin(zm_c, pk_c + 228)), 0, 65_000) as u16
-        } else {
-            iclamp(zp_c, 0, 296) as u16
-        };
-        let fl = ZAF49_FLAG_RAW_PYR
-            | if gate_ok { ZAF49_FLAG_RAW_VALID } else { 0 }
-            | if self.near_used() {
-                ZAF49_FLAG_RAW_NEAR
-            } else {
-                0
-            }
-            | if self.selected_b >= 2 {
-                ZAF49_FLAG_RAW_COARSE
-            } else {
-                0
-            };
-        let (sat_q8, asym_q8, sec0, tile_dz_q2, tile_c_q6, tile_pkr_q8) = match base {
-            Some(b) => (
-                b.sat_q8,
-                b.asym_q8,
-                b.sec_q8,
-                b.tile_dz_q2,
-                b.tile_c_q6,
-                b.tile_pkr_q8,
-            ),
-            None => (0, 0, 0, [0; 9], [0; 9], [0; 9]),
-        };
-        let sec_q8 = if self.periodic_alias() {
-            imax(212, imax(i32::from(self.sec_q8), i32::from(sec0))) as u8
-        } else if sec0 >= 205 {
-            sec0
-        } else {
-            self.sec_q8
-        };
-        Gr4FrontierZaf49 {
-            taps_q10: self.taps_q10,
-            valid_lo: vlo,
-            valid_hi: vhi,
-            tap_sd_q10: self.tap_sd_q10,
-            lag_step_q2: self.lag_step_q2,
-            pooled_dz_q2: self.defocus_q2,
-            pooled_sig_q2: self.sigma_q2,
-            pooled_c_q6: eff_c,
-            sec_q8,
-            sat_q8,
-            asym_q8,
-            stacked_slots: (self.stack_n.min(8) & 0x0f) | fl,
-            tile_dz_q2,
-            tile_c_q6,
-            tile_pkr_q8,
-        }
+        let mut slot = core::mem::MaybeUninit::uninit();
+        *to_zaf49_into(self, base, false, &mut slot)
     }
 }
 
@@ -979,11 +1009,10 @@ fn norm_strip_pair(
     let (mut dc, mut pk, mut s) = ([0i32; 2], 0i32, 0usize);
     while s < 2 {
         let cb = &cl[s];
-        let any = (cb[0] | cb[1] | cb[2] | cb[3]) != 0;
         let (mut sum, mut n, mut x) = (0i32, 0i32, 0usize);
         while x < sw {
             let xi = x & 127;
-            if !any || !clip_bit(cb, xi) {
+            if !clip_bit(cb, xi) {
                 sum += src[s][xi];
                 n += 1;
             }
@@ -997,7 +1026,7 @@ fn norm_strip_pair(
         x = 0;
         while x < sw {
             let xi = x & 127;
-            if !any || !clip_bit(cb, xi) {
+            if !clip_bit(cb, xi) {
                 pk = imax(pk, (src[s][xi] - d).abs());
             }
             x += 1;
@@ -1011,12 +1040,11 @@ fn norm_strip_pair(
     s = 0;
     while s < 2 {
         let (dst, cb, d) = (if s == 0 { &mut *sp_l } else { &mut *sp_r }, &cl[s], dc[s]);
-        let any = (cb[0] | cb[1] | cb[2] | cb[3]) != 0;
         let (mut acc, mut x) = (0i32, 0usize);
         dst[0] = 0;
         while x < sw {
             let xi = x & 127;
-            if !any || !clip_bit(cb, xi) {
+            if !clip_bit(cb, xi) {
                 acc += (src[s][xi] - d) >> sh;
             }
             dst[(xi + 1).min(131)] = acc;
@@ -1074,14 +1102,13 @@ fn prep_raw_strips(raw: &Gr4ZafRawStrips, out: &mut RawPre) -> bool {
                 } else {
                     &raw.right_sum
                 };
-                let cb = (r_c[side][0] | r_c[side][1] | r_c[side][2] | r_c[side][3]) != 0;
                 let mut x = 0usize;
                 while x < sw && base + x < src.len() {
                     let xi = x & 127;
                     let v = src[(base + xi).min(src.len() - 1)].min(max_samp);
                     row[side][xi] = v as i32;
                     pool[side][xi] += v as i32;
-                    if v >= clip_sum || (cb && clip_bit(&r_c[side], xi)) {
+                    if v >= clip_sum || clip_bit(&r_c[side], xi) {
                         set_bit4(&mut r_c[side], xi);
                         cnt[side][xi] += 1;
                     }
@@ -1136,8 +1163,9 @@ fn dot_i16_128(a: &[i16; 132], ai: usize, b: &[i16; 132], bi: usize, n: usize) -
     s
 }
 
-/// Reusable scratch for [`corr_raw_band`] (allocated once per `gr4_correlate_raw_strips` call
-/// instead of zeroing 14 KB on every band/tile evaluation — `12x` lower Cortex-A7 dynamic insns).
+/// Reusable scratch for [`corr_raw_band`] (~23.8 KB stack, allocated once per
+/// [`gr4_correlate_raw_strips`] call instead of re-zeroing on every band/tile evaluation —
+/// `12x` lower Cortex-A7 dynamic insns; stack budget `[BENCH-VERIFY]` vs A7RTOS AF task stack).
 struct BandBuf {
     // Supports all `9` incoherent per-row bands (`B ∈ {1, 2}`, `pool_r3 = false`) and `3` coherent
     // `R = rpt_a` tile-row-pooled bands (`B ∈ {4, 8}`, `pool_r3 = true`) with zero heap allocation.
@@ -1227,7 +1255,7 @@ fn eval_band_lag(bb: &BandBuf, d: i32) -> i16 {
     }
 }
 
-/// Single-band `O(1)` prefix-sum + parity-packed `BoxLp(b)` ZNCC + OLS quadratic sub-pixel peak +
+/// Single-band `O(1)` prefix-sum `BoxLp(b)` ZNCC + OLS quadratic sub-pixel peak +
 /// valley-prominent secondary peak + self-calibrated two-channel Knapp-Carter `σ_d`.
 #[inline(never)]
 fn corr_raw_band(
@@ -1380,11 +1408,8 @@ fn corr_raw_band(
     }
 
     let n_kish_q4 = sdiv_pos((sw1 >> 2) * (sw1 >> 2), imax(sw2 >> 8, 1));
+    // Exact unit-stride Bartlett autocorrelation factor `c_h(B, 1) = (2*B^2 + 1) / (3*B)` in `Q6`.
     let c_h1_q6 = sdiv_pos(((2 * b * b + 1) as i32) << 6, (3 * b) as i32);
-    // Exact Bartlett autocorrelation factor `c_h(B, S) = sum_m max(0, 1 - |m*S|/B)^2` in `Q6`:
-    // - `sx_mode == 2` (`S = 4`): `c_h(8, 4) = 1 + 2*(0.5)^2 = 1.50` (`96`), `c_h(4, 4) = 1.00` (`64`)
-    // - `sx_mode == 1` (`S = 2`): `c_h(2, 2) = 1.00` (`64`)
-    // - `sx_mode == 0` (`S = 1`): `c_h(B, 1) = (2*B^2 + 1) / (3*B)`
     let n_eff_q4 = imax(sdiv_pos(n_kish_q4 << 6, c_h1_q6), 16);
     let sqn_q5 = imax(isqrt_u32((n_eff_q4 as u32) << 6) as i32, 16);
     est.sqn_q5 = imin(sqn_q5, 65_000) as u16;
@@ -1462,26 +1487,43 @@ fn corr_raw_band(
             }
         }
     }
+    let (mut first_ev, mut last_ev) = (mlag + 1, -mlag - 1);
     if lag_s2 || gated {
-        let mut prev = -mlag;
-        d = -mlag + 1;
+        d = -mlag;
         while d <= mlag {
             let ci = (24 + d) as usize;
             if fuse_zaf_bit(dlo, dhi, ci) {
-                let v0 = tap_at(&curve, (24 + prev) as usize);
-                let (dv, sp, mut m) = (tap_at(&curve, ci) - v0, d - prev, prev + 1);
-                while m < d {
-                    curve[((24 + m) as usize).min(48)] = (v0 + sdiv_nz(dv * (m - prev), sp)) as i16;
-                    m += 1;
+                if first_ev > mlag {
+                    first_ev = d;
+                } else if last_ev < d - 1 {
+                    let v0 = tap_at(&curve, (24 + last_ev) as usize);
+                    let (dv, sp, mut m) = (tap_at(&curve, ci) - v0, d - last_ev, last_ev + 1);
+                    while m < d {
+                        curve[((24 + m) as usize).min(48)] =
+                            (v0 + sdiv_nz(dv * (m - last_ev), sp)) as i16;
+                        m += 1;
+                    }
                 }
-                prev = d;
+                last_ev = d;
             }
             d += 1;
         }
     }
     let want_kc = (spec & 0x8000) != 0 && !reuse_bb;
     if let Some(dst) = curve_out {
-        *dst = curve;
+        // Preserve caller's ungated anchor taps outside `[first_ev..=last_ev]` on gated refinement.
+        let (mut m, m_hi) = if gated {
+            (first_ev, last_ev)
+        } else {
+            (-24, 24)
+        };
+        while m <= m_hi {
+            let ui = (24 + m) as usize;
+            if ui < GR4_ZAF_CORR_TAPS {
+                dst[ui] = curve[ui];
+            }
+            m += 1;
+        }
     }
     if best_r <= -2_000 {
         return est;
@@ -1542,31 +1584,19 @@ fn corr_raw_band(
         return est;
     }
 
-    // Exact parabolic sub-pixel peak + curvature:
-    // - on `even_only` (`sx_mode == 2 && lag_s2`), sample the UN-INTERPOLATED even taps at stride 2
-    //   (`bi ± 2` for `b <= 4`, `bi ± {2, 4}` for `b == 8`) so odd true disparities (e.g. `+3.0 px`)
-    //   have zero linear-interpolation bias;
-    // - otherwise sample unit-stride taps (`hw = 1` for `b = 1`, `2` for `b <= 5`, `3` for `b = 8`).
-    let even_only = false;
-    let ustep = if even_only { 2 } else { 1 };
-    let want_hw = if even_only {
-        if b <= 5 {
-            1
-        } else {
-            2
-        }
-    } else if b == 1 {
+    // OLS quadratic sub-pixel peak + curvature on unit-stride taps
+    // (`hw = 1` for `b = 1`, `2` for `b <= 5`, `3` for `b = 8`).
+    let want_hw = if b == 1 {
         1
     } else if b <= 5 {
         2
     } else {
         3
     };
-    let edge_room = imin(best_d + mlag, mlag - best_d);
-    let hw = imin(want_hw, if even_only { edge_room >> 1 } else { edge_room });
+    let hw = imin(want_hw, imin(best_d + mlag, mlag - best_d));
     let (mut sy, mut suy, mut su2y, mut u) = (0i32, 0i32, 0i32, -hw);
     while u <= hw && hw >= 1 {
-        let y = tap_at(&curve, (bi as i32 + u * ustep) as usize);
+        let y = tap_at(&curve, (bi as i32 + u) as usize);
         sy += y;
         suy += u * y;
         su2y += u * u * y;
@@ -1583,27 +1613,13 @@ fn corr_raw_band(
     };
     let neg_c2_num = if hw >= 1 { s2 * sy - n_q * su2y } else { 0 };
     let kappa_q10 = if neg_c2_num > 0 {
-        sdiv_pos(
-            if even_only {
-                neg_c2_num
-            } else {
-                2 * neg_c2_num
-            },
-            if even_only { 2 * det } else { det },
-        )
+        sdiv_pos(2 * neg_c2_num, det)
     } else {
         0
     };
     let sub_q8 = if neg_c2_num > 0 {
-        let cap = imin(hw * ustep * 144, 384);
-        iclamp(
-            sdiv_nz(
-                (suy * (det / s2)) << if even_only { 8 } else { 7 },
-                neg_c2_num,
-            ),
-            -cap,
-            cap,
-        )
+        let cap = imin(hw * 144, 384);
+        iclamp(sdiv_nz((suy * (det / s2)) << 7, neg_c2_num), -cap, cap)
     } else {
         0
     };
@@ -1781,7 +1797,7 @@ fn raw_multiscale(
     };
     let ml = mlag as i8;
     let mut curves = [[0i16; GR4_ZAF_CORR_TAPS]; 4];
-    let (mut si, mut min_si, mut b2_cache) = (4usize, 1usize, true);
+    let (mut si, mut min_si, mut b2_cache) = (4usize, 1usize, false);
     while si > min_si {
         si -= 1;
         scales[si] = corr_raw_band(
@@ -1793,12 +1809,13 @@ fn raw_multiscale(
             ml,
             Some(&mut curves[si]),
         );
-        if si == 1
-            && scales[1].z_peak_q5 < 112
-            && scales[2].z_peak_q5 < 112
-            && scales[3].z_peak_q5 < 112
-        {
-            (min_si, b2_cache) = (0, false);
+        if si == 1 {
+            // `reuse_bb` in `raw_near_cluster` indexes `bb` sparsely by `rslot = ty * 3 + ri`
+            // (`0..9`); the dense `si = 1` (`B = 2`) pass matches 1:1 iff all 9 slots populated.
+            b2_cache = bb.nb == 9;
+            if scales[1].z_peak_q5 < 112 && scales[2].z_peak_q5 < 112 && scales[3].z_peak_q5 < 112 {
+                (min_si, b2_cache) = (0, false);
+            }
         }
     }
     let (mut anc_i, mut anc_sc) = (min_si, -1i32);
@@ -1826,17 +1843,23 @@ fn raw_multiscale(
     }
     let mut ch_i = anc_i & 3;
     let mut ch = scales[ch_i];
-    *out_taps = curves[ch_i];
+    copy_taps49(out_taps, &curves[ch_i]);
     if (ch.flags & 1) == 0 || ch.z_peak_q5 < 90 {
         let (mut bz, mut k) = (0u16, 0usize);
         while k < 4 {
             if scales[k].z_peak_q5 >= bz {
-                (bz, ch, *out_taps) = (scales[k].z_peak_q5, scales[k], curves[k]);
+                (bz, ch) = (scales[k].z_peak_q5, scales[k]);
+                copy_taps49(out_taps, &curves[k]);
             }
             k += 1;
         }
         return ch;
     }
+    let boost_z = |dst: &mut BandEst, src: &BandEst| {
+        let sc = |a: u16, b: u16| imax(i32::from(a), (i32::from(b) * 235) >> 8) as u16;
+        dst.z_peak_q5 = sc(dst.z_peak_q5, src.z_peak_q5);
+        dst.z_prom_q5 = sc(dst.z_prom_q5, src.z_prom_q5);
+    };
     si = ch_i;
     while si > usize::from(ch.z_peak_q5 < 134 && min_si == 1) {
         si -= 1;
@@ -1851,12 +1874,13 @@ fn raw_multiscale(
                 && gs.sec_q8 <= 228
                 && i32::from(gs.sigma_q8) * 10 < i32::from(ch.sigma_q8) * 9
             {
-                (ch, ch_i, *out_taps) = (gs, si, curves[si]);
+                (ch, ch_i) = (gs, si);
+                copy_taps49(out_taps, &curves[si]);
             }
             continue;
         }
         let c = (i32::from(ch.disp_q8) + 128) >> 8;
-        let mut gc = [0i16; GR4_ZAF_CORR_TAPS];
+        let mut gc = *out_taps;
         b2_cache = false;
         let mut g = corr_raw_band(
             pre,
@@ -1873,8 +1897,7 @@ fn raw_multiscale(
             && g.pkr_q8 >= 38
             && i32::from(g.sigma_q8) * 10 < i32::from(ch.sigma_q8) * 9
         {
-            g.z_peak_q5 = imax(i32::from(g.z_peak_q5), (i32::from(ch.z_peak_q5) * 235) >> 8) as u16;
-            g.z_prom_q5 = imax(i32::from(g.z_prom_q5), (i32::from(ch.z_prom_q5) * 235) >> 8) as u16;
+            boost_z(&mut g, &ch);
             let mut h = 0usize;
             while h < 2 {
                 let s = scales[if h == 0 { anc_i & 3 } else { si }];
@@ -1886,7 +1909,8 @@ fn raw_multiscale(
                 }
                 h += 1;
             }
-            (ch, ch_i, *out_taps) = (g, si, gc);
+            (ch, ch_i) = (g, si);
+            copy_taps49(out_taps, &gc);
         }
     }
     si = ch_i + 1;
@@ -1899,15 +1923,9 @@ fn raw_multiscale(
             && (i32::from(cs.disp_q8) - i32::from(ch.disp_q8)).abs() <= 1_536
             && (sc < sh * 19 || (ch.pkr_q8 < 38 && cs.pkr_q8 >= 46 && sc <= sh * 27))
         {
-            cs.z_peak_q5 = imax(
-                i32::from(cs.z_peak_q5),
-                (i32::from(ch.z_peak_q5) * 235) >> 8,
-            ) as u16;
-            cs.z_prom_q5 = imax(
-                i32::from(cs.z_prom_q5),
-                (i32::from(ch.z_prom_q5) * 235) >> 8,
-            ) as u16;
-            (ch, *out_taps) = (cs, curves[si]);
+            boost_z(&mut cs, &ch);
+            ch = cs;
+            copy_taps49(out_taps, &curves[si]);
         }
         si += 1;
     }
@@ -1941,10 +1959,12 @@ fn raw_multiscale(
         && (c2.flags & 1) != 0
         && u16::from(c2.sec_q8) + 24 < u16::from(ch.sec_q8)
     {
-        (ch, *out_taps) = (c2, curves[2]);
+        ch = c2;
+        copy_taps49(out_taps, &curves[2]);
     }
     if per && (ch.flags & 4) == 0 && (s1.flags & 4) != 0 {
-        (*out_taps, ch.alt_d, ch.flags) = (curves[1], s1.alt_d, ch.flags | 4);
+        (ch.alt_d, ch.flags) = (s1.alt_d, ch.flags | 4);
+        copy_taps49(out_taps, &curves[1]);
     }
     *flags_out = u8::from(per) | (u8::from(b2_cache) << 1);
     ch
@@ -2147,8 +2167,16 @@ fn raw_near_cluster(
 
 /// Pure-integer `#![no_std]` 4-scale `R1 BoxLpRowPool` (`B ∈ {1, 2, 4, 8}`) coherent raw `u16`
 /// `ZafWaveData` pyramid correlator with Bartlett/Kish Studentized `z`, two-channel Knapp-Carter
-/// uncertainty, Fisher-z coarse-to-fine gated refinement, `3×3` near-cluster bimodal foreground
-/// selection, and multi-scale periodic harmonic consistency veto (`0` float/FPU/alloc/unsafe).
+/// uncertainty, Fisher-z coarse-to-fine gated refinement, `3×3` `B = 1/2 -> B = 4/1` near-cluster
+/// bimodal foreground selection, and multi-scale periodic harmonic consistency veto (`0` float /
+/// FPU / alloc / `unsafe`).
+///
+/// Stack & scalar cycle note (`[BENCH-VERIFY]`): uses `~39 KB` of transient stack scratch
+/// (`RawPre` `~12.7 KB` + `BandBuf` `~23.8 KB` + `prep_raw_strips` `~2.3 KB`; move `RawPre` /
+/// `BandBuf` into caller-owned RW DRAM scratch if the live GR IV A7RTOS AF task stack has less
+/// headroom) and executes in `~1.24–1.26M` scalar Cortex-A7 Thumb-2 instructions (`1.55–1.58 ms`
+/// @ 800 MHz `CPI = 1.0`, `2.33–2.37 ms` @ `CPI = 1.5`, gated `<= 3.0 ms` in
+/// `scripts/verify_gr4_cave_arm.sh`).
 #[inline(never)]
 pub fn gr4_correlate_raw_strips(
     raw: &Gr4ZafRawStrips,
@@ -2156,8 +2184,15 @@ pub fn gr4_correlate_raw_strips(
     mode_flags: u8,
 ) -> Gr4RawPyramidEst {
     let mut out = Gr4RawPyramidEst::EMPTY;
+    out.sat_q8 = raw.sat_q8;
     let in_mask = raw.in_box_mask & 0x01ff;
-    if in_mask == 0 || raw.stack_n == 0 || raw.rpt_active == 0 || raw.strip_w < 24 {
+    if in_mask == 0
+        || raw.stack_n == 0
+        || raw.rpt_active == 0
+        || raw.strip_w < 24
+        || mode_flags == 0
+    {
+        out.stack_n = raw.stack_n.min(8);
         return out;
     }
     let mut pre = RawPre {
@@ -2185,11 +2220,11 @@ pub fn gr4_correlate_raw_strips(
     out.stack_n = raw.stack_n.clamp(1, 8);
     let sm = in_mask & subj_mask;
     let mut mask = if sm != 0 { sm } else { in_mask };
-    // Exclude specular-saturated tiles (`>= 40%` pixels above `clip_u16`, e.g. streetlamps or
+    // Exclude specular-saturated tiles (`>= 37.5%` pixels above `clip_u16`, e.g. streetlamps or
     // blown HDR windows behind an unclipped subject) whenever unclipped ROI tiles remain; if every
-    // tile is `>= 85%` saturated, return `EMPTY` so CDAF handles pure highlight saturation cleanly.
+    // tile is `>= 90%` saturated, return `EMPTY` so CDAF handles pure highlight saturation cleanly.
     {
-        let (rw_c, pad_c) = (pre.rw as usize, pre.pad as usize);
+        let (rw_c, pad_c, sw_c) = (pre.rw as usize, pre.pad as usize, pre.sw as usize);
         let (mut clean_m, mut part_m, mut ti) = (0u16, 0u16, 0usize);
         while ti < 9 {
             let bit = 1u16 << ti;
@@ -2197,8 +2232,9 @@ pub fn gr4_correlate_raw_strips(
                 let (ty, tx) = (ti / 3, ti % 3);
                 let (x0, x1) = ((tx * rw_c) / 3, ((tx + 1) * rw_c) / 3);
                 let cb = &pre.c3[ty];
+                let x_end = imin((pad_c + x1) as i32, sw_c as i32) as usize;
                 let (mut cc, mut x) = (0usize, pad_c + x0);
-                while x < pad_c + x1 {
+                while x < x_end {
                     cc += usize::from(clip_bit(cb, x));
                     x += 1;
                 }
@@ -3849,7 +3885,7 @@ impl Gr4FrontierController {
                 8
             };
             let (mst, n_obs) = (cap.min(lim), if sv >= 3 { w1 } else { cst });
-            if n_obs < mst && (f7 || w1 < mst) {
+            if n_obs < mst && (w1 < mst || (f7 && cst > 1)) {
                 let want = if !ok {
                     !(f7 && n_obs >= 2 && pc < self.al(186, -20))
                         && (evq <= 45 || (pc >= 80 && evq <= 120))
@@ -4078,48 +4114,36 @@ impl Gr4FrontierController {
         self.slew(fr, vd)
     }
 
-    /// Evaluates `+F7` multi-scale raw pyramid and upgrades `zaf` in-place via
-    /// [`Gr4RawPyramidEst::to_zaf49`] (no-op on `F1..F6` or non-PDAF frames).
+    /// Pure read-only `F5` Core 3 subject-tile mask for `fr` (`0` state/`log_post` mutation).
+    #[inline]
+    pub fn subj_mask_for(&self, fr: &Gr4FrontierFrame<'_>) -> u16 {
+        if self.rg() >= 5 && fr.gyro_q8 <= 36 && fr.subj_conf_q8 >= 77 && fr.subj_tile_mask != 0 {
+            fr.subj_tile_mask
+        } else {
+            SubjectHint::ALL_TILES_MASK
+        }
+    }
+
+    /// Evaluates `+F7` multi-scale raw pyramid and upgrades `zaf` via the exact C-ABI helper
+    /// [`gr4_upgrade_zaf_with_raw`] (`&self` only — zero `log_post` mutation, 100% parity with
+    /// `gr4_cave_raw_pyramid`; no-op on `F1..F6` or non-PDAF frames).
     #[inline]
     pub fn upgrade_zaf_with_raw(
-        &mut self,
+        &self,
         fr: &Gr4FrontierFrame<'_>,
         raw: Option<&Gr4ZafRawStrips>,
         base: Option<&Gr4FrontierZaf49>,
-        at_s1: bool,
     ) -> Option<Gr4FrontierZaf49> {
         if self.rg() < 7 || !fr.pdaf_enabled || Self::no_pdaf(fr) {
             return None;
         }
         let rw = raw?;
-        if let Some(zp) = base {
-            if zp.sat_q8 >= 136 || zp.asym_q8 >= 116 {
-                return Some(
-                    Gr4RawPyramidEst {
-                        stack_n: rw.stack_n.clamp(1, 8),
-                        ..Gr4RawPyramidEst::EMPTY
-                    }
-                    .to_zaf49(Some(zp)),
-                );
-            }
-        }
-        self.sync_subj(fr, at_s1);
-        let z = gr4_correlate_raw_strips(rw, self.subj_tile_mask, RAW_PYR_FULL).to_zaf49(base);
-        // When raw pyramid stays sub-threshold, fall back to a clean hardware PDSP
-        // `ZafCorrelation` read if present (`fuse_zaf` enforces the full Studentized `m3` gate;
-        // never overrides an active raw lock or raw periodic veto).
-        if (z.stacked_slots & ZAF49_FLAG_RAW_VALID) == 0 && z.sec_q8 < 224 {
-            if let Some(zp) = base {
-                let st = zp.stacked_slots & 0x0f;
-                if (zp.pooled_c_q6 >= 184 || (st >= 3 && zp.pooled_c_q6 >= 96))
-                    && zp.sec_q8 < 220
-                    && zp.sat_q8 < 120
-                {
-                    return Some(*zp);
-                }
-            }
-        }
-        Some(z)
+        Some(gr4_upgrade_zaf_with_raw(
+            rw,
+            base,
+            self.subj_mask_for(fr),
+            RAW_PYR_FULL,
+        ))
     }
 
     pub fn observe_pre_s1_frame(&mut self, fr: &Gr4FrontierFrame<'_>) -> Option<PreS1MotorCmd> {
@@ -4224,7 +4248,7 @@ impl Gr4FrontierZaf49 {
             sec_q8: to_q8_u8(zp.secondary_peak_ratio as f64),
             sat_q8: to_q8_u8(zp.sat_fraction as f64),
             asym_q8: to_q8_u8(zp.lr_asymmetry as f64),
-            stacked_slots: zp.stacked_slots,
+            stacked_slots: zp.stacked_slots.min(8),
             tile_dz_q2,
             tile_c_q6,
             tile_pkr_q8,
@@ -4362,9 +4386,7 @@ impl crate::gr4::Gr4AfController for Gr4FrontierController {
     fn observe_pre_s1(&mut self, obs: &crate::gr4::AfFrameObs) -> Option<PreS1MotorCmd> {
         let mut zaf = obs.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
         let probe = Gr4FrontierFrame::from_obs(obs, None);
-        if let Some(rz) =
-            self.upgrade_zaf_with_raw(&probe, obs.zaf_raw.as_deref(), zaf.as_ref(), false)
-        {
+        if let Some(rz) = self.upgrade_zaf_with_raw(&probe, obs.zaf_raw.as_deref(), zaf.as_ref()) {
             zaf = Some(rz);
         }
         self.observe_pre_s1_frame(&Gr4FrontierFrame {
@@ -4379,9 +4401,7 @@ impl crate::gr4::Gr4AfController for Gr4FrontierController {
         };
         let mut zaf = o.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
         let probe = Gr4FrontierFrame::from_obs(o, None);
-        if let Some(rz) =
-            self.upgrade_zaf_with_raw(&probe, o.zaf_raw.as_deref(), zaf.as_ref(), true)
-        {
+        if let Some(rz) = self.upgrade_zaf_with_raw(&probe, o.zaf_raw.as_deref(), zaf.as_ref()) {
             zaf = Some(rz);
         }
         self.on_s1_frame(Some(&Gr4FrontierFrame {
@@ -4393,9 +4413,7 @@ impl crate::gr4::Gr4AfController for Gr4FrontierController {
     fn step(&mut self, obs: &crate::gr4::AfFrameObs) -> Gr4AfCommand {
         let mut zaf = obs.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
         let probe = Gr4FrontierFrame::from_obs(obs, None);
-        if let Some(rz) =
-            self.upgrade_zaf_with_raw(&probe, obs.zaf_raw.as_deref(), zaf.as_ref(), false)
-        {
+        if let Some(rz) = self.upgrade_zaf_with_raw(&probe, obs.zaf_raw.as_deref(), zaf.as_ref()) {
             zaf = Some(rz);
         }
         self.step_frame(&Gr4FrontierFrame {
@@ -4411,12 +4429,41 @@ impl crate::gr4::Gr4AfController for Gr4FrontierController {
 // `scripts/verify_gr4_cave_arm.sh` against the GR IV `v1.21` AP=6 RO cave budget)
 // =============================================================================
 
+/// Canonical `+F7` raw-strip -> [`Gr4FrontierZaf49`] upgrade shared 1:1 between
+/// [`Gr4FrontierController::upgrade_zaf_with_raw`] and `gr4_cave_raw_pyramid`: enforces the
+/// observable saturation/asymmetry bypass (`sat_q8 >= 136 || asym_q8 >= 116`), runs
+/// [`gr4_correlate_raw_strips`], and falls back to a clean PDSP `base` profile when the raw
+/// pyramid stays sub-threshold without periodic/bimodal ambiguity (`0` float/FPU/alloc/`unsafe`).
+#[inline(always)]
+fn gr4_upgrade_zaf_into<'a>(
+    raw: &Gr4ZafRawStrips,
+    base: Option<&Gr4FrontierZaf49>,
+    subj_mask: u16,
+    mode_flags: u8,
+    out: &'a mut core::mem::MaybeUninit<Gr4FrontierZaf49>,
+) -> &'a mut Gr4FrontierZaf49 {
+    let bypass = matches!(base, Some(zp) if zp.sat_q8 >= 136 || zp.asym_q8 >= 116);
+    let est = gr4_correlate_raw_strips(raw, subj_mask, if bypass { 0 } else { mode_flags });
+    to_zaf49_into(&est, base, !bypass, out)
+}
+
+#[inline]
+pub fn gr4_upgrade_zaf_with_raw(
+    raw: &Gr4ZafRawStrips,
+    base: Option<&Gr4FrontierZaf49>,
+    subj_mask: u16,
+    mode_flags: u8,
+) -> Gr4FrontierZaf49 {
+    let mut slot = core::mem::MaybeUninit::uninit();
+    *gr4_upgrade_zaf_into(raw, base, subj_mask, mode_flags, &mut slot)
+}
+
 #[cfg(feature = "cave-abi")]
 mod cave_abi {
     #![deny(improper_ctypes_definitions)]
 
     use super::{
-        gr4_correlate_raw_strips, gr4_frontier_state_bytes, Gr4CaveCmd, Gr4FrontierCaveConfig,
+        gr4_frontier_state_bytes, gr4_upgrade_zaf_into, Gr4CaveCmd, Gr4FrontierCaveConfig,
         Gr4FrontierController, Gr4FrontierCtx, Gr4FrontierFrame, Gr4FrontierZaf49,
     };
     use crate::gr4::{decode_core3_seqlock_q16, Core3PriorQ16, Core3SeqlockRead, Gr4ZafRawStrips};
@@ -4488,19 +4535,21 @@ mod cave_abi {
     }
 
     /// Runs standalone `+F7` 4-scale `R1 BoxLpRowPool` (`B ∈ {1,2,4,8}`, `K <= 8`) coherent raw
-    /// `u16` `ZafWaveData` pyramid correlation + Knapp-Carter `σ_d` + `3×3` near-cluster bimodal
-    /// selection and packs a wire-compatible [`Gr4FrontierZaf49`] into caller-owned `out` for
-    /// direct consumption by `gr4_cave_{pre_s1,on_s1,step}` (`0` float/FPU/alloc/unsafe;
-    /// links standalone in `PYRAMID_RO_EXT` `0x54412000..0x54415200 <= 12,800 B`).
+    /// `u16` `ZafWaveData` pyramid upgrade ([`gr4_upgrade_zaf_with_raw`]: `sat/asym` bypass,
+    /// multi-scale ZNCC + Knapp-Carter `σ_d` + `3×3` near-cluster bimodal selection, and clean
+    /// sub-threshold PDSP `base` fallback) into caller-owned uninit-safe `out` for direct
+    /// consumption by `gr4_cave_{pre_s1,on_s1,step}` (`0` float/FPU/alloc/`unsafe`; links
+    /// standalone in `PYRAMID_RO_EXT` `0x54412000..0x54415200 <= 12,800 B`; transient stack
+    /// scratch `~39 KB` `[BENCH-VERIFY]`).
     #[no_mangle]
     pub extern "C" fn gr4_cave_raw_pyramid(
         raw: &Gr4ZafRawStrips,
         base: Option<&Gr4FrontierZaf49>,
         subj_mask: u16,
         mode_flags: u8,
-        out: &mut Gr4FrontierZaf49,
+        out: &mut core::mem::MaybeUninit<Gr4FrontierZaf49>,
     ) {
-        *out = gr4_correlate_raw_strips(raw, subj_mask, mode_flags).to_zaf49(base);
+        let _ = gr4_upgrade_zaf_into(raw, base, subj_mask, mode_flags, out);
     }
 }
 
@@ -4857,5 +4906,331 @@ mod tests {
             }
         }
         assert!(!gr4_correlate_raw_strips(&all_clip, 0x01ff, RAW_PYR_FULL).valid());
+    }
+
+    #[test]
+    fn m2d_r2_sparse_b2_cache_no_double_prior_cave_parity_and_p2_guards() {
+        // P1-2: Sparse `BandBuf` (`subj_mask = 0x1f8` masking `ty = 0`, clipped `ty = 0`, and
+        // `rpt_active = 2`) with `112 <= z_peak_q5 < 134` must never confuse dense `si = 1`
+        // slots with sparse `ty * 3 + ri` in `raw_near_cluster`.
+        let mk_sparse = |rpt_active: u8, clip_top: bool| -> Gr4ZafRawStrips {
+            let mut r = Gr4ZafRawStrips::EMPTY;
+            (r.strip_w, r.roi_w, r.half_lag_pad, r.max_lag) = (124, 96, 14, 24);
+            (r.rpt_full, r.rpt_active, r.stack_n, r.stacked_slots) = (3, rpt_active, 1, 1);
+            (r.valid_ring_slots, r.in_box_mask, r.k_pd_q6, r.sat_q8) = (1, 0x01ff, 1_588, 37);
+            let mut st = 0x51A2_5EB2u64;
+            for ty in 0..3usize {
+                for ri in 0..usize::from(rpt_active) {
+                    let row = ty * 3 + ri;
+                    for x in 0..124usize {
+                        if clip_top && ty == 0 {
+                            let idx = row * 124 + x;
+                            r.left_sum[idx] = u32::from(crate::GR4_ZAF_U16_CLIP) + 200;
+                            r.right_sum[idx] = u32::from(crate::GR4_ZAF_U16_CLIP) + 200;
+                            r.set_left_clip(row, x);
+                            r.set_right_clip(row, x);
+                            continue;
+                        }
+                        // Background `d = 0` on `ty = 1`, crisp closer foreground `d = +10` on
+                        // `ty = 2` center column (`tile 7`) — when `b2_cache` was wrongly `true`
+                        // on sparse `bb.nb < 9`, `ty = 2` read uninitialized/zero slots `6..9`.
+                        let pat = |u: isize, c: isize, amp: i32| -> i32 {
+                            let du = (u - c).abs();
+                            if du < 4 {
+                                (4 - du) as i32 * amp / 4
+                            } else {
+                                0
+                            }
+                        };
+                        let mut nz = || -> i32 {
+                            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                            (((st >> 48) as i32) - 32_768) / 32
+                        };
+                        // Make each row slightly aperiodic across the 3 tiles so single-tile
+                        // ZNCC has zero side-lobes and crisp `z_peak_q5` on `ty = 2`.
+                        let xi = x as isize;
+                        let (lv, rv) = if ty == 2 {
+                            (
+                                pat(xi + 5, 25, 8_500)
+                                    + pat(xi + 5, 35, 6_000)
+                                    + pat(xi + 5, 58, 8_500)
+                                    + pat(xi + 5, 69, 6_000)
+                                    + pat(xi + 5, 88, 8_500)
+                                    + pat(xi + 5, 99, 6_000),
+                                pat(xi - 5, 25, 8_500)
+                                    + pat(xi - 5, 35, 6_000)
+                                    + pat(xi - 5, 58, 8_500)
+                                    + pat(xi - 5, 69, 6_000)
+                                    + pat(xi - 5, 88, 8_500)
+                                    + pat(xi - 5, 99, 6_000),
+                            )
+                        } else {
+                            (
+                                pat(xi, 25, 8_500) + pat(xi, 58, 8_500) + pat(xi, 88, 8_500),
+                                pat(xi, 25, 8_500) + pat(xi, 58, 8_500) + pat(xi, 88, 8_500),
+                            )
+                        };
+                        r.left_sum[row * 124 + x] = (8_000 + lv + nz()).max(200) as u32;
+                        r.right_sum[row * 124 + x] = (8_000 + rv + nz()).max(200) as u32;
+                    }
+                }
+            }
+            r
+        };
+        for (raw, smask) in [
+            (mk_sparse(3, false), 0x01f8u16),
+            (mk_sparse(3, true), 0x01ffu16),
+            (mk_sparse(2, false), 0x01f8u16),
+        ] {
+            let mut pre = RawPre {
+                spl: [[0; 132]; 3],
+                spr: [[0; 132]; 3],
+                rpl: [[0; 132]; 9],
+                rpr: [[0; 132]; 9],
+                c3: [[0; 4]; 3],
+                ok9: 0,
+                ok3: 0,
+                sw: 0,
+                rw: 0,
+                pad: 0,
+                rpt_f: 0,
+                rpt_a: 0,
+            };
+            assert!(prep_raw_strips(&raw, &mut pre));
+            let mut bb = BandBuf {
+                fl: [[0; 132]; 9],
+                fr: [[0; 132]; 9],
+                psl: [[0; 132]; 9],
+                psr: [[0; 132]; 9],
+                p2l: [[0; 132]; 9],
+                p2r: [[0; 132]; 9],
+                x0: [0; 9],
+                x1: [0; 9],
+                rw: [0; 9],
+                src: [0; 9],
+                row_ix: [0; 9],
+                nb: 0,
+            };
+            let (mut scales, mut taps, mut mfl) =
+                ([BandEst::EMPTY; 4], [0i16; GR4_ZAF_CORR_TAPS], 0u8);
+            let eff_mask = if raw.left_clip[0][0] != 0 {
+                0x01ff
+            } else {
+                smask
+            };
+            let _ = raw_multiscale(
+                &pre,
+                &mut bb,
+                eff_mask,
+                24,
+                &mut scales,
+                &mut taps,
+                &mut mfl,
+            );
+            assert_eq!(mfl & 2, 0, "sparse bb (nb={}) set b2_cache", bb.nb);
+            let bb_flag = u16::from(mfl & 2) << 8;
+            let (mut s_auto, mut s_fresh) = ((0i32, 600i32, 180u8), (0i32, 600i32, 180u8));
+            let u_auto = raw_near_cluster(
+                &pre,
+                &mut bb,
+                eff_mask,
+                24 | 0x100 | bb_flag,
+                0,
+                &mut s_auto,
+            );
+            let u_fresh = raw_near_cluster(&pre, &mut bb, eff_mask, 24 | 0x100, 0, &mut s_fresh);
+            assert!(
+                u_auto && u_auto == u_fresh && s_auto == s_fresh,
+                "eff_mask={eff_mask:#x} rpt={} u=({u_auto},{u_fresh}) s=({s_auto:?},{s_fresh:?})",
+                raw.rpt_active
+            );
+            assert!((s_auto.0 - (10 << 8)).abs() <= 192, "s_auto={s_auto:?}");
+            // P2-2: `sat_q8` propagates when `base` is `None`.
+            let e = gr4_correlate_raw_strips(&raw, smask, RAW_PYR_FULL);
+            assert_eq!(e.to_zaf49(None).sat_q8, 37);
+        }
+        let hi_sec = Gr4RawPyramidEst {
+            sec_q8: 240,
+            sat_q8: 55,
+            ..Gr4RawPyramidEst::EMPTY
+        };
+        let mut base_z = Gr4FrontierZaf49 {
+            taps_q10: [0; GR4_ZAF_CORR_TAPS],
+            valid_lo: !0,
+            valid_hi: 0x1_ffff,
+            tap_sd_q10: 96,
+            lag_step_q2: 99,
+            pooled_dz_q2: 198,
+            pooled_sig_q2: 40,
+            pooled_c_q6: 220,
+            sec_q8: 205,
+            sat_q8: 12,
+            asym_q8: 4,
+            stacked_slots: 1,
+            tile_dz_q2: [0; 9],
+            tile_c_q6: [0; 9],
+            tile_pkr_q8: [0; 9],
+        };
+        base_z.taps_q10[26] = 640;
+        assert_eq!(hi_sec.to_zaf49(Some(&base_z)).sec_q8, 240);
+        assert_eq!(hi_sec.to_zaf49(None).sat_q8, 55);
+
+        // P2-3: Gated refinement preserves ungated anchor taps outside the gated window (no zero
+        // cliff or spurious ramp from `curve[0] = 0`).
+        let mut sharp = mk_sparse(3, false);
+        for row in 3..6usize {
+            for x in 0..124usize {
+                let d1 = (x as isize - 46).abs();
+                let d2 = (x as isize - 84).abs();
+                let p = (if d1 < 4 { (4 - d1) * 900 } else { 0 })
+                    + (if d2 < 4 { (4 - d2) * 900 } else { 0 });
+                sharp.left_sum[row * 124 + x] = (8_000 + p) as u32;
+                sharp.right_sum[row * 124 + x] = (8_000 + p) as u32;
+            }
+        }
+        let es = gr4_correlate_raw_strips(&sharp, 0x0038, RAW_PYR_MULTISCALE);
+        assert!(es.valid() && es.selected_b == 1);
+        assert!(es.taps_q10[2].abs() > 0 && es.taps_q10[46].abs() > 0);
+
+        // P1-3: `upgrade_zaf_with_raw` never mutates `log_post` (single `sync_subj` prior on
+        // `on_s1`, zero mutation on rejected stale/panning `on_s1`) and matches
+        // `gr4_upgrade_zaf_with_raw` (and `gr4_cave_raw_pyramid`) bit-for-bit across lock,
+        // sub-threshold PDSP `base` fallback, and `sat_q8 >= 136` bypass.
+        let params = Gr4FrontierParams::from_alpha(Gr4FrontierRung::F7RawPyramid, 0.55);
+        let mut c_via_upgrade = Gr4FrontierController::new(params);
+        let mut c_via_helper = Gr4FrontierController::new(params);
+        let ctx =
+            Gr4FrontierCtx::from_controller_ctx(&Gr4ControllerContext::default_gr4(2.8, 17.0));
+        let mk_empty_fr = |ts_q2: i32| Gr4FrontierFrame {
+            timestamp_q2: ts_q2,
+            commanded_pulse: 140,
+            cdaf_hi: 0,
+            cdaf_sd: 64,
+            cdaf_lo: 0,
+            cdaf_subj_hi: 0,
+            cdaf_subj_sd: 64,
+            cdaf_luma_q14: 4_000,
+            ev_q4: 0,
+            frame_age_q2: 8,
+            blur_q2: 0,
+            gyro_q8: 0,
+            subj_tile_mask: 0x01ff,
+            subj_conf_q8: 0,
+            subj_height_q8: 0,
+            subj_is_head: false,
+            shooting_ap_q4: 45,
+            sensor_mode: Gr4SensorMode::Sm9Lv60,
+            svr: 0,
+            motor_near: true,
+            pdaf_enabled: true,
+            is_pre_s1_cached: false,
+            n_tiles: 9,
+            tiles: [Gr4FrontierTile::ZERO; 9],
+            zaf: None,
+        };
+        c_via_upgrade.reset_with_ctx(ctx);
+        c_via_helper.reset_with_ctx(ctx);
+        let mut fr = mk_empty_fr(0);
+        fr.is_pre_s1_cached = true;
+        fr.frame_age_q2 = 24;
+        fr.tiles[4].flags = 1;
+        fr.subj_conf_q8 = 210;
+        fr.subj_tile_mask = 0x01f8;
+        fr.subj_height_q8 = 52;
+        fr.subj_is_head = true;
+        fr.zaf = Some(&base_z);
+        let before_lp = c_via_upgrade.log_post;
+        let z_up = c_via_upgrade
+            .upgrade_zaf_with_raw(&fr, Some(&sharp), fr.zaf)
+            .expect("z_up");
+        assert_eq!(
+            c_via_upgrade.log_post, before_lp,
+            "upgrade mutated log_post"
+        );
+        let z_fn = gr4_upgrade_zaf_with_raw(&sharp, fr.zaf, 0x01f8, RAW_PYR_FULL);
+        assert_eq!(z_up, z_fn);
+        let cmd1 = c_via_upgrade.on_s1_cave(Some(&Gr4FrontierFrame {
+            zaf: Some(&z_up),
+            ..fr
+        }));
+        let cmd2 = c_via_helper.on_s1_cave(Some(&Gr4FrontierFrame {
+            zaf: Some(&z_fn),
+            ..fr
+        }));
+        assert_eq!(cmd1.0, cmd2.0);
+        assert_eq!(c_via_upgrade.log_post, c_via_helper.log_post);
+
+        // Sub-threshold raw + clean `base` fallback, plus `sat_q8 >= 136` bypass.
+        let mut weak = Gr4ZafRawStrips::EMPTY;
+        (weak.strip_w, weak.roi_w, weak.half_lag_pad, weak.max_lag) = (124, 96, 14, 24);
+        (
+            weak.rpt_full,
+            weak.rpt_active,
+            weak.stack_n,
+            weak.in_box_mask,
+        ) = (3, 3, 1, 0x01ff);
+        let mut w_rng = 0x1234_5678_9ABC_DEF0u64;
+        for i in 0..(9usize * 124) {
+            w_rng = w_rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let nl = ((w_rng >> 52) as i32) - 2_048;
+            w_rng = w_rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let nr = ((w_rng >> 52) as i32) - 2_048;
+            let sig = if (i % 124).abs_diff(62) < 3 { 420 } else { 0 };
+            weak.left_sum[i] = (8_000 + sig + nl) as u32;
+            weak.right_sum[i] = (8_000 + sig + nr) as u32;
+        }
+        let mut clean_base = base_z;
+        clean_base.sec_q8 = 120;
+        let fb = gr4_upgrade_zaf_with_raw(&weak, Some(&clean_base), 0x01ff, RAW_PYR_FULL);
+        assert_eq!(fb, clean_base, "clean base fallback must return *base");
+        let mut sat_base = clean_base;
+        sat_base.sat_q8 = 160;
+        let bp = gr4_upgrade_zaf_with_raw(&sharp, Some(&sat_base), 0x01ff, RAW_PYR_FULL);
+        assert_eq!(bp.stacked_slots & ZAF49_FLAG_RAW_VALID, 0);
+        assert_eq!(bp.sat_q8, 160);
+        #[cfg(feature = "cave-abi")]
+        {
+            for (rw, b, sm) in [
+                (&sharp, Some(&base_z), 0x01f8u16),
+                (&weak, Some(&clean_base), 0x01ffu16),
+                (&sharp, Some(&sat_base), 0x01ffu16),
+                (&sharp, None, 0x01f8u16),
+            ] {
+                let mut slot = core::mem::MaybeUninit::uninit();
+                cave_abi::gr4_cave_raw_pyramid(rw, b, sm, RAW_PYR_FULL, &mut slot);
+                let got = gr4_upgrade_zaf_with_raw(rw, b, sm, RAW_PYR_FULL);
+                let mut chk = core::mem::MaybeUninit::uninit();
+                assert_eq!(
+                    *gr4_upgrade_zaf_into(rw, b, sm, RAW_PYR_FULL, &mut chk),
+                    got
+                );
+            }
+        }
+
+        // P2-5: Stalled `cst == 1` at `sv = 0` on `F7` bails to sweep within `mst <= 8` steps.
+        let mut c_stall = Gr4FrontierController::new(params);
+        c_stall.reset_with_ctx(ctx);
+        let _ = c_stall.on_s1_cave(None);
+        let mut sub_z = clean_base;
+        sub_z.pooled_c_q6 = 220;
+        sub_z.stacked_slots = 1 | ZAF49_FLAG_RAW_PYR;
+        let mut waited = 0u32;
+        for s in 1..=12i32 {
+            let mut fs = mk_empty_fr(s * 64);
+            fs.ev_q4 = 0;
+            fs.tiles[4].flags = 1; // in-PDAF ROI with stalled `cst == 1`
+            fs.zaf = Some(&sub_z);
+            let cmd = c_stall.step_cave(&fs);
+            if cmd.op() == 3 {
+                waited += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(waited <= 8, "stalled cst=1 waited {waited} > 8");
     }
 }

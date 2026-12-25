@@ -296,7 +296,7 @@ fn run_one_step_only(
     raw: Option<&Gr4ZafRawStrips>,
 ) -> u64 {
     ctrl.reset_with_ctx(ctx);
-    let rz = ctrl.upgrade_zaf_with_raw(fr, raw, fr.zaf, false);
+    let rz = ctrl.upgrade_zaf_with_raw(fr, raw, fr.zaf);
     let fr2 = Gr4FrontierFrame {
         zaf: rz.as_ref().or(fr.zaf),
         ..*fr
@@ -449,7 +449,16 @@ fn main() {
                         use_raw,
                     },
                 );
-                let c = ctrl.observe_pre_s1_cave(&fr);
+                let rz_p = if use_raw {
+                    ctrl.upgrade_zaf_with_raw(&fr, Some(&raw), fr.zaf)
+                } else {
+                    None
+                };
+                let fr_p = Gr4FrontierFrame {
+                    zaf: rz_p.as_ref().or(fr.zaf),
+                    ..fr
+                };
+                let c = ctrl.observe_pre_s1_cave(&fr_p);
                 fnv1a(&mut hash, c.0);
                 if (c.op() & 7) == 1 {
                     let tp = c.target_pulse();
@@ -475,7 +484,7 @@ fn main() {
             },
         );
         let rz0 = if pdaf_on && use_raw {
-            ctrl.upgrade_zaf_with_raw(&pre, Some(&raw), pre.zaf, true)
+            ctrl.upgrade_zaf_with_raw(&pre, Some(&raw), pre.zaf)
         } else {
             None
         };
@@ -518,7 +527,7 @@ fn main() {
                 },
             );
             let rz = if pdaf_on && use_raw {
-                ctrl.upgrade_zaf_with_raw(&fr, Some(&raw), fr.zaf, false)
+                ctrl.upgrade_zaf_with_raw(&fr, Some(&raw), fr.zaf)
             } else {
                 None
             };
@@ -595,12 +604,7 @@ fn main() {
     let t1 = Instant::now();
     for _ in 0..n_f7 {
         f7_ctrl.reset_with_ctx(ctx);
-        let rz = f7_ctrl.upgrade_zaf_with_raw(
-            black_box(&fr_f7),
-            black_box(Some(&raw)),
-            fr_f7.zaf,
-            false,
-        );
+        let rz = f7_ctrl.upgrade_zaf_with_raw(black_box(&fr_f7), black_box(Some(&raw)), fr_f7.zaf);
         let f = Gr4FrontierFrame {
             zaf: rz.as_ref().or(fr_f7.zaf),
             ..fr_f7

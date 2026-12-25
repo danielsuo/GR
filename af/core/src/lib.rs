@@ -63,9 +63,10 @@ pub use gr4_controllers::{
     StockGr4Params, StockGr4V121,
 };
 pub use gr4_frontier::{
-    gr4_correlate_raw_strips, gr4_frontier_state_bytes, Gr4FrontierController, Gr4FrontierCtx,
-    Gr4FrontierFrame, Gr4FrontierParams, Gr4FrontierRung, Gr4FrontierTune, Gr4RawPyramidEst,
-    FRONTIER_POST_BINS, RAW_PYR_FULL, RAW_PYR_MULTISCALE, RAW_PYR_NEAR_CLUSTER,
+    gr4_correlate_raw_strips, gr4_frontier_state_bytes, gr4_upgrade_zaf_with_raw,
+    Gr4FrontierController, Gr4FrontierCtx, Gr4FrontierFrame, Gr4FrontierParams, Gr4FrontierRung,
+    Gr4FrontierTune, Gr4RawPyramidEst, FRONTIER_POST_BINS, RAW_PYR_FULL, RAW_PYR_MULTISCALE,
+    RAW_PYR_NEAR_CLUSTER,
 };
 pub use types::{
     plan_canonical_near_via, AfCommand, AfFrameRateTier, AfStatus, CdafDetail, CdafSample,

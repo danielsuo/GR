@@ -2841,7 +2841,7 @@ fn eval_rgbd_2d_trial(
                 obs_blur_um: 0.0,
                 vel_pps: 0.0,
             },
-            if stack_cap > 1 {
+            if stack_cap > 1 || use_raw {
                 Some(&mut zaf_ring)
             } else {
                 None
@@ -2924,7 +2924,7 @@ fn eval_rgbd_2d_trial(
                 obs_blur_um: tr.obs_in_motion_blur_um,
                 vel_pps: tr.lens_velocity_pps,
             },
-            if stack_cap > 1 {
+            if stack_cap > 1 || use_raw {
                 Some(&mut zaf_ring)
             } else {
                 None

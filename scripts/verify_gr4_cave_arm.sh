@@ -9,7 +9,7 @@
 #      --features alloc`, default `std`, `--all-features`) compile warning-free.
 #   2. Real `gr-af-core` (`--no-default-features --features cave-abi`, 100% safe
 #      `#![no_std]` Rust, `0` unsafe, `0` heap, soft-float Cortex-A7 Thumb-2
-#      `-neon,-vfp2,-vfp3,-vfp4,-d16,-fp-armv8`, `-C opt-level=z -C panic=abort`)
+#      `-neon,-vfp2,-vfp3,-vfp4,+soft-float`, `-C opt-level=z -C panic=abort`)
 #      links all 6 `KEEP`-retained `gr4_cave_{init,pre_s1,on_s1,step,seqlock,
 #      state_bytes}` C-ABI exports (full `F1..F7` + `F7+PreS1` controller, 100%
 #      wire-compatible with `af/hooks/ld/gr4_v121_ro_caves.ld`) into GR IV
@@ -338,12 +338,16 @@ sec_sizes, sec_addrs, rw_bytes = parse_sections(tmp / "sections.txt")
 m2e_sizes, m2e_addrs, m2e_rw = parse_sections(tmp / "m2e_sections.txt")
 pyr_sizes, pyr_addrs, pyr_rw = parse_sections(tmp / "pyr_sections.txt")
 
-cave_a = sec_sizes.get(".cave_a", 0) + sec_sizes.get(".cave_a_rodata", 0)
-cave_b = sec_sizes.get(".cave_b", 0)
+def region_span(sizes, addrs, base, names):
+    ends = [addrs[n] + sizes[n] - base for n in names if sizes.get(n, 0) > 0 and n in addrs]
+    return max(ends, default=0)
+
+cave_a = region_span(sec_sizes, sec_addrs, 0x53002200, (".cave_a", ".cave_a_rodata"))
+cave_b = region_span(sec_sizes, sec_addrs, 0x53000D50, (".cave_b",))
 total_ro = cave_a + cave_b
-m2e_a = m2e_sizes.get(".cave_a", 0) + m2e_sizes.get(".cave_a_rodata", 0)
-m2e_b = m2e_sizes.get(".cave_b", 0)
-pyr_ro = pyr_sizes.get(".pyr_ro", 0) + pyr_sizes.get(".pyr_rodata", 0)
+m2e_a = region_span(m2e_sizes, m2e_addrs, 0x53002200, (".cave_a", ".cave_a_rodata"))
+m2e_b = region_span(m2e_sizes, m2e_addrs, 0x53000D50, (".cave_b",))
+pyr_ro = region_span(pyr_sizes, pyr_addrs, 0x54412000, (".pyr_ro", ".pyr_rodata"))
 
 assert sec_addrs.get(".cave_a") == 0x53002200 and m2e_addrs.get(".cave_a") == 0x53002200
 assert sec_addrs.get(".cave_b") == 0x53000D50 and m2e_addrs.get(".cave_b") == 0x53000D50
