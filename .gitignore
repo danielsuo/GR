@@ -46,6 +46,16 @@ firmware/
 
 # Downloaded external dataset cache (fetched locally via data/manifest.json)
 /data/cache/
+# Ephemeral af/data pipeline staging, canonical bundles, and generated shards
+/af/data/cache/
+/af/data/work/
+*.afd
+*.afds
+*.afdc
+*.afdt
+*.part
+__pycache__/
+*.pyc
 
 # Local scratch / benchmark dumps / editor files
 *.tmp

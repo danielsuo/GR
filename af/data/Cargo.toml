@@ -1,0 +1,47 @@
+[package]
+name = "gr-af-data"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Fault-tolerant, camera-agnostic raw-to-final autofocus training data pipeline (zero stored datasets)"
+
+[lib]
+name = "gr_af_data"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gr-af-data"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+csv = "1.4"
+flate2.workspace = true
+fs2 = "0.4"
+gr-af-core = { path = "../core" }
+gr-fw = { path = "../../fw" }
+gr-sim-camera = { path = "../../sim/camera" }
+gr-sim-world = { path = "../../sim/world" }
+half = { version = "2.7", default-features = false }
+hex.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "hdr", "pnm", "tiff", "exr"] }
+png.workspace = true
+rayon = "1.12"
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+tar = "0.4"
+thiserror.workspace = true
+tiff = "0.11"
+toml = "1.2"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+zstd = { version = "0.14", default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true
+tiny_http = "0.12"
+
+[lints]
+workspace = true

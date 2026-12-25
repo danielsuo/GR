@@ -1,0 +1,524 @@
+# Declarative, strictly permissive upstream dataset registry for `gr-af-data`.
+#
+# Zero dataset files or blobs are stored or re-hosted in this repository.
+# Every entry points strictly to its upstream raw distribution URL (with
+# optional fallback mirrors) or an optional user-supplied `--local-dir`.
+#
+# Allowed SPDX identifiers ONLY:
+#   Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, CC0-1.0,
+#   CC-BY-2.0, CC-BY-3.0, CC-BY-4.0, CC-PDM-1.0, Public-Domain
+# Any CC-BY-NC, CC-BY-SA, CC-BY-ND, research-only, custom, or unknown license
+# fails closed at registry load time.
+
+schema_version = 1
+
+# ---------------------------------------------------------------------------
+# M1: True metric RGB-D, LiDAR, calibrated stereo, and transparent glass
+# ---------------------------------------------------------------------------
+
+[[sources]]
+id = "tartanair_v2"
+modality = "m1_metric_rgbd"
+adapter = "tartan_air_v2"
+spdx = "CC-BY-4.0"
+license_url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/blob/main/README.md"
+enabled = true
+grouping = "env_trajectory"
+frame_stride = 2
+notes = "30 diverse indoor/outdoor/street/night/neon/forest/industrial environments with exact float32 metric depth (BGRA-packed PNG, sky sentinel >= 1000 m masked). Grouped by <env>/<difficulty>/<trajectory>."
+artifacts = [
+  { name = "AmericanDiner_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/AmericanDiner/Data_easy/image_lcam_front.zip" },
+  { name = "AmericanDiner_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/AmericanDiner/Data_easy/depth_lcam_front.zip" },
+  { name = "ArchVizTinyHouseDay_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ArchVizTinyHouseDay/Data_easy/image_lcam_front.zip" },
+  { name = "ArchVizTinyHouseDay_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ArchVizTinyHouseDay/Data_easy/depth_lcam_front.zip" },
+  { name = "ArchVizTinyHouseNight_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ArchVizTinyHouseNight/Data_easy/image_lcam_front.zip" },
+  { name = "ArchVizTinyHouseNight_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ArchVizTinyHouseNight/Data_easy/depth_lcam_front.zip" },
+  { name = "CarWelding_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/CarWelding/Data_easy/image_lcam_front.zip" },
+  { name = "CarWelding_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/CarWelding/Data_easy/depth_lcam_front.zip" },
+  { name = "CyberPunkDowntown_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/CyberPunkDowntown/Data_easy/image_lcam_front.zip" },
+  { name = "CyberPunkDowntown_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/CyberPunkDowntown/Data_easy/depth_lcam_front.zip" },
+  { name = "Cyberpunk_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Cyberpunk/Data_easy/image_lcam_front.zip" },
+  { name = "Cyberpunk_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Cyberpunk/Data_easy/depth_lcam_front.zip" },
+  { name = "Downtown_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Downtown/Data_easy/image_lcam_front.zip" },
+  { name = "Downtown_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Downtown/Data_easy/depth_lcam_front.zip" },
+  { name = "HongKong_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/HongKong/Data_easy/image_lcam_front.zip" },
+  { name = "HongKong_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/HongKong/Data_easy/depth_lcam_front.zip" },
+  { name = "Hospital_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Hospital/Data_easy/image_lcam_front.zip" },
+  { name = "Hospital_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Hospital/Data_easy/depth_lcam_front.zip" },
+  { name = "House_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/House/Data_easy/image_lcam_front.zip" },
+  { name = "House_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/House/Data_easy/depth_lcam_front.zip" },
+  { name = "JapaneseAlley_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/JapaneseAlley/Data_easy/image_lcam_front.zip" },
+  { name = "JapaneseAlley_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/JapaneseAlley/Data_easy/depth_lcam_front.zip" },
+  { name = "JapaneseCity_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/JapaneseCity/Data_easy/image_lcam_front.zip" },
+  { name = "JapaneseCity_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/JapaneseCity/Data_easy/depth_lcam_front.zip" },
+  { name = "ModernCityDowntown_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ModernCityDowntown/Data_easy/image_lcam_front.zip" },
+  { name = "ModernCityDowntown_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ModernCityDowntown/Data_easy/depth_lcam_front.zip" },
+  { name = "ModularNeighborhood_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ModularNeighborhood/Data_easy/image_lcam_front.zip" },
+  { name = "ModularNeighborhood_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/ModularNeighborhood/Data_easy/depth_lcam_front.zip" },
+  { name = "Office_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Office/Data_easy/image_lcam_front.zip" },
+  { name = "Office_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Office/Data_easy/depth_lcam_front.zip" },
+  { name = "OldBrickHouseDay_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldBrickHouseDay/Data_easy/image_lcam_front.zip" },
+  { name = "OldBrickHouseDay_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldBrickHouseDay/Data_easy/depth_lcam_front.zip" },
+  { name = "OldBrickHouseNight_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldBrickHouseNight/Data_easy/image_lcam_front.zip" },
+  { name = "OldBrickHouseNight_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldBrickHouseNight/Data_easy/depth_lcam_front.zip" },
+  { name = "OldTownNight_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldTownNight/Data_easy/image_lcam_front.zip" },
+  { name = "OldTownNight_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldTownNight/Data_easy/depth_lcam_front.zip" },
+  { name = "OldTownSummer_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldTownSummer/Data_easy/image_lcam_front.zip" },
+  { name = "OldTownSummer_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldTownSummer/Data_easy/depth_lcam_front.zip" },
+  { name = "OldTownWinter_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldTownWinter/Data_easy/image_lcam_front.zip" },
+  { name = "OldTownWinter_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/OldTownWinter/Data_easy/depth_lcam_front.zip" },
+  { name = "Restaurant_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Restaurant/Data_easy/image_lcam_front.zip" },
+  { name = "Restaurant_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Restaurant/Data_easy/depth_lcam_front.zip" },
+  { name = "RetroOffice_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/RetroOffice/Data_easy/image_lcam_front.zip" },
+  { name = "RetroOffice_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/RetroOffice/Data_easy/depth_lcam_front.zip" },
+  { name = "Rome_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Rome/Data_easy/image_lcam_front.zip" },
+  { name = "Rome_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Rome/Data_easy/depth_lcam_front.zip" },
+  { name = "SeasideTown_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SeasideTown/Data_easy/image_lcam_front.zip" },
+  { name = "SeasideTown_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SeasideTown/Data_easy/depth_lcam_front.zip" },
+  { name = "SeasonalForestAutumn_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SeasonalForestAutumn/Data_easy/image_lcam_front.zip" },
+  { name = "SeasonalForestAutumn_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SeasonalForestAutumn/Data_easy/depth_lcam_front.zip" },
+  { name = "SeasonalForestSummerNight_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SeasonalForestSummerNight/Data_easy/image_lcam_front.zip" },
+  { name = "SeasonalForestSummerNight_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SeasonalForestSummerNight/Data_easy/depth_lcam_front.zip" },
+  { name = "SoulCity_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SoulCity/Data_easy/image_lcam_front.zip" },
+  { name = "SoulCity_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/SoulCity/Data_easy/depth_lcam_front.zip" },
+  { name = "Supermarket_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Supermarket/Data_easy/image_lcam_front.zip" },
+  { name = "Supermarket_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/Supermarket/Data_easy/depth_lcam_front.zip" },
+  { name = "VictorianStreet_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/VictorianStreet/Data_easy/image_lcam_front.zip" },
+  { name = "VictorianStreet_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/VictorianStreet/Data_easy/depth_lcam_front.zip" },
+  { name = "WaterMillNight_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/WaterMillNight/Data_easy/image_lcam_front.zip" },
+  { name = "WaterMillNight_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/WaterMillNight/Data_easy/depth_lcam_front.zip" },
+]
+
+[[sources]]
+id = "bop_ycbv"
+modality = "m1_metric_rgbd"
+adapter = "bop_rgbd"
+spdx = "MIT"
+license_url = "https://huggingface.co/datasets/bop-benchmark/ycbv/blob/main/README.md"
+enabled = true
+grouping = "scene_id"
+frame_stride = 2
+depth_scale_m = 0.0001
+notes = "BOP YCB-Video real + PBR cluttered tabletop metric RGB-D with visible foreground masks (disjoint from benchmark bop_hope). Per-scene depth_scale parsed from scene_camera.json."
+artifacts = [
+  { name = "ycbv_train_pbr.zip", url = "https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_train_pbr.zip", mirrors = ["https://bop.felk.cvut.cz/media/data/bop_datasets/ycbv_train_pbr.zip"] },
+  { name = "ycbv_train_real.zip", url = "https://huggingface.co/datasets/bop-benchmark/ycbv/resolve/main/ycbv_train_real.zip", mirrors = ["https://bop.felk.cvut.cz/media/data/bop_datasets/ycbv_train_real.zip"] },
+]
+
+[[sources]]
+id = "bop_tless"
+modality = "m1_metric_rgbd"
+adapter = "bop_rgbd"
+spdx = "CC-BY-4.0"
+license_url = "https://huggingface.co/datasets/bop-benchmark/tless/blob/main/README.md"
+enabled = true
+grouping = "scene_id"
+frame_stride = 2
+depth_scale_m = 0.0001
+notes = "BOP T-LESS textureless/low-contrast industrial close-range metric RGB-D + visible foreground masks (disjoint from bop_hope)."
+artifacts = [
+  { name = "tless_train_pbr.zip", url = "https://huggingface.co/datasets/bop-benchmark/tless/resolve/main/tless_train_pbr.zip" },
+  { name = "tless_test_primesense_all.zip", url = "https://huggingface.co/datasets/bop-benchmark/tless/resolve/main/tless_test_primesense_all.zip" },
+  { name = "tless_train_primesense.zip", url = "https://huggingface.co/datasets/bop-benchmark/tless/resolve/main/tless_train_primesense.zip" },
+]
+
+[[sources]]
+id = "bop_lm"
+modality = "m1_metric_rgbd"
+adapter = "bop_rgbd"
+spdx = "CC-BY-4.0"
+license_url = "https://huggingface.co/datasets/bop-benchmark/lm/blob/main/README.md"
+enabled = true
+grouping = "scene_id"
+frame_stride = 2
+depth_scale_m = 0.0001
+notes = "BOP Linemod (LM only; LM-O is CC-BY-SA-4.0 and excluded) cluttered close-range metric RGB-D + visible foreground masks."
+artifacts = [
+  { name = "lm_train_pbr.zip", url = "https://huggingface.co/datasets/bop-benchmark/lm/resolve/main/lm_train_pbr.zip" },
+  { name = "lm_test_all.zip", url = "https://huggingface.co/datasets/bop-benchmark/lm/resolve/main/lm_test_all.zip" },
+]
+
+[[sources]]
+id = "bop_hb"
+modality = "m1_metric_rgbd"
+adapter = "bop_rgbd"
+spdx = "CC0-1.0"
+license_url = "https://huggingface.co/datasets/bop-benchmark/hb/blob/main/README.md"
+enabled = true
+grouping = "scene_id"
+frame_stride = 2
+depth_scale_m = 0.0001
+notes = "BOP HomebrewedDB CC0-1.0 metric RGB-D + visible foreground masks."
+artifacts = [
+  { name = "hb_train_pbr.zip", url = "https://huggingface.co/datasets/bop-benchmark/hb/resolve/main/hb_train_pbr.zip" },
+  { name = "hb_val_primesense.zip", url = "https://huggingface.co/datasets/bop-benchmark/hb/resolve/main/hb_val_primesense.zip" },
+  { name = "hb_test_primesense_all.zip", url = "https://huggingface.co/datasets/bop-benchmark/hb/resolve/main/hb_test_primesense_all.zip" },
+]
+
+[[sources]]
+id = "tum_rgbd"
+modality = "m1_metric_rgbd"
+adapter = "tum_rgbd"
+spdx = "CC-BY-4.0"
+license_url = "https://cvg.cit.tum.de/data/datasets/rgbd-dataset"
+enabled = true
+grouping = "scene_id"
+frame_stride = 2
+depth_scale_m = 0.0002
+notes = "34 real Kinect indoor sequences (5000 DN/m), including low-texture, metallic sphere, floral macro, and dynamic walking/sitting people. Nearest-timestamp RGB-D pairing within 50 ms."
+artifacts = [
+  { name = "rgbd_dataset_freiburg1_desk.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_desk.tgz" },
+  { name = "rgbd_dataset_freiburg1_desk2.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_desk2.tgz" },
+  { name = "rgbd_dataset_freiburg1_room.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_room.tgz" },
+  { name = "rgbd_dataset_freiburg1_plant.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_plant.tgz" },
+  { name = "rgbd_dataset_freiburg1_teddy.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_teddy.tgz" },
+  { name = "rgbd_dataset_freiburg1_360.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_360.tgz" },
+  { name = "rgbd_dataset_freiburg1_floor.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_floor.tgz" },
+  { name = "rgbd_dataset_freiburg1_xyz.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_xyz.tgz" },
+  { name = "rgbd_dataset_freiburg1_rpy.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg1/rgbd_dataset_freiburg1_rpy.tgz" },
+  { name = "rgbd_dataset_freiburg2_desk.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_desk.tgz" },
+  { name = "rgbd_dataset_freiburg2_desk_with_person.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_desk_with_person.tgz" },
+  { name = "rgbd_dataset_freiburg2_dishes.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_dishes.tgz" },
+  { name = "rgbd_dataset_freiburg2_coke.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_coke.tgz" },
+  { name = "rgbd_dataset_freiburg2_flowerbouquet.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_flowerbouquet.tgz" },
+  { name = "rgbd_dataset_freiburg2_metallic_sphere.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_metallic_sphere.tgz" },
+  { name = "rgbd_dataset_freiburg2_large_with_loop.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_large_with_loop.tgz" },
+  { name = "rgbd_dataset_freiburg2_pioneer_360.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_pioneer_360.tgz" },
+  { name = "rgbd_dataset_freiburg2_360_hemisphere.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg2/rgbd_dataset_freiburg2_360_hemisphere.tgz" },
+  { name = "rgbd_dataset_freiburg3_long_office_household.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_long_office_household.tgz" },
+  { name = "rgbd_dataset_freiburg3_cabinet.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_cabinet.tgz" },
+  { name = "rgbd_dataset_freiburg3_large_cabinet.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_large_cabinet.tgz" },
+  { name = "rgbd_dataset_freiburg3_teddy.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_teddy.tgz" },
+  { name = "rgbd_dataset_freiburg3_structure_texture_near.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_structure_texture_near.tgz" },
+  { name = "rgbd_dataset_freiburg3_structure_texture_far.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_structure_texture_far.tgz" },
+  { name = "rgbd_dataset_freiburg3_structure_notexture_near.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_structure_notexture_near.tgz" },
+  { name = "rgbd_dataset_freiburg3_structure_notexture_far.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_structure_notexture_far.tgz" },
+  { name = "rgbd_dataset_freiburg3_nostructure_texture_near_withloop.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_nostructure_texture_near_withloop.tgz" },
+  { name = "rgbd_dataset_freiburg3_nostructure_notexture_near_withloop.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_nostructure_notexture_near_withloop.tgz" },
+  { name = "rgbd_dataset_freiburg3_sitting_static.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_sitting_static.tgz" },
+  { name = "rgbd_dataset_freiburg3_sitting_xyz.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_sitting_xyz.tgz" },
+  { name = "rgbd_dataset_freiburg3_walking_xyz.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_walking_xyz.tgz" },
+  { name = "rgbd_dataset_freiburg3_walking_halfsphere.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_walking_halfsphere.tgz" },
+  { name = "rgbd_dataset_freiburg3_walking_static.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_walking_static.tgz" },
+  { name = "rgbd_dataset_freiburg3_walking_rpy.tgz", url = "https://cvg.cit.tum.de/rgbd/dataset/freiburg3/rgbd_dataset_freiburg3_walking_rpy.tgz" },
+]
+
+[[sources]]
+id = "cleargrasp"
+modality = "m1_metric_rgbd"
+adapter = "clear_grasp"
+spdx = "Apache-2.0"
+license_url = "https://github.com/Shreeyak/cleargrasp/blob/master/LICENSE"
+enabled = true
+grouping = "scene_id"
+frame_stride = 2
+transparent_glass = true
+notes = "Transparent glass/specular objects with ground-truth EXR metric depth and segmentation masks (real + synthetic)."
+artifacts = [
+  { name = "cleargrasp-dataset-test-val.tar", url = "https://storage.googleapis.com/cleargrasp/cleargrasp-dataset-test-val.tar" },
+  { name = "cleargrasp-dataset-train.tar", url = "https://storage.googleapis.com/cleargrasp/cleargrasp-dataset-train.tar" },
+]
+
+# ---------------------------------------------------------------------------
+# M2: Native 12-16-bit linear RAW, extreme low-light RAW, and unclipped HDR
+# ---------------------------------------------------------------------------
+
+[[sources]]
+id = "cube_plus_plus"
+modality = "m2_linear_raw"
+adapter = "cube_plus_plus"
+spdx = "CC-BY-4.0"
+license_url = "https://zenodo.org/records/4153431"
+enabled = true
+grouping = "image_id"
+black_level = 2048.0
+white_level = 16383.0
+notes = "16-bit linear Canon DSLR PNGs (black level 2048, 14-bit saturation 16383), kept unclipped in linear photon space (SimpleCube++ + PNG1..PNG3)."
+artifacts = [
+  { name = "SimpleCube++.zip", url = "https://zenodo.org/records/4153431/files/SimpleCube%2B%2B.zip", mirrors = ["https://zenodo.org/record/4153431/files/SimpleCube%2B%2B.zip"] },
+  { name = "PNG1.zip", url = "https://zenodo.org/records/4153431/files/PNG1.zip" },
+  { name = "PNG2.zip", url = "https://zenodo.org/records/4153431/files/PNG2.zip" },
+  { name = "PNG3.zip", url = "https://zenodo.org/records/4153431/files/PNG3.zip" },
+]
+
+[[sources]]
+id = "sid_sony"
+modality = "m2_linear_raw"
+adapter = "sid_raw"
+spdx = "MIT"
+license_url = "https://github.com/cchen156/Learning-to-See-in-the-Dark#license"
+enabled = true
+grouping = "scene_id"
+notes = "See-in-the-Dark Sony a7S II 14-bit Bayer .ARW extreme low-light (0.03-0.3 lx) + long-exposure RAWs. Download once and reuse via --local-dir (per upstream maintainer bandwidth notice). Requires --raw-python with rawpy; otherwise skipped cleanly as unsupported_raw_codec."
+artifacts = [
+  { name = "Sony2025.zip", url = "https://storage.googleapis.com/isl-datasets/SID/Sony2025.zip" },
+]
+
+[[sources]]
+id = "sid_fuji"
+modality = "m2_linear_raw"
+adapter = "sid_raw"
+spdx = "MIT"
+license_url = "https://github.com/cchen156/Learning-to-See-in-the-Dark#license"
+enabled = false
+local_only = true
+grouping = "scene_id"
+notes = "Optional See-in-the-Dark Fujifilm X-T2 X-Trans .RAF extreme low-light RAWs (55 GB). Disabled/local-only by default to respect upstream GCS bandwidth; supply via --sources sid_fuji --local-dir sid_fuji=<dir>."
+
+[[sources]]
+id = "poly_haven_hdri"
+modality = "m2_linear_raw"
+adapter = "poly_haven_hdri"
+spdx = "CC0-1.0"
+license_url = "https://polyhaven.com/license"
+enabled = true
+grouping = "image_id"
+notes = "Real unclipped Radiance .hdr environment maps (10^4:1-10^6:1 dynamic range across night neon, street, indoor, studio, and direct sun)."
+catalog = { kind = "poly_haven_hdris", api_url = "https://api.polyhaven.com/assets?t=hdris", resolution = "2k", max_items = 1200 }
+
+[[sources]]
+id = "raw_rain_bayer"
+modality = "m2_linear_raw"
+adapter = "raw_rain_bayer"
+spdx = "CC-BY-4.0"
+license_url = "https://huggingface.co/datasets/realrainmaker/RAW-RAIN-bayer/blob/main/README.md"
+enabled = true
+grouping = "scene_id"
+bayer_pattern = "rggb"
+black_level = 0.0
+white_level = 65535.0
+notes = "Real outdoor 16-bit linear Bayer .pgm captures (clean GT + rain streaks)."
+catalog = { kind = "hf_tree_pgm", repo = "realrainmaker/RAW-RAIN-bayer", prefix = "train", max_scenes = 100, max_per_scene = 40 }
+
+# ---------------------------------------------------------------------------
+# M3: Real optical dual-pixel / split-pupil L/R captures
+# ---------------------------------------------------------------------------
+
+[[sources]]
+id = "google_dpmvd"
+modality = "m3_dual_pixel"
+adapter = "google_dpmvd"
+spdx = "Apache-2.0"
+license_url = "https://github.com/google-research/google-research/blob/master/LICENSE"
+enabled = true
+grouping = "scene_id"
+notes = "Dual-Pixel Multi-View Depth (ICCV 2019): 10-bit linear raw left/right PD (white level 1023, 756x2016) + RGB + inverse-perspective relative depth + EXR confidence. Grouped by 5-camera capture ID; depth tagged relative_only (not metric-scale GT)."
+artifacts = [
+  { name = "test.tgz", url = "https://storage.googleapis.com/iccv2019-data/test.tgz" },
+  { name = "train.tgz", url = "https://storage.googleapis.com/iccv2019-data/train.tgz" },
+]
+
+[[sources]]
+id = "dpdd_local"
+modality = "m3_dual_pixel"
+adapter = "dpdd_local"
+spdx = "MIT"
+license_url = "https://github.com/Abdullah-Abuolaim/defocus-deblurring-dual-pixel/blob/master/LICENSE.md"
+enabled = true
+local_only = true
+grouping = "image_id"
+notes = "Optional Canon EOS 5D Mark IV dual-pixel defocus deblurring dataset (dd_dp_dataset_png/{train,val,test}_{c,l,r}/source/*.png). Upstream uses interactive download; pass --local-dir dpdd_local=<dir> or omit (cleanly skipped as missing_local_dir)."
+
+# ---------------------------------------------------------------------------
+# M4: Permissive street, portrait, eye, night, and macro photography
+# ---------------------------------------------------------------------------
+
+[[sources]]
+id = "coco2017_permissive"
+modality = "m4_photo"
+adapter = "coco2017"
+spdx = "CC-BY-2.0"
+annotation_spdx = "CC-BY-4.0"
+license_url = "https://cocodataset.org/#termsofuse"
+enabled = true
+per_item_license_filter = true
+grouping = "image_id"
+notes = "COCO 2017 train2017 + unlabeled2017 ONLY (val2017 is strictly excluded by the leakage fence). Per-image Flickr license gate retains strictly ID 4 (CC-BY-2.0) and ID 8 (US Gov Public Domain); rejects IDs 1/2/3/5/6 (NC/SA/ND) and 7 (no formal SPDX grant). Extracts person/face/eye keypoint masks on train2017."
+artifacts = [
+  { name = "annotations_trainval2017.zip", url = "http://images.cocodataset.org/annotations/annotations_trainval2017.zip", optional = false },
+  { name = "image_info_unlabeled2017.zip", url = "http://images.cocodataset.org/annotations/image_info_unlabeled2017.zip" },
+  { name = "train2017.zip", url = "http://images.cocodataset.org/zips/train2017.zip" },
+  { name = "unlabeled2017.zip", url = "http://images.cocodataset.org/zips/unlabeled2017.zip" },
+]
+
+[[sources]]
+id = "open_images_v7"
+modality = "m4_photo"
+adapter = "open_images_v7"
+spdx = "CC-BY-2.0"
+annotation_spdx = "CC-BY-4.0"
+license_url = "https://storage.googleapis.com/openimages/web/factsfigures_v7.html"
+enabled = true
+per_item_license_filter = true
+grouping = "author_id"
+notes = "Open Images train shards 0..2 ONLY (validation/test strictly excluded). Per-image CSV license gate keeps strictly CC-BY/CC0/CC-PDM, blocks all benchmark authors/Flickr IDs/URLs, groups 95/5 split by photographer AuthorProfileURL, and extracts Human eye/face/head/person/pet bbox masks."
+artifacts = [
+  { name = "train-images-boxable-with-rotation.csv", url = "https://storage.googleapis.com/openimages/2018_04/train/train-images-boxable-with-rotation.csv", optional = false },
+  { name = "oidv7-class-descriptions-boxable.csv", url = "https://storage.googleapis.com/openimages/v7/oidv7-class-descriptions-boxable.csv" },
+  { name = "oidv6-train-annotations-bbox.csv", url = "https://storage.googleapis.com/openimages/v6/oidv6-train-annotations-bbox.csv" },
+  { name = "train_0.tar.gz", url = "https://open-images-dataset.s3.amazonaws.com/tar/train_0.tar.gz" },
+  { name = "train_1.tar.gz", url = "https://open-images-dataset.s3.amazonaws.com/tar/train_1.tar.gz" },
+  { name = "train_2.tar.gz", url = "https://open-images-dataset.s3.amazonaws.com/tar/train_2.tar.gz" },
+]
+
+[[sources]]
+id = "local_custom"
+modality = "m2_linear_raw"
+adapter = "local_generic"
+spdx = "CC0-1.0"
+license_url = "https://creativecommons.org/publicdomain/zero/1.0/"
+enabled = false
+local_only = true
+grouping = "parent_dir"
+notes = "Optional user-supplied drop-in directory of permissive RGB/RGB-D/DNG/TIFF/HDR/EXR/PFM/PGM/ARW/RAF captures (with optional .depth.{png,exr,pfm,f32}, .{fg,face,eye}.png, and .meta.json sidecars)."
+
+# ---------------------------------------------------------------------------
+# Optional permissive teacher checkpoints (also strictly SPDX-gated)
+# ---------------------------------------------------------------------------
+
+[[teachers]]
+id = "yunet_2023mar"
+role = "face_eye_landmarks"
+model_ref = "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx"
+spdx = "MIT"
+license_url = "https://github.com/opencv/opencv_zoo/blob/main/models/face_detection_yunet/LICENSE"
+notes = "Lightweight ONNX face box + 5-point landmark (left/right eye) detector."
+
+[[teachers]]
+id = "depth_anything_v2_small_metric_hypersim"
+role = "metric_depth_indoor"
+model_ref = "depth-anything/Depth-Anything-V2-Metric-Hypersim-Small"
+spdx = "Apache-2.0"
+license_url = "https://github.com/DepthAnything/Depth-Anything-V2#license"
+notes = "Small (24.8M) variant ONLY is Apache-2.0. Base/Large/Giant are CC-BY-NC-4.0 and strictly rejected."
+
+[[teachers]]
+id = "depth_anything_v2_small_metric_vkitti"
+role = "metric_depth_outdoor"
+model_ref = "depth-anything/Depth-Anything-V2-Metric-VKITTI-Small"
+spdx = "Apache-2.0"
+license_url = "https://github.com/DepthAnything/Depth-Anything-V2#license"
+notes = "Small (24.8M) variant ONLY is Apache-2.0. Base/Large/Giant are CC-BY-NC-4.0 and strictly rejected."
+
+# ---------------------------------------------------------------------------
+# Evaluated-and-rejected sources (never fetched or ingested; audit ledger)
+# ---------------------------------------------------------------------------
+
+[[rejected_sources]]
+id = "sidd_cc_dng"
+modality = "m2_linear_raw"
+observed_license = "other (sidd-terms-of-use; no formal SPDX grant)"
+license_url = "https://abdokamel.github.io/sidd/dataset.html"
+reason = "Upstream SIDD and HF mirror declare custom terms with no explicit CC-BY/MIT/Apache/CC0 license file."
+
+[[rejected_sources]]
+id = "bop_lmo"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-SA-4.0"
+license_url = "https://bop.felk.cvut.cz/datasets/"
+reason = "ShareAlike (SA) license excluded by strict permissive-only policy."
+
+[[rejected_sources]]
+id = "bop_tudl"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-SA-4.0"
+license_url = "https://bop.felk.cvut.cz/datasets/"
+reason = "ShareAlike (SA) license excluded by strict permissive-only policy."
+
+[[rejected_sources]]
+id = "bop_tyol"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-NC-4.0"
+license_url = "https://bop.felk.cvut.cz/datasets/"
+reason = "NonCommercial (NC) license excluded."
+
+[[rejected_sources]]
+id = "bop_itodd"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-NC-SA-4.0"
+license_url = "https://bop.felk.cvut.cz/datasets/"
+reason = "NonCommercial + ShareAlike license excluded."
+
+[[rejected_sources]]
+id = "bop_xyz_ibd"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-NC-SA-4.0"
+license_url = "https://bop.felk.cvut.cz/datasets/"
+reason = "NonCommercial + ShareAlike license excluded."
+
+[[rejected_sources]]
+id = "bop_hope"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-SA-4.0 + benchmark-source"
+license_url = "https://bop.felk.cvut.cz/datasets/"
+reason = "Excluded for both CC-BY-SA-4.0 and zero-leakage (25 scenes in locked benchmark)."
+
+[[rejected_sources]]
+id = "diode_train"
+modality = "m1_metric_rgbd"
+observed_license = "benchmark-family-blocklisted"
+license_url = "https://diode-dataset.org/"
+reason = "Excluded at dataset-family level to prevent any room/venue overlap with 36 diode_val benchmark scenes."
+
+[[rejected_sources]]
+id = "middlebury_stereo"
+modality = "m1_metric_rgbd"
+observed_license = "benchmark-family-blocklisted"
+license_url = "https://vision.middlebury.edu/stereo/data/"
+reason = "Excluded at dataset-family level (61 middlebury_2014/2021 scenes in locked benchmark)."
+
+[[rejected_sources]]
+id = "eth3d_dslr"
+modality = "m1_metric_rgbd"
+observed_license = "benchmark-family-blocklisted"
+license_url = "https://www.eth3d.net/datasets"
+reason = "Excluded at dataset-family level (28 scenes in locked benchmark)."
+
+[[rejected_sources]]
+id = "kitti_depth"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-NC-SA-3.0"
+license_url = "https://www.cvlibs.net/datasets/kitti/"
+reason = "NonCommercial + ShareAlike license excluded."
+
+[[rejected_sources]]
+id = "virtual_kitti_2"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-NC-SA-3.0"
+license_url = "https://europe.naverlabs.com/research/computer-vision/proxy-virtual-worlds-vkitti-2/"
+reason = "NonCommercial + ShareAlike license excluded."
+
+[[rejected_sources]]
+id = "nyu_depth_v2"
+modality = "m1_metric_rgbd"
+observed_license = "unspecified/no formal SPDX dataset grant"
+license_url = "https://cs.nyu.edu/~silberman/datasets/nyu_depth_v2.html"
+reason = "Upstream dataset page lacks an explicit permissive SPDX grant (and primary mirror timed out)."
+
+[[rejected_sources]]
+id = "sun_rgbd"
+modality = "m1_metric_rgbd"
+observed_license = "unspecified/mixed (includes NYU Depth v2)"
+license_url = "https://rgbd.cs.princeton.edu/"
+reason = "Mixed upstream corpora without a unified explicit permissive SPDX grant."
+
+[[rejected_sources]]
+id = "hypersim"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-SA-3.0"
+license_url = "https://github.com/apple/ml-hypersim"
+reason = "ShareAlike (SA) dataset license excluded by strict permissive-only policy."
+
+[[rejected_sources]]
+id = "mit_adobe_fivek"
+modality = "m2_linear_raw"
+observed_license = "unspecified/research-only"
+license_url = "https://data.csail.mit.edu/graphics/fivek/"
+reason = "No explicit permissive SPDX grant on upstream dataset page or HF mirror card."
+
+[[rejected_sources]]
+id = "depth_anything_v2_base_large_giant"
+modality = "m1_metric_rgbd"
+observed_license = "CC-BY-NC-4.0"
+license_url = "https://github.com/DepthAnything/Depth-Anything-V2#license"
+reason = "Teacher weights are NonCommercial; only Depth-Anything-V2-Small (Apache-2.0) is permitted."

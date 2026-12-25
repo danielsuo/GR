@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "af-data"
+version = "0.1.0"
+description = "Zero-copy, fault-tolerant NumPy/JAX streaming loader for AFDSHD01 autofocus sensor shards (no PyTorch dependency)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT OR Apache-2.0" }
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+jax = [
+    "jax>=0.4.25",
+]
+raw = [
+    "rawpy>=0.19",
+]
+teachers = [
+    "onnxruntime>=1.17",
+    "opencv-python-headless>=4.9",
+    "zstandard>=0.22",
+]
+
+[tool.setuptools]
+package-dir = { "" = "python" }
+py-modules = ["af_dataset"]

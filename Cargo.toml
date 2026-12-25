@@ -5,6 +5,7 @@ members = [
     "cli",
     "wasm",
     "af/core",
+    "af/data",
     "af/hooks",
     "af/vision",
     "sim/camera",
