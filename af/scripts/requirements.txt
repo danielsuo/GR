@@ -1,0 +1,4 @@
+# Canonical permissive-license AF training dependencies (zero GPL).
+# For GPU/TPU acceleration, install the matching JAX extra (e.g. jax[cuda12] or jax[tpu]).
+jax>=0.4.30    # Apache-2.0
+numpy>=1.26    # BSD-3-Clause
