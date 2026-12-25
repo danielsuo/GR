@@ -807,12 +807,14 @@ pub fn decode_core3_seqlock_q16(
     if max_tries == 0 {
         return Err(Core3SeqlockFallback::BadMagicOrVersion);
     }
-    let mut pkt_opt: Option<&Core3SeqlockRead> = None;
-    for s in attempts.iter().take(max_tries) {
+    let (mut pkt_opt, mut ti) = (None, 0usize);
+    while ti < max_tries {
+        let s = &attempts[ti];
         if (s.seq_before & 1) == 0 && s.seq_before == s.seq_after {
             pkt_opt = Some(s);
             break;
         }
+        ti += 1;
     }
     let Some(pkt) = pkt_opt else {
         return Err(Core3SeqlockFallback::TornSequence);
@@ -831,9 +833,9 @@ pub fn decode_core3_seqlock_q16(
     if n == 0 || n > GR4_CORE3_SEQLOCK_MAX_BOXES {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
     }
-    let mut best: Option<&Core3SeqlockBox> = None;
-    let mut best_rank = 0u32;
-    for b in pkt.boxes.iter().take(n) {
+    let (mut best, mut best_rank, mut bi) = (None, 0u32, 0usize);
+    while bi < n {
+        let b = &pkt.boxes[bi];
         if b.cls <= 1 && b.x0_q16 < b.x1_q16 && b.y0_q16 < b.y1_q16 && b.score_q15 >= min_score_q15
         {
             let rank = u32::from(b.score_q15) + ((u32::from(b.cls == 0)) << 12);
@@ -841,14 +843,13 @@ pub fn decode_core3_seqlock_q16(
                 (best_rank, best) = (rank, Some(b));
             }
         }
+        bi += 1;
     }
     let Some(b) = best else {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
     };
-    let (dx, dy) = (
-        i32::from(b.vx_q15) * 2 * (age_frames as i32),
-        i32::from(b.vy_q15) * 2 * (age_frames as i32),
-    );
+    let a2 = (age_frames as i32) * 2;
+    let (dx, dy) = (i32::from(b.vx_q15) * a2, i32::from(b.vy_q15) * a2);
     #[inline(never)]
     fn sat16(v: u16, d: i32) -> u32 {
         (i32::from(v) + d).clamp(0, 65_535) as u32
@@ -862,15 +863,7 @@ pub fn decode_core3_seqlock_q16(
     if bx1 <= bx0 + 6 || by1 <= by0 + 6 {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
     }
-    // 3x3 ROI tile bitmask in pure u32/u64 Q0.16 arithmetic aligned with
-    // `SubjectHint::tile_mask_3x3`: selects tiles with `>= 50%` area coverage (falling back to the
-    // anchor tile when a small box lies inside the ROI below 50% of any tile, else `0x01ff`).
-    let [rx0, ry0, rx1, ry1] = [
-        u32::from(roi_q16[0]),
-        u32::from(roi_q16[1]),
-        u32::from(roi_q16[2]),
-        u32::from(roi_q16[3]),
-    ];
+    let [rx0, ry0, rx1, ry1] = roi_q16.map(u32::from);
     let (rw, rh) = (rx1.saturating_sub(rx0), ry1.saturating_sub(ry0));
     let mut mask = 0u16;
     if rw > 0 && rh > 0 {

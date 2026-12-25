@@ -2724,43 +2724,40 @@ impl Gr4FrontierController {
         &mut self,
         fr: &Gr4FrontierFrame<'_>,
         zp: &Gr4FrontierZaf49,
-        vlo: u32,
-        vhi: u32,
+        step: i32,
+        sd: i32,
     ) -> (i32, usize, usize, usize) {
-        let (taps_q10, sd_q10, step_q2, sec_q8) =
-            (&zp.taps_q10, zp.tap_sd_q10, zp.lag_step_q2, zp.sec_q8);
-        let (step, sd, sl, co) = (
-            imax(i32::from(step_q2), 4),
-            imax(i32::from(sd_q10), 15),
-            i32::from(self.slope_q10),
-            Self::cur_opt(fr),
-        );
-        let (mut pk, mut pki, mut fv, mut lv) = (-4_096i32, 24usize, 49usize, 0usize);
-        for (i, &tv) in taps_q10.iter().enumerate() {
+        let (taps_q10, vlo, vhi) = (&zp.taps_q10, zp.valid_lo, zp.valid_hi);
+        let (mut pk, mut pki, mut fv, mut lv, mut i) = (-4_096i32, 24usize, 49usize, 0usize, 0);
+        while i < 49 {
             if fuse_zaf_bit(vlo, vhi, i) {
                 if fv == 49 {
                     fv = i;
                 }
                 lv = i;
-                let v = i32::from(tv);
+                let v = i32::from(taps_q10[i]);
                 if v > pk {
                     (pk, pki) = (v, i);
                 }
             }
+            i += 1;
         }
-        let num = (if sec_q8 > 180 { 12 } else { 27 }) << 20;
+        let num = (if zp.sec_q8 > 180 { 12 } else { 27 }) << 20;
         let g = iclamp(
             sdiv_pos(num, sd * sd * (1 + (i32::from(fr.blur_q2) >> 6))),
             16,
             896,
         );
-        let d1p = sdiv_pos(sl * 7_496, step << 8);
-        let (mut tq, mut mx, mut mbi) = (
-            6_144 + (i32::from(self.ctx.inf_pulse) - co) * d1p,
+        let d1p = sdiv_pos(i32::from(self.slope_q10) * 7_496, step << 8);
+        let (mut tq, mut mx, mut mbi, dtq) = (
+            6_144 + (i32::from(self.ctx.inf_pulse) - Self::cur_opt(fr)) * d1p,
             -3_000i32,
             0i32,
+            POST_STEP_P * d1p,
         );
-        for (i, lp) in self.log_post.iter_mut().enumerate() {
+        let oob = -((g * imax(pk, 0)) >> 11);
+        i = 0;
+        while i < FRONTIER_POST_BINS {
             let k = (tq >> 8) as usize;
             let dlp = if tq >= 0
                 && k < 48
@@ -2770,14 +2767,15 @@ impl Gr4FrontierController {
                 let z0 = i32::from(taps_q10[k]);
                 (g * (z0 + (((tq & 255) * (i32::from(taps_q10[k + 1]) - z0)) >> 8) - pk)) >> 10
             } else {
-                -((g * imax(pk, 0)) >> 11)
+                oob
             };
-            let nv = iclamp(i32::from(*lp) + dlp, -2_560, 0);
+            let nv = iclamp(i32::from(self.log_post[i]) + dlp, -2_560, 0);
             if nv > mx {
                 (mx, mbi) = (nv, i as i32);
             }
-            *lp = nv as i16;
-            tq += POST_STEP_P * d1p;
+            self.log_post[i] = nv as i16;
+            tq += dtq;
+            i += 1;
         }
         self.post_norm(fr.shooting_ap_q4, mx, mbi);
         (pk, pki, fv, lv)
@@ -2785,13 +2783,14 @@ impl Gr4FrontierController {
 
     #[inline(always)]
     fn post_norm(&mut self, ap_q4: u8, mx: i32, mbi: i32) {
-        let (rad, mut cat) = (imax((imax(i32::from(ap_q4), 45) * 23) >> 8, 4), -2_560);
-        for (i, lp) in self.log_post.iter_mut().enumerate() {
-            let nv = imax(i32::from(*lp) - mx, -2_560);
-            *lp = nv as i16;
+        let (rad, mut cat, mut i) = (imax((imax(i32::from(ap_q4), 45) * 23) >> 8, 4), -2_560, 0);
+        while i < FRONTIER_POST_BINS {
+            let nv = imax(i32::from(self.log_post[i]) - mx, -2_560);
+            self.log_post[i] = nv as i16;
             if ((i as i32) - mbi).abs() * POST_STEP_P > rad && nv > cat {
                 cat = nv;
             }
+            i += 1;
         }
         self.post_gap_q6 = (-cat) as i16;
     }
@@ -2841,7 +2840,7 @@ impl Gr4FrontierController {
             i32::from(zp.pooled_c_q6),
             i32::from(zp.pooled_sig_q2),
         );
-        let (pk, pki, fv, lv) = self.fuse_zaf_post(fr, zp, vlo, vhi);
+        let (pk, pki, fv, lv) = self.fuse_zaf_post(fr, zp, step, sd);
         let gate = if raw {
             (rfl & ZAF49_FLAG_RAW_VALID) != 0
                 && pc >= self.al(348, 68)
