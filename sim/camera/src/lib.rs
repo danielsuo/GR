@@ -8,13 +8,17 @@ mod noise;
 mod optics;
 mod optics2d;
 mod plant;
+pub mod profile_loader;
 mod rng;
 mod sensor;
 mod stats2d;
 
 pub use gr_af_core::{
-    plan_canonical_near_via, AfCommand, AfController, AfFrameRateTier, AfObservation, AfStatus,
-    CdafDetail, CdafSample, ControllerContext, FocusLimiter, MotorDir, PdafZoneSample,
+    plan_canonical_near_via, profiles, ActuatorKind, ActuatorSpec, AfCommand, AfController,
+    AfFrameRateTier, AfObservation, AfStatus, BodySpec, CameraProfile, CdafDetail, CdafSample,
+    CfaPattern, ComputeEnvelope, ComputeIsa, ControllerContext, FocusLimiter, ImuSpec,
+    LensSpec as ProfileLensSpec, MotorDir, OperatingKnob, OperatingMode, PdafZoneSample,
+    PhaseArraySpec, PhaseDetectSpec, ProfileError, SensorSpec, Stabilization,
 };
 pub use noise::{
     CalibratedExposure, Log2IsoFit, NoiseCalibrationError, NoiseProvenance, ReadNoiseMode,
@@ -27,6 +31,11 @@ pub use optics2d::{
     MIN_APERTURE_F,
 };
 pub use plant::{LeadscrewPlant, MoveReceipt, PlantConfig, SafetyBoundsViolation};
+pub use profile_loader::{
+    actuator_from_fw_lens, fw_lens_from_profile, fw_optics_from_profile, load_camera_profile,
+    load_camera_profile_file, lookup_preset_profile, parse_camera_profile_toml, preset_ids,
+    profile_for_model, workspace_profiles_dir, ProfileLoadError,
+};
 pub use rng::{SimRng, SplitMix64};
 pub use sensor::{
     live_view_exposure_and_iso, sample_sensor_frame, FrameStimulus, SensorNoiseModel,

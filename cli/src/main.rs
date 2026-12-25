@@ -93,6 +93,17 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect and validate camera-agnostic AF `CameraProfile` presets or `af/profiles/*.toml` files.
+    Profiles {
+        /// Built-in preset id (e.g. `ricoh_gr4`, `fuji_x100vi`, `ref_ff_dualpixel`) or path to a `.toml` profile; omit to list all built-in profiles.
+        #[arg(long)]
+        camera: Option<String>,
+        /// Optional zoom focal length override in mm for interchangeable/zoom profiles.
+        #[arg(long)]
+        zoom_mm: Option<f64>,
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify an official Ricoh .zip, fwdc*.bin, or unpacked partition stream locally.
     Verify {
         firmware: PathBuf,
@@ -340,7 +351,36 @@ fn print_json<T: Serialize>(value: &T) -> Result<(), InstallerError> {
     Ok(())
 }
 
-fn run(cli: Cli) -> Result<(), InstallerError> {
+enum CliError {
+    Installer(InstallerError),
+    Profile(String),
+}
+
+impl CliError {
+    fn diagnostic_code(&self) -> &'static str {
+        match self {
+            Self::Installer(e) => e.diagnostic_code().as_str(),
+            Self::Profile(_) => "camera_profile_invalid",
+        }
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Installer(e) => e.fmt(f),
+            Self::Profile(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl From<InstallerError> for CliError {
+    fn from(e: InstallerError) -> Self {
+        Self::Installer(e)
+    }
+}
+
+fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
         Command::ListSupported { json } => {
             if json {
@@ -363,6 +403,88 @@ fn run(cli: Cli) -> Result<(), InstallerError> {
                         r.battery_model,
                         r.packed_sha256
                     );
+                }
+            }
+        }
+        Command::Profiles {
+            camera,
+            zoom_mm,
+            json,
+        } => {
+            let resolve = |spec: &str| -> Result<gr_af_core::CameraProfile, String> {
+                let p = Path::new(spec);
+                let profile = if spec.ends_with(".toml") || p.is_file() {
+                    let raw = fs::read_to_string(p)
+                        .map_err(|e| format!("failed to read camera profile {spec}: {e}"))?;
+                    let parsed: gr_af_core::CameraProfile = toml::from_str(&raw)
+                        .map_err(|e| format!("invalid camera profile TOML {spec}: {e}"))?;
+                    parsed
+                        .validate()
+                        .map_err(|e| format!("invalid camera profile {spec}: {e}"))?;
+                    parsed
+                } else {
+                    *gr_af_core::profiles::by_id_or_alias(spec).ok_or_else(|| {
+                        let known: Vec<&str> = gr_af_core::profiles::ALL
+                            .iter()
+                            .map(|c| c.id.as_str())
+                            .collect();
+                        format!(
+                            "unknown camera profile '{spec}' (expected a .toml path or one of: {})",
+                            known.join(", ")
+                        )
+                    })?
+                };
+                match zoom_mm {
+                    Some(fl) => profile.with_zoom_mm(fl).map_err(|e| {
+                        format!("invalid --zoom-mm {fl} for {}: {e}", profile.id.as_str())
+                    }),
+                    None => Ok(profile),
+                }
+            };
+            match camera {
+                Some(spec) => {
+                    let p = resolve(&spec).map_err(CliError::Profile)?;
+                    if json {
+                        print_json(&p)?;
+                    } else {
+                        println!(
+                            "{} ({}) — f={:.1} mm F/{:.1}–{:.1}, sensor={:.1}x{:.1} mm ({:.2} um), crit_coc={:.2} um, lash={:.2} steps, pdaf={}",
+                            p.display_name.as_str(),
+                            p.id.as_str(),
+                            p.lens.focal_length_mm,
+                            p.lens.min_f_number,
+                            p.lens.max_f_number,
+                            p.sensor().width_mm,
+                            p.sensor().height_mm,
+                            p.sensor().pixel_pitch_um,
+                            p.lens.coc_limit_um,
+                            p.actuator().backlash_steps,
+                            !matches!(p.phase_detect(), gr_af_core::PhaseDetectSpec::None),
+                        );
+                    }
+                }
+                None => {
+                    if zoom_mm.is_some() {
+                        return Err(CliError::Profile(
+                            "--zoom-mm requires --camera <preset|path.toml>".to_string(),
+                        ));
+                    }
+                    if json {
+                        print_json(&gr_af_core::profiles::ALL)?;
+                    } else {
+                        for p in gr_af_core::profiles::ALL {
+                            println!(
+                                "  {:<24} {:<36} f={:>4.1}mm F/{:<3.1} pitch={:.2}um coc={:.1}um lash={:.1}st",
+                                p.id.as_str(),
+                                p.display_name.as_str(),
+                                p.lens.focal_length_mm,
+                                p.lens.min_f_number,
+                                p.sensor().pixel_pitch_um,
+                                p.lens.coc_limit_um,
+                                p.actuator().backlash_steps,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -581,7 +703,8 @@ fn run(cli: Cli) -> Result<(), InstallerError> {
                     return Err(InstallerError::BackupInvalid(format!(
                         "unexpected GR/manifest.json schema {:?}",
                         manifest.schema
-                    )));
+                    ))
+                    .into());
                 }
                 for f in &manifest.files {
                     validate_rel_path(&f.rel_path)?;

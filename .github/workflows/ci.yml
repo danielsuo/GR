@@ -38,17 +38,17 @@ jobs:
           cargo clippy -p gr-fw --no-default-features -- -D warnings
           cargo clippy -p gr-af-core --no-default-features -- -D warnings
           cargo clippy -p gr-af-core --no-default-features --features alloc -- -D warnings
-          cargo clippy -p gr-af-core --no-default-features --features cave-abi -- -D warnings
+          cargo clippy -p gr-af-core --no-default-features --features embedded-abi -- -D warnings
           cargo clippy -p gr-af-core --all-features -- -D warnings
           cargo clippy -p gr-af-core --no-default-features --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-af-core --no-default-features --features alloc --target armv7-unknown-linux-musleabihf -- -D warnings
-          cargo clippy -p gr-af-core --no-default-features --features cave-abi --target armv7-unknown-linux-musleabihf -- -D warnings
+          cargo clippy -p gr-af-core --no-default-features --features embedded-abi --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-af-core --all-features --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-af-vision --no-default-features -- -D warnings
           cargo clippy -p gr-af-vision --no-default-features --features neon --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-af-vision --no-default-features --features alloc,neon --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-wasm --target wasm32-unknown-unknown -- -D warnings
-          for pkg in gr-fw gr-wasm gr-cli gr-af-core gr-af-hooks gr-af-vision; do
+          for pkg in gr-fw gr-wasm gr-cli gr-af-core gr-fw-hooks gr-af-vision; do
             if cargo tree -p "$pkg" | grep -qi unicorn; then
               echo "FAIL: $pkg transitively depends on unicorn" >&2
               exit 1
@@ -60,7 +60,8 @@ jobs:
           python3 -B data/fetch_and_verify.py --fixture-only --cache-dir /nonexistent
           python3 -B scripts/train_phase_conf_mlp.py --check
           python3 -B train/leakage.py --bench-manifest data/manifest.json --self-test
-          PYTHONPYCACHEPREFIX=/tmp/gr_pycache python3 -m py_compile train/*.py scripts/*.py
+          python3 -B af/scripts/test_pipeline_smoke.py
+          PYTHONPYCACHEPREFIX=/tmp/gr_pycache python3 -m py_compile train/*.py scripts/*.py af/scripts/*.py
 
       - name: Test workspace (offline, no firmware binaries or dataset cache)
         run: env -u GR_FW_DIR cargo test --workspace
@@ -74,11 +75,13 @@ jobs:
       - name: ARMv7 Cortex-A7 GR4 v1.21 AP=6 RO-cave size, 0-VFP, parity & <=150 us gate
         run: ./scripts/verify_gr4_cave_arm.sh
 
-      - name: ARMv7 Cortex-A7 NEON GR4 Wave-3 gr4_neon/GR4N parity, ISA, AAPCS & cycle gate
-        run: ./scripts/verify_gr4_neon_arm.sh
+      - name: ARMv7 Cortex-A7 NEON afnn/AFNN parity, ISA, AAPCS & cycle gate
+        run: ./scripts/verify_afnn_neon_arm.sh
 
-      - name: Offline 2D forward-optics & vision-AF CLI smoke tests
+      - name: Offline 2D forward-optics, multi-camera profile & vision-AF CLI smoke tests
         run: |
+          cargo run -p gr-cli -- profiles
+          cargo run --bin gr-sim -- profile --camera all --trials 90
           cargo run --bin gr-sim -- rgbd --fixture-only
           cargo run --bin gr-sim -- vision-af --fixture-only
 

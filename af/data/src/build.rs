@@ -35,10 +35,10 @@ use crate::shard::{
     TensorGroup, MANIFEST_SCHEMA,
 };
 use crate::types::{regime, CorpusSplit, DepthKind, ShardKind, SkipReason, ValidMask};
+use gr_af_core::profiles::ricoh_gr4;
 use gr_af_core::{
-    AfFrameObs, CdafSample, Gr4AfCommand, Gr4SensorMode, MotorDir, SensorModeRequest,
-    GR4_INF_PULSE, GR4_ZAF_CORR_TAPS, GR4_ZAF_RAW_MAX_ROWS, GR4_ZAF_SLEW_PPS, GR4_ZAF_U16_PEDESTAL,
-    GR4_ZAF_U16_SCALE,
+    AfFrameObs, CdafSample, FrameAfCommand, MotorDir, SensorModeRequest, SensorReadoutMode,
+    PHASE_CORR_TAPS, PHASE_RAW_MAX_ROWS, PHASE_U16_PEDESTAL, PHASE_U16_SCALE,
 };
 use gr_sim_camera::gr4_plant::{
     gr4_coc_um, gr4_mode_exposures, gr4_regime_roi_bbox_norm, render_gr4_frame_2d,
@@ -66,7 +66,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-pub const STRIP_ROWS: usize = GR4_ZAF_RAW_MAX_ROWS; // 9
+pub const STRIP_ROWS: usize = PHASE_RAW_MAX_ROWS; // 9
 pub const STRIP_W: usize = 116; // PatchGeometry::default().pdaf_w() = 96 + 2*10
 pub const CDAF_DIM: usize = 50;
 pub const SCALAR_DIM: usize = 26;
@@ -181,8 +181,7 @@ fn f16_bits(v: f32) -> u16 {
 
 #[inline]
 fn quantize_zaf_u16(adc: f32) -> u16 {
-    let q =
-        (f64::from(adc) * f64::from(GR4_ZAF_U16_SCALE)).round() + f64::from(GR4_ZAF_U16_PEDESTAL);
+    let q = (f64::from(adc) * f64::from(PHASE_U16_SCALE)).round() + f64::from(PHASE_U16_PEDESTAL);
     q.clamp(0.0, 65_535.0) as u16
 }
 
@@ -803,7 +802,7 @@ struct StepObs {
     left_clip: [u32; STRIP_ROWS * 4],
     right_clip: [u32; STRIP_ROWS * 4],
     strip_meta: [u16; 12],
-    taps49: [u16; GR4_ZAF_CORR_TAPS],
+    taps49: [u16; PHASE_CORR_TAPS],
     zaf_valid_mask: u64,
     zones: [u16; 9 * ZONE_DIM],
     cdaf: [f32; CDAF_DIM],
@@ -821,13 +820,13 @@ struct StepObs {
     periodic_hint: bool,
 }
 
-fn mode_sm_id(m: Gr4SensorMode) -> f32 {
+fn mode_sm_id(m: SensorReadoutMode) -> f32 {
     match m {
-        Gr4SensorMode::Sm9Lv60 => 9.0,
-        Gr4SensorMode::Sm20Caf50 => 20.0,
-        Gr4SensorMode::Sm21Caf100 => 21.0,
-        Gr4SensorMode::Sm23Caf200 => 23.0,
-        Gr4SensorMode::Sm26Caf400 => 26.0,
+        SensorReadoutMode::Sm9Lv60 => 9.0,
+        SensorReadoutMode::Sm20Caf50 => 20.0,
+        SensorReadoutMode::Sm21Caf100 => 21.0,
+        SensorReadoutMode::Sm23Caf200 => 23.0,
+        SensorReadoutMode::Sm26Caf400 => 26.0,
     }
 }
 
@@ -878,7 +877,7 @@ fn pack_gr4_step(
         has_phase = raw.stack_n > 0 && raw.in_box_mask != 0;
     }
 
-    let mut taps49 = [0u16; GR4_ZAF_CORR_TAPS];
+    let mut taps49 = [0u16; PHASE_CORR_TAPS];
     let mut zaf_valid_mask = 0u64;
     let (mut lag_step, mut tap_sig, mut lr_asym, mut sat_frac, mut valid_slots) =
         (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
@@ -924,7 +923,7 @@ fn pack_gr4_step(
     }
 
     let o = &fo.obs;
-    let cmd_rel = (o.commanded_pulse - GR4_INF_PULSE) as f32;
+    let cmd_rel = (o.commanded_pulse - ricoh_gr4::INFINITY_POS_STEPS) as f32;
     let dir_f = match o.motor_dir {
         MotorDir::Near => 1.0,
         MotorDir::Far => -1.0,
@@ -1030,7 +1029,7 @@ fn sample_generic_step(req: &GenericStepReq<'_>, buf: &mut Vec<f32>, rng: &mut S
     let mut left_clip = [0u32; STRIP_ROWS * 4];
     let mut right_clip = [0u32; STRIP_ROWS * 4];
     let mut strip_meta = [0u16; 12];
-    let mut taps49 = [0u16; GR4_ZAF_CORR_TAPS];
+    let mut taps49 = [0u16; PHASE_CORR_TAPS];
     let mut zaf_valid_mask = 0u64;
     let mut zones = [0u16; 9 * ZONE_DIM];
     let mut has_phase = false;
@@ -1348,7 +1347,7 @@ struct SpSample {
     source_id: String,
     spdx: String,
     step: StepObs,
-    prev_taps: [u16; 2 * GR4_ZAF_CORR_TAPS],
+    prev_taps: [u16; 2 * PHASE_CORR_TAPS],
     prev_scalar: [f32; 2 * PREV_SCALAR_DIM],
     target: [f32; 8],
     tol: [f32; 4],
@@ -1547,21 +1546,21 @@ fn sample_gr4_mode_for_step(
         } else {
             0
         };
-        return SensorModeRequest::new(Gr4SensorMode::Sm9Lv60, svr);
+        return SensorModeRequest::new(SensorReadoutMode::Sm9Lv60, svr);
     }
     if for_dfd && rng.bernoulli(0.45) {
-        return SensorModeRequest::new(Gr4SensorMode::Sm26Caf400, 0);
+        return SensorModeRequest::new(SensorReadoutMode::Sm26Caf400, 0);
     }
     let u = rng.next_f64();
     if u < 0.45 {
-        SensorModeRequest::new(Gr4SensorMode::Sm23Caf200, 0)
+        SensorModeRequest::new(SensorReadoutMode::Sm23Caf200, 0)
     } else if u < 0.70 {
-        SensorModeRequest::new(Gr4SensorMode::Sm21Caf100, 0)
+        SensorModeRequest::new(SensorReadoutMode::Sm21Caf100, 0)
     } else if u < 0.88 {
         let svr = if ev <= -2.0 { 1 } else { 0 };
-        SensorModeRequest::new(Gr4SensorMode::Sm20Caf50, svr)
+        SensorModeRequest::new(SensorReadoutMode::Sm20Caf50, svr)
     } else {
-        SensorModeRequest::new(Gr4SensorMode::Sm9Lv60, 0)
+        SensorModeRequest::new(SensorReadoutMode::Sm9Lv60, 0)
     }
 }
 
@@ -1609,7 +1608,7 @@ fn run_trajectory(
 
     if tc.cam.is_gr4_exact() {
         let mut plant = Gr4MultiRatePlant::new_engaged(Gr4PlantInit {
-            start_optical_pulse: GR4_INF_PULSE + start_rel,
+            start_optical_pulse: ricoh_gr4::INFINITY_POS_STEPS + start_rel,
             start_dir,
             ev: tc.ev,
             af_aperture_f: tc.af_f,
@@ -1629,7 +1628,7 @@ fn run_trajectory(
             m0,
             tc.tol,
         );
-        let rel0 = plant.optical_pulse() - GR4_INF_PULSE;
+        let rel0 = plant.optical_pulse() - ricoh_gr4::INFINITY_POS_STEPS;
         let frame0 = render_gr4_frame_2d(tc.renderer, rel0, 0.0);
         let dr0 = render_gr4_pdaf_strips_2d(tc.renderer, rel0, 0.0, &plant);
         let pre_k = if tc.ev <= 0.0 {
@@ -1691,9 +1690,9 @@ fn run_trajectory(
             let target = tc.cam.clamp_soft(cur_cmd + delta);
             let ms = sample_gr4_mode_for_step(tc.ev, si, tc.for_dfd, rng);
             let in_motion = tc.for_dfd && rng.bernoulli(0.25);
-            let tr = plant.execute(Gr4AfCommand::MoveTo {
+            let tr = plant.execute(FrameAfCommand::MoveTo {
                 target_pulse: target,
-                max_pps: GR4_ZAF_SLEW_PPS,
+                max_pps: ricoh_gr4::MAX_SLEW_SPS,
                 flyby: in_motion,
                 in_motion_read: in_motion,
                 mode_req: Some(ms),
@@ -1707,7 +1706,7 @@ fn run_trajectory(
                 ms,
                 tc.tol,
             );
-            let rels = plant.optical_pulse() - GR4_INF_PULSE;
+            let rels = plant.optical_pulse() - ricoh_gr4::INFINITY_POS_STEPS;
             let frames = render_gr4_frame_2d(tc.renderer, rels, tr.in_motion_blur_um);
             let drs = render_gr4_pdaf_strips_2d(tc.renderer, rels, tr.in_motion_blur_um, &plant);
             let gyro = [rng.normal(0.0, 0.02), rng.normal(0.0, 0.02)];
@@ -2163,17 +2162,17 @@ fn process_record(
                 &mut rng,
             );
             if let Some(cur) = steps.pop() {
-                let mut prev_taps = [0u16; 2 * GR4_ZAF_CORR_TAPS];
+                let mut prev_taps = [0u16; 2 * PHASE_CORR_TAPS];
                 let mut prev_scalar = [0.0f32; 2 * PREV_SCALAR_DIM];
                 let has_p1 = !steps.is_empty();
                 let has_p2 = steps.len() >= 2;
                 if let Some(p1) = steps.last() {
-                    prev_taps[..GR4_ZAF_CORR_TAPS].copy_from_slice(&p1.taps49);
+                    prev_taps[..PHASE_CORR_TAPS].copy_from_slice(&p1.taps49);
                     prev_scalar[..PREV_SCALAR_DIM].copy_from_slice(&make_prev_scalar(&cur, p1));
                 }
                 if has_p2 {
                     let p2 = &steps[steps.len() - 2];
-                    prev_taps[GR4_ZAF_CORR_TAPS..].copy_from_slice(&p2.taps49);
+                    prev_taps[PHASE_CORR_TAPS..].copy_from_slice(&p2.taps49);
                     prev_scalar[PREV_SCALAR_DIM..].copy_from_slice(&make_prev_scalar(&cur, p2));
                 }
                 let mut rf = patch_reg;
@@ -2586,12 +2585,12 @@ fn write_sp_shard(
     let mut lc = Vec::with_capacity(n * STRIP_ROWS * 4);
     let mut rc = Vec::with_capacity(n * STRIP_ROWS * 4);
     let mut sm = Vec::with_capacity(n * 12);
-    let mut tp = Vec::with_capacity(n * GR4_ZAF_CORR_TAPS);
+    let mut tp = Vec::with_capacity(n * PHASE_CORR_TAPS);
     let mut zvm = Vec::with_capacity(n * 2);
     let mut zn = Vec::with_capacity(n * 9 * ZONE_DIM);
     let mut cd = Vec::with_capacity(n * CDAF_DIM);
     let mut sc = Vec::with_capacity(n * SCALAR_DIM);
-    let mut pt = Vec::with_capacity(n * 2 * GR4_ZAF_CORR_TAPS);
+    let mut pt = Vec::with_capacity(n * 2 * PHASE_CORR_TAPS);
     let mut ps = Vec::with_capacity(n * 2 * PREV_SCALAR_DIM);
     let mut tg = Vec::with_capacity(n * 8);
     let mut tl = Vec::with_capacity(n * 4);
@@ -2637,7 +2636,7 @@ fn write_sp_shard(
         RawTensor::f16_bits(
             TensorGroup::Obs,
             "zaf_taps49",
-            vec![n, GR4_ZAF_CORR_TAPS],
+            vec![n, PHASE_CORR_TAPS],
             &tp,
         ),
         RawTensor::u32(TensorGroup::Obs, "zaf_valid_mask", vec![n, 2], &zvm),
@@ -2647,7 +2646,7 @@ fn write_sp_shard(
         RawTensor::f16_bits(
             TensorGroup::Obs,
             "prev_taps49",
-            vec![n, 2, GR4_ZAF_CORR_TAPS],
+            vec![n, 2, PHASE_CORR_TAPS],
             &pt,
         ),
         RawTensor::f32(
@@ -2758,7 +2757,7 @@ fn write_dfd_shard(
     let mut rl = Vec::with_capacity(n * t_steps * ROI_LUMA_H * ROI_LUMA_W);
     let has_phase = opts.camera.has_phase_sensor();
     let mut tp = if has_phase {
-        Vec::with_capacity(n * t_steps * GR4_ZAF_CORR_TAPS)
+        Vec::with_capacity(n * t_steps * PHASE_CORR_TAPS)
     } else {
         Vec::new()
     };
@@ -2815,7 +2814,7 @@ fn write_dfd_shard(
         tensors.push(RawTensor::f16_bits(
             TensorGroup::Obs,
             "zaf_taps49_seq",
-            vec![n, t_steps, GR4_ZAF_CORR_TAPS],
+            vec![n, t_steps, PHASE_CORR_TAPS],
             &tp,
         ));
         tensors.push(RawTensor::f16_bits(

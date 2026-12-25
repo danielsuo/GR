@@ -5,22 +5,22 @@
 #
 # Enforces:
 #   1. All 5 additive `gr-af-core` feature profiles (`--no-default-features`,
-#      `--no-default-features --features cave-abi`, `--no-default-features
+#      `--no-default-features --features embedded-abi`, `--no-default-features
 #      --features alloc`, default `std`, `--all-features`) compile warning-free.
-#   2. Real `gr-af-core` (`--no-default-features --features cave-abi`, 100% safe
+#   2. Real `gr-af-core` (`--no-default-features --features embedded-abi`, 100% safe
 #      `#![no_std]` Rust, `0` unsafe, `0` heap, soft-float Cortex-A7 Thumb-2
 #      `-neon,-vfp2,-vfp3,-vfp4,+soft-float`, `-C opt-level=z -C panic=abort`)
-#      links all 6 `KEEP`-retained `gr4_cave_{init,pre_s1,on_s1,step,seqlock,
+#      links all 6 `KEEP`-retained `af_frontier_{init,pre_trigger,on_trigger,step,seqlock,
 #      state_bytes}` C-ABI exports (full `F1..F7` + `F7+PreS1` controller, 100%
-#      wire-compatible with `af/hooks/ld/gr4_v121_ro_caves.ld`) into GR IV
+#      wire-compatible with `fw/hooks/ld/gr4_v121_ro_caves.ld`) into GR IV
 #      `v1.21`'s exact verified `AP=6, XN=0` RO-executable caves, plus standalone
-#      `gr4_cave_raw_pyramid` into the post-image `PARTPARA` `RTOS` L1 MMU `0x1c826`
+#      `af_frontier_raw_pyramid` into the post-image `PARTPARA` `RTOS` L1 MMU `0x1c826`
 #      `AP=6, XN=0` RO-executable tail (`0` stock xrefs, disjoint from M2E's
 #      `HOOKS_RO_EXT` `0x54410000..0x54412000`; tail-loader packaging `[BENCH-VERIFY]`):
 #        - Primary    CAVE_A    : 0x53002200..0x53004000 (<=  7,680 B, F1..F7 core)
 #        - Secondary  CAVE_B    : 0x53000d50..0x53002000 (<=  4,784 B, sweep/ZAF/pre-S1)
 #        - Default    CAVE_A+B  : <= 12,464 B (exact 2-cave `gr4_v121_ro_caves.ld`)
-#        - Standalone PYR_RO_EXT: 0x54412000..0x54415200 (<= 12,800 B, `gr4_cave_raw_pyramid`)
+#        - Standalone PYR_RO_EXT: 0x54412000..0x54415200 (<= 12,800 B, `af_frontier_raw_pyramid`)
 #        - Both ELFs: 0 B .data/.bss/.got/.plt (0 RW globals), 0 undefined symbols,
 #          0 VFP/NEON instructions, 0 `__aeabi_*` soft-float or software-division
 #          libcalls, 0 trap instructions, 0 `alloc`/panicking symbols.
@@ -93,11 +93,11 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "=== [1/4] Additive gr-af-core feature matrix (host + ${ARM_TARGET}) ==="
 cargo check -p gr-af-core --no-default-features --quiet
-cargo check -p gr-af-core --no-default-features --features cave-abi --quiet
+cargo check -p gr-af-core --no-default-features --features embedded-abi --quiet
 cargo check -p gr-af-core --no-default-features --features alloc --quiet
 cargo check -p gr-af-core --quiet
 cargo check -p gr-af-core --all-features --quiet
-cargo check -p gr-af-core --no-default-features --features cave-abi --target "${ARM_TARGET}" --quiet
+cargo check -p gr-af-core --no-default-features --features embedded-abi --target "${ARM_TARGET}" --quiet
 
 echo "=== [2/4] Bare-metal Cortex-A7 Thumb-2 AP=6 RO-cave links (CAVE_A+B <= 12,464 B + PYRAMID_RO_EXT <= 12,800 B) ==="
 CAVE_TARGET_DIR="${TMP_DIR}/cave_target"
@@ -107,7 +107,7 @@ OBJ_FILE="${TMP_DIR}/gr_af_core.o"
 CARGO_TARGET_DIR="${CAVE_TARGET_DIR}" \
 RUSTFLAGS="${CAVE_RUSTFLAGS}" \
   cargo rustc --release -p gr-af-core --lib \
-    --no-default-features --features cave-abi \
+    --no-default-features --features embedded-abi \
     --target "${ARM_TARGET}" --quiet -- --emit="obj=${OBJ_FILE}"
 
 if [[ ! -f "${OBJ_FILE}" ]]; then
@@ -168,8 +168,8 @@ ASM
 #   - Strict `--orphan-handling=error` + `/DISCARD/` limited to metadata; any `.data`,
 #     `.bss`, `.got`, or `.plt` byte stays mapped and fails the 0-byte RW assertion.
 cat > "${TMP_DIR}/gr4_v121_ro_caves.ld" <<'LD'
-ENTRY(gr4_cave_step)
-EXTERN(gr4_cave_init gr4_cave_pre_s1 gr4_cave_on_s1 gr4_cave_step gr4_cave_seqlock gr4_cave_state_bytes)
+ENTRY(af_frontier_step)
+EXTERN(af_frontier_init af_frontier_pre_trigger af_frontier_on_trigger af_frontier_step af_frontier_seqlock af_frontier_state_bytes)
 
 MEMORY {
   CAVE_B (rx) : ORIGIN = 0x53000d50, LENGTH = 0x12b0 /* 4,784 B secondary AP=6 RO cave */
@@ -179,21 +179,21 @@ MEMORY {
 
 SECTIONS {
   .cave_b 0x53000d50 : ALIGN(4) {
-    KEEP(*(.text.gr4_cave_pre_s1))
-    KEEP(*(.text.gr4_cave_seqlock))
-    *(.text.*decode_core3_seqlock*)
-    *(.text.*observe_pre_s1_cave*)
-    *(.text.*fuse_zaf*)
+    KEEP(*(.text.af_frontier_pre_trigger))
+    KEEP(*(.text.af_frontier_seqlock))
+    *(.text.*decode_vision_seqlock*)
+    *(.text.*observe_pre_s1_fixed*)
+    *(.text.*fuse_phase*)
     *(.text.*step_sw*)
     *(.text.*push_sw*)
     *(.text.*sw_cmd*)
   } > CAVE_B
 
   .cave_a 0x53002200 : ALIGN(4) {
-    KEEP(*(.text.gr4_cave_init))
-    KEEP(*(.text.gr4_cave_on_s1))
-    KEEP(*(.text.gr4_cave_step))
-    KEEP(*(.text.gr4_cave_state_bytes))
+    KEEP(*(.text.af_frontier_init))
+    KEEP(*(.text.af_frontier_on_trigger))
+    KEEP(*(.text.af_frontier_step))
+    KEEP(*(.text.af_frontier_state_bytes))
     *(.text .text.*)
   } > CAVE_A
 
@@ -221,13 +221,13 @@ SECTIONS {
 }
 LD
 
-# Exact 6-export M2E `af/hooks/ld/gr4_v121_ro_caves.ld` live compatibility check (<= 12,464 B).
-M2E_LD="${ROOT_DIR}/af/hooks/ld/gr4_v121_ro_caves.ld"
+# Exact 6-export M2E `fw/hooks/ld/gr4_v121_ro_caves.ld` live compatibility check (<= 12,464 B).
+M2E_LD="${ROOT_DIR}/fw/hooks/ld/gr4_v121_ro_caves.ld"
 
 # Standalone self-contained `+F7` raw-strip pyramid ELF in post-image AP=6 RO tail `0x54412000..0x54415200` (<= 12,800 B).
 cat > "${TMP_DIR}/gr4_v121_raw_pyramid.ld" <<'LD'
-ENTRY(gr4_cave_raw_pyramid)
-EXTERN(gr4_cave_raw_pyramid)
+ENTRY(af_frontier_raw_pyramid)
+EXTERN(af_frontier_raw_pyramid)
 
 MEMORY {
   PYR_RO (rx) : ORIGIN = 0x54412000, LENGTH = 0x3200 /* 12,800 B slice of 952 KB AP=6, XN=0 L1 RO tail */
@@ -236,7 +236,7 @@ MEMORY {
 
 SECTIONS {
   .pyr_ro 0x54412000 : ALIGN(4) {
-    KEEP(*(.text.gr4_cave_raw_pyramid))
+    KEEP(*(.text.af_frontier_raw_pyramid))
     *(.text .text.*)
   } > PYR_RO
 
@@ -293,12 +293,12 @@ ${RUST_LLD} --gc-sections --icf=all --orphan-handling=error --no-undefined \
 
 echo "=== [3/4] Host x86_64 vs qemu-arm Cortex-A7 bit-exact parity & wall-clock ==="
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-cargo build --release -p gr-af-core --example gr4_cave_bench --quiet
+cargo build --release -p gr-af-core --example frontier_embedded_bench --quiet
 RUSTFLAGS="-C target-cpu=cortex-a7 -C target-feature=+thumb-mode,-neon" \
-  cargo build --release -p gr-af-core --example gr4_cave_bench --target "${ARM_TARGET}" --quiet
+  cargo build --release -p gr-af-core --example frontier_embedded_bench --target "${ARM_TARGET}" --quiet
 
-HOST_BENCH="${TARGET_DIR}/release/examples/gr4_cave_bench"
-ARM_BENCH="${TARGET_DIR}/${ARM_TARGET}/release/examples/gr4_cave_bench"
+HOST_BENCH="${TARGET_DIR}/release/examples/frontier_embedded_bench"
+ARM_BENCH="${TARGET_DIR}/${ARM_TARGET}/release/examples/frontier_embedded_bench"
 "${HOST_BENCH}" > "${TMP_DIR}/host_parity.json"
 "${QEMU_ARM}" -cpu cortex-a7 "${ARM_BENCH}" > "${TMP_DIR}/arm_parity.json"
 
@@ -371,14 +371,14 @@ for ufile in ("undef.txt", "pyr_undef.txt"):
     assert not undef, f"Undefined symbols ({ufile}): {undef}"
 
 cave_exports = {
-    "gr4_cave_init",
-    "gr4_cave_pre_s1",
-    "gr4_cave_on_s1",
-    "gr4_cave_step",
-    "gr4_cave_seqlock",
-    "gr4_cave_state_bytes",
+    "af_frontier_init",
+    "af_frontier_pre_trigger",
+    "af_frontier_on_trigger",
+    "af_frontier_step",
+    "af_frontier_seqlock",
+    "af_frontier_state_bytes",
 }
-pyr_exports = {"gr4_cave_raw_pyramid"}
+pyr_exports = {"af_frontier_raw_pyramid"}
 found_exports = {}
 bad_syms = []
 for sfile, req in (("syms.txt", cave_exports), ("pyr_syms.txt", pyr_exports)):

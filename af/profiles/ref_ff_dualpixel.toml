@@ -1,0 +1,168 @@
+# Declarative CameraProfile preset: Synthetic reference Full-Frame Dual-Pixel + VCM (50 mm f/1.4).
+# Parity-checked against `gr_af_core::profiles::REF_FF_DUALPIXEL` in `af/core/tests/profiles_parity.rs`.
+# First-principles reference stressing full-aperture split-pupil Dual-Pixel SNR, shallow f/1.4 DoF,
+# and low-backlash VCM direct landing (anti-backlash reversal automatically bypassed).
+
+id = "ref_ff_dualpixel"
+display_name = "Reference 50mm f/1.4 FF Dual-Pixel"
+
+[body]
+mount = "interchangeable"
+shutter = "focal_plane"
+stabilization = "ibis"
+ibis_max_shift_um = 650.0
+shutter_lag_us = 30000
+capture_open_base_us = 52000
+default_snap_distance_mm = 3000.0
+has_focus_limiter = true
+
+[body.sensor]
+width_mm = 36.0
+height_mm = 24.0
+active_width_px = 8192
+active_height_px = 5464
+pixel_pitch_um = 4.39
+cfa = "bayer_2x2"
+quantum_efficiency = 0.72
+read_noise_e = 1.0
+shot_noise_gain = 1.0
+dark_current_e_per_s = 0.05
+row_noise_e = 0.18
+full_well_e = 72000.0
+saturation_code_u16 = 16383
+base_iso = 100.0
+max_iso = 102400.0
+live_view_width_px = 192
+live_view_height_px = 128
+live_view_rate_hz = 120.0
+max_contrast_rate_hz = 240.0
+min_live_view_rate_hz = 15.0
+min_exposure_us = 62
+max_af_exposure_us = 66667
+ev_min_ev = -6.5
+ev_max_ev = 20.0
+
+[body.phase_detect]
+kind = "dual_pixel"
+strip_length_px = 160
+strip_rows = 12
+max_disparity_px = 32
+pairs_per_row = 8192
+num_rows = 5464
+grid_cols = 45
+grid_rows = 31
+pair_density = 1.0
+coverage_x0_norm = 0.01
+coverage_x1_norm = 0.99
+coverage_y0_norm = 0.01
+coverage_y1_norm = 0.99
+pupil_throughput = 0.5
+base_length_ratio = 0.5
+ref_phase_slope_f28_um_per_px = 24.584
+ref_flux_ev2_e_per_s = 360.0
+min_ev = -6.5
+tick_rate_hz = 120.0
+max_tick_rate_hz = 240.0
+compute_latency_us = 450
+adc_pedestal_u16 = 1024
+adc_scale_u16 = 60000
+adc_clip_u16 = 59824
+ring_slots = 8
+contrast_gate_primary = 3.0
+contrast_gate_secondary = 4.5
+
+[body.imu]
+present = true
+axes = 6
+sample_rate_hz = 1000.0
+gyro_noise_rad_s = 0.0015
+pan_veto_rad_s = 0.75
+
+[body.compute]
+isa = "arm64_dot_prod"
+af_cores = 4
+clock_mhz = 1500
+has_npu_dsp = true
+peak_int8_gops = 512.0
+active_latency_budget_us = 6000
+fast_phase_budget_us = 800
+ram_cap_bytes = 268435456
+storage_cap_bytes = 536870912
+active_power_mw = 750.0
+idle_power_mw = 0.0
+
+[body.contrast_scan]
+confirm_steps = [
+    12,
+    12,
+    10,
+    10,
+    9,
+    9,
+]
+defoc_cap_um = [
+    9200.0,
+    9200.0,
+    9200.0,
+    9200.0,
+    7200.0,
+    5200.0,
+]
+fine_step_steps = 10
+coarse_step_steps = 36
+
+[lens]
+name = "Reference 50mm f/1.4 VCM"
+focus_mechanism = "floating_group"
+focal_length_mm = 50.0
+min_f_number = 1.4
+max_f_number = 16.0
+min_focus_distance_mm = 450.0
+macro_min_focus_distance_mm = 450.0
+image_plane_um_per_step = 7.8125
+focus_shift_um_per_stop = 3.5
+breathing_pct_at_mfd = 2.8
+coc_limit_um = 8.8
+coc_standard_um = 30.0
+built_in_nd_stops = 0.0
+has_ois = false
+ois_max_shift_um = 0.0
+aperture_settle_us = 14000
+
+[lens.actuator]
+kind = "vcm"
+pos_min_steps = -40
+pos_max_steps = 800
+hard_min_steps = -60
+hard_max_steps = 820
+home_pos_steps = 0
+infinity_pos_steps = 0
+max_velocity_sps = 8000
+scan_velocity_sps = 6000
+cold_max_velocity_sps = 7200
+cold_derate_below_c = -5.0
+accel_sps2 = 5333333.0
+ramp_us = 1500
+settle_us = 1200
+settle_steps = 1
+wobble_steps = 4
+backlash_steps = 0.5
+hysteresis_steps = 0.2
+drive_power_mw = 240.0
+hold_power_mw = 35.0
+
+[[lens.actuator.ramp_table]]
+steps = 1
+velocity_sps = 4000
+
+[[lens.actuator.ramp_table]]
+steps = 1
+velocity_sps = 6000
+
+[[lens.actuator.ramp_table]]
+steps = 1
+velocity_sps = 7200
+
+[[lens.actuator.ramp_table]]
+steps = 0
+velocity_sps = 8000

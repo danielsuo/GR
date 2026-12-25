@@ -521,9 +521,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 name = "gr-af-core"
 version = "0.1.0"
 dependencies = [
- "gr-fw",
  "libm",
  "serde",
+ "toml",
 ]
 
 [[package]]
@@ -572,20 +572,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "gr-af-hooks"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "gr-af-vision"
 version = "0.1.0"
 dependencies = [
+ "gr-af-core",
  "thiserror",
 ]
 
@@ -594,9 +584,11 @@ name = "gr-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "gr-af-core",
  "gr-fw",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
@@ -643,6 +635,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gr-fw-hooks"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "gr-sim-camera"
 version = "0.1.0"
 dependencies = [
@@ -651,6 +654,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -660,9 +664,9 @@ dependencies = [
  "crc32fast",
  "gr-af-core",
  "gr-af-hil",
- "gr-af-hooks",
  "gr-fw",
  "gr-fw-hil-ricoh-gr4",
+ "gr-fw-hooks",
  "gr-sim-camera",
  "gr-sim-eval",
  "gr-sim-world",
@@ -711,6 +715,7 @@ dependencies = [
 name = "gr-wasm"
 version = "0.1.0"
 dependencies = [
+ "gr-af-core",
  "gr-fw",
  "hex",
  "serde",

@@ -1,4 +1,4 @@
-//! Core 3 ARMv7-A Cortex-A7 NEON `q7x8` INT8 `PersonHead-Nano` detector and
+//! companion core ARMv7-A Cortex-A7 NEON `q7x8` INT8 `PersonHead-Nano` detector and
 //! convolution kernels alongside a portable, bit-exact scalar `i32` reference.
 //!
 //! - With `--no-default-features` (or `--no-default-features --features neon`),
@@ -13,8 +13,13 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
+pub mod afnn;
 pub mod decode;
-pub mod gr4_neon;
+pub mod models;
+/// Target-specific ARM NEON execution backends (`cortex_a7`).
+pub mod neon {
+    pub use crate::afnn as cortex_a7;
+}
 pub mod kernels;
 pub mod person_head;
 pub mod preprocess;
@@ -30,3 +35,9 @@ pub const fn active_backend() -> &'static str {
         "scalar-ref"
     }
 }
+
+pub use models::{
+    DefocusNet, DefocusPred, FocusMoE, FocusMoEPred, FrameSliceU8, SceneNet, ScenePrior,
+    SplitPupilNet, SplitPupilPred, SubjectHeadNet, SubjectHeadPred, TensorSliceI8,
+    VisionModelError,
+};

@@ -4,21 +4,26 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "no_std (+ alloc) Ricoh GR autofocus interface, stock baseline, and candidate hybrid controllers"
+description = "Camera-agnostic #![no_std] autofocus core: CameraProfile, phase/contrast/DfD closed-loop controllers, belief tracking, and trajectory planning"
 
 [features]
 default = ["std"]
-# `#![no_std]` + `alloc` profile (enables heap-backed host/sim types; omitting `alloc` builds the
-# pure `core`-only, zero-heap, zero-FPU GR IV A7RTOS RO-cave profile).
+std = ["alloc", "serde/std"]
 alloc = ["serde/alloc"]
-std = ["alloc", "gr-fw/std", "serde/std"]
-# Additive C-ABI export profile exposing `gr4_cave_{init,pre_s1,on_s1,step,seqlock,state_bytes}`.
-cave-abi = []
+# Exports minimal `#![no_std]` zero-FP/zero-heap `extern "C"` entrypoints (`af_frontier_*`)
+# for bare-metal firmware/RTOS integration without pulling `alloc` or `std`.
+embedded-abi = []
 
 [dependencies]
-gr-fw = { path = "../../fw", default-features = false }
 libm.workspace = true
 serde = { workspace = true }
+
+[dev-dependencies]
+toml.workspace = true
+
+[[example]]
+name = "frontier_embedded_bench"
+required-features = ["std"]
 
 [lints]
 workspace = true

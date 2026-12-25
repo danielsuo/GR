@@ -10,8 +10,8 @@
 use crate::metrics::{summarize_at_aperture, Scorecard, TrialOutcome};
 use crate::optimize::{objective_score, ObjectiveWeights};
 use gr_af_core::{
-    AfCommand, AfController, AfStatus, CandidateController, CandidateParams, ControllerContext,
-    FocusLimiter, MotorDir, StockController, SubjectHint,
+    AfCommand, AfController, AfStatus, BaselineAfController, ControllerContext, FocusLimiter,
+    HybridAfController, HybridAfParams, MotorDir, SubjectHint,
 };
 use gr_fw::{CameraModel, CameraSpec};
 use gr_sim_camera::{
@@ -306,12 +306,13 @@ pub fn run_rgbd_trial(
     let mut plant = LeadscrewPlant::new(plant_cfg, init_pulse, init_dir);
     let initial_optical_um = plant.optical_um();
     let ctx = ControllerContext {
-        spec: *spec,
+        profile: *gr_sim_camera::profile_for_model(spec.model),
         um_per_pulse: um_pp,
         aperture_f: exposure.aperture_f,
         snap_distance_m: 2.0,
         macro_mode: false,
         shutter_lag_ms: DEFAULT_SHUTTER_LAG_MS,
+        operating_knob: None,
     };
     controller.reset(&ctx);
 
@@ -490,13 +491,13 @@ impl Default for RgbdEvalConfig {
     }
 }
 
-/// Default initial 2D `CandidateParams` (uses `FocusLimiter::Full` so normal-mode close-up
+/// Default initial 2D `HybridAfParams` (uses `FocusLimiter::Full` so normal-mode close-up
 /// scenes down to MFD are reachable without leaking `macro_mode`).
-pub fn default_candidate_params_2d(spec: &CameraSpec) -> CandidateParams {
-    let mut p = CandidateParams::for_spec(spec);
+pub fn default_candidate_params_2d(spec: &CameraSpec) -> HybridAfParams {
+    let mut p = HybridAfParams::for_profile(gr_sim_camera::profile_for_model(spec.model));
     p.limiter = FocusLimiter::Full;
     p.budget_ms = 900.0;
-    p.clamped_for(spec)
+    p.clamped_for(gr_sim_camera::profile_for_model(spec.model))
 }
 
 /// Evaluates a controller factory across `scenes x exposures` in parallel (deterministic order).
@@ -592,7 +593,7 @@ where
     )
 }
 
-fn mutate_params_2d(base: CandidateParams, spec: &CameraSpec, rng: &mut SimRng) -> CandidateParams {
+fn mutate_params_2d(base: HybridAfParams, spec: &CameraSpec, rng: &mut SimRng) -> HybridAfParams {
     let mut p = base;
     match rng.int_inclusive(0, 9) {
         0 => p.alpha1 += rng.normal(0.0, 0.05),
@@ -606,7 +607,7 @@ fn mutate_params_2d(base: CandidateParams, spec: &CameraSpec, rng: &mut SimRng) 
         8 => p.cdaf_step_dof += rng.normal(0.0, 0.18),
         _ => p.budget_ms += rng.normal(0.0, 90.0),
     }
-    p.clamped_for(spec)
+    p.clamped_for(gr_sim_camera::profile_for_model(spec.model))
 }
 
 /// Output of `train`-only hill-climbing and `val`-only checkpoint selection (never sees holdout).
@@ -618,8 +619,8 @@ pub struct RgbdHillClimbReport {
     pub best_train_score: f64,
     pub initial_val_score: f64,
     pub selected_val_score: f64,
-    pub initial_params: CandidateParams,
-    pub selected_params: CandidateParams,
+    pub initial_params: HybridAfParams,
+    pub selected_params: HybridAfParams,
     pub selected_train: RgbdSplitReport,
     pub selected_val: RgbdSplitReport,
 }
@@ -632,14 +633,14 @@ pub fn hill_climb_rgbd_body(
     val: &[PreparedRgbdScene],
     exposures: &[CalibratedExposure],
     regime_tags: &[String],
-    initial: CandidateParams,
+    initial: HybridAfParams,
     cfg: &RgbdEvalConfig,
 ) -> RgbdHillClimbReport {
-    let init = initial.clamped_for(spec);
+    let init = initial.clamped_for(gr_sim_camera::profile_for_model(spec.model));
     let mut rng = SimRng::from_seed(cfg.optimizer_seed ^ fnv1a_64(spec.model.code()));
 
     let (init_train, _) = evaluate_rgbd_split(train, spec, exposures, regime_tags, cfg, || {
-        CandidateController::new(init)
+        HybridAfController::new(init)
     });
     let initial_train_score = objective_score(&init_train.overall, &cfg.weights);
 
@@ -655,7 +656,7 @@ pub fn hill_climb_rgbd_body(
             continue;
         }
         let (rep, _) = evaluate_rgbd_split(train, spec, exposures, &[], cfg, || {
-            CandidateController::new(proposal)
+            HybridAfController::new(proposal)
         });
         let score = objective_score(&rep.overall, &cfg.weights);
         if score > best_train_score + 1e-6 {
@@ -673,7 +674,7 @@ pub fn hill_climb_rgbd_body(
     let mut selected_val = None;
     for (idx, &params) in checkpoints.iter().enumerate() {
         let (rep, _) = evaluate_rgbd_split(val, spec, exposures, regime_tags, cfg, || {
-            CandidateController::new(params)
+            HybridAfController::new(params)
         });
         let score = objective_score(&rep.overall, &cfg.weights);
         if idx == 0 {
@@ -690,7 +691,7 @@ pub fn hill_climb_rgbd_body(
         init_train
     } else {
         evaluate_rgbd_split(train, spec, exposures, regime_tags, cfg, || {
-            CandidateController::new(selected_params)
+            HybridAfController::new(selected_params)
         })
         .0
     };
@@ -829,7 +830,7 @@ pub fn run_rgbd_benchmark(cfg: &RgbdEvalConfig) -> Result<RgbdBenchReport, RgbdE
             &exposures,
             regimes,
             cfg,
-            StockController::new,
+            BaselineAfController::new,
         );
         let (stock_val, _) = evaluate_rgbd_split(
             &val_prep,
@@ -837,16 +838,16 @@ pub fn run_rgbd_benchmark(cfg: &RgbdEvalConfig) -> Result<RgbdBenchReport, RgbdE
             &exposures,
             regimes,
             cfg,
-            StockController::new,
+            BaselineAfController::new,
         );
 
         let init_params = default_candidate_params_2d(&spec);
         let (cand_def_train, _) =
             evaluate_rgbd_split(&train_prep, &spec, &exposures, &[], cfg, || {
-                CandidateController::new(init_params)
+                HybridAfController::new(init_params)
             });
         let (cand_def_val, _) = evaluate_rgbd_split(&val_prep, &spec, &exposures, &[], cfg, || {
-            CandidateController::new(init_params)
+            HybridAfController::new(init_params)
         });
 
         let hill_climb = hill_climb_rgbd_body(
@@ -872,18 +873,18 @@ pub fn run_rgbd_benchmark(cfg: &RgbdEvalConfig) -> Result<RgbdBenchReport, RgbdE
                 &exposures,
                 regimes,
                 cfg,
-                StockController::new,
+                BaselineAfController::new,
             );
             let (candidate_default, _) =
                 evaluate_rgbd_split(&ho_prep, &spec, &exposures, regimes, cfg, || {
-                    CandidateController::new(init_params)
+                    HybridAfController::new(init_params)
                 });
             let sel = hill_climb.selected_params;
             let candidate_selected = if sel == init_params {
                 candidate_default.clone()
             } else {
                 evaluate_rgbd_split(&ho_prep, &spec, &exposures, regimes, cfg, || {
-                    CandidateController::new(sel)
+                    HybridAfController::new(sel)
                 })
                 .0
             };
@@ -971,11 +972,17 @@ pub fn run_fixture_smoke_2d(
             .map(|&ev| cal.exposure_for(&spec, ev, 2.8, noise_mode))
             .collect();
         let prep = [PreparedRgbdScene::new(&patch, &spec, 2.8)];
-        let (stock, _) =
-            evaluate_rgbd_split(&prep, &spec, &exposures, &[], &cfg, StockController::new);
+        let (stock, _) = evaluate_rgbd_split(
+            &prep,
+            &spec,
+            &exposures,
+            &[],
+            &cfg,
+            BaselineAfController::new,
+        );
         let params = default_candidate_params_2d(&spec);
         let (cand, _) = evaluate_rgbd_split(&prep, &spec, &exposures, &[], &cfg, || {
-            CandidateController::new(params)
+            HybridAfController::new(params)
         });
         bodies.push(FixtureBodySmoke {
             model,
@@ -1267,8 +1274,8 @@ pub fn export_diagnostics(
             let prep = PreparedRgbdScene::new(&patch, &spec, cfg.aperture_f);
             let seed = rgbd_trial_seed(cfg.base_seed, model, &patch.id, ev_idx);
             let mut sc = ReadoutScratch::default();
-            let mut st = StockController::new();
-            let mut cd = CandidateController::new(sel);
+            let mut st = BaselineAfController::new();
+            let mut cd = HybridAfController::new(sel);
             let st_o = run_rgbd_trial(&prep, &spec, &exp, cfg.corr_mode, seed, &mut sc, &mut st);
             let cd_o = run_rgbd_trial(&prep, &spec, &exp, cfg.corr_mode, seed, &mut sc, &mut cd);
             // Prefer visually informative contrast between stock and candidate (with real gap for fg_busy_bg).

@@ -16,7 +16,7 @@ use crate::eval2d::{
 };
 use crate::metrics::{summarize_at_aperture, Scorecard};
 use crate::optimize::ObjectiveWeights;
-use gr_af_core::{CandidateController, StockController, SubjectHint, SubjectKind};
+use gr_af_core::{BaselineAfController, HybridAfController, SubjectHint, SubjectKind};
 use gr_af_vision::decode::{decode, AfAnchorKind, AfTarget, DecodeConfig, DecodeResult};
 use gr_af_vision::person_head::{forward, HeadOutputs, ModelError, PersonHeadArena, INPUT_BYTES};
 use gr_af_vision::preprocess::{letterbox_rgb_to_ycbcr_i8, PreprocessError};
@@ -555,7 +555,7 @@ fn eval_human_split(
             &exposures,
             regime_tags,
             &rgbd_cfg,
-            StockController::new,
+            BaselineAfController::new,
         );
         let (center_candidate, cc_out) = evaluate_rgbd_split(
             &center_scenes,
@@ -563,7 +563,7 @@ fn eval_human_split(
             &exposures,
             regime_tags,
             &rgbd_cfg,
-            || CandidateController::new(params),
+            || HybridAfController::new(params),
         );
         let (vision_candidate, vc_out) = evaluate_rgbd_split(
             &vision_scenes,
@@ -571,7 +571,7 @@ fn eval_human_split(
             &exposures,
             regime_tags,
             &rgbd_cfg,
-            || CandidateController::new(params),
+            || HybridAfController::new(params),
         );
 
         bodies.push(HumanVisionBodyReport {
@@ -662,7 +662,7 @@ fn eval_non_human_rgbd_split(
             &exposures,
             &manifest.required_rgbd_regime_tags,
             &rgbd_cfg,
-            || CandidateController::new(params),
+            || HybridAfController::new(params),
         );
         for (sc, (_, hint)) in scenes.iter_mut().zip(&loaded) {
             sc.subject_hint = *hint;
@@ -673,7 +673,7 @@ fn eval_non_human_rgbd_split(
             &exposures,
             &manifest.required_rgbd_regime_tags,
             &rgbd_cfg,
-            || CandidateController::new(params),
+            || HybridAfController::new(params),
         );
         let changed_trials = no_hint_out
             .iter()
@@ -938,7 +938,7 @@ pub fn run_vision_af_fixture_smoke(
             .collect();
         let run_one = |scene: &PreparedRgbdScene| -> Scorecard {
             let mut scratch = ReadoutScratch::default();
-            let mut ctrl = CandidateController::new(params);
+            let mut ctrl = HybridAfController::new(params);
             let outs: Vec<_> = exposures
                 .iter()
                 .enumerate()

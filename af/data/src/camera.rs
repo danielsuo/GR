@@ -19,10 +19,7 @@
 //! Any path to a `.toml` file is also accepted and parsed strictly.
 
 use crate::error::{DataError, DataResult};
-use gr_af_core::{
-    GR4_INF_PULSE, GR4_NOMINAL_BACKLASH_PULSES, GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE,
-    GR4_UM_PER_PULSE, GR4_ZAF_SLEW_PPS, GR4_ZAF_U16_CLIP,
-};
+use gr_af_core::profiles::ricoh_gr4;
 use gr_fw::{CameraModel, CameraSpec, OpticsSpec, ZAF_NORM_X, ZAF_NORM_Y};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -235,35 +232,39 @@ fn from_ricoh_spec(
         read_noise_e: o.read_noise_e,
         lv_raw_w: 736,
         lv_raw_h: 512,
-        inf_pulse: if is_gr4 { GR4_INF_PULSE } else { 0 },
+        inf_pulse: if is_gr4 {
+            ricoh_gr4::INFINITY_POS_STEPS
+        } else {
+            0
+        },
         soft_min_pulse: if is_gr4 {
-            GR4_SOFT_MIN_PULSE
+            ricoh_gr4::POS_MIN_STEPS
         } else {
             i32::from(spec.lens.soft_min_pulse)
         },
         soft_max_pulse: if is_gr4 {
-            GR4_SOFT_MAX_PULSE
+            ricoh_gr4::POS_MAX_STEPS
         } else {
             i32::from(spec.lens.soft_max_pulse)
         },
         um_per_pulse: if is_gr4 {
-            GR4_UM_PER_PULSE
+            ricoh_gr4::UM_PER_STEP
         } else {
             spec.nominal_um_per_pulse()
         },
         nominal_backlash_pulses: if is_gr4 {
-            GR4_NOMINAL_BACKLASH_PULSES
+            ricoh_gr4::NOMINAL_BACKLASH_STEPS
         } else {
             spec.lens.backlash_pulses
         },
         max_slew_pps: if is_gr4 {
-            GR4_ZAF_SLEW_PPS
+            ricoh_gr4::MAX_SLEW_SPS
         } else {
             spec.lens.max_slew_pps
         },
         phase_sensor: PhaseSensorKind::MaskedSplitPupil,
         pdaf_box_norm: pdaf_box_from_spec(&spec),
-        phase_clip_u16: GR4_ZAF_U16_CLIP,
+        phase_clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
         phase_throughput: 0.5,
         sr_residual_gain: if is_gr4 { 0.08 } else { 0.14 },
         af_rates_hz: if is_gr4 {
@@ -361,7 +362,7 @@ impl CameraProfile {
             max_slew_pps: 3000,
             phase_sensor: PhaseSensorKind::MaskedSplitPupil,
             pdaf_box_norm: [0.02, 0.02, 0.98, 0.98],
-            phase_clip_u16: GR4_ZAF_U16_CLIP,
+            phase_clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
             phase_throughput: 0.5,
             sr_residual_gain: 0.08,
             af_rates_hz: vec![60.0, 100.0, 200.0],
@@ -421,7 +422,7 @@ impl CameraProfile {
             max_slew_pps: 3600,
             phase_sensor: PhaseSensorKind::MaskedSplitPupil,
             pdaf_box_norm: [0.02, 0.02, 0.98, 0.98],
-            phase_clip_u16: GR4_ZAF_U16_CLIP,
+            phase_clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
             phase_throughput: 0.5,
             sr_residual_gain: 0.18,
             af_rates_hz: vec![60.0, 100.0, 200.0],
@@ -501,7 +502,7 @@ impl CameraProfile {
             max_slew_pps: 6000,
             phase_sensor: PhaseSensorKind::DualPixel,
             pdaf_box_norm: [0.0, 0.0, 1.0, 1.0],
-            phase_clip_u16: GR4_ZAF_U16_CLIP,
+            phase_clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
             phase_throughput: 0.5,
             sr_residual_gain: 0.06,
             af_rates_hz: vec![60.0, 120.0, 240.0],
@@ -551,7 +552,7 @@ impl CameraProfile {
             max_slew_pps: 2000,
             phase_sensor: PhaseSensorKind::None,
             pdaf_box_norm: [0.0, 0.0, 0.0, 0.0],
-            phase_clip_u16: GR4_ZAF_U16_CLIP,
+            phase_clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
             phase_throughput: 0.0,
             sr_residual_gain: 0.12,
             af_rates_hz: vec![60.0, 120.0, 240.0],

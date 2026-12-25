@@ -21,7 +21,7 @@ pub use gr4_trace::{
     crc32_ieee, decode_trace_ring, decode_trace_stream, Gr4AfTraceRingHeader, Gr4AfTraceV1,
     TraceDecodeError, TraceRingReport, TraceStreamReport,
 };
-pub use gr_af_hooks as hooks;
+pub use gr_fw_hooks as hooks;
 pub use harness::{
     CallOutcome, CallSpec, MemoryWriteRecord, MmioStub, RtosHarness, StubAction, StubHit,
     CALLER_SP_VA, DEFAULT_MAX_INSTRUCTIONS, HEAP_BASE_VA, HOOK_RAM_BASE_VA, REDZONE_BYTES,

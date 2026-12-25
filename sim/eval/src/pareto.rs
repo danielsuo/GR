@@ -20,14 +20,11 @@ use crate::eval2d::{
 use crate::metrics::{SeedRange, SeedSplit};
 use crate::vision_af::{PersonHeadDetector, VisionAfError, DEFAULT_VISION_WEIGHTS_PATH};
 use gr_af_core::{
-    decode_core3_seqlock_prior, gr4_exposure_time_s, gr4_idle_lv_mode,
-    gr4_s2_shutter_open_breakdown, AfStatus, Core3SeqlockBox, Core3SeqlockRead, Gr4AfController,
-    Gr4ControllerContext, Gr4Day0Rung, Gr4FrontierController, Gr4FrontierParams, Gr4FrontierRung,
-    Gr4FrontierTune, Gr4LadderController, Gr4SensorMode, MotorDir, SubjectPrior,
-    GR4_CORE3_SEQLOCK_MAGIC, GR4_CORE3_SEQLOCK_MAX_BOXES, GR4_CORE3_SEQLOCK_VERSION,
-    GR4_IMX571_READ_NOISE_E, GR4_INF_PULSE, GR4_MIN_COMPUTE_MS, GR4_PRE_S1_DUTY_WINDOW_MS,
-    GR4_PRE_S1_MAX_DUTY, GR4_S2_OPEN_BASE_MS, GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE,
-    GR4_UM_PER_PULSE, GR4_ZAF_WAVE_RING_SLOTS,
+    decode_vision_seqlock_prior, exposure_time_s, idle_lv_mode, shutter_open_breakdown, AfStatus,
+    FrameAfController, FrameControllerContext, FrontierController, FrontierParams, FrontierRung,
+    FrontierTune, HybridLadderRung, LadderController, MotorDir, SensorReadoutMode, SubjectPrior,
+    VisionSeqlockBox, VisionSeqlockRead, PHASE_WAVE_RING_SLOTS, PRE_TRIGGER_DUTY_WINDOW_MS,
+    PRE_TRIGGER_MAX_DUTY, VISION_SEQLOCK_MAGIC, VISION_SEQLOCK_MAX_BOXES, VISION_SEQLOCK_VERSION,
 };
 use gr_af_vision::decode::SubjectClass;
 use gr_fw::{CameraModel, CameraSpec};
@@ -54,8 +51,9 @@ use thiserror::Error;
 /// Byte-verified GR IV `v1.21` open-aperture (`f/2.8`, `SM=9 SVR=0`) `AF lock -> S2 shutter open`
 /// baseline latency (`ms`; mode-specific `SM->9` revert vs H9 direct `SM=26/23/21/20->still`,
 /// `+18.0 ms` `SVR >= 1` warm reset @ `0x5387a954`, and `31.9..73.7 ms` `f/3.2..f/16` stopdown are
-/// computed per trial via [`gr4_s2_shutter_open_breakdown`] unless overridden by caller).
-pub const DEFAULT_T_S2_CAPTURE_OVERHEAD_MS: f64 = GR4_S2_OPEN_BASE_MS;
+/// computed per trial via [`shutter_open_breakdown`] unless overridden by caller).
+pub const DEFAULT_T_S2_CAPTURE_OVERHEAD_MS: f64 =
+    gr_af_core::profiles::ricoh_gr4::CAPTURE_OPEN_BASE_MS;
 /// Provenance note stamped into every Pareto JSON and Markdown report for the byte-verified GR IV
 /// `v1.21` S2 shutter-open model (`SM->9` revert vs H9 direct `SM->still`, `SVR>=1 +18ms`, Av table).
 pub const S2_OVERHEAD_PROVENANCE: &str =
@@ -196,14 +194,14 @@ pub struct ParetoConfig {
     pub threads: usize,
     /// Optional custom `alpha` grid (`train`/`val` only — hard-rejected on `holdout`!).
     pub custom_alpha_grid: Option<Vec<f64>>,
-    /// If `true`, runs multi-objective Pareto hypervolume tuning over [`Gr4FrontierTune`] + knee
+    /// If `true`, runs multi-objective Pareto hypervolume tuning over [`FrontierTune`] + knee
     /// selection (`--split train` ONLY — hard-rejected on both `val` and `holdout`!).
     pub tune_selection: bool,
     /// Number of multi-objective Pareto hypervolume candidate evaluations when `tune_selection` is
     /// `true` (`0` = knee selection only).
     pub tune_iters: usize,
-    /// Frozen [`Gr4FrontierTune`] parameters for [`Gr4FrontierController`] (`F1..=F6`).
-    pub frontier_tune: Gr4FrontierTune,
+    /// Frozen [`FrontierTune`] parameters for [`FrontierController`] (`F1..=F6`).
+    pub frontier_tune: FrontierTune,
     /// Path to shipped INT8 `PersonHead-Nano` `GRPHQ7` v1 weights (`.q7`) for 0.0-ms async Core 3
     /// pixel-only detection on 2D RGB-D scenes (zero ground-truth labels).
     pub vision_weights_path: PathBuf,
@@ -230,7 +228,7 @@ impl Default for ParetoConfig {
             custom_alpha_grid: None,
             tune_selection: false,
             tune_iters: 24,
-            frontier_tune: Gr4FrontierTune::DEFAULT,
+            frontier_tune: FrontierTune::DEFAULT,
             vision_weights_path: PathBuf::from(DEFAULT_VISION_WEIGHTS_PATH),
             frozen_preset_names: None,
         }
@@ -662,8 +660,8 @@ pub struct FrontierTuneReport {
     pub accepted_steps: usize,
     pub initial_objective: f64,
     pub best_objective: f64,
-    pub initial_tune: Gr4FrontierTune,
-    pub best_tune: Gr4FrontierTune,
+    pub initial_tune: FrontierTune,
+    pub best_tune: FrontierTune,
     pub train_regimes_hv_p50_dr: Option<f64>,
     pub train_rgbd_hv_p50_dr: Option<f64>,
 }
@@ -686,7 +684,7 @@ pub struct Gr4ParetoReport {
     pub split_lock_sha256: Option<String>,
     pub calibration_sha256: Option<String>,
     pub base_seed: u64,
-    pub frontier_tune: Gr4FrontierTune,
+    pub frontier_tune: FrontierTune,
     pub vision_weights_sha256: Option<String>,
     pub vision_detected_scenes: Option<usize>,
     pub tune_report: Option<FrontierTuneReport>,
@@ -987,18 +985,18 @@ fn build_family_summaries(
     tune_selection: bool,
 ) -> Vec<FamilyFrontierSummary> {
     let ordered_ids: [&str; 14] = [
-        Gr4Day0Rung::StockV121.id(),
-        Gr4Day0Rung::L4SkipCaf.id(),
-        Gr4Day0Rung::L4L2PreS1.id(),
-        Gr4Day0Rung::L4L2L1FastVerify.id(),
-        Gr4FrontierRung::F1BayesSprt.id(),
-        Gr4FrontierRung::F2InfoStack.id(),
-        Gr4FrontierRung::F3FlybyCdaf.id(),
-        Gr4FrontierRung::F4KalmanFlyby.id(),
-        Gr4FrontierRung::F5VisionPrior.id(),
-        Gr4FrontierRung::F7RawPyramid.id(),
-        Gr4FrontierRung::F6PreS1Mode0.id(),
-        Gr4FrontierRung::F7PreS1Mode0.id(),
+        HybridLadderRung::StockV121.id(),
+        HybridLadderRung::L4SkipCaf.id(),
+        HybridLadderRung::L4L2PreS1.id(),
+        HybridLadderRung::L4L2L1FastVerify.id(),
+        FrontierRung::F1BayesSprt.id(),
+        FrontierRung::F2InfoStack.id(),
+        FrontierRung::F3FlybyCdaf.id(),
+        FrontierRung::F4KalmanFlyby.id(),
+        FrontierRung::F5VisionPrior.id(),
+        FrontierRung::F7RawPyramid.id(),
+        FrontierRung::F6PreS1Mode0.id(),
+        FrontierRung::F7PreS1Mode0.id(),
         OraclePreS1Mode::NoPreS1.id(),
         OraclePreS1Mode::WithPreS1.id(),
     ];
@@ -1066,7 +1064,9 @@ fn build_family_summaries(
             });
         }
 
-        let stock = raws.iter().find(|r| r.id == Gr4Day0Rung::StockV121.id());
+        let stock = raws
+            .iter()
+            .find(|r| r.id == HybridLadderRung::StockV121.id());
         let ora_pre = raws
             .iter()
             .find(|r| r.id == OraclePreS1Mode::WithPreS1.id());
@@ -1729,26 +1729,40 @@ fn generate_gr4_regime_trial(
         )
     };
 
-    let subj_pulse =
-        GR4_INF_PULSE + (spec.optics.extension_um(dist_m) / GR4_UM_PER_PULSE).round() as i32;
+    let subj_pulse = gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS
+        + (spec.optics.extension_um(dist_m) / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP).round()
+            as i32;
     let (start_opt, start_dir) = match kind {
         ScenarioKind::MacroInfinityJump => {
             if dist_m < 0.5 {
-                (GR4_INF_PULSE + rng.int_inclusive(0, 25), MotorDir::Far)
+                (
+                    gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS + rng.int_inclusive(0, 25),
+                    MotorDir::Far,
+                )
             } else {
-                (GR4_INF_PULSE + rng.int_inclusive(180, 360), MotorDir::Near)
+                (
+                    gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS
+                        + rng.int_inclusive(180, 360),
+                    MotorDir::Near,
+                )
             }
         }
         ScenarioKind::NearPeakBacklashReversal => {
             let delta = rng.int_inclusive(14, 48);
             if rng.uniform(0.0, 1.0) < 0.5 {
                 (
-                    (subj_pulse + delta).clamp(GR4_INF_PULSE, GR4_SOFT_MAX_PULSE - 16),
+                    (subj_pulse + delta).clamp(
+                        gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS,
+                        gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS - 16,
+                    ),
                     MotorDir::Near, // must reverse Far
                 )
             } else {
                 (
-                    (subj_pulse - delta).clamp(GR4_INF_PULSE, GR4_SOFT_MAX_PULSE - 16),
+                    (subj_pulse - delta).clamp(
+                        gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS,
+                        gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS - 16,
+                    ),
                     MotorDir::Far, // must reverse Near
                 )
             }
@@ -1757,10 +1771,13 @@ fn generate_gr4_regime_trial(
             let delta = rng.int_inclusive(18, 95);
             let sign = if rng.uniform(0.0, 1.0) < 0.5 { 1 } else { -1 };
             let raw = subj_pulse + sign * delta;
-            let clamped = if raw < GR4_INF_PULSE {
-                (subj_pulse + delta).min(GR4_SOFT_MAX_PULSE - 16)
+            let clamped = if raw < gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS {
+                (subj_pulse + delta).min(gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS - 16)
             } else {
-                raw.clamp(GR4_INF_PULSE, GR4_SOFT_MAX_PULSE - 16)
+                raw.clamp(
+                    gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS,
+                    gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS - 16,
+                )
             };
             let dir = if rng.uniform(0.0, 1.0) < 0.5 {
                 MotorDir::Near
@@ -1771,7 +1788,7 @@ fn generate_gr4_regime_trial(
         }
     };
 
-    let idle = gr4_idle_lv_mode(ev, af_ap);
+    let idle = idle_lv_mode(ev, af_ap);
     let s1_phase_u_ms = rng.uniform(0.0, idle.period_ms() * 0.9999);
 
     RegimeTrialSpec {
@@ -1812,7 +1829,7 @@ fn generate_gr4_regime_trial(
 }
 
 /// Minimum `Q15` detector score (`0.38`) accepted by the non-blocking `0x50ac0100` Core 3 seqlock.
-const CORE3_SEQLOCK_MIN_SCORE_Q15: u16 = 12_452;
+const VISION_SEQLOCK_MIN_SCORE_Q15: u16 = 12_452;
 
 /// Simulates a realistic fallible async Core 3 `PersonHead-Nano` packet over `0x50ac0100` on
 /// human/foreground-clutter 14-regime scenarios (22% false negatives, 8% stale `Δframe > 6`,
@@ -1892,8 +1909,8 @@ fn synthesize_fallible_core3_regime_prior(
     } else {
         12u32
     };
-    let mut boxes = [Core3SeqlockBox::ZERO; GR4_CORE3_SEQLOCK_MAX_BOXES];
-    boxes[0] = Core3SeqlockBox {
+    let mut boxes = [VisionSeqlockBox::ZERO; VISION_SEQLOCK_MAX_BOXES];
+    boxes[0] = VisionSeqlockBox {
         x0_q16: q16(cx - 0.5 * w),
         y0_q16: q16(cy - 0.5 * h),
         x1_q16: q16(cx + 0.5 * w),
@@ -1904,21 +1921,21 @@ fn synthesize_fallible_core3_regime_prior(
         vx_q15: 0,
         vy_q15: 0,
     };
-    let pkt = Core3SeqlockRead {
+    let pkt = VisionSeqlockRead {
         seq_before: seq,
         seq_after: seq,
-        magic: GR4_CORE3_SEQLOCK_MAGIC,
-        version: GR4_CORE3_SEQLOCK_VERSION,
+        magic: VISION_SEQLOCK_MAGIC,
+        version: VISION_SEQLOCK_VERSION,
         src_frame_id: 100,
         n_boxes: 1,
         flags: 0,
         boxes,
     };
     let fast_pan = pre_s1_gyro[0].hypot(pre_s1_gyro[1]) > ZAF_RING_PAN_INVALIDATE_RAD_S;
-    decode_core3_seqlock_prior(
+    decode_vision_seqlock_prior(
         &[pkt],
         100 + age_frames,
-        CORE3_SEQLOCK_MIN_SCORE_Q15,
+        VISION_SEQLOCK_MIN_SCORE_Q15,
         fast_pan,
         bbox,
     )
@@ -1956,7 +1973,7 @@ fn eval_regime_controller_trial(
     ts: &RegimeTrialSpec,
     spec: &CameraSpec,
     optics: &AnalyticDefocusOptics,
-    ctrl: &mut dyn Gr4AfController,
+    ctrl: &mut dyn FrameAfController,
     meta: RegimeEvalMeta,
 ) -> RawTrial {
     let key = mix64(
@@ -1990,7 +2007,7 @@ fn eval_regime_controller_trial(
     let s2_ms = trial_s2_delay_ms(&plant, direct_s2, meta.t_s2_ms, meta.byte_verified_s2);
     let duty = plant.pre_s1_duty();
     let duty_clean = if uses_pre_motor {
-        duty <= GR4_PRE_S1_MAX_DUTY + 1e-6
+        duty <= PRE_TRIGGER_MAX_DUTY + 1e-6
     } else {
         plant.extra_pre_s1_mwh == 0.0 && duty == 0.0
     };
@@ -2018,10 +2035,10 @@ fn eval_regime_ladder_trial(
     ts: &RegimeTrialSpec,
     spec: &CameraSpec,
     optics: &AnalyticDefocusOptics,
-    rung: Gr4Day0Rung,
+    rung: HybridLadderRung,
     meta: RegimeEvalMeta,
 ) -> RawTrial {
-    let mut ctrl = Gr4LadderController::from_alpha(rung, meta.alpha);
+    let mut ctrl = LadderController::from_alpha(rung, meta.alpha);
     eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
 }
 
@@ -2029,12 +2046,12 @@ fn eval_regime_frontier_trial(
     ts: &RegimeTrialSpec,
     spec: &CameraSpec,
     optics: &AnalyticDefocusOptics,
-    rung: Gr4FrontierRung,
-    tune: Gr4FrontierTune,
+    rung: FrontierRung,
+    tune: FrontierTune,
     meta: RegimeEvalMeta,
 ) -> RawTrial {
     let mut ctrl =
-        Gr4FrontierController::new(Gr4FrontierParams::from_alpha_tuned(rung, meta.alpha, tune));
+        FrontierController::new(FrontierParams::from_alpha_tuned(rung, meta.alpha, tune));
     eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
 }
 
@@ -2080,7 +2097,7 @@ fn eval_regime_oracle_trial(
             subject_ext_vel_um_per_ms: ts.scene.subject_ext_vel_um_per_ms(spec),
             n_eff_pdaf_px: n_eff,
             scene_contrast: ts.scene.scene_contrast,
-            read_noise_e: GR4_IMX571_READ_NOISE_E * tol.read_noise_scale,
+            read_noise_e: gr_af_core::profiles::ricoh_gr4::READ_NOISE_E * tol.read_noise_scale,
             pre_s1_mode: mode,
         },
         &mut rng,
@@ -2093,8 +2110,9 @@ fn eval_regime_oracle_trial(
         )
         .mtf50_ratio;
     let oracle_s2 = if meta.byte_verified_s2 {
-        gr4_s2_shutter_open_breakdown(
-            Gr4SensorMode::Sm9Lv60,
+        shutter_open_breakdown(
+            &gr_af_core::profiles::RICOH_GR4,
+            SensorReadoutMode::Sm9Lv60,
             0,
             ts.scene.shooting_aperture_f,
             true,
@@ -2120,7 +2138,9 @@ fn eval_regime_oracle_trial(
         reversals: 0,
         mode_switches: 0,
         frames: 1,
-        safety_clean: (GR4_SOFT_MIN_PULSE..=GR4_SOFT_MAX_PULSE).contains(&res.final_optical_pulse),
+        safety_clean: (gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS
+            ..=gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS)
+            .contains(&res.final_optical_pulse),
     }
 }
 
@@ -2171,9 +2191,9 @@ fn run_regimes_pareto(
 
     let byte_s2 = cfg.uses_byte_verified_s2();
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
-        for rung in Gr4Day0Rung::ALL {
+        for rung in HybridLadderRung::ALL {
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
-                let eff_alpha = if rung == Gr4Day0Rung::StockV121 && cname == "canonical" {
+                let eff_alpha = if rung == HybridLadderRung::StockV121 && cname == "canonical" {
                     0.50
                 } else {
                     *alpha
@@ -2215,7 +2235,7 @@ fn run_regimes_pareto(
             }
         }
 
-        for frung in Gr4FrontierRung::ALL {
+        for frung in FrontierRung::ALL {
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
                 let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
                     eval_regime_frontier_trial(
@@ -2305,14 +2325,14 @@ fn run_regimes_pareto(
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
         let mut rows = Vec::with_capacity(ScenarioKind::ALL.len());
         let ids: [&str; 10] = [
-            Gr4Day0Rung::StockV121.id(),
-            Gr4Day0Rung::L4SkipCaf.id(),
-            Gr4Day0Rung::L4L2PreS1.id(),
-            Gr4Day0Rung::L4L2L1FastVerify.id(),
-            Gr4FrontierRung::F5VisionPrior.id(),
-            Gr4FrontierRung::F6PreS1Mode0.id(),
-            Gr4FrontierRung::F7RawPyramid.id(),
-            Gr4FrontierRung::F7PreS1Mode0.id(),
+            HybridLadderRung::StockV121.id(),
+            HybridLadderRung::L4SkipCaf.id(),
+            HybridLadderRung::L4L2PreS1.id(),
+            HybridLadderRung::L4L2L1FastVerify.id(),
+            FrontierRung::F5VisionPrior.id(),
+            FrontierRung::F6PreS1Mode0.id(),
+            FrontierRung::F7RawPyramid.id(),
+            FrontierRung::F7PreS1Mode0.id(),
             OraclePreS1Mode::NoPreS1.id(),
             OraclePreS1Mode::WithPreS1.id(),
         ];
@@ -2347,18 +2367,21 @@ fn run_regimes_pareto(
         cfg.false_lock_cap_pct,
     );
     let paired_bootstrap_dr = compute_paired_bootstrap(
-        &canonical_trials[&(PlantRealism::DomainRandomized, Gr4Day0Rung::StockV121.id())],
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
-            Gr4Day0Rung::L4L2L1FastVerify.id(),
+            HybridLadderRung::StockV121.id(),
         )],
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
-            Gr4FrontierRung::F5VisionPrior.id(),
+            HybridLadderRung::L4L2L1FastVerify.id(),
         )],
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
-            Gr4FrontierRung::F7RawPyramid.id(),
+            FrontierRung::F5VisionPrior.id(),
+        )],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            FrontierRung::F7RawPyramid.id(),
         )],
         cfg.base_seed ^ 0x14,
     );
@@ -2426,7 +2449,8 @@ fn build_rgbd_setups(
             .count();
         let has_pdaf = in_tiles > 0;
         let is_horiz_dom = sc.regime_tags.iter().any(|t| t == "horizontal_dominant");
-        let focus_rel = (sc.subject_z_um / GR4_UM_PER_PULSE).round() as i32;
+        let focus_rel =
+            (sc.subject_z_um / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP).round() as i32;
         let g = sc.renderer.patch().geom();
         let in_focus = sc.renderer.frame_at_pulse(focus_rel);
         let (_, tile_hv) = compute_cdaf_2d(&in_focus.full, g, &ref_exp, 1);
@@ -2464,14 +2488,17 @@ fn build_rgbd_setups(
             } else {
                 rng.uniform(0.0, spec.optics.extension_um(0.38))
             };
-            let rel_p = (init_um / GR4_UM_PER_PULSE).round() as i32;
-            let start_opt = (GR4_INF_PULSE + rel_p).clamp(GR4_INF_PULSE, GR4_SOFT_MAX_PULSE - 16);
+            let rel_p = (init_um / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP).round() as i32;
+            let start_opt = (gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS + rel_p).clamp(
+                gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS - 16,
+            );
             let start_dir = if rng.uniform(0.0, 1.0) < 0.5 {
                 MotorDir::Near
             } else {
                 MotorDir::Far
             };
-            let idle = gr4_idle_lv_mode(ev, af_ap);
+            let idle = idle_lv_mode(ev, af_ap);
             let s1_phase_u_ms = rng.uniform(0.0, idle.period_ms() * 0.9999);
             let post_gyro = 0.006;
             // 16% handheld street framing pan before S1 (tests L2 gyro invalidation on 2D scenes).
@@ -2530,7 +2557,7 @@ fn eval_rgbd_2d_trial(
     scene: &PreparedRgbdScene,
     mtf_scene: &PreparedRgbdScene,
     scratch: &mut ReadoutScratch,
-    controller: &mut dyn Gr4AfController,
+    controller: &mut dyn FrameAfController,
 ) -> RawTrial {
     let Rgbd2dEvalCtx {
         spec,
@@ -2545,9 +2572,9 @@ fn eval_rgbd_2d_trial(
     let direct_s2 = controller.supports_direct_s2_handoff();
     let uses_pre_motor = controller.supports_pre_s1_mode0();
     let stack_cap = controller
-        .zaf_wave_stack_cap()
-        .clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
-    let use_raw = controller.uses_zaf_raw_strips();
+        .phase_strip_stack_cap()
+        .clamp(1, PHASE_WAVE_RING_SLOTS as u8);
+    let use_raw = controller.uses_phase_raw_strips();
     let mut zaf_ring = ZafWave2dRing::with_raw_strips(use_raw);
 
     let mut plant = Gr4MultiRatePlant::new_engaged(Gr4PlantInit {
@@ -2560,8 +2587,11 @@ fn eval_rgbd_2d_trial(
         tol,
         l1_unlocked: l1,
     });
-    let mut ctx =
-        Gr4ControllerContext::default_gr4(cfg.shooting_aperture_f, cfg.t_s2_capture_overhead_ms);
+    let mut ctx = FrameControllerContext::for_profile(
+        &gr_af_core::profiles::RICOH_GR4,
+        cfg.shooting_aperture_f,
+        cfg.t_s2_capture_overhead_ms,
+    );
     ctx.af_aperture_f = af_ap;
     ctx.l1_fast_pdaf_unlocked = l1;
     controller.reset(&ctx);
@@ -2603,7 +2633,7 @@ fn eval_rgbd_2d_trial(
      -> gr_af_core::AfFrameObs {
         let (nom_exp, true_exp) =
             gr4_mode_exposures(cal, spec, setup.ev, af_ap, cfg.noise_mode, freq.mode, tol);
-        let rel_pulse = pl.optical_pulse() - GR4_INF_PULSE;
+        let rel_pulse = pl.optical_pulse() - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
         let frame = render_gr4_frame_2d(&scene.renderer, rel_pulse, freq.true_blur_um);
         let raw_lr_buf = if use_raw && ring.is_some() {
             render_gr4_pdaf_strips_2d(&scene.renderer, rel_pulse, freq.true_blur_um, pl)
@@ -2664,12 +2694,13 @@ fn eval_rgbd_2d_trial(
 
     let idle = plant.idle_lv_mode();
     let t_lv = idle.period_ms();
-    let idle_exp_ms = gr4_exposure_time_s(setup.ev, af_ap, idle) * 1e3;
+    let idle_exp_ms =
+        exposure_time_s(&gr_af_core::profiles::RICOH_GR4, setup.ev, af_ap, idle) * 1e3;
 
     let on_s1_cache = if stack_cap > 1 && uses_pre_motor {
         let lead_ms = plant.s1_phase_u_ms() + (6.0 * t_lv).min(120.0);
         // Feed consecutive steady-framing idle `SM=9` deliveries spanning
-        // `>= GR4_PRE_S1_MIN_STABLE_MS` (`100 ms`) with strictly causal integration-to-delivery
+        // `>= PRE_TRIGGER_MIN_STABLE_MS` (`100 ms`) with strictly causal integration-to-delivery
         // `frame_age_ms = 0.5 * idle_exp_ms` (`is_pre = false`, zero future time-to-S1 leak).
         let svr_slots = u32::from(idle.svr.saturating_add(1).min(8)).max(1);
         let n_stable = 6u32.div_ceil(svr_slots).max(1);
@@ -2707,18 +2738,20 @@ fn eval_rgbd_2d_trial(
             if let Some(via) = pre_cmd.via_pulse {
                 let r1 = plant.apply_pre_s1_move_at(
                     rem_lead,
-                    GR4_PRE_S1_DUTY_WINDOW_MS,
+                    PRE_TRIGGER_DUTY_WINDOW_MS,
                     via,
                     pre_cmd.max_pps,
                 );
                 total_moved += r1.motor_pulses_moved;
                 total_elapsed += r1.elapsed_ms;
                 n_legs = 2;
-                rem_lead = (rem_lead - (GR4_MIN_COMPUTE_MS + r1.elapsed_ms)).max(0.0);
+                rem_lead = (rem_lead
+                    - (gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS + r1.elapsed_ms))
+                    .max(0.0);
             }
             let r2 = plant.apply_pre_s1_move_at(
                 rem_lead,
-                GR4_PRE_S1_DUTY_WINDOW_MS,
+                PRE_TRIGGER_DUTY_WINDOW_MS,
                 pre_cmd.target_pulse,
                 pre_cmd.max_pps,
             );
@@ -2726,8 +2759,9 @@ fn eval_rgbd_2d_trial(
             total_elapsed += r2.elapsed_ms;
             if total_moved > 0 {
                 zaf_ring.clear();
-                let rem_before_s1 =
-                    lead_ms - (f64::from(n_legs) * GR4_MIN_COMPUTE_MS + total_elapsed);
+                let rem_before_s1 = lead_ms
+                    - (f64::from(n_legs) * gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS
+                        + total_elapsed);
                 if rem_before_s1 >= t_lv {
                     let raw_completed = (rem_before_s1 / t_lv).floor() as u32;
                     let last_u = (rem_before_s1 - f64::from(raw_completed) * t_lv).max(0.0);
@@ -2867,7 +2901,8 @@ fn eval_rgbd_2d_trial(
             let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
             if rec.motor_pulses_moved > 0 {
                 zaf_ring.clear();
-                let rem_before_s1 = plant.s1_phase_u_ms() - (GR4_MIN_COMPUTE_MS + rec.elapsed_ms);
+                let rem_before_s1 = plant.s1_phase_u_ms()
+                    - (gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS + rec.elapsed_ms);
                 if rem_before_s1 >= t_lv {
                     let post_u = (rem_before_s1 - t_lv).max(0.0);
                     let mut f = sample_at(
@@ -2935,7 +2970,7 @@ fn eval_rgbd_2d_trial(
         cmd = controller.step(&fobs);
     }
 
-    let final_rel = plant.optical_pulse() - GR4_INF_PULSE;
+    let final_rel = plant.optical_pulse() - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
     let err_um = (plant.optical_extension_um() - scene.subject_z_um).abs();
     let coc_um = gr4_coc_um(err_um, cfg.shooting_aperture_f);
     let mtf50_ratio = mtf_scene.mtf50_ratio_at_pulse(final_rel, coc_um);
@@ -2948,7 +2983,7 @@ fn eval_rgbd_2d_trial(
     );
     let duty = plant.pre_s1_duty();
     let duty_clean = if uses_pre_motor {
-        duty <= GR4_PRE_S1_MAX_DUTY + 1e-6
+        duty <= PRE_TRIGGER_MAX_DUTY + 1e-6
     } else {
         plant.extra_pre_s1_mwh == 0.0 && duty == 0.0
     };
@@ -3000,16 +3035,17 @@ fn eval_rgbd_2d_oracle(
             subject_ext_vel_um_per_ms: 0.0,
             n_eff_pdaf_px: n_eff,
             scene_contrast: setup.est_contrast,
-            read_noise_e: GR4_IMX571_READ_NOISE_E * tol.read_noise_scale,
+            read_noise_e: gr_af_core::profiles::ricoh_gr4::READ_NOISE_E * tol.read_noise_scale,
             pre_s1_mode: mode,
         },
         &mut rng,
     );
-    let final_rel = res.final_optical_pulse - GR4_INF_PULSE;
+    let final_rel = res.final_optical_pulse - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
     let mtf50_ratio = mtf_scene.mtf50_ratio_at_pulse(final_rel, res.coc_um);
     let oracle_s2 = if cfg.uses_byte_verified_s2() {
-        gr4_s2_shutter_open_breakdown(
-            Gr4SensorMode::Sm9Lv60,
+        shutter_open_breakdown(
+            &gr_af_core::profiles::RICOH_GR4,
+            SensorReadoutMode::Sm9Lv60,
             0,
             cfg.shooting_aperture_f,
             true,
@@ -3035,13 +3071,15 @@ fn eval_rgbd_2d_oracle(
         reversals: 0,
         mode_switches: 0,
         frames: 1,
-        safety_clean: (GR4_SOFT_MIN_PULSE..=GR4_SOFT_MAX_PULSE).contains(&res.final_optical_pulse),
+        safety_clean: (gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS
+            ..=gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS)
+            .contains(&res.final_optical_pulse),
     }
 }
 
 /// Runs the real shipped INT8 `PersonHead-Nano` (`GRPHQ7` v1) detector on every split scene's raw
-/// `RGB8` image and passes its output through a wire-true `0x50ac0100` [`Core3SeqlockRead`] packet
-/// and [`decode_core3_seqlock_prior`] (strictly pixel-only; zero ground-truth labels ever!).
+/// `RGB8` image and passes its output through a wire-true `0x50ac0100` [`VisionSeqlockRead`] packet
+/// and [`decode_vision_seqlock_prior`] (strictly pixel-only; zero ground-truth labels ever!).
 fn attach_real_core3_vision_priors(
     cfg: &ParetoConfig,
     manifest: &DataManifest,
@@ -3070,13 +3108,13 @@ fn attach_real_core3_vision_priors(
                 entry.height as usize,
             )?;
             let dets = dec.detections();
-            let n = dets.len().min(GR4_CORE3_SEQLOCK_MAX_BOXES);
+            let n = dets.len().min(VISION_SEQLOCK_MAX_BOXES);
             if n == 0 {
                 return Ok(None);
             }
-            let mut boxes = [Core3SeqlockBox::ZERO; GR4_CORE3_SEQLOCK_MAX_BOXES];
+            let mut boxes = [VisionSeqlockBox::ZERO; VISION_SEQLOCK_MAX_BOXES];
             for (bi, d) in dets.iter().take(n).enumerate() {
-                boxes[bi] = Core3SeqlockBox {
+                boxes[bi] = VisionSeqlockBox {
                     x0_q16: d.x0_q16,
                     y0_q16: d.y0_q16,
                     x1_q16: d.x1_q16,
@@ -3089,20 +3127,20 @@ fn attach_real_core3_vision_priors(
                 };
             }
             // Async Core 3 publishes at ~32 Hz (`Δframe = 2` frames @ 60p, `0.0 ms` post-S1 wait).
-            let pkt = Core3SeqlockRead {
+            let pkt = VisionSeqlockRead {
                 seq_before: 2,
                 seq_after: 2,
-                magic: GR4_CORE3_SEQLOCK_MAGIC,
-                version: GR4_CORE3_SEQLOCK_VERSION,
+                magic: VISION_SEQLOCK_MAGIC,
+                version: VISION_SEQLOCK_VERSION,
                 src_frame_id: 100,
                 n_boxes: n as u32,
                 flags: 0,
                 boxes,
             };
-            Ok(decode_core3_seqlock_prior(
+            Ok(decode_vision_seqlock_prior(
                 &[pkt],
                 102,
-                CORE3_SEQLOCK_MIN_SCORE_Q15,
+                VISION_SEQLOCK_MIN_SCORE_Q15,
                 false,
                 rois[idx],
             )
@@ -3138,7 +3176,12 @@ fn run_rgbd_2d_pareto(
     // capture-aperture renderer so `mtf50_ratio` matches the stopped-down `coc_um`.
     let af_ap = spec.optics.max_aperture_f;
     let mut scenes = par_map_indexed(&patches, cfg.threads, |_, p| {
-        PreparedRgbdScene::new_with_um_per_pulse(p, spec, af_ap, GR4_UM_PER_PULSE)
+        PreparedRgbdScene::new_with_um_per_pulse(
+            p,
+            spec,
+            af_ap,
+            gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
+        )
     });
     let (vision_sha, vision_detected) =
         attach_real_core3_vision_priors(cfg, manifest, &mut scenes)?;
@@ -3148,7 +3191,7 @@ fn run_rgbd_2d_pareto(
                 p,
                 spec,
                 cfg.shooting_aperture_f,
-                GR4_UM_PER_PULSE,
+                gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
             )
         }))
     } else {
@@ -3167,16 +3210,16 @@ fn run_rgbd_2d_pareto(
         .unwrap_or(op_points.len() / 2);
 
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
-        for rung in Gr4Day0Rung::ALL {
+        for rung in HybridLadderRung::ALL {
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
-                let eff_alpha = if rung == Gr4Day0Rung::StockV121 && cname == "canonical" {
+                let eff_alpha = if rung == HybridLadderRung::StockV121 && cname == "canonical" {
                     0.50
                 } else {
                     *alpha
                 };
                 let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
                     let mut scratch = ReadoutScratch::default();
-                    let mut ctrl = Gr4LadderController::from_alpha(rung, eff_alpha);
+                    let mut ctrl = LadderController::from_alpha(rung, eff_alpha);
                     eval_rgbd_2d_trial(
                         Rgbd2dEvalCtx {
                             spec,
@@ -3213,28 +3256,29 @@ fn run_rgbd_2d_pareto(
             }
         }
 
-        for frung in Gr4FrontierRung::ALL {
+        for frung in FrontierRung::ALL {
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
-                let trials =
-                    par_map_indexed(&setups, cfg.threads, |_, st| {
-                        let mut scratch = ReadoutScratch::default();
-                        let mut ctrl = Gr4FrontierController::new(
-                            Gr4FrontierParams::from_alpha_tuned(frung, *alpha, cfg.frontier_tune),
-                        );
-                        eval_rgbd_2d_trial(
-                            Rgbd2dEvalCtx {
-                                spec,
-                                cal,
-                                cfg,
-                                realism,
-                            },
-                            st,
-                            &scenes[st.scene_idx],
-                            &mtf_scenes[st.scene_idx],
-                            &mut scratch,
-                            &mut ctrl,
-                        )
-                    });
+                let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
+                    let mut scratch = ReadoutScratch::default();
+                    let mut ctrl = FrontierController::new(FrontierParams::from_alpha_tuned(
+                        frung,
+                        *alpha,
+                        cfg.frontier_tune,
+                    ));
+                    eval_rgbd_2d_trial(
+                        Rgbd2dEvalCtx {
+                            spec,
+                            cal,
+                            cfg,
+                            realism,
+                        },
+                        st,
+                        &scenes[st.scene_idx],
+                        &mtf_scenes[st.scene_idx],
+                        &mut scratch,
+                        &mut ctrl,
+                    )
+                });
                 let pt = summarize_trials(
                     TrialSummaryMeta {
                         family_id: frung.id(),
@@ -3303,14 +3347,14 @@ fn run_rgbd_2d_pareto(
     }
 
     let ids: [&str; 10] = [
-        Gr4Day0Rung::StockV121.id(),
-        Gr4Day0Rung::L4SkipCaf.id(),
-        Gr4Day0Rung::L4L2PreS1.id(),
-        Gr4Day0Rung::L4L2L1FastVerify.id(),
-        Gr4FrontierRung::F5VisionPrior.id(),
-        Gr4FrontierRung::F6PreS1Mode0.id(),
-        Gr4FrontierRung::F7RawPyramid.id(),
-        Gr4FrontierRung::F7PreS1Mode0.id(),
+        HybridLadderRung::StockV121.id(),
+        HybridLadderRung::L4SkipCaf.id(),
+        HybridLadderRung::L4L2PreS1.id(),
+        HybridLadderRung::L4L2L1FastVerify.id(),
+        FrontierRung::F5VisionPrior.id(),
+        FrontierRung::F6PreS1Mode0.id(),
+        FrontierRung::F7RawPyramid.id(),
+        FrontierRung::F7PreS1Mode0.id(),
         OraclePreS1Mode::NoPreS1.id(),
         OraclePreS1Mode::WithPreS1.id(),
     ];
@@ -3395,18 +3439,21 @@ fn run_rgbd_2d_pareto(
         cfg.false_lock_cap_pct,
     );
     let paired_bootstrap_dr = compute_paired_bootstrap(
-        &canonical_trials[&(PlantRealism::DomainRandomized, Gr4Day0Rung::StockV121.id())],
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
-            Gr4Day0Rung::L4L2L1FastVerify.id(),
+            HybridLadderRung::StockV121.id(),
         )],
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
-            Gr4FrontierRung::F5VisionPrior.id(),
+            HybridLadderRung::L4L2L1FastVerify.id(),
         )],
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
-            Gr4FrontierRung::F7RawPyramid.id(),
+            FrontierRung::F5VisionPrior.id(),
+        )],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            FrontierRung::F7RawPyramid.id(),
         )],
         cfg.base_seed ^ 0x2D,
     );
@@ -3441,9 +3488,9 @@ fn run_rgbd_2d_pareto(
 fn compute_headline_67p_anchor(
     spec: &CameraSpec,
     base_seed: u64,
-    tune: Gr4FrontierTune,
+    tune: FrontierTune,
 ) -> Vec<Headline67pRow> {
-    let start_opt = GR4_INF_PULSE + 67;
+    let start_opt = gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS + 67;
     let af_ap = spec.optics.max_aperture_f;
     let n = 33u64;
     let mut rows = Vec::with_capacity(GR4_V121_REF_STOCK_67P_MS.len());
@@ -3472,11 +3519,11 @@ fn compute_headline_67p_anchor(
             macro_mode: false,
             subject_hint: None,
         };
-        let mean_u = 0.5 * gr4_idle_lv_mode(ev, af_ap).period_ms();
-        let rung_p50 = |rung: Gr4Day0Rung| -> f64 {
+        let mean_u = 0.5 * idle_lv_mode(ev, af_ap).period_ms();
+        let rung_p50 = |rung: HybridLadderRung| -> f64 {
             let mut ts = Vec::with_capacity(n as usize);
             for i in 0..n {
-                let mut ctrl = Gr4LadderController::canonical(rung);
+                let mut ctrl = LadderController::canonical(rung);
                 let mut rng = SimRng::from_seed(mix64(
                     base_seed ^ i.wrapping_mul(131) ^ (ev as i64 + 32) as u64,
                 ));
@@ -3515,7 +3562,7 @@ fn compute_headline_67p_anchor(
                         subject_ext_vel_um_per_ms: 0.0,
                         n_eff_pdaf_px: 432.0,
                         scene_contrast: contrast,
-                        read_noise_e: GR4_IMX571_READ_NOISE_E,
+                        read_noise_e: gr_af_core::profiles::ricoh_gr4::READ_NOISE_E,
                         pre_s1_mode: pm,
                     },
                     &mut rng,
@@ -3526,14 +3573,13 @@ fn compute_headline_67p_anchor(
             ts[ts.len() / 2]
         };
 
-        let s_ms = rung_p50(Gr4Day0Rung::StockV121);
-        let frontier_p50 = |frung: Gr4FrontierRung| -> (f64, f64) {
+        let s_ms = rung_p50(HybridLadderRung::StockV121);
+        let frontier_p50 = |frung: FrontierRung| -> (f64, f64) {
             let mut ts = Vec::with_capacity(n as usize);
             let mut shs = Vec::with_capacity(n as usize);
             for i in 0..n {
-                let mut ctrl = Gr4FrontierController::new(Gr4FrontierParams::from_alpha_tuned(
-                    frung, 0.55, tune,
-                ));
+                let mut ctrl =
+                    FrontierController::new(FrontierParams::from_alpha_tuned(frung, 0.55, tune));
                 let direct = ctrl.supports_direct_s2_handoff();
                 let mut rng = SimRng::from_seed(mix64(
                     base_seed ^ i.wrapping_mul(131) ^ (ev as i64 + 32) as u64,
@@ -3546,7 +3592,7 @@ fn compute_headline_67p_anchor(
                         start_dir: MotorDir::Far,
                         s1_phase_u_ms: mean_u,
                         tol: Gr4PlantTolerance::nominal(),
-                        t_s2_capture_overhead_ms: GR4_S2_OPEN_BASE_MS,
+                        t_s2_capture_overhead_ms: DEFAULT_T_S2_CAPTURE_OVERHEAD_MS,
                         max_steps: MAX_EPISODE_STEPS,
                     },
                     &mut rng,
@@ -3562,7 +3608,7 @@ fn compute_headline_67p_anchor(
         let stock_shutter_p50 = {
             let mut shs = Vec::with_capacity(n as usize);
             for i in 0..n {
-                let mut ctrl = Gr4LadderController::canonical(Gr4Day0Rung::StockV121);
+                let mut ctrl = LadderController::canonical(HybridLadderRung::StockV121);
                 let mut rng = SimRng::from_seed(mix64(
                     base_seed ^ i.wrapping_mul(131) ^ (ev as i64 + 32) as u64,
                 ));
@@ -3584,18 +3630,18 @@ fn compute_headline_67p_anchor(
             shs.sort_by(f64::total_cmp);
             shs[shs.len() / 2]
         };
-        let (f5_ms, f5_sh_ms) = frontier_p50(Gr4FrontierRung::F5VisionPrior);
-        let (f6_ms, _) = frontier_p50(Gr4FrontierRung::F6PreS1Mode0);
-        let (f7_ms, f7_sh_ms) = frontier_p50(Gr4FrontierRung::F7RawPyramid);
-        let (f7p_ms, _) = frontier_p50(Gr4FrontierRung::F7PreS1Mode0);
+        let (f5_ms, f5_sh_ms) = frontier_p50(FrontierRung::F5VisionPrior);
+        let (f6_ms, _) = frontier_p50(FrontierRung::F6PreS1Mode0);
+        let (f7_ms, f7_sh_ms) = frontier_p50(FrontierRung::F7RawPyramid);
+        let (f7p_ms, _) = frontier_p50(FrontierRung::F7PreS1Mode0);
         rows.push(Headline67pRow {
             ev,
             ref_stock_ms: ref_ms,
             sim_stock_p50_ms: s_ms,
             stock_delta_ms: s_ms - ref_ms,
-            sim_l4_p50_ms: rung_p50(Gr4Day0Rung::L4SkipCaf),
-            sim_l4_l2_p50_ms: rung_p50(Gr4Day0Rung::L4L2PreS1),
-            sim_l4_l2_l1_p50_ms: rung_p50(Gr4Day0Rung::L4L2L1FastVerify),
+            sim_l4_p50_ms: rung_p50(HybridLadderRung::L4SkipCaf),
+            sim_l4_l2_p50_ms: rung_p50(HybridLadderRung::L4L2PreS1),
+            sim_l4_l2_l1_p50_ms: rung_p50(HybridLadderRung::L4L2L1FastVerify),
             sim_frontier_f5_p50_ms: f5_ms,
             sim_frontier_f6_pres1_p50_ms: f6_ms,
             sim_frontier_f7_p50_ms: f7_ms,
@@ -3617,7 +3663,7 @@ struct TrainRgbdTuneCtx<'a> {
     cal: &'a SensorNoiseCalibration,
 }
 
-/// Multi-objective Pareto hypervolume optimizer over [`Gr4FrontierTune`], strictly restricted to
+/// Multi-objective Pareto hypervolume optimizer over [`FrontierTune`], strictly restricted to
 /// `--split train` (zero `val` or `holdout` access). Maximizes joint domain-randomized `F5`
 /// hypervolume `HV(p50) + 0.45*HV(p95) + 0.45*HV(p50, FL<=cap) + 0.35*HV(3D)` while requiring
 /// zero firmware safety violations.
@@ -3652,7 +3698,7 @@ fn optimize_frontier_tune_on_train(
     }
     let optics = AnalyticDefocusOptics::default();
     let byte_s2 = cfg.uses_byte_verified_s2();
-    let score_tune = |tune: Gr4FrontierTune| -> (f64, Option<f64>, Option<f64>) {
+    let score_tune = |tune: FrontierTune| -> (f64, Option<f64>, Option<f64>) {
         let mut obj = 0.0f64;
         let mut wsum = 0.0f64;
         let mut reg_hv = None;
@@ -3703,7 +3749,7 @@ fn optimize_frontier_tune_on_train(
                         ts,
                         spec,
                         &optics,
-                        Gr4FrontierRung::F7RawPyramid,
+                        FrontierRung::F7RawPyramid,
                         tune,
                         RegimeEvalMeta {
                             base_seed: cfg.base_seed,
@@ -3716,8 +3762,8 @@ fn optimize_frontier_tune_on_train(
                 });
                 pts.push(summarize_trials(
                     TrialSummaryMeta {
-                        family_id: Gr4FrontierRung::F7RawPyramid.id(),
-                        family_label: Gr4FrontierRung::F7RawPyramid.short_label(),
+                        family_id: FrontierRung::F7RawPyramid.id(),
+                        family_label: FrontierRung::F7RawPyramid.short_label(),
                         config_name: cname,
                         alpha,
                         realism: PlantRealism::DomainRandomized,
@@ -3742,8 +3788,8 @@ fn optimize_frontier_tune_on_train(
             for &(cname, alpha) in &FROZEN_PRESETS {
                 let trials = par_map_indexed(setups, cfg.threads, |_, st| {
                     let mut scratch = ReadoutScratch::default();
-                    let mut ctrl = Gr4FrontierController::new(Gr4FrontierParams::from_alpha_tuned(
-                        Gr4FrontierRung::F7RawPyramid,
+                    let mut ctrl = FrontierController::new(FrontierParams::from_alpha_tuned(
+                        FrontierRung::F7RawPyramid,
                         alpha,
                         tune,
                     ));
@@ -3763,8 +3809,8 @@ fn optimize_frontier_tune_on_train(
                 });
                 pts.push(summarize_trials(
                     TrialSummaryMeta {
-                        family_id: Gr4FrontierRung::F7RawPyramid.id(),
-                        family_label: Gr4FrontierRung::F7RawPyramid.short_label(),
+                        family_id: FrontierRung::F7RawPyramid.id(),
+                        family_label: FrontierRung::F7RawPyramid.short_label(),
                         config_name: cname,
                         alpha,
                         realism: PlantRealism::DomainRandomized,
@@ -3798,59 +3844,58 @@ fn optimize_frontier_tune_on_train(
     let mut evals = 1usize;
     let mut rng = SimRng::from_seed(cfg.base_seed ^ 0x70E0_6843_4856_0001);
 
-    let perturb =
-        |base: Gr4FrontierTune, idx: usize, scale: f32, r: &mut SimRng| -> Gr4FrontierTune {
-            let mut t = base;
-            let step = |v: f32, span: f32, lo: f32, hi: f32, rr: &mut SimRng| -> f32 {
-                (v + span * scale * (rr.standard_normal() as f32)).clamp(lo, hi)
-            };
-            // First 12 indices do focused single-coordinate proposals; remaining do 3-coord moves.
-            let mask: u16 = if idx < 12 {
-                1u16 << idx
-            } else {
-                let a = (r.next_u64() as usize) % 12;
-                let b = (r.next_u64() as usize) % 12;
-                let c = (r.next_u64() as usize) % 12;
-                (1u16 << a) | (1u16 << b) | (1u16 << c)
-            };
-            if (mask & (1 << 0)) != 0 {
-                t.sprt_lock_scale = step(t.sprt_lock_scale, 0.10, 0.35, 0.85, r);
-            }
-            if (mask & (1 << 1)) != 0 {
-                t.pooled_contrast_gate = step(t.pooled_contrast_gate, 0.65, 1.80, 5.50, r);
-            }
-            if (mask & (1 << 2)) != 0 {
-                t.tile_contrast_gate = step(t.tile_contrast_gate, 0.70, 2.80, 6.50, r);
-            }
-            if (mask & (1 << 3)) != 0 {
-                t.periodic_sec_gate = step(t.periodic_sec_gate, 0.10, 0.45, 0.90, r);
-            }
-            if (mask & (1 << 4)) != 0 {
-                t.fg_cluster_ratio = step(t.fg_cluster_ratio, 0.07, 0.16, 0.45, r);
-            }
-            if (mask & (1 << 5)) != 0 {
-                t.cdaf_prom_snr = step(t.cdaf_prom_snr, 1.10, 3.00, 9.00, r);
-            }
-            if (mask & (1 << 6)) != 0 {
-                t.flyby_step_pulses = step(t.flyby_step_pulses, 3.20, 10.0, 26.0, r);
-            }
-            if (mask & (1 << 7)) != 0 {
-                t.sm23_min_ev = step(t.sm23_min_ev, 0.90, 2.50, 6.80, r);
-            }
-            if (mask & (1 << 8)) != 0 {
-                t.kalman_innov_gate = step(t.kalman_innov_gate, 0.45, 1.10, 3.40, r);
-            }
-            if (mask & (1 << 9)) != 0 {
-                t.kalman_lead_gain = step(t.kalman_lead_gain, 0.18, 0.50, 1.25, r);
-            }
-            if (mask & (1 << 10)) != 0 {
-                t.initial_slew_damping = step(t.initial_slew_damping, 0.03, 0.92, 1.02, r);
-            }
-            if (mask & (1 << 11)) != 0 {
-                t.stack_target_scale = step(t.stack_target_scale, 0.18, 0.70, 1.55, r);
-            }
-            t
+    let perturb = |base: FrontierTune, idx: usize, scale: f32, r: &mut SimRng| -> FrontierTune {
+        let mut t = base;
+        let step = |v: f32, span: f32, lo: f32, hi: f32, rr: &mut SimRng| -> f32 {
+            (v + span * scale * (rr.standard_normal() as f32)).clamp(lo, hi)
         };
+        // First 12 indices do focused single-coordinate proposals; remaining do 3-coord moves.
+        let mask: u16 = if idx < 12 {
+            1u16 << idx
+        } else {
+            let a = (r.next_u64() as usize) % 12;
+            let b = (r.next_u64() as usize) % 12;
+            let c = (r.next_u64() as usize) % 12;
+            (1u16 << a) | (1u16 << b) | (1u16 << c)
+        };
+        if (mask & (1 << 0)) != 0 {
+            t.sprt_lock_scale = step(t.sprt_lock_scale, 0.10, 0.35, 0.85, r);
+        }
+        if (mask & (1 << 1)) != 0 {
+            t.pooled_contrast_gate = step(t.pooled_contrast_gate, 0.65, 1.80, 5.50, r);
+        }
+        if (mask & (1 << 2)) != 0 {
+            t.tile_contrast_gate = step(t.tile_contrast_gate, 0.70, 2.80, 6.50, r);
+        }
+        if (mask & (1 << 3)) != 0 {
+            t.periodic_sec_gate = step(t.periodic_sec_gate, 0.10, 0.45, 0.90, r);
+        }
+        if (mask & (1 << 4)) != 0 {
+            t.fg_cluster_ratio = step(t.fg_cluster_ratio, 0.07, 0.16, 0.45, r);
+        }
+        if (mask & (1 << 5)) != 0 {
+            t.cdaf_prom_snr = step(t.cdaf_prom_snr, 1.10, 3.00, 9.00, r);
+        }
+        if (mask & (1 << 6)) != 0 {
+            t.flyby_step_pulses = step(t.flyby_step_pulses, 3.20, 10.0, 26.0, r);
+        }
+        if (mask & (1 << 7)) != 0 {
+            t.sm23_min_ev = step(t.sm23_min_ev, 0.90, 2.50, 6.80, r);
+        }
+        if (mask & (1 << 8)) != 0 {
+            t.kalman_innov_gate = step(t.kalman_innov_gate, 0.45, 1.10, 3.40, r);
+        }
+        if (mask & (1 << 9)) != 0 {
+            t.kalman_lead_gain = step(t.kalman_lead_gain, 0.18, 0.50, 1.25, r);
+        }
+        if (mask & (1 << 10)) != 0 {
+            t.initial_slew_damping = step(t.initial_slew_damping, 0.03, 0.92, 1.02, r);
+        }
+        if (mask & (1 << 11)) != 0 {
+            t.stack_target_scale = step(t.stack_target_scale, 0.18, 0.70, 1.55, r);
+        }
+        t
+    };
 
     for it in 0..cfg.tune_iters {
         let progress = (it as f32) / (cfg.tune_iters.max(1) as f32);
@@ -3900,7 +3945,12 @@ pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError
                 )?;
                 let af_ap = spec.optics.max_aperture_f;
                 let mut scenes = par_map_indexed(&patches, cfg.threads, |_, p| {
-                    PreparedRgbdScene::new_with_um_per_pulse(p, &spec, af_ap, GR4_UM_PER_PULSE)
+                    PreparedRgbdScene::new_with_um_per_pulse(
+                        p,
+                        &spec,
+                        af_ap,
+                        gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
+                    )
                 });
                 let _ = attach_real_core3_vision_priors(cfg, &manifest, &mut scenes)?;
                 let stopped = if (cfg.shooting_aperture_f - af_ap).abs() > 1e-6 {
@@ -3909,7 +3959,7 @@ pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError
                             p,
                             &spec,
                             cfg.shooting_aperture_f,
-                            GR4_UM_PER_PULSE,
+                            gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
                         )
                     }))
                 } else {
@@ -4110,7 +4160,7 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
         );
 
         let is_pre_s1_fam = |fid: &str| {
-            fid == Gr4FrontierRung::F6PreS1Mode0.id() || fid == Gr4FrontierRung::F7PreS1Mode0.id()
+            fid == FrontierRung::F6PreS1Mode0.id() || fid == FrontierRung::F7PreS1Mode0.id()
         };
 
         for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {

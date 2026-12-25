@@ -6,6 +6,7 @@ mod eval2d;
 mod metrics;
 mod optimize;
 pub mod pareto;
+pub mod profile_eval;
 mod vision_af;
 
 pub use eval2d::{
@@ -30,6 +31,11 @@ pub use pareto::{
     ParetoBenchmark, ParetoConfig, ParetoError, ParetoPoint, ParetoSplit, SliceGapRow,
     DEFAULT_FALSE_LOCK_CAP_PCT, DEFAULT_REGIME_TOTAL_SEEDS, DEFAULT_T_S2_CAPTURE_OVERHEAD_MS,
     FROZEN_PRESETS,
+};
+pub use profile_eval::{
+    benchmark_camera_profile, evaluate_profile_controller, phase_detect_tag, run_profile_trial,
+    summarize_profile_trials, ProfileBenchReport, ProfileEvalOptions, ProfileModeRow,
+    ProfileScenarioKind, ProfileScorecard, ProfileTrialOutcome,
 };
 pub use vision_af::{
     format_vision_af_markdown, human_scene_depth_planes, run_vision_af_benchmark,

@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use gr_af_hooks::{
+use gr_fw_hooks::{
     build_gr3_zaf_conf_neon_cave, CaveIsa, CaveToolchain, ZafConfConfig,
     GR3_SW_FOCUS_LIMITER_HOOK_VA, GR3_ZAF_CONF_HOOK_SHA256, GR3_ZAF_CONF_HOOK_VA,
 };
@@ -491,7 +491,7 @@ fn differential_cpp17_neon_caves_and_rtos_af_step_loop_preserve_disk_firmware() 
             right_waveform: r,
             shift_px: 0,
             mode_index: 0,
-            cave_config: cfg,
+            fixed_config: cfg,
         };
         let s = stock_step.step(&input).unwrap();
         let p = patch_step.step(&input).unwrap();
@@ -522,7 +522,7 @@ fn differential_cpp17_neon_caves_and_rtos_af_step_loop_preserve_disk_firmware() 
     // `ld/gr3_v221_syms.ld` (ARM `BLX (A2)` @ `0x533f4a6c` -> Thumb-2 cave @
     // `0x53002201` -> Thumb-2 `BLX (T2)` into stock ARM `0x533f136c` -> `BX LR`).
     {
-        use gr_af_hooks::{
+        use gr_fw_hooks::{
             gr3_v221_syms_path, hooks_root_dir, CaveBuildSpec, CaveIsa, CaveToolchain,
             CompiledCave, FocusLimitMode, SwFocusLimiterConfig, GR3_SW_FOCUS_LIMITER_CAVE_MAX,
             GR3_SW_FOCUS_LIMITER_CAVE_VA, GR3_SW_FOCUS_LIMITER_HOOK_SHA256,
@@ -624,7 +624,7 @@ fn differential_cpp17_neon_caves_and_rtos_af_step_loop_preserve_disk_firmware() 
         // Also run real GR3 `gr_cave_zaf_conf_neon` -> stock `0x533eaa54` with `lag = 2`
         // and `pairs = 24` (multiple of 8 so stock masked NEON tail fits exactly) placed
         // flush against unmapped `0x5f14_0000`.
-        let zaf3_cave = gr_af_hooks::build_gr3_zaf_conf_neon_cave(&tc).unwrap();
+        let zaf3_cave = gr_fw_hooks::build_gr3_zaf_conf_neon_cave(&tc).unwrap();
         let mut zov = PatchOverlay::new();
         zov.add_compiled_cave(&zaf3_cave);
         let mut hz = RtosHarness::new(zov.apply(&gr3_stock).unwrap().image).unwrap();

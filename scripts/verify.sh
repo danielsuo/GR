@@ -58,17 +58,18 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p gr-af-vision -p gr-core3-qemu --target "${ARM_TARGET}" --all-targets -- -D warnings
 cargo clippy -p gr-fw --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features -- -D warnings
-cargo clippy -p gr-af-core --no-default-features --features cave-abi -- -D warnings
+cargo clippy -p gr-af-core --no-default-features --features embedded-abi -- -D warnings
 cargo clippy -p gr-af-core --all-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features --target "${ARM_TARGET}" -- -D warnings
-cargo clippy -p gr-af-core --no-default-features --features cave-abi --target "${ARM_TARGET}" -- -D warnings
+cargo clippy -p gr-af-core --no-default-features --features embedded-abi --target "${ARM_TARGET}" -- -D warnings
 cargo clippy -p gr-af-vision --no-default-features -- -D warnings
 cargo clippy -p gr-af-vision --no-default-features --features neon --target "${ARM_TARGET}" -- -D warnings
 cargo clippy -p gr-af-vision --no-default-features --features alloc,neon --target "${ARM_TARGET}" -- -D warnings
-PYTHONPYCACHEPREFIX="${TMP_DIR}/pycache" python3 -m py_compile train/*.py scripts/*.py
+PYTHONPYCACHEPREFIX="${TMP_DIR}/pycache" python3 -m py_compile train/*.py scripts/*.py af/scripts/*.py
 
 echo "=== [3/8] cargo test --workspace & hermetic Unicorn/C++17-cave selftest (GR_FW_DIR unset) ==="
 python3 -B "${ROOT_DIR}/scripts/train_phase_conf_mlp.py" --check
+python3 -B "${ROOT_DIR}/af/scripts/test_pipeline_smoke.py"
 env -u GR_FW_DIR cargo test --workspace
 env -u GR_FW_DIR cargo run -p gr-sim-cpu-rtos --bin gr-rtos-emu -- selftest --json > "${TMP_DIR}/rtos_hermetic.json"
 python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["all_passed"] and d["hermetic_unicorn_neon_cpp_cave_ok"] and d["firmware_checks"] is None, d' "${TMP_DIR}/rtos_hermetic.json"
@@ -94,7 +95,7 @@ assert sm["weights_holdout_scenes_used"] == 0 and len(sm["bodies"]) == 3
 print("UNICORN A7RTOS OK: 3 firmwares selftest + 3 C++17/NEON cave diff suites + 2D fixture coupled smoke, 0 violations")
 PY
 
-echo "=== [5/8] Core 3 ARMv7-A Cortex-A7 NEON + HTTP Range/206 parity ==="
+echo "=== [5/8] ARMv7-A Cortex-A7 NEON + HTTP Range/206 parity ==="
 cargo test -p gr-af-vision -p gr-core3-qemu --target "${ARM_TARGET}"
 cargo test --release -p gr-af-vision --target "${ARM_TARGET}"
 cargo build --release -p gr-core3-qemu --bin gr-core3-parity
@@ -156,7 +157,7 @@ PY
 GR_VERIFY_DATA_DIR="${DATA_DIR}" QEMU_ARM="${QEMU_ARM}" OBJDUMP="${OBJDUMP}" \
   "${ROOT_DIR}/scripts/verify_vision_arm.sh"
 QEMU_ARM="${QEMU_ARM}" OBJDUMP="${OBJDUMP}" \
-  "${ROOT_DIR}/scripts/verify_gr4_neon_arm.sh" --json-out "${TMP_DIR}/gr4_neon_arm.json"
+  "${ROOT_DIR}/scripts/verify_afnn_neon_arm.sh" --json-out "${TMP_DIR}/afnn_neon_arm.json"
 
 echo "=== [6/8] 14-regime AF benchmark via gr-sim (14,000 holdout/camera, <5s, byte-identical) ==="
 cargo build --release -p gr-sim-eval --bin gr-sim

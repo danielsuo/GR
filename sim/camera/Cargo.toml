@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Ricoh GR III/IIIx/IV camera physics plant: optics, stepper+backlash, 1D PDAF/CDAF STAT, noise, and SR gyro"
+description = "Camera-agnostic & Ricoh GR autofocus physics plant: optics, actuator+backlash, PDAF/Dual-Pixel/CDAF readout, sensor noise, and IMU/IBIS"
 
 [dependencies]
 gr-af-core = { path = "../../af/core" }
@@ -12,6 +12,7 @@ gr-fw = { path = "../../fw" }
 serde = { workspace = true, features = ["std"] }
 serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

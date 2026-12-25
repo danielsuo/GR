@@ -1,8 +1,8 @@
 #[cfg(all(feature = "alloc", not(feature = "std")))]
 use crate::math::FloatExt;
+use crate::profile::{ActuatorSpec, CameraProfile, OperatingKnob, OperatingMode};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-use gr_fw::{CameraSpec, LensSpec};
 use serde::{Deserialize, Serialize};
 
 /// Nominal high-frequency CDAF Gaussian half-width (`σ_hi`) in micrometers at f/2.8.
@@ -77,7 +77,7 @@ impl AfFrameRateTier {
         }
     }
 
-    /// Representative row index into `gr_fw::CafTable` (`[High0, High1, Mid, Low, SL0, SL1]`).
+    /// Representative row index into `crate::ContrastScanSpec` (`[High0, High1, Mid, Low, SL0, SL1]`).
     pub const fn caf_row(self) -> usize {
         match self {
             Self::High => 0,
@@ -107,19 +107,20 @@ pub enum FocusLimiter {
 impl FocusLimiter {
     /// Returns `[min_um, max_um]` optical extension bounds. When `macro_mode` is active,
     /// automatically overrides to the full stroke.
-    pub fn bounds_um(self, spec: &CameraSpec, macro_mode: bool) -> (f64, f64) {
-        let full_max = spec.optics.normal_stroke_um();
+    pub fn bounds_um(self, profile: &CameraProfile, macro_mode: bool) -> (f64, f64) {
+        let full_max = profile.lens.normal_stroke_um();
+        let mfd_m = profile.lens.min_focus_distance_m();
         if macro_mode {
             return (0.0, full_max);
         }
         let near_m = match self {
             Self::Full => return (0.0, full_max),
-            Self::Street => 0.80,
-            Self::Portrait => 0.50,
-            Self::Zone => 1.50,
-            Self::CustomNearM(m) => m.max(spec.optics.mfd_normal_m),
+            Self::Street => 0.80_f64.max(mfd_m),
+            Self::Portrait => 0.50_f64.max(mfd_m),
+            Self::Zone => 1.50_f64.max(mfd_m),
+            Self::CustomNearM(m) => m.max(mfd_m),
         };
-        (0.0, spec.optics.extension_um(near_m).clamp(0.0, full_max))
+        (0.0, profile.lens.extension_um(near_m).clamp(0.0, full_max))
     }
 }
 
@@ -184,7 +185,7 @@ pub struct CdafDetail {
     pub clipped_fraction: f64,
 }
 
-/// Dual-band SC2000A `STAT` CDAF contrast focus-value observation.
+/// Dual-band ISP `STAT` CDAF contrast focus-value observation.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CdafSample {
     /// High-frequency bandpass contrast integral (`H1`).
@@ -409,10 +410,11 @@ pub enum AfCommand {
 }
 
 /// Static per-shot configuration known to the camera controller before half-press.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[cfg_attr(feature = "alloc", derive(Deserialize))]
 pub struct ControllerContext {
-    pub spec: CameraSpec,
-    /// Calibrated nominal µm/pulse mapping (`spec.nominal_um_per_pulse()` by default).
+    pub profile: CameraProfile,
+    /// Calibrated nominal µm/pulse mapping (`profile.nominal_um_per_step()` by default).
     pub um_per_pulse: f64,
     pub aperture_f: f64,
     /// User-selected Snap Focus distance in meters (e.g. `2.0`).
@@ -421,20 +423,57 @@ pub struct ControllerContext {
     pub macro_mode: bool,
     /// Leaf-shutter release lag from AF finish to exposure midpoint in milliseconds.
     pub shutter_lag_ms: f64,
+    /// Optional Pareto operating mode / continuous speed-vs-quality override.
+    pub operating_knob: Option<OperatingKnob>,
 }
 
-/// Computes a canonical `+1` (`Near`) flank approach: returns `Some(via_pulse)` when a
-/// pullback is needed so the final leg always finishes moving `Near` with the deadband
-/// fully taken up, canceling both `nominal_lash` and unknown drift `ε_B <= margin_pulses`.
+impl ControllerContext {
+    /// Builds a default wide-open [`ControllerContext`] directly from `profile`.
+    pub fn new(profile: &CameraProfile) -> Self {
+        Self {
+            profile: *profile,
+            um_per_pulse: profile.nominal_um_per_step(),
+            aperture_f: profile.lens.min_f_number,
+            snap_distance_m: profile.body.default_snap_distance_m(),
+            macro_mode: false,
+            shutter_lag_ms: profile.body.shutter_lag_ms(),
+            operating_knob: None,
+        }
+    }
+
+    pub fn with_aperture(mut self, f_number: f64) -> Self {
+        self.aperture_f = self.profile.lens.clamp_f_number(f_number);
+        self
+    }
+
+    pub const fn with_operating_mode(mut self, mode: OperatingMode) -> Self {
+        self.operating_knob = Some(OperatingKnob::from_mode(mode));
+        self
+    }
+
+    pub const fn with_operating_knob(mut self, knob: OperatingKnob) -> Self {
+        self.operating_knob = Some(knob);
+        self
+    }
+}
+
+/// Computes a canonical `+1` (`Near`) flank approach when `actuator` has significant
+/// mechanical backlash (`actuator.requires_anti_backlash()`): returns `Some(via_pulse)` when a
+/// pullback is needed so the final leg always finishes moving `Near` with the deadband fully
+/// taken up, canceling both nominal backlash and unknown drift `<= margin_pulses`. Returns `None`
+/// automatically on low-backlash VCM / linear / piezo actuators.
 pub fn plan_canonical_near_via(
-    lens: &LensSpec,
+    actuator: &ActuatorSpec,
     current_motor_pulse: i32,
     current_dir: MotorDir,
     target_pulse: i32,
     margin_pulses: i32,
 ) -> Option<i32> {
-    let target = lens.clamp_pulse(target_pulse);
-    let lash = i32::from(lens.backlash_pulses);
+    if !actuator.requires_anti_backlash() {
+        return None;
+    }
+    let target = actuator.clamp_pos(target_pulse);
+    let lash = actuator.nominal_backlash_steps_i32();
     let margin = margin_pulses.max(0);
     let needs_pullback = match current_dir {
         MotorDir::Near => target < current_motor_pulse,
@@ -442,7 +481,7 @@ pub fn plan_canonical_near_via(
         MotorDir::Far => target < current_motor_pulse + lash + margin,
     };
     if needs_pullback {
-        let via = lens.clamp_pulse(target - lash - margin);
+        let via = actuator.clamp_pos(target - lash - margin);
         (via < target).then_some(via)
     } else {
         None

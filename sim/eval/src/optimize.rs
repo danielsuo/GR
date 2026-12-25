@@ -1,5 +1,5 @@
 use crate::metrics::{evaluate_suite, RegimeScorecard, Scorecard, SeedSplit};
-use gr_af_core::{CandidateController, CandidateParams};
+use gr_af_core::{HybridAfController, HybridAfParams};
 use gr_fw::{CameraModel, CameraSpec};
 use gr_sim_camera::{ForwardOpticsEvaluator, SimRng};
 use serde::{Deserialize, Serialize};
@@ -79,13 +79,13 @@ pub struct HillClimbReport {
     pub best_train_score: f64,
     pub initial_val_score: f64,
     pub selected_val_score: f64,
-    pub selected_params: CandidateParams,
+    pub selected_params: HybridAfParams,
     /// Evaluated **once** on `split.locked_holdout()` after `val` selection completes.
     pub holdout_scorecard: Scorecard,
     pub holdout_per_regime: Vec<RegimeScorecard>,
 }
 
-fn mutate_params(base: CandidateParams, spec: &CameraSpec, rng: &mut SimRng) -> CandidateParams {
+fn mutate_params(base: HybridAfParams, spec: &CameraSpec, rng: &mut SimRng) -> HybridAfParams {
     let mut p = base;
     match rng.int_inclusive(0, 7) {
         0 => p.alpha1 += rng.normal(0.0, 0.05),
@@ -97,7 +97,7 @@ fn mutate_params(base: CandidateParams, spec: &CameraSpec, rng: &mut SimRng) -> 
         6 => p.cdaf_step_dof += rng.normal(0.0, 0.15),
         _ => p.budget_ms += rng.normal(0.0, 45.0),
     }
-    p.clamped_for(spec)
+    p.clamped_for(gr_sim_camera::profile_for_model(spec.model))
 }
 
 /// Runs deterministic stochastic hill-climbing strictly on `cfg.split.train()`, selects the
@@ -105,14 +105,14 @@ fn mutate_params(base: CandidateParams, spec: &CameraSpec, rng: &mut SimRng) -> 
 /// `cfg.split.locked_holdout()` exactly once for the final report.
 pub fn hill_climb(
     spec: CameraSpec,
-    initial: CandidateParams,
+    initial: HybridAfParams,
     cfg: &HillClimbConfig,
     optics: &dyn ForwardOpticsEvaluator,
 ) -> HillClimbReport {
     let mut rng = SimRng::from_seed(cfg.optimizer_seed);
-    let init = initial.clamped_for(&spec);
+    let init = initial.clamped_for(gr_sim_camera::profile_for_model(spec.model));
 
-    let mut ctrl = CandidateController::new(init);
+    let mut ctrl = HybridAfController::new(init);
     let (init_train_sc, _) = evaluate_suite(spec, cfg.split.train(), optics, &mut ctrl);
     let initial_train_score = objective_score(&init_train_sc, &cfg.weights);
 
@@ -124,7 +124,7 @@ pub fn hill_climb(
     // Phase 1: tune exclusively on `train`.
     for _ in 0..cfg.iterations {
         let proposal = mutate_params(best_train_params, &spec, &mut rng);
-        let mut cand = CandidateController::new(proposal);
+        let mut cand = HybridAfController::new(proposal);
         let (sc, _) = evaluate_suite(spec, cfg.split.train(), optics, &mut cand);
         let score = objective_score(&sc, &cfg.weights);
         if score > best_train_score + 1e-6 {
@@ -140,7 +140,7 @@ pub fn hill_climb(
     let mut selected_val_score = f64::NEG_INFINITY;
     let mut selected_params = init;
     for (idx, &params) in checkpoints.iter().enumerate() {
-        let mut cand = CandidateController::new(params);
+        let mut cand = HybridAfController::new(params);
         let (val_sc, _) = evaluate_suite(spec, cfg.split.val(), optics, &mut cand);
         let val_score = objective_score(&val_sc, &cfg.weights);
         if idx == 0 {
@@ -153,7 +153,7 @@ pub fn hill_climb(
     }
 
     // Phase 3: single untouched evaluation on `locked_holdout`.
-    let mut final_ctrl = CandidateController::new(selected_params);
+    let mut final_ctrl = HybridAfController::new(selected_params);
     let (holdout_scorecard, holdout_per_regime) =
         evaluate_suite(spec, cfg.split.locked_holdout(), optics, &mut final_ctrl);
 
@@ -182,7 +182,8 @@ mod tests {
     fn hill_climb_is_byte_identical_clamps_bounds_and_never_peeks_holdout() {
         let optics = AnalyticDefocusOptics::default();
         let spec = CameraModel::Kb609.spec(); // 1500 pps cap (strictest of the 3 bodies)
-        let mut unsafe_init = CandidateParams::for_spec(&spec);
+        let mut unsafe_init =
+            HybridAfParams::for_profile(gr_sim_camera::profile_for_model(spec.model));
         unsafe_init.slew_pps = 9999;
         unsafe_init.scan_pps = 5000;
         unsafe_init.seat_margin_pulses = 500;

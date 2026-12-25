@@ -6,7 +6,7 @@
 //! - **Stage A (`Tier 1`)**: Zero-flash RAM-resident service over USB-C CDC-ACM
 //!   (`/dev/ttyGS0`) or 5 GHz 11ax stream, implementing lock-free double-buffered
 //!   `< 50 ms` `GR4N v1` quantized NEON model + `TuneVector` hot-swap (full IEEE
-//!   CRC-32 + `Gr4nModel::parse` validation before atomic active-slot flip; corrupt
+//!   CRC-32 + `AfnnModel::parse` validation before atomic active-slot flip; corrupt
 //!   or malformed blobs are rejected with zero disruption to the live slot) and
 //!   real Cortex-A7 NEON `GR4N v1` inference benchmarking with bit-exact
 //!   `output_crc32` parity across `x86_64` and `armv7-unknown-linux-musleabihf` / `gnueabihf`.
@@ -26,12 +26,12 @@ use gr_af_hil::{
     LiveViewObs, PhaseStripObs, RawStillAnchor, SafetyViolationKind, SimTransport, StepReceipt,
     TetherError, TetherTier, TetherTransport, TrialOutcome, TrialRequest, TuneVector,
 };
-use gr_af_vision::gr4_neon::container::{
-    Gr4nBuilder, Gr4nBuilderConfig, Gr4nModel, LayerDesc, ModelSlot, OpKind, ParamBlob,
+use gr_af_vision::afnn::container::{
+    AfnnBuilder, AfnnBuilderConfig, AfnnModel, LayerDesc, ModelSlot, OpKind, ParamBlob,
     PrecisionTag, TensorDtype, TENSOR_FLAG_INPUT, TENSOR_FLAG_OUTPUT,
 };
-use gr_af_vision::gr4_neon::ops::Activation;
-use gr_af_vision::gr4_neon::{AlignedVec, Requant32};
+use gr_af_vision::afnn::ops::Activation;
+use gr_af_vision::afnn::{AfnnError, AlignedVec, Requant32};
 
 use crate::mailbox::{
     CaveStatus, Gr4Mailbox, MailboxHeader, GR4_DEFAULT_HB_TIMEOUT_MS, GR4_MAX_HB_TIMEOUT_MS,
@@ -115,7 +115,7 @@ impl ModelSlotBuf {
 }
 
 /// Double-buffered RAM-only `GR4N v1` store (stage into `1 - active`, validate
-/// CRC-32 + full `Gr4nModel::parse`, then publish via `Release` atomic store).
+/// CRC-32 + full `AfnnModel::parse`, then publish via `Release` atomic store).
 pub struct DoubleBufferedGr4nStore {
     slots: [ModelSlotBuf; 2],
     active: AtomicUsize,
@@ -178,7 +178,7 @@ impl DoubleBufferedGr4nStore {
         let mut aligned = AlignedVec::zeroed(payload.len());
         aligned.as_mut_slice().copy_from_slice(payload);
         let parsed =
-            Gr4nModel::parse(aligned.as_slice()).map_err(|e| TetherError::DeviceRejected {
+            AfnnModel::parse(aligned.as_slice()).map_err(|e| TetherError::DeviceRejected {
                 code: 4100,
                 message: format!("GR4N v1 verification failed (active model preserved): {e:?}"),
             })?;
@@ -213,7 +213,7 @@ impl DoubleBufferedGr4nStore {
             });
         }
         let model =
-            Gr4nModel::parse(slot.bytes.as_slice()).map_err(|e| TetherError::DeviceRejected {
+            AfnnModel::parse(slot.bytes.as_slice()).map_err(|e| TetherError::DeviceRejected {
                 code: 4102,
                 message: format!("active GR4N slot re-parse error: {e:?}"),
             })?;
@@ -284,7 +284,7 @@ impl DoubleBufferedGr4nStore {
     }
 }
 
-fn seed_gr4n_inputs(model: &Gr4nModel<'_>, arena: &mut [u8], seed: u64) -> Result<(), TetherError> {
+fn seed_gr4n_inputs(model: &AfnnModel<'_>, arena: &mut [u8], seed: u64) -> Result<(), TetherError> {
     arena.fill(0);
     let mut state = seed ^ 0x4752_344E_AF01_6899;
     for ti in 0..model.header().num_tensors {
@@ -322,7 +322,7 @@ fn seed_gr4n_inputs(model: &Gr4nModel<'_>, arena: &mut [u8], seed: u64) -> Resul
     Ok(())
 }
 
-fn hash_gr4n_outputs(model: &Gr4nModel<'_>, arena: &[u8]) -> Result<u32, TetherError> {
+fn hash_gr4n_outputs(model: &AfnnModel<'_>, arena: &[u8]) -> Result<u32, TetherError> {
     let mut h = crc32fast::Hasher::new();
     for ti in 0..model.header().num_tensors {
         let td = model.tensor(ti).map_err(|e| TetherError::DeviceRejected {
@@ -355,7 +355,7 @@ fn next_sm64(mut x: u64) -> u64 {
 /// model exercising real Cortex-A7 NEON `U0aCostVolU16` (14-bit `u16` PDAF SAD/SSD cost
 /// volume) + `K1aW8A8` 1x1 INT8 pointwise GEMM + INT8->INT32 `LinearHead`.
 pub fn build_reference_split_pupil_gr4n(seed: u64) -> Result<AlignedVec, TetherError> {
-    let mut b = Gr4nBuilder::new(Gr4nBuilderConfig::simple(ModelSlot::SplitPupilNet));
+    let mut b = AfnnBuilder::new(AfnnBuilderConfig::simple(ModelSlot::SplitPupilNet));
     let tl = map_gr4n(b.add_tensor((1, 64, 1), TensorDtype::U16, TENSOR_FLAG_INPUT))?;
     let tr = map_gr4n(b.add_tensor((1, 96, 1), TensorDtype::U16, TENSOR_FLAG_INPUT))?;
     let tsad = map_gr4n(b.add_tensor((1, 33, 1), TensorDtype::U32, TENSOR_FLAG_OUTPUT))?;
@@ -413,7 +413,7 @@ pub fn build_reference_split_pupil_gr4n(seed: u64) -> Result<AlignedVec, TetherE
     map_gr4n(b.build())
 }
 
-fn map_gr4n<T>(r: Result<T, gr_af_vision::gr4_neon::Gr4NeonError>) -> Result<T, TetherError> {
+fn map_gr4n<T>(r: Result<T, AfnnError>) -> Result<T, TetherError> {
     r.map_err(|e| TetherError::Protocol(format!("GR4N build error: {e:?}")))
 }
 

@@ -4,7 +4,7 @@
 //!
 //! No method in this module ever touches disk or emits a flashable firmware.
 
-use gr_af_hooks::{CaveIsa, CompiledCave};
+use gr_fw_hooks::{CaveIsa, CompiledCave};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PatchError;

@@ -1,9 +1,9 @@
 //! Typed harnesses for verified stock ARM32 + VFPv4 + NEON AF, lens, and
 //! runtime model-ID routines in Ricoh GR III `v2.21`, GR IIIx `v1.71`, and
 //! GR IV `v1.21` `A7RTOS`, plus runtime config helpers for the compiled
-//! freestanding C++17 code caves in `gr-af-hooks`.
+//! freestanding C++17 code caves in `gr-fw-hooks`.
 
-use gr_af_hooks::{
+use gr_fw_hooks::{
     SwFocusLimiterConfig, SwFocusLimiterTelemetry, ZafConfConfig, ZafConfTelemetry,
     SW_FOCUS_LIMITER_CFG_VA, SW_FOCUS_LIMITER_TEL_VA, ZAF_CONF_CFG_VA, ZAF_CONF_TEL_VA,
 };

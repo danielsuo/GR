@@ -173,7 +173,7 @@ def check_af_isolation(root: Path) -> None:
     for pid in ws_ids:
         name = pkg_names[pid]
         trans = reachable(pid)
-        if name in ("gr-fw", "gr-wasm", "gr-cli", "gr-af-core", "gr-af-hooks", "gr-af-vision"):
+        if name in ("gr-fw", "gr-wasm", "gr-cli", "gr-af-core", "gr-fw-hooks", "gr-af-vision"):
             for dep_name in sorted(trans):
                 if (
                     dep_name.startswith("gr-sim-")
@@ -183,6 +183,12 @@ def check_af_isolation(root: Path) -> None:
                     raise SystemExit(
                         f"FAIL: {name} must not depend (directly or transitively) on {dep_name}"
                     )
+        if name in ("gr-af-core", "gr-af-vision"):
+            for dep_name in sorted(trans):
+                if dep_name in ("gr-fw", "gr-fw-hooks") or dep_name.startswith("gr-fw-"):
+                    raise SystemExit(
+                        f"FAIL: camera-agnostic {name} must not depend on firmware crate {dep_name}"
+                    )
         if name != "gr-sim-cpu-rtos":
             for dep_name in sorted(trans):
                 if dep_name.startswith("unicorn"):
@@ -190,6 +196,48 @@ def check_af_isolation(root: Path) -> None:
                         f"FAIL: {name} must not depend (directly or transitively) on GPL "
                         f"{dep_name} (confined strictly to gr-sim-cpu-rtos)"
                     )
+
+    if (root / "af" / "hooks").exists():
+        raise SystemExit("FAIL: af/hooks must live under fw/hooks (af/ stays firmware-free)")
+
+    fw_va_re = re.compile(
+        r"\b0x(?:5_?0_?a_?c|5_?3_?[0-9a-f]_?[0-9a-f]|5_?4_?4_?1|5_?f_?1_?3)"
+        r"(?:_?[0-9a-f]){4}(?:_?[ui](?:8|16|32|64|size))?\b",
+        re.IGNORECASE,
+    )
+    fw_sym_re = re.compile(
+        r"\b(?:fwdc\d+[a-z]?|BOOTPARA|DRAMPARA|PARTPARA|FDRVPARA|SRIC|"
+        r"ZafWaveData|SetFocusCtrlMode|EnableAfDebugDataSave|CAF_Debug|"
+        r"A7RTOS|SC2000A|KB588|KB609|KB636|gr4_v121|gr3_v221|gr3x_v171|gr4_neon|gr4_cave)\b"
+    )
+    fw_reg_re = re.compile(
+        r"\bMDSEL\s*=\s*0x[0-9a-fA-F]+|\[(?:cvcs|lvp)\s*\+\s*0x[0-9a-fA-F]+\]"
+    )
+    # FIPS 180-4 SHA-256 round constant K[43] = floor(2^32 * cbrt(193)) = 0x53380d13.
+    fw_va_allow = {"0x53380d13"}
+    for sub in ("af/core", "af/vision", "af/profiles"):
+        base = root / sub
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if not p.is_file() or p.suffix not in (".rs", ".toml", ".S", ".s", ".h", ".c"):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            rel = p.relative_to(root)
+            for m in fw_va_re.finditer(txt):
+                norm = re.sub(r"[ui](?:8|16|32|64|size)$", "", m.group(0).replace("_", "").lower())
+                if norm not in fw_va_allow:
+                    raise SystemExit(
+                        f"FAIL: firmware address {m.group(0)} leaked into camera-agnostic {rel}"
+                    )
+            if m := fw_sym_re.search(txt):
+                raise SystemExit(
+                    f"FAIL: firmware symbol {m.group(0)} leaked into camera-agnostic {rel}"
+                )
+            if m := fw_reg_re.search(txt):
+                raise SystemExit(
+                    f"FAIL: firmware register offset {m.group(0)} leaked into camera-agnostic {rel}"
+                )
 
 
 def check_no_git_tags(root: Path) -> None:

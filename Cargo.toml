@@ -2,12 +2,12 @@
 resolver = "2"
 members = [
     "fw",
+    "fw/hooks",
     "cli",
     "wasm",
     "af/core",
     "af/data",
     "af/hil",
-    "af/hooks",
     "af/vision",
     "fw/hil/ricoh_gr4",
     "sim/camera",
@@ -37,6 +37,7 @@ serde_json = { version = "1.0", features = ["float_roundtrip"] }
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2.0"
+toml = "1.2"
 unicorn-engine = { version = "=2.1.5", default-features = false, features = ["arch_arm"] }
 wasm-bindgen = "=0.2.130"
 

@@ -1,5 +1,5 @@
-//! Zero-dependency assembler driver for `gr4_neon_a7.S` (and the separate
-//! raw-asm AAPCS-VFP verifier `gr4_aapcs_check.S`) on 32-bit ARM targets with
+//! Zero-dependency assembler driver for `afnn_neon_a7.S` (and the separate
+//! raw-asm AAPCS-VFP verifier `afnn_aapcs_check.S`) on 32-bit ARM targets with
 //! `feature = "neon"`. No-op on `x86_64`, `wasm32`, and non-`neon` builds.
 
 use std::env;
@@ -58,8 +58,8 @@ fn assemble(clang: &str, target: &str, src: &Path, obj: &Path) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=asm/gr4_neon_a7.S");
-    println!("cargo:rerun-if-changed=asm/gr4_aapcs_check.S");
+    println!("cargo:rerun-if-changed=asm/afnn_neon_a7.S");
+    println!("cargo:rerun-if-changed=asm/afnn_aapcs_check.S");
     println!("cargo:rerun-if-env-changed=GR_ARM_CLANG");
     println!("cargo:rerun-if-env-changed=CLANG");
     println!("cargo:rerun-if-env-changed=GR_ARM_AR");
@@ -83,22 +83,22 @@ fn main() {
         &["llvm-ar-19", "llvm-ar-20", "llvm-ar-18", "llvm-ar", "ar"],
     );
 
-    let neon_obj = out_dir.join("gr4_neon_a7.o");
-    let aapcs_obj = out_dir.join("gr4_aapcs_check.o");
+    let neon_obj = out_dir.join("afnn_neon_a7.o");
+    let aapcs_obj = out_dir.join("afnn_aapcs_check.o");
     assemble(
         &clang,
         &target,
-        &manifest_dir.join("asm/gr4_neon_a7.S"),
+        &manifest_dir.join("asm/afnn_neon_a7.S"),
         &neon_obj,
     );
     assemble(
         &clang,
         &target,
-        &manifest_dir.join("asm/gr4_aapcs_check.S"),
+        &manifest_dir.join("asm/afnn_aapcs_check.S"),
         &aapcs_obj,
     );
 
-    let lib_path = out_dir.join("libgr4_neon_a7.a");
+    let lib_path = out_dir.join("libafnn_neon_a7.a");
     let _ = fs::remove_file(&lib_path);
     let status = Command::new(&ar)
         .arg("rcs")
@@ -108,9 +108,9 @@ fn main() {
         .status()
         .unwrap_or_else(|e| panic!("gr-af-vision: failed to spawn {ar}: {e}"));
     if !status.success() {
-        panic!("gr-af-vision: {ar} failed creating libgr4_neon_a7.a ({status})");
+        panic!("gr-af-vision: {ar} failed creating libafnn_neon_a7.a ({status})");
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=gr4_neon_a7");
+    println!("cargo:rustc-link-lib=static=afnn_neon_a7");
 }

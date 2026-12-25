@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use gr_af_hooks::{
+use gr_fw_hooks::{
     build_gr3_sw_focus_limiter_cave, build_gr3_zaf_conf_neon_cave, build_gr4_zaf_conf_neon_cave,
     CaveBuildError, CaveIsa, CaveToolchain, FocusLimitMode, SwFocusLimiterConfig,
     SwFocusLimiterTelemetry, ZafConfConfig, ZafConfTelemetry, GR3_SW_FOCUS_LIMITER_HOOK_SHA256,
@@ -90,7 +90,7 @@ pub struct ZafStepInput {
     pub right_waveform: Vec<u16>,
     pub shift_px: i16,
     pub mode_index: u8,
-    pub cave_config: ZafConfConfig,
+    pub fixed_config: ZafConfConfig,
 }
 
 /// Unified ZAF contrast/confidence output across GR III/IIIx and GR IV.
@@ -146,9 +146,9 @@ impl RtosAfStep for ZafContrastAfStep {
         let model = self.harness.image().model.ok_or_else(|| EmuError::Setup {
             detail: "ZafContrastAfStep requires a stock/patched GR firmware image".into(),
         })?;
-        let allow_tel = self.patched && input.cave_config.enabled;
+        let allow_tel = self.patched && input.fixed_config.enabled;
         if self.patched {
-            set_zaf_conf_config(&mut self.harness, input.cave_config)?;
+            set_zaf_conf_config(&mut self.harness, input.fixed_config)?;
         }
         let cpu_mhz = self.cpu_mhz();
 
@@ -225,7 +225,7 @@ impl RtosAfStep for ZafContrastAfStep {
 #[derive(Debug, Clone, Copy)]
 pub struct SwFocusLimiterStepInput {
     pub caf: CafFocusLimitInput,
-    pub cave_config: SwFocusLimiterConfig,
+    pub fixed_config: SwFocusLimiterConfig,
 }
 
 /// Output of one [`SwFocusLimiterAfStep`] invocation.
@@ -275,9 +275,9 @@ impl RtosAfStep for SwFocusLimiterAfStep {
     }
 
     fn step(&mut self, input: &Self::Input) -> Result<StepMeasurement<Self::Output>, EmuError> {
-        let allow_tel = self.patched && input.cave_config.enabled;
+        let allow_tel = self.patched && input.fixed_config.enabled;
         if self.patched {
-            set_sw_focus_limiter_config(&mut self.harness, input.cave_config)?;
+            set_sw_focus_limiter_config(&mut self.harness, input.fixed_config)?;
         }
         let caf = exec_gr3_caf_update_focus_limit(&mut self.harness, input.caf, allow_tel)?;
         let tel = if allow_tel {
@@ -430,7 +430,7 @@ fn run_gr3_sw_focus_limiter_suite(
             "exact stock match when cfg.enabled=false (0 telemetry writes)",
             SwFocusLimiterStepInput {
                 caf: base_caf,
-                cave_config: SwFocusLimiterConfig::disabled(),
+                fixed_config: SwFocusLimiterConfig::disabled(),
             },
             |s, p| {
                 s.caf.macro_limit_active == p.caf.macro_limit_active
@@ -446,7 +446,7 @@ fn run_gr3_sw_focus_limiter_suite(
             "activates MacroWindow (mode=1), clamps pulse 920->650, adds -8 reversal backlash -> 642",
             SwFocusLimiterStepInput {
                 caf: base_caf,
-                cave_config: SwFocusLimiterConfig {
+                fixed_config: SwFocusLimiterConfig {
                     enabled: true,
                     override_mode: FocusLimitMode::MacroWindow,
                     last_move_dir: 1,
@@ -480,7 +480,7 @@ fn run_gr3_sw_focus_limiter_suite(
                     far_side_flag: true,
                     ..base_caf
                 },
-                cave_config: SwFocusLimiterConfig {
+                fixed_config: SwFocusLimiterConfig {
                     enabled: true,
                     override_mode: FocusLimitMode::FarInfinity,
                     last_move_dir: 1,
@@ -510,7 +510,7 @@ fn run_gr3_sw_focus_limiter_suite(
             "never exceeds factory [0, 1022] optical bounds even with out-of-range config & backlash=99",
             SwFocusLimiterStepInput {
                 caf: base_caf,
-                cave_config: SwFocusLimiterConfig {
+                fixed_config: SwFocusLimiterConfig {
                     enabled: true,
                     override_mode: FocusLimitMode::NearPriority,
                     last_move_dir: -1,
@@ -639,7 +639,7 @@ fn run_zaf_conf_neon_suite(
                 right_waveform: noise_r.clone(),
                 shift_px: 0,
                 mode_index: 0,
-                cave_config: ZafConfConfig::disabled(),
+                fixed_config: ZafConfConfig::disabled(),
             },
             |s, p| {
                 s.gate_passed == p.gate_passed
@@ -656,7 +656,7 @@ fn run_zaf_conf_neon_suite(
                 right_waveform: edge_r,
                 shift_px: 0,
                 mode_index: 0,
-                cave_config: active_clean,
+                fixed_config: active_clean,
             },
             |s, p| {
                 let Some(t) = p.cave_telemetry else {
@@ -679,7 +679,7 @@ fn run_zaf_conf_neon_suite(
                 right_waveform: ramp_r,
                 shift_px: 0,
                 mode_index: 0,
-                cave_config: active_clean,
+                fixed_config: active_clean,
             },
             |s, p| {
                 let Some(t) = p.cave_telemetry else {
@@ -700,7 +700,7 @@ fn run_zaf_conf_neon_suite(
                 right_waveform: noise_r,
                 shift_px: 0,
                 mode_index: 0,
-                cave_config: active_noisy,
+                fixed_config: active_noisy,
             },
             |s, p| {
                 let Some(t) = p.cave_telemetry else {
@@ -722,7 +722,7 @@ fn run_zaf_conf_neon_suite(
                 right_waveform: blinds_r,
                 shift_px: 0,
                 mode_index: 0,
-                cave_config: active_alias,
+                fixed_config: active_alias,
             },
             |s, p| {
                 let Some(t) = p.cave_telemetry else {
@@ -745,7 +745,7 @@ fn run_zaf_conf_neon_suite(
                 right_waveform: flat_r,
                 shift_px: 0,
                 mode_index: 0,
-                cave_config: active_clean,
+                fixed_config: active_clean,
             },
             |s, p| !s.gate_passed && !p.gate_passed,
         ),

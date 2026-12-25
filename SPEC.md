@@ -1,33 +1,52 @@
 # GR Architecture & Evaluation Specification
 
-Device-free firmware inspection, simulation, and autofocus research stack for the Ricoh GR III
-(`KB588`, v2.21), GR IIIx (`KB609`, v1.71), and GR IV (`KB636`, v1.21).
+Camera-agnostic autofocus research stack (`af/`) paired with device-free firmware inspection,
+safety-fenced hook verification (`fw/`), and closed-loop simulation (`sim/`) for the Ricoh GR III
+(`KB588`, v2.21), GR IIIx (`KB609`, v1.71), and GR IV (`KB636`, v1.21), plus reference and
+cross-vendor camera profiles (Fujifilm X100VI, Fujifilm X-T30 III + XF 23 mm f/2 & XC 15–45 mm OIS,
+full-frame 50 mm f/1.4 Dual-Pixel + VCM, and 23 mm f/2.0 compact CDAF-only).
 
 ## 1. Repository Layout & Dependency Boundaries
 
 ```text
-fw/              gr-fw          Read-only container validator, safety fence, clean-room CameraSpec (no_std model)
-af/core/         gr-af-core     #![no_std] (+ alloc) AfController trait, stock baseline & candidate controllers
-af/vision/       gr-af-vision   ARMv7-A Cortex-A7 NEON q7x8 INT8 PersonHead-Nano kernels + scalar i32 reference
-af/hooks/        (reserved)     A7RTOS code-cave hooks
-sim/camera/      gr-sim-camera  Optics/MTF50, stepper+backlash plant, IMX293/571 noise, 1D PDAF/CDAF STAT, SR gyro
+af/core/         gr-af-core     #![no_std] (+ optional alloc/std/embedded-abi) CameraProfile, OperatingMode, AfController, baseline/hybrid/multi-rate/frontier controllers
+af/vision/       gr-af-vision   #![no_std] (+ optional alloc/std/neon) SplitPupilNet, DefocusNet, SceneNet, SubjectHeadNet, FocusMoE, AFNN v1 container, scalar + Cortex-A7 NEON
+af/profiles/                    Declarative CameraProfile TOML presets (1:1 parity with gr_af_core::profiles::*)
+af/skills/                      Reusable autofocus research playbooks (data, optics/plant, model discovery, training, eval)
+af/scripts/                     Camera-agnostic benchmark, training, and smoke-verification scripts
+fw/              gr-fw          Read-only Ricoh GR container validator, 8-partition safety fence, clean-room CameraSpec
+fw/hooks/        gr-fw-hooks    Freestanding Ricoh GR III/IIIx/IV A7RTOS code-cave hooks & linker scripts (bridges to gr-af-core embedded-abi)
+cli/             gr-cli         Local firmware verifier, backup/SD stager, patch dry-run & `gr profiles` inspector
+wasm/            gr-wasm        #![forbid(unsafe_code)] wasm-bindgen bridge over gr-fw & gr-af-core::profiles
+sim/camera/      gr-sim-camera  Optics/MTF50, KP backlash plant, CameraProfile TOML loader, sensor noise, PDAF/CDAF, gyro
 sim/world/       gr-sim-world   14-regime scenes, FocusBracketReplay/DngBracketSweep, JSONL trace, manifest loader
-sim/eval/        gr-sim-eval    Locked 3-way scorer, deterministic hill-climber, `gr-sim` CLI
-sim/cpu/core3/   gr-core3-qemu  Core 3 Linux ARMv7/NEON parity & HTTP Range/206 runner (qemu-arm -cpu cortex-a7)
-sim/cpu/rtos/    (reserved)     Unicorn ARM32 A7RTOS execution harness (installed dep, not vendored)
+sim/eval/        gr-sim-eval    Locked 3-way scorer, Pareto evaluator, multi-camera profile benchmark, `gr-sim` CLI
+sim/cpu/core3/   gr-core3-qemu  Linux ARMv7/NEON parity & HTTP Range/206 runner (qemu-arm -cpu cortex-a7)
+sim/cpu/rtos/    gr-sim-cpu-rtos Unicorn ARM32 A7RTOS execution harness (GPL-isolated strictly to this crate)
 data/                           Dataset manifest, calibration & split metadata; large assets in gitignored cache/
 ```
 
-**Compile-time oracle isolation:** `af/core` depends only on `fw` (`default-features = false`),
-`libm`, and `serde` (`alloc`). Neither `af/core` nor `af/vision` may ever depend on `sim/camera`,
-`sim/world`, or `sim/eval`. `scripts/check_clean.py` enforces this via `cargo metadata`.
+**Compile-time oracle & firmware isolation:** `af/core` depends only on `libm` and `serde` (zero
+dependency on `fw/*` or `sim/*`); `af/vision` depends only on `gr-af-core` and `no_std`
+`thiserror` (`thiserror/std` gated on `std`; zero dependency on `fw/*` or `sim/*`). `af/` contains zero firmware crates,
+firmware virtual addresses, or firmware
+partition/debug symbols — all firmware and RTOS hook specifics live strictly in `fw/` and
+`fw/hooks/`. `CameraProfile` decomposes cleanly into `BodySpec` (`MountKind`, `ShutterKind`,
+`Stabilization`, `SensorSpec` incl. `CfaPattern`, `PhaseDetectSpec::{None, MaskedPixel1D,
+DualPixel, QuadPd}`, `ImuSpec`, `ComputeEnvelope`) and `LensSpec` (`FocusMechanism`, optional
+variable-aperture zoom range, focus shift, breathing, CoC limits, built-in ND, in-lens OIS, and
+`ActuatorSpec` with `Stepper | Vcm | Linear | Piezo`, backlash, hysteresis, and cold-temperature
+velocity derate), composable via `CameraProfile::with_lens` and `with_zoom_mm`. Every
+`af/profiles/*.toml` preset is locked field-for-field to `gr_af_core::profiles::*` by automated
+parity tests, and `scripts/check_clean.py` enforces the full dependency and symbol boundary.
 
 ## 2. `AfObservation -> AfCommand` Contract
 
-Every controller (Rust `no_std` or emulated ARM32 `A7RTOS`) implements `gr_af_core::AfController`:
+Every controller (Rust `no_std` or emulated ARM32 RTOS) implements `gr_af_core::AfController`:
 
-- `reset(&mut self, ctx: &ControllerContext)` — static per-shot config (`CameraSpec`, nominal
-  `um_per_pulse`, `aperture_f`, `snap_distance_m`, `macro_mode`, `shutter_lag_ms`).
+- `reset(&mut self, ctx: &ControllerContext)` — static per-shot config (`CameraProfile`, nominal
+  `um_per_pulse`, `aperture_f`, `snap_distance_m`, `macro_mode`, `shutter_lag_ms`, and optional
+  `OperatingKnob` / `OperatingMode` speed-vs-quality setting).
 - `observe_preview(&mut self, obs: &AfObservation)` — optional pre-half-press live-view frames
   (`timestamp_ms < 0`).
 - `step(&mut self, obs: &AfObservation) -> AfCommand` — consumes one observable frame and returns:

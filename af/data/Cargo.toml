@@ -34,7 +34,7 @@ sha2.workspace = true
 tar = "0.4"
 thiserror.workspace = true
 tiff = "0.11"
-toml = "1.2"
+toml.workspace = true
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zstd = { version = "0.14", default-features = false }

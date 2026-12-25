@@ -449,12 +449,13 @@ impl TrialScene {
 
     pub fn controller_context(&self) -> ControllerContext {
         ControllerContext {
-            spec: self.spec,
+            profile: *gr_sim_camera::profile_for_model(self.spec.model),
             um_per_pulse: self.plant_cfg.um_per_pulse,
             aperture_f: self.aperture_f,
             snap_distance_m: self.snap_distance_m,
             macro_mode: self.macro_mode,
             shutter_lag_ms: self.shutter_lag_ms,
+            operating_knob: None,
         }
     }
 

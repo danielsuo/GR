@@ -560,7 +560,7 @@ pub fn summarize_at_aperture(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gr_af_core::{CandidateController, CandidateParams};
+    use gr_af_core::{HybridAfController, HybridAfParams};
     use gr_sim_camera::AnalyticDefocusOptics;
 
     #[test]
@@ -587,7 +587,9 @@ mod tests {
             }
 
             // 500 trials per camera: 0.0% false-lock rate, clean CDAF or Smart-Snap fallback.
-            let mut ctrl = CandidateController::new(CandidateParams::for_spec(&spec));
+            let mut ctrl = HybridAfController::new(HybridAfParams::for_profile(
+                gr_sim_camera::profile_for_model(spec.model),
+            ));
             let sc = evaluate_regime(
                 spec,
                 ScenarioKind::HorizontalBlinds,
@@ -668,7 +670,9 @@ mod tests {
     fn scorecard_partitions_locked_trials_exactly() {
         let optics = AnalyticDefocusOptics::default();
         let spec = CameraModel::Kb588.spec();
-        let mut ctrl = CandidateController::new(CandidateParams::for_spec(&spec));
+        let mut ctrl = HybridAfController::new(HybridAfParams::for_profile(
+            gr_sim_camera::profile_for_model(spec.model),
+        ));
         let (sc, per) = evaluate_suite(spec, SeedRange::new(0, 280), &optics, &mut ctrl);
         assert_eq!(per.len(), 14);
         assert!(per.iter().all(|r| r.scorecard.trials == 20));

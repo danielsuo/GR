@@ -15,36 +15,34 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use gr_af_core::gr4::Core3PriorQ16;
-use gr_af_core::gr4_frontier::{
-    Gr4CaveCmd, Gr4FrontierCaveConfig, Gr4FrontierTile, Gr4FrontierTuneQ, Gr4FrontierZaf49,
+use gr_af_core::frontier::{
+    FrontierFixedConfig, FrontierPhase49, FrontierTile, FrontierTuneQ, PackedAfCommand,
 };
+use gr_af_core::readout::VisionPriorQ16;
 use gr_af_core::{
-    decode_core3_seqlock_q16, gr4_frontier_state_bytes, AfStatus, Core3SeqlockBox,
-    Core3SeqlockRead, Gr4AfCommand, Gr4FrontierController, Gr4FrontierCtx, Gr4FrontierFrame,
-    Gr4FrontierRung, Gr4SensorMode, GR4_CORE3_SEQLOCK_MAGIC, GR4_CORE3_SEQLOCK_VERSION,
-    GR4_ZAF_CORR_TAPS,
+    decode_vision_seqlock_q16, frontier_state_bytes, AfStatus, FrameAfCommand, FrontierController,
+    FrontierCtx, FrontierFrame, FrontierRung, SensorReadoutMode, VisionSeqlockBox,
+    VisionSeqlockRead, PHASE_CORR_TAPS, VISION_SEQLOCK_MAGIC, VISION_SEQLOCK_VERSION,
 };
-use gr_af_hooks::gr4_v121::{
+use gr_fw::{
+    parse_partitions, run_fence_self_test, verify_unpacked_checksum, PartitionKind,
+    PartitionSafetyPolicy, PatchSpec, SafetyViolation,
+};
+use gr_fw_hooks::gr4_v121::{
     build_gr4_frontier_cave_elf, build_gr4_v121_hooks_cave, CompiledGr4FrontierCave,
     CompiledGr4HooksCave, GR4_ALL_TILES_MASK, GR4_CAVE_A_MAX, GR4_CAVE_A_VA, GR4_CAVE_B_MAX,
     GR4_CAVE_B_VA, GR4_CAVE_EXPORTS, GR4_CORE3_FLAG_HAS_CRC32, GR4_CORE3_FRAME_MAGIC,
     GR4_CORE3_IPC_PAGE_VA, GR4_CORE3_RX_SLOT_VA, GR4_HOOKS_RO_EXT_MAX, GR4_HOOKS_RO_EXT_VA,
     GR4_HOOK_EXPORTS, GR4_HOOK_STATE_BYTES, GR4_HOOK_STATE_VA, GR4_MAX_COLD_PPS, GR4_MAX_WARM_PPS,
-    GR4_PRE_S1_MAX_DUTY_MS, GR4_PRE_S1_WINDOW_MS, GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE,
-    GR4_TRACE_V1_MAGIC, GR4_TRACE_V1_RECORD_LEN, GR4_TRACE_V1_RING_HEADER_LEN,
-    GR4_TRACE_V1_RING_MAGIC, GR4_TRACE_V1_SAD_TAPS, GR4_TRACE_V1_VERSION, GR4_V121_HOOK_SITES,
-    GR4_VA_ALC_GET_DIR_DIFF, GR4_VA_ALC_GET_MAX_PPS, GR4_VA_ALC_MOVE_FOCUS,
-    GR4_VA_ALC_SET_CTRL_MODE, GR4_VA_ALC_SET_NO_OVERSHOOT, GR4_VA_ALC_STOP_FOCUS,
-    GR4_VA_CVCS_DEFECT_MODE, GR4_VA_CVCS_IS_CAF_SM, GR4_VA_LVC_COMPLETION_ACK,
-    GR4_VA_LVC_REQ_MODE_SWITCH, GR4_VA_LVC_REVERT_BL, GR4_VA_LVC_SWITCH_LV, GR4_VA_ZAF_GATE_CALL_1,
-    GR4_VA_ZAF_GATE_CALL_2,
+    GR4_PRE_S1_MAX_DUTY_MS, GR4_PRE_S1_WINDOW_MS, GR4_TRACE_V1_MAGIC, GR4_TRACE_V1_RECORD_LEN,
+    GR4_TRACE_V1_RING_HEADER_LEN, GR4_TRACE_V1_RING_MAGIC, GR4_TRACE_V1_SAD_TAPS,
+    GR4_TRACE_V1_VERSION, GR4_V121_HOOK_SITES, GR4_VA_ALC_GET_DIR_DIFF, GR4_VA_ALC_GET_MAX_PPS,
+    GR4_VA_ALC_MOVE_FOCUS, GR4_VA_ALC_SET_CTRL_MODE, GR4_VA_ALC_SET_NO_OVERSHOOT,
+    GR4_VA_ALC_STOP_FOCUS, GR4_VA_CVCS_DEFECT_MODE, GR4_VA_CVCS_IS_CAF_SM,
+    GR4_VA_LVC_COMPLETION_ACK, GR4_VA_LVC_REQ_MODE_SWITCH, GR4_VA_LVC_REVERT_BL,
+    GR4_VA_LVC_SWITCH_LV, GR4_VA_ZAF_GATE_CALL_1, GR4_VA_ZAF_GATE_CALL_2,
 };
-use gr_af_hooks::{CaveIsa, CaveToolchain};
-use gr_fw::{
-    parse_partitions, run_fence_self_test, verify_unpacked_checksum, PartitionKind,
-    PartitionSafetyPolicy, PatchSpec, SafetyViolation,
-};
+use gr_fw_hooks::{CaveIsa, CaveToolchain};
 use gr_sim_cpu_rtos::gr4_trace::{
     TRACE_FLAG_H9_BYPASSED, TRACE_FLAG_HAS_LOCK, TRACE_FLAG_HAS_S1, TRACE_FLAG_HAS_S2,
     TRACE_FLAG_IN_MOTION, TRACE_FLAG_PRE_S1,
@@ -476,7 +474,7 @@ fn put_u32(b: &mut [u8], off: usize, v: u32) {
     b[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-fn encode_cfg(cfg: &Gr4FrontierCaveConfig) -> [u8; 22] {
+fn encode_cfg(cfg: &FrontierFixedConfig) -> [u8; 22] {
     let mut b = [0u8; 22];
     let t = &cfg.tune;
     put_u16(&mut b, 0, t.pooled_c_q6);
@@ -497,7 +495,7 @@ fn encode_cfg(cfg: &Gr4FrontierCaveConfig) -> [u8; 22] {
     b
 }
 
-fn encode_ctx(ctx: &Gr4FrontierCtx) -> [u8; 8] {
+fn encode_ctx(ctx: &FrontierCtx) -> [u8; 8] {
     let mut b = [0u8; 8];
     put_u16(&mut b, 0, ctx.inf_pulse as u16);
     put_u16(&mut b, 2, ctx.max_scan_opt as u16);
@@ -507,7 +505,7 @@ fn encode_ctx(ctx: &Gr4FrontierCtx) -> [u8; 8] {
     b
 }
 
-fn encode_zaf(z: &Gr4FrontierZaf49) -> [u8; 168] {
+fn encode_zaf(z: &FrontierPhase49) -> [u8; 168] {
     let mut b = [0u8; 168];
     for (i, &tap) in z.taps_q10.iter().enumerate() {
         put_u16(&mut b, i * 2, tap as u16);
@@ -531,7 +529,7 @@ fn encode_zaf(z: &Gr4FrontierZaf49) -> [u8; 168] {
     b
 }
 
-fn encode_frame_arm32(fr: &Gr4FrontierFrame<'_>, zaf_va: u32) -> [u8; 160] {
+fn encode_frame_arm32(fr: &FrontierFrame<'_>, zaf_va: u32) -> [u8; 160] {
     let mut b = [0u8; 160];
     put_u32(&mut b, 0, fr.timestamp_q2 as u32);
     put_u32(&mut b, 4, fr.cdaf_hi);
@@ -572,7 +570,7 @@ fn encode_frame_arm32(fr: &Gr4FrontierFrame<'_>, zaf_va: u32) -> [u8; 160] {
     b
 }
 
-fn encode_seqlock_wire(pkt: &Core3SeqlockRead, with_crc: bool) -> [u8; 128] {
+fn encode_seqlock_wire(pkt: &VisionSeqlockRead, with_crc: bool) -> [u8; 128] {
     let mut b = [0u8; 128];
     put_u32(&mut b, 0, pkt.seq_before);
     put_u32(&mut b, 4, pkt.magic);
@@ -622,11 +620,11 @@ fn encode_h11_req(
 
 fn init_hook_and_ctrl(
     h: &mut RtosHarness,
-    cfg: &Gr4FrontierCaveConfig,
-    ctx: &Gr4FrontierCtx,
+    cfg: &FrontierFixedConfig,
+    ctx: &FrontierCtx,
 ) -> AddrRange {
     let art = artifacts();
-    let need = gr4_frontier_state_bytes() as u32;
+    let need = frontier_state_bytes() as u32;
     let ctrl = h.alloc_scratch(need, 8).expect("alloc zeroed ctrl DRAM");
     let cfg_r = h
         .alloc_scratch_init(&encode_cfg(cfg), 4)
@@ -648,18 +646,18 @@ fn init_hook_and_ctrl(
     ctrl
 }
 
-fn default_cfg(rung: Gr4FrontierRung, cold_temp: bool) -> Gr4FrontierCaveConfig {
-    Gr4FrontierCaveConfig {
-        tune: Gr4FrontierTuneQ::DEFAULT,
+fn default_cfg(rung: FrontierRung, cold_temp: bool) -> FrontierFixedConfig {
+    FrontierFixedConfig {
+        tune: FrontierTuneQ::DEFAULT,
         alpha_q8: 140,
         rung,
         cold_temp,
     }
 }
 
-fn empty_zaf() -> Gr4FrontierZaf49 {
-    Gr4FrontierZaf49 {
-        taps_q10: [0; GR4_ZAF_CORR_TAPS],
+fn empty_phase49() -> FrontierPhase49 {
+    FrontierPhase49 {
+        taps_q10: [0; PHASE_CORR_TAPS],
         valid_lo: 0,
         valid_hi: 0,
         tap_sd_q10: 64,
@@ -686,14 +684,14 @@ struct FrameSpec {
     ev_q4: i16,
     pdaf_on: bool,
     cached: bool,
-    mode: Gr4SensorMode,
+    mode: SensorReadoutMode,
     svr: u8,
     stacked: u8,
     subj_mask: u16,
     gyro_q8: u16,
 }
 
-fn make_frame<'a>(zaf_buf: &'a mut Gr4FrontierZaf49, sp: FrameSpec) -> Gr4FrontierFrame<'a> {
+fn make_frame<'a>(zaf_buf: &'a mut FrontierPhase49, sp: FrameSpec) -> FrontierFrame<'a> {
     let err_q2 = (i32::from(sp.true_p) - i32::from(sp.pulse)) * 29;
     let bright = sp.ev_q4 >= 32;
     let sig_q2 = if bright {
@@ -708,9 +706,9 @@ fn make_frame<'a>(zaf_buf: &'a mut Gr4FrontierZaf49, sp: FrameSpec) -> Gr4Fronti
     } else {
         260 + u16::from(sp.stacked) * 40
     };
-    let mut tiles = [Gr4FrontierTile::ZERO; 9];
+    let mut tiles = [FrontierTile::ZERO; 9];
     for (i, t) in tiles.iter_mut().enumerate() {
-        *t = Gr4FrontierTile {
+        *t = FrontierTile {
             defocus_q2: err_q2.clamp(-8_000, 8_000) as i16,
             sigma_q2: sig_q2,
             contrast_q6: c_q6,
@@ -728,7 +726,7 @@ fn make_frame<'a>(zaf_buf: &'a mut Gr4FrontierZaf49, sp: FrameSpec) -> Gr4Fronti
         *slot = (860 - ((d * 5) >> 1)).max(0) as i16;
     }
     zaf_buf.valid_lo = u32::MAX;
-    zaf_buf.valid_hi = (1u32 << (GR4_ZAF_CORR_TAPS - 32)) - 1;
+    zaf_buf.valid_hi = (1u32 << (PHASE_CORR_TAPS - 32)) - 1;
     zaf_buf.tap_sd_q10 = if bright { 36 } else { 88 };
     zaf_buf.lag_step_q2 = step_q2 as u16;
     zaf_buf.pooled_dz_q2 = err_q2.clamp(-8_000, 8_000) as i16;
@@ -746,7 +744,7 @@ fn make_frame<'a>(zaf_buf: &'a mut Gr4FrontierZaf49, sp: FrameSpec) -> Gr4Fronti
     let adz = (err_q2.abs() >> 2) as u32;
     let fv_hi = 180_000_000u32 / (1 + (adz * adz) / 2_500) + 1_000;
     let fv_lo = 120_000_000u32 / (1 + (adz * adz) / 16_000) + 400;
-    Gr4FrontierFrame {
+    FrontierFrame {
         timestamp_q2: sp.ts_q2,
         cdaf_hi: fv_hi,
         cdaf_lo: fv_lo,
@@ -783,8 +781,8 @@ fn make_frame<'a>(zaf_buf: &'a mut Gr4FrontierZaf49, sp: FrameSpec) -> Gr4Fronti
     }
 }
 
-fn sample_seqlock_pkt() -> Core3SeqlockRead {
-    let zero_box = Core3SeqlockBox {
+fn sample_seqlock_pkt() -> VisionSeqlockRead {
+    let zero_box = VisionSeqlockBox {
         x0_q16: 0,
         y0_q16: 0,
         x1_q16: 0,
@@ -795,16 +793,16 @@ fn sample_seqlock_pkt() -> Core3SeqlockRead {
         vx_q15: 0,
         vy_q15: 0,
     };
-    Core3SeqlockRead {
+    VisionSeqlockRead {
         seq_before: 12,
         seq_after: 12,
-        magic: GR4_CORE3_SEQLOCK_MAGIC,
-        version: GR4_CORE3_SEQLOCK_VERSION,
+        magic: VISION_SEQLOCK_MAGIC,
+        version: VISION_SEQLOCK_VERSION,
         src_frame_id: 200,
         n_boxes: 1,
         flags: 0,
         boxes: [
-            Core3SeqlockBox {
+            VisionSeqlockBox {
                 x0_q16: 32_112,
                 y0_q16: 32_112,
                 x1_q16: 33_423,
@@ -866,31 +864,31 @@ fn abi_layout_and_cave_elf_audit() {
     }
 
     // Verify pointer-free Rust #[repr(C)] sizes/offsets match C++ static_asserts.
-    assert_eq!(size_of::<Gr4CaveCmd>(), 8);
-    assert_eq!(size_of::<Gr4FrontierTuneQ>(), 18);
-    assert_eq!(size_of::<Gr4FrontierCaveConfig>(), 22);
-    assert_eq!(offset_of!(Gr4FrontierCaveConfig, cold_temp), 20);
-    assert_eq!(size_of::<Gr4FrontierCtx>(), 8);
-    assert_eq!(offset_of!(Gr4FrontierCtx, l1_unlocked), 7);
-    assert_eq!(size_of::<Gr4FrontierTile>(), 12);
-    assert_eq!(size_of::<Gr4FrontierZaf49>(), 168);
-    assert_eq!(offset_of!(Gr4FrontierZaf49, valid_lo), 100);
-    assert_eq!(offset_of!(Gr4FrontierZaf49, tile_dz_q2), 122);
-    assert_eq!(offset_of!(Gr4FrontierZaf49, tile_pkr_q8), 158);
-    assert_eq!(offset_of!(Gr4FrontierFrame<'static>, tiles), 48);
-    assert_eq!(offset_of!(Gr4FrontierFrame<'static>, tiles) + 9 * 12, 156);
-    assert_eq!(size_of::<Core3SeqlockBox>(), 16);
-    assert_eq!(size_of::<Core3SeqlockRead>(), 92);
-    assert_eq!(offset_of!(Core3SeqlockRead, magic), 8);
-    assert_eq!(offset_of!(Core3SeqlockRead, boxes), 28);
-    assert_eq!(size_of::<Core3PriorQ16>(), 20);
+    assert_eq!(size_of::<PackedAfCommand>(), 8);
+    assert_eq!(size_of::<FrontierTuneQ>(), 18);
+    assert_eq!(size_of::<FrontierFixedConfig>(), 22);
+    assert_eq!(offset_of!(FrontierFixedConfig, cold_temp), 20);
+    assert_eq!(size_of::<FrontierCtx>(), 8);
+    assert_eq!(offset_of!(FrontierCtx, l1_unlocked), 7);
+    assert_eq!(size_of::<FrontierTile>(), 12);
+    assert_eq!(size_of::<FrontierPhase49>(), 168);
+    assert_eq!(offset_of!(FrontierPhase49, valid_lo), 100);
+    assert_eq!(offset_of!(FrontierPhase49, tile_dz_q2), 122);
+    assert_eq!(offset_of!(FrontierPhase49, tile_pkr_q8), 158);
+    assert_eq!(offset_of!(FrontierFrame<'static>, tiles), 48);
+    assert_eq!(offset_of!(FrontierFrame<'static>, tiles) + 9 * 12, 156);
+    assert_eq!(size_of::<VisionSeqlockBox>(), 16);
+    assert_eq!(size_of::<VisionSeqlockRead>(), 92);
+    assert_eq!(offset_of!(VisionSeqlockRead, magic), 8);
+    assert_eq!(offset_of!(VisionSeqlockRead, boxes), 28);
+    assert_eq!(size_of::<VisionPriorQ16>(), 20);
 
     let (mut h, _) = new_synth_harness(false);
-    let sb_va = *art.frontier.exports.get("gr4_cave_state_bytes").unwrap();
+    let sb_va = *art.frontier.exports.get("af_frontier_state_bytes").unwrap();
     let out = h
         .call(&CallSpec::new(sb_va, [0; 4]))
-        .expect("gr4_cave_state_bytes");
-    assert_eq!(out.r0 as usize, gr4_frontier_state_bytes());
+        .expect("af_frontier_state_bytes");
+    assert_eq!(out.r0 as usize, frontier_state_bytes());
     assert!(out.r0 <= 512);
 
     eprintln!(
@@ -1023,25 +1021,25 @@ fn ap6_ro_write_prot_fpu_off_and_zero_init_state() {
         );
     }
 
-    // Zero-initialized 380 B caller DRAM gate on `gr4_hook_init` -> `gr4_cave_init`.
-    let need = gr4_frontier_state_bytes() as u32;
+    // Zero-initialized 380 B caller DRAM gate on `gr4_hook_init` -> `af_frontier_init`.
+    let need = frontier_state_bytes() as u32;
     let ctrl = h.alloc_scratch(need, 8).unwrap();
     let cfg_r = h
         .alloc_scratch_init(
-            &encode_cfg(&default_cfg(Gr4FrontierRung::F5VisionPrior, false)),
+            &encode_cfg(&default_cfg(FrontierRung::F5VisionPrior, false)),
             4,
         )
         .unwrap();
     let ctx_r = h
-        .alloc_scratch_init(&encode_ctx(&Gr4FrontierCtx::DEFAULT_GR4), 4)
+        .alloc_scratch_init(&encode_ctx(&FrontierCtx::DEFAULT), 4)
         .unwrap();
     let init_hook = art.hooks_ext.export_va("gr4_hook_init").unwrap();
-    let cave_init_va = *art.frontier.exports.get("gr4_cave_init").unwrap();
+    let cave_init_va = *art.frontier.exports.get("af_frontier_init").unwrap();
     let init_calls = Rc::new(RefCell::new(Vec::<u32>::new()));
     let ic = Rc::clone(&init_calls);
     h.register_stub(
         cave_init_va,
-        "gr4_cave_init_spy",
+        "af_frontier_init_spy",
         StubAction::Callback(Rc::new(move |r| {
             ic.borrow_mut().push(r[0]);
             0
@@ -1069,7 +1067,7 @@ fn ap6_ro_write_prot_fpu_off_and_zero_init_state() {
     assert_eq!(call_init(&mut h, ctrl.start, need), 3); // dirty last byte
     assert!(
         init_calls.borrow().is_empty(),
-        "gr4_cave_init must not run on invalid/dirty DRAM"
+        "af_frontier_init must not run on invalid/dirty DRAM"
     );
 
     h.write_u8(ctrl.start + need - 1, 0).unwrap();
@@ -1078,10 +1076,10 @@ fn ap6_ro_write_prot_fpu_off_and_zero_init_state() {
     let snap = h.read_bytes(ctrl.start, need as usize).unwrap();
     assert!(
         snap.iter().all(|&b| b == 0),
-        "gr4_cave_init must receive all-zero DRAM"
+        "af_frontier_init must receive all-zero DRAM"
     );
 
-    // Now invoke the real `gr4_cave_init`.
+    // Now invoke the real `af_frontier_init`.
     h.remove_stub(cave_init_va);
     assert_eq!(call_init(&mut h, ctrl.start, need), 0);
     verify_caves_intact(&h);
@@ -1097,8 +1095,8 @@ fn h1_h2_h3_h6_h7_trampolines_and_pre_s1_duty_lockout() {
     let (mut h, log) = new_synth_harness(false);
     let _ctrl = init_hook_and_ctrl(
         &mut h,
-        &default_cfg(Gr4FrontierRung::F5VisionPrior, false),
-        &Gr4FrontierCtx::DEFAULT_GR4,
+        &default_cfg(FrontierRung::F5VisionPrior, false),
+        &FrontierCtx::DEFAULT,
     );
 
     // --- H1: ZafWaveData 8-slot ring reader (0x536402fc) ---
@@ -1416,10 +1414,16 @@ fn h1_h2_h3_h6_h7_trampolines_and_pre_s1_duty_lockout() {
     let h7_h8_req = h.alloc_scratch(16, 4).unwrap();
     let h8_va = art.hooks_ext.export_va("gr4_h8_retarget_or_drive").unwrap();
     let dispatch_idle = |h: &mut RtosHarness, cur: i32, tgt: i32, pps: u16, temp: i16| {
-        h.write_u32(h7_lfc.start + LFC_SOFT_MIN, GR4_SOFT_MIN_PULSE as u32)
-            .unwrap();
-        h.write_u32(h7_lfc.start + LFC_SOFT_MAX, GR4_SOFT_MAX_PULSE as u32)
-            .unwrap();
+        h.write_u32(
+            h7_lfc.start + LFC_SOFT_MIN,
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS as u32,
+        )
+        .unwrap();
+        h.write_u32(
+            h7_lfc.start + LFC_SOFT_MAX,
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS as u32,
+        )
+        .unwrap();
         h.write_u32(h7_lfc.start + LFC_CUR_PULSE, cur as u32)
             .unwrap();
         h.write_u8(h7_lfc.start + LFC_BUSY, 0).unwrap();
@@ -1501,15 +1505,41 @@ fn h1_h2_h3_h6_h7_trampolines_and_pre_s1_duty_lockout() {
     // Reversing near 33 -> 999 at cold 0.0 C: clamped to soft_max=400 and 1500 pps.
     assert_eq!(
         prep(&mut h, 33, 999, 2_500, 0, 0),
-        (GR4_SOFT_MAX_PULSE, 367, GR4_MAX_COLD_PPS, 5, 0, 1)
+        (
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+            367,
+            GR4_MAX_COLD_PPS,
+            5,
+            0,
+            1
+        )
     );
-    dispatch_idle(&mut h, 33, GR4_SOFT_MAX_PULSE, 2_500, 0);
+    dispatch_idle(
+        &mut h,
+        33,
+        gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+        2_500,
+        0,
+    );
     // Reversing far 0 -> -999: clamped to soft_min=-160.
     assert_eq!(
         prep(&mut h, 0, -999, 2_500, 250, 0),
-        (GR4_SOFT_MIN_PULSE, 160, GR4_MAX_WARM_PPS, 5, 1, 1)
+        (
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+            160,
+            GR4_MAX_WARM_PPS,
+            5,
+            1,
+            1
+        )
     );
-    dispatch_idle(&mut h, 0, GR4_SOFT_MIN_PULSE, 2_500, 250);
+    dispatch_idle(
+        &mut h,
+        0,
+        gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+        2_500,
+        250,
+    );
     assert_eq!(
         h.read_u8(GR4_HOOK_STATE_VA + HS_OVERSHOOT_DISABLED)
             .unwrap(),
@@ -1552,8 +1582,8 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
     let (mut h, log) = new_synth_harness(false);
     let ctrl = init_hook_and_ctrl(
         &mut h,
-        &default_cfg(Gr4FrontierRung::F4KalmanFlyby, false),
-        &Gr4FrontierCtx::DEFAULT_GR4,
+        &default_cfg(FrontierRung::F4KalmanFlyby, false),
+        &FrontierCtx::DEFAULT,
     );
     let on_s1_va = art.hooks_ext.export_va("gr4_hook_on_s1").unwrap();
     let pre_s1_va = art.hooks_ext.export_va("gr4_hook_pre_s1").unwrap();
@@ -1579,10 +1609,16 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
 
     let setup_busy_near = |h: &mut RtosHarness, cur: i32, rem: u32| {
         h.write_bytes(lfc.start, &[0u8; 0x280]).unwrap();
-        h.write_u32(lfc.start + LFC_SOFT_MIN, GR4_SOFT_MIN_PULSE as u32)
-            .unwrap();
-        h.write_u32(lfc.start + LFC_SOFT_MAX, GR4_SOFT_MAX_PULSE as u32)
-            .unwrap();
+        h.write_u32(
+            lfc.start + LFC_SOFT_MIN,
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS as u32,
+        )
+        .unwrap();
+        h.write_u32(
+            lfc.start + LFC_SOFT_MAX,
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS as u32,
+        )
+        .unwrap();
         h.write_u32(lfc.start + LFC_CUR_PULSE, cur as u32).unwrap();
         h.write_u8(lfc.start + LFC_DRIVE_MODE, 3).unwrap();
         h.write_u8(lfc.start + LFC_BUSY, 1).unwrap();
@@ -1704,7 +1740,7 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
     // the 5 ms first-seen-idle settle and 10 s duty ring intact, and emit mode=0
     // (never forbidden mode=3).
     let h6_req = h.alloc_scratch(8, 4).unwrap();
-    let mut pre_zaf = empty_zaf();
+    let mut pre_zaf = empty_phase49();
     let pre_fr = make_frame(
         &mut pre_zaf,
         FrameSpec {
@@ -1715,7 +1751,7 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
             ev_q4: 96,
             pdaf_on: false,
             cached: false,
-            mode: Gr4SensorMode::Sm9Lv60,
+            mode: SensorReadoutMode::Sm9Lv60,
             svr: 0,
             stacked: 1,
             subj_mask: GR4_ALL_TILES_MASK,
@@ -1863,10 +1899,16 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
         .events
         .iter()
         .any(|e| matches!(e, StockEvent::MoveFocus { .. })));
-    h.write_u32(GR4_HOOK_STATE_VA + HS_SOFT_MIN, GR4_SOFT_MIN_PULSE as u32)
-        .unwrap();
-    h.write_u32(GR4_HOOK_STATE_VA + HS_SOFT_MAX, GR4_SOFT_MAX_PULSE as u32)
-        .unwrap();
+    h.write_u32(
+        GR4_HOOK_STATE_VA + HS_SOFT_MIN,
+        gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS as u32,
+    )
+    .unwrap();
+    h.write_u32(
+        GR4_HOOK_STATE_VA + HS_SOFT_MAX,
+        gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS as u32,
+    )
+    .unwrap();
 
     // Unmasked fly-by DMA stamping while busy=1.
     setup_busy_near(&mut h, 112, 25);
@@ -1911,8 +1953,8 @@ fn h9_direct_s2_handoff_ack_once_fallbacks_and_abort() {
     let (mut h, log) = new_synth_harness(false);
     let ctrl = init_hook_and_ctrl(
         &mut h,
-        &default_cfg(Gr4FrontierRung::F5VisionPrior, false),
-        &Gr4FrontierCtx::DEFAULT_GR4,
+        &default_cfg(FrontierRung::F5VisionPrior, false),
+        &FrontierCtx::DEFAULT,
     );
     let on_s1_va = art.hooks_ext.export_va("gr4_hook_on_s1").unwrap();
     let h9_va = art.hooks_ext.export_va("gr4_h9_on_revert_msg").unwrap();
@@ -2096,8 +2138,8 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
     let (mut h, _) = new_synth_harness(true);
     let _ctrl = init_hook_and_ctrl(
         &mut h,
-        &default_cfg(Gr4FrontierRung::F5VisionPrior, false),
-        &Gr4FrontierCtx::DEFAULT_GR4,
+        &default_cfg(FrontierRung::F5VisionPrior, false),
+        &FrontierCtx::DEFAULT,
     );
     let req_r = h.alloc_scratch(16, 4).unwrap();
     let out_r = h.alloc_scratch(20, 4).unwrap();
@@ -2137,7 +2179,7 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
 
     // Valid box (without and with optional IEEE CRC-32), matching host decoder.
     let base = sample_seqlock_pkt();
-    let host_ok = decode_core3_seqlock_q16(&[base], 202, 16_000, false, roi).unwrap();
+    let host_ok = decode_vision_seqlock_q16(&[base], 202, 16_000, false, roi).unwrap();
     assert_ne!(host_ok.tile_mask, GR4_ALL_TILES_MASK);
     for with_crc in [false, true] {
         let wire = encode_seqlock_wire(&base, with_crc);
@@ -2277,8 +2319,8 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
         let (mut hm, _) = new_synth_harness(false);
         let _c = init_hook_and_ctrl(
             &mut hm,
-            &default_cfg(Gr4FrontierRung::F5VisionPrior, false),
-            &Gr4FrontierCtx::DEFAULT_GR4,
+            &default_cfg(FrontierRung::F5VisionPrior, false),
+            &FrontierCtx::DEFAULT,
         );
         let seq_reads = Rc::new(RefCell::new(0usize));
         let payload_reads = Rc::new(RefCell::new(0usize));
@@ -2346,7 +2388,7 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
 
 struct EpisodeConfig {
     name: &'static str,
-    rung: Gr4FrontierRung,
+    rung: FrontierRung,
     cold_temp: bool,
     temp_dc: i16,
     l1_unlocked: bool,
@@ -2382,12 +2424,12 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
     let art = artifacts();
     let (mut h, log) = new_synth_harness(true);
     let cfg = default_cfg(ec.rung, ec.cold_temp);
-    let ctx = Gr4FrontierCtx {
+    let ctx = FrontierCtx {
         l1_unlocked: ec.l1_unlocked,
-        ..Gr4FrontierCtx::DEFAULT_GR4
+        ..FrontierCtx::DEFAULT
     };
     let ctrl = init_hook_and_ctrl(&mut h, &cfg, &ctx);
-    let mut host = Gr4FrontierController::new_cave(cfg);
+    let mut host = FrontierController::new_fixed(cfg);
     host.reset_with_ctx(ctx);
 
     let zaf_r = h.alloc_scratch(168, 4).unwrap();
@@ -2410,10 +2452,16 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
         .unwrap();
     let rec_r = h.alloc_scratch(GR4_TRACE_V1_RECORD_LEN as u32, 4).unwrap();
 
-    h.write_u32(lfc_r.start + LFC_SOFT_MIN, GR4_SOFT_MIN_PULSE as u32)
-        .unwrap();
-    h.write_u32(lfc_r.start + LFC_SOFT_MAX, GR4_SOFT_MAX_PULSE as u32)
-        .unwrap();
+    h.write_u32(
+        lfc_r.start + LFC_SOFT_MIN,
+        gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS as u32,
+    )
+    .unwrap();
+    h.write_u32(
+        lfc_r.start + LFC_SOFT_MAX,
+        gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS as u32,
+    )
+    .unwrap();
     h.write_u32(lfc_r.start + LFC_CUR_PULSE, i32::from(ec.start_p) as u32)
         .unwrap();
     h.write_u8(lfc_r.start + LFC_DRIVE_MODE, 3).unwrap();
@@ -2493,12 +2541,12 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
 
     let mut pulse = ec.start_p;
     let mut near = true;
-    let mut mode = Gr4SensorMode::Sm9Lv60;
+    let mut mode = SensorReadoutMode::Sm9Lv60;
     let mut active_sm = 9u8;
     let mut svr = 0u8;
     let mut now_ms = 0u32;
     let mut max_step_insns = 0u64;
-    let mut zaf = empty_zaf();
+    let mut zaf = empty_phase49();
 
     // Optional F6 pre-S1 ticks (strictly mode=0).
     if ec.run_pre_s1 {
@@ -2525,7 +2573,7 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                     gyro_q8: 2,
                 },
             );
-            let host_cmd = host.observe_pre_s1_cave(&fr);
+            let host_cmd = host.observe_pre_s1_fixed(&fr);
             if let Some(z) = fr.zaf {
                 h.write_bytes(zaf_r.start, &encode_zaf(z)).unwrap();
             }
@@ -2599,7 +2647,7 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                 true_p: ec.true_p,
                 near,
                 ev_q4: ec.ev_q4,
-                pdaf_on: ec.pdaf_on && mode != Gr4SensorMode::Sm26Caf400,
+                pdaf_on: ec.pdaf_on && mode != SensorReadoutMode::Sm26Caf400,
                 cached: step_idx == 0,
                 mode,
                 svr,
@@ -2609,9 +2657,9 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
             },
         );
         let (host_cmd, entry_va) = if step_idx == 0 {
-            (host.on_s1_cave(Some(&fr)), on_s1_va)
+            (host.on_s1_fixed(Some(&fr)), on_s1_va)
         } else {
-            (host.step_cave(&fr), step_va)
+            (host.step_fixed(&fr), step_va)
         };
         if let Some(z) = fr.zaf {
             h.write_bytes(zaf_r.start, &encode_zaf(z)).unwrap();
@@ -2627,7 +2675,7 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                 .with_allowed_writes(vec![hook_state_range(), ctrl]),
             )
             .unwrap_or_else(|e| panic!("{}: step {step_idx} faulted: {e}", ec.name));
-        let emu_cmd = Gr4CaveCmd(out.r0_r1_u64());
+        let emu_cmd = PackedAfCommand(out.r0_r1_u64());
         assert_eq!(
             emu_cmd, host_cmd,
             "{}: bit-exact parity mismatch at step {step_idx}",
@@ -2659,11 +2707,11 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                 assert_eq!((packed >> 16) as u8, 0, "SM=26 must disable PDAF");
             }
             mode = match active_sm {
-                20 => Gr4SensorMode::Sm20Caf50,
-                21 => Gr4SensorMode::Sm21Caf100,
-                23 => Gr4SensorMode::Sm23Caf200,
-                26 => Gr4SensorMode::Sm26Caf400,
-                _ => Gr4SensorMode::Sm9Lv60,
+                20 => SensorReadoutMode::Sm20Caf50,
+                21 => SensorReadoutMode::Sm21Caf100,
+                23 => SensorReadoutMode::Sm23Caf200,
+                26 => SensorReadoutMode::Sm26Caf400,
+                _ => SensorReadoutMode::Sm9Lv60,
             };
         }
 
@@ -2846,7 +2894,10 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                 h.write_u8(lfc_r.start + LFC_BUSY, 0).unwrap();
                 *fb_cnt += 1;
             }
-            let tgt_i16 = target.clamp(GR4_SOFT_MIN_PULSE, GR4_SOFT_MAX_PULSE) as i16;
+            let tgt_i16 = target.clamp(
+                gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+            ) as i16;
             if tgt_i16 != *cur_p {
                 *cur_near = tgt_i16 > *cur_p;
                 *cur_p = tgt_i16;
@@ -2855,11 +2906,11 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
         };
 
         match emu_cmd.to_af_command() {
-            Gr4AfCommand::WaitFrames { coadd_frames, .. } => {
+            FrameAfCommand::WaitFrames { coadd_frames, .. } => {
                 saw_wait = true;
                 now_ms += u32::from(coadd_frames.max(1)) * 17;
             }
-            Gr4AfCommand::MoveTo {
+            FrameAfCommand::MoveTo {
                 target_pulse,
                 max_pps,
                 flyby,
@@ -2878,7 +2929,7 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                     &mut flyby_stamps,
                 );
             }
-            Gr4AfCommand::MoveVia {
+            FrameAfCommand::MoveVia {
                 via_pulse,
                 target_pulse,
                 max_pps,
@@ -2908,7 +2959,7 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                     &mut flyby_stamps,
                 );
             }
-            Gr4AfCommand::MoveAndFinish {
+            FrameAfCommand::MoveAndFinish {
                 via_pulse,
                 target_pulse,
                 max_pps,
@@ -2943,12 +2994,12 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                 final_status = Some(status);
                 break;
             }
-            Gr4AfCommand::Finish(status) => {
+            FrameAfCommand::Finish(status) => {
                 final_status = Some(status);
                 break;
             }
-            Gr4AfCommand::SwitchThenMove { .. } => {
-                unreachable!("Gr4CaveCmd::to_af_command never emits SwitchThenMove")
+            FrameAfCommand::SwitchThenMove { .. } => {
+                unreachable!("PackedAfCommand::to_af_command never emits SwitchThenMove")
             }
         }
     }
@@ -3065,7 +3116,7 @@ fn closed_loop_s1_lock_s2_scenarios_bit_exact_with_host() {
     //     with H11 Core 3 head box + H9 direct S2 ACK.
     let day = run_closed_loop_episode(&EpisodeConfig {
         name: "daylight_single_move",
-        rung: Gr4FrontierRung::F5VisionPrior,
+        rung: FrontierRung::F5VisionPrior,
         cold_temp: false,
         temp_dc: 250,
         l1_unlocked: true,
@@ -3093,7 +3144,7 @@ fn closed_loop_s1_lock_s2_scenarios_bit_exact_with_host() {
     // (b) Dim multi-frame stack (EV -2, 4-slot H1 stack, SVR=1 -> H9 falls back to SM->9).
     let dim = run_closed_loop_episode(&EpisodeConfig {
         name: "dim_multiframe_stack",
-        rung: Gr4FrontierRung::F2InfoStack,
+        rung: FrontierRung::F2InfoStack,
         cold_temp: false,
         temp_dc: 200,
         l1_unlocked: true,
@@ -3119,7 +3170,7 @@ fn closed_loop_s1_lock_s2_scenarios_bit_exact_with_host() {
     // (c) Outer-37% 400 Hz fly-by CDAF sweep (no PDAF, zaf=NULL, SM=26, H9 ACK).
     let cdaf = run_closed_loop_episode(&EpisodeConfig {
         name: "outer37_400hz_cdaf",
-        rung: Gr4FrontierRung::F3FlybyCdaf,
+        rung: FrontierRung::F3FlybyCdaf,
         cold_temp: false,
         temp_dc: 250,
         l1_unlocked: true,
@@ -3153,7 +3204,7 @@ fn closed_loop_s1_lock_s2_scenarios_bit_exact_with_host() {
     // (d) Cold (0.0 C) F6 pre-S1 + mid-slew direction-reversal stop-before-retarget.
     let cold = run_closed_loop_episode(&EpisodeConfig {
         name: "cold_f6_reversal",
-        rung: Gr4FrontierRung::F6PreS1Mode0,
+        rung: FrontierRung::F6PreS1Mode0,
         cold_temp: true,
         temp_dc: 0,
         l1_unlocked: true,
@@ -3618,10 +3669,10 @@ fn verify_real_gr4_firmware(fw_path: &Path) {
     let log = Rc::new(RefCell::new(StubLog::default()));
     install_stock_stubs(&mut h, &log, false); // keep REAL stock 0x53882d00 unstubbed!
 
-    let cfg = default_cfg(Gr4FrontierRung::F5VisionPrior, false);
-    let ctx = Gr4FrontierCtx {
+    let cfg = default_cfg(FrontierRung::F5VisionPrior, false);
+    let ctx = FrontierCtx {
         l1_unlocked: true,
-        ..Gr4FrontierCtx::DEFAULT_GR4
+        ..FrontierCtx::DEFAULT
     };
     let ctrl = init_hook_and_ctrl(&mut h, &cfg, &ctx);
 
@@ -3651,9 +3702,9 @@ fn verify_real_gr4_firmware(fw_path: &Path) {
     }
 
     // Also run one real `gr4_hook_on_s1` tick on the full real-firmware map.
-    let mut host = Gr4FrontierController::new_cave(cfg);
+    let mut host = FrontierController::new_fixed(cfg);
     host.reset_with_ctx(ctx);
-    let mut zaf = empty_zaf();
+    let mut zaf = empty_phase49();
     let fr = make_frame(
         &mut zaf,
         FrameSpec {
@@ -3664,7 +3715,7 @@ fn verify_real_gr4_firmware(fw_path: &Path) {
             ev_q4: 128,
             pdaf_on: true,
             cached: true,
-            mode: Gr4SensorMode::Sm9Lv60,
+            mode: SensorReadoutMode::Sm9Lv60,
             svr: 0,
             stacked: 1,
             subj_mask: GR4_ALL_TILES_MASK,
@@ -3686,7 +3737,7 @@ fn verify_real_gr4_firmware(fw_path: &Path) {
             .with_allowed_writes(vec![hook_state_range(), ctrl]),
         )
         .expect("gr4_hook_on_s1 on real GR4 image");
-    assert_eq!(out.r0_r1_u64(), host.on_s1_cave(Some(&fr)).0);
+    assert_eq!(out.r0_r1_u64(), host.on_s1_fixed(Some(&fr)).0);
     verify_caves_intact(&h);
 
     // Re-verify every byte of every forbidden partition & on-disk file untouched.

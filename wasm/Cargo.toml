@@ -10,6 +10,7 @@ description = "Thin #![forbid(unsafe_code)] wasm-bindgen bridge over gr-fw for t
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+gr-af-core = { path = "../af/core" }
 gr-fw = { path = "../fw" }
 hex.workspace = true
 serde = { workspace = true, features = ["std"] }

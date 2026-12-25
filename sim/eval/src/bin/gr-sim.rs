@@ -1,13 +1,16 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use gr_af_core::{CandidateController, CandidateParams, StockController};
+use gr_af_core::{BaselineAfController, HybridAfController, HybridAfParams};
 use gr_fw::CameraModel;
-use gr_sim_camera::{AnalyticDefocusOptics, CorrelationMode, ReadNoiseMode, DEFAULT_EV_LADDER};
+use gr_sim_camera::{
+    load_camera_profile, AnalyticDefocusOptics, CorrelationMode, ReadNoiseMode, DEFAULT_EV_LADDER,
+};
 use gr_sim_eval::{
-    evaluate_suite, export_diagnostics, format_markdown_scoreboard, format_pareto_markdown,
-    format_vision_af_markdown, hill_climb, run_fixture_smoke_2d, run_gr4_pareto,
-    run_rgbd_benchmark, run_vision_af_benchmark, run_vision_af_fixture_smoke, HillClimbConfig,
-    HillClimbReport, ObjectiveWeights, ParetoBenchmark, ParetoConfig, ParetoSplit, RegimeScorecard,
-    RgbdEvalConfig, Scorecard, SeedRange, SeedSplit, VisionAfConfig, DEFAULT_FALSE_LOCK_CAP_PCT,
+    benchmark_camera_profile, evaluate_suite, export_diagnostics, format_markdown_scoreboard,
+    format_pareto_markdown, format_vision_af_markdown, hill_climb, run_fixture_smoke_2d,
+    run_gr4_pareto, run_rgbd_benchmark, run_vision_af_benchmark, run_vision_af_fixture_smoke,
+    HillClimbConfig, HillClimbReport, ObjectiveWeights, ParetoBenchmark, ParetoConfig, ParetoSplit,
+    ProfileEvalOptions, ProfileScenarioKind, ProfileScorecard, RegimeScorecard, RgbdEvalConfig,
+    Scorecard, SeedRange, SeedSplit, VisionAfConfig, DEFAULT_FALSE_LOCK_CAP_PCT,
     DEFAULT_REGIME_TOTAL_SEEDS, DEFAULT_RGBD_THREADS, DEFAULT_T_S2_CAPTURE_OVERHEAD_MS,
     DEFAULT_VISION_WEIGHTS_PATH,
 };
@@ -251,7 +254,7 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         alpha_grid: Option<Vec<f64>>,
 
-        /// Fit `Gr4FrontierTune` via multi-objective Pareto hypervolume search (`--split train` only; refused on `val`/`holdout`).
+        /// Fit `FrontierTune` via multi-objective Pareto hypervolume search (`--split train` only; refused on `val`/`holdout`).
         #[arg(long)]
         tune: bool,
 
@@ -271,16 +274,71 @@ enum Command {
         #[arg(long)]
         out_md: Option<PathBuf>,
     },
+
+    /// Camera-agnostic closed-loop AF benchmark for any built-in `CameraProfile` or `af/profiles/*.toml`.
+    Profile {
+        /// Built-in preset id (e.g. `ricoh_gr4`, `fuji_x100vi`, `fuji_xt30iii`, `ref_ff_dualpixel`, `ref_compact_cdaf`), `all`, or path to a `.toml` profile.
+        #[arg(long, default_value = "all")]
+        camera: String,
+
+        /// List built-in camera profile IDs and key hardware parameters, then exit.
+        #[arg(long)]
+        list: bool,
+
+        /// Optional zoom focal length override in mm (for zoom lenses such as `fuji_xt30iii_xc15_45`).
+        #[arg(long)]
+        zoom_mm: Option<f64>,
+
+        /// Optional aperture f-number override (defaults to wide-open at the active focal length).
+        #[arg(long)]
+        aperture: Option<f64>,
+
+        /// Engage the profile's built-in ND filter if present.
+        #[arg(long)]
+        nd: bool,
+
+        /// Ambient temperature in degrees Celsius (activates cold-temp actuator velocity derate).
+        #[arg(long, default_value_t = 22.0)]
+        ambient_temp_c: f64,
+
+        /// Enable body-to-body domain randomization (backlash, phase slope, zero-point).
+        #[arg(long)]
+        dr: bool,
+
+        /// Trials per camera profile across the 9 canonical scenarios.
+        #[arg(long, default_value_t = 140)]
+        trials: u64,
+
+        /// Starting deterministic PRNG seed.
+        #[arg(long, default_value_t = 10_000)]
+        start_seed: u64,
+
+        /// Evaluate all 6 `OperatingMode` speed-vs-quality presets per profile.
+        #[arg(long)]
+        all_modes: bool,
+
+        /// Optional path to write deterministic JSON report.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Parser)]
 #[command(
     name = "gr-sim",
-    about = "Deterministic closed-loop Ricoh GR AF benchmark & 3-way-split hill-climber"
+    about = "Deterministic closed-loop camera AF benchmark & 3-way-split hill-climber"
 )]
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
+
+    /// Optional camera profile preset id or `.toml` path to benchmark in camera-agnostic mode.
+    #[arg(long)]
+    camera: Option<String>,
+
+    /// Optional zoom focal length override in mm when `--camera` is set.
+    #[arg(long)]
+    zoom_mm: Option<f64>,
     /// Holdout trials per camera (default 14000 = 1000/regime across 14 regimes).
     #[arg(long, default_value_t = 14_000)]
     holdout_trials: u64,
@@ -665,13 +723,144 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+    let Command::Profile {
+        camera,
+        list,
+        zoom_mm,
+        aperture,
+        nd,
+        ambient_temp_c,
+        dr,
+        trials,
+        start_seed,
+        all_modes,
+        json_out,
+    } = cmd
+    else {
+        unreachable!()
+    };
+
+    if list {
+        for p in gr_af_core::profiles::ALL {
+            println!(
+                "{:<24} {:<34} f={:>4.1}mm F/{:<3.1} pitch={:.2}um coc={:.1}um lash={:.1}st",
+                p.id.as_str(),
+                p.display_name.as_str(),
+                p.lens.focal_length_mm,
+                p.lens.min_f_number,
+                p.sensor().pixel_pitch_um,
+                p.lens.coc_limit_um,
+                p.actuator().backlash_steps,
+            );
+        }
+        return Ok(());
+    }
+
+    let mut profiles: Vec<gr_af_core::CameraProfile> = if camera.eq_ignore_ascii_case("all") {
+        gr_af_core::profiles::ALL.iter().map(|p| **p).collect()
+    } else {
+        vec![load_camera_profile(&camera)?]
+    };
+    if let Some(fl) = zoom_mm {
+        profiles = profiles
+            .into_iter()
+            .map(|p| p.with_zoom_mm(fl))
+            .collect::<Result<Vec<_>, _>>()?;
+    }
+
+    let n_scen = ProfileScenarioKind::ALL.len() as u64;
+    let trials_per_scenario = (trials.max(n_scen).div_ceil(n_scen)) as usize;
+    let opts = ProfileEvalOptions {
+        aperture_f: aperture,
+        nd_engaged: nd,
+        ambient_temp_c,
+        domain_randomization: dr,
+        operating_mode: None,
+    };
+
+    println!(
+        "=== gr-sim profile | camera={camera} | {trials_per_scenario}/scenario x {n_scen} (seed={start_seed}) | temp={ambient_temp_c:.1}C | nd={nd} | dr={dr} ==="
+    );
+    println!(
+        "{:<28} {:>5} {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>6} {:>7} {:>6}",
+        "Profile / Controller",
+        "N",
+        "<=1.0c",
+        "<=1.0s",
+        "FL%",
+        "CoCum",
+        "P50ms",
+        "P95ms",
+        "Rev",
+        "Steps",
+        "MTF50"
+    );
+    let show = |label: &str, sc: &ProfileScorecard| {
+        let trunc = if label.len() > 28 {
+            &label[..28]
+        } else {
+            label
+        };
+        println!(
+            "{trunc:<28} {:>5} {:>6.1}% {:>6.1}% {:>6.2}% {:>6.1} {:>7.1} {:>7.1} {:>6.2} {:>7.1} {:>6.3}",
+            sc.trials,
+            sc.hit_crit_pct,
+            sc.hit_std_pct,
+            sc.false_lock_pct,
+            sc.median_coc_um,
+            sc.p50_lock_ms,
+            sc.p95_lock_ms,
+            sc.mean_reversals,
+            sc.mean_steps,
+            sc.mean_mtf50_ratio,
+        );
+    };
+    let mut reports = Vec::new();
+    for p in &profiles {
+        let r = benchmark_camera_profile(p, trials_per_scenario, start_seed, &opts, all_modes);
+        show(&format!("{}/base", r.camera_id), &r.baseline);
+        show(&format!("{}/hybrid", r.camera_id), &r.hybrid);
+        for m in &r.operating_modes {
+            show(&format!("{}/{}", r.camera_id, m.mode.slug()), &m.scorecard);
+        }
+        reports.push(r);
+    }
+    if let Some(path) = &json_out {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, serde_json::to_string_pretty(&reports)?)?;
+        println!("Wrote profile evaluation JSON to {}", path.display());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if let Some(cmd) = args.command {
         return match cmd {
             Command::Pareto { .. } => run_pareto_cli(cmd),
+            Command::Profile { .. } => run_profile_cli(cmd),
             other => run_rgbd_cli(other),
         };
+    }
+    if let Some(camera) = args.camera {
+        return run_profile_cli(Command::Profile {
+            camera,
+            list: false,
+            zoom_mm: args.zoom_mm,
+            aperture: None,
+            nd: false,
+            ambient_temp_c: 22.0,
+            dr: false,
+            trials: args.holdout_trials,
+            start_seed: args.holdout_start,
+            all_modes: false,
+            json_out: args.json_out,
+        });
     }
     let val_start = args.train_trials.max(5_000);
     let val_end = val_start
@@ -693,12 +882,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for model in CameraModel::ALL {
         let spec = model.spec();
-        let mut stock = StockController::new();
+        let mut stock = BaselineAfController::new();
         let (stock_holdout, stock_per_regime) =
             evaluate_suite(spec, split.locked_holdout(), &optics, &mut stock);
 
-        let init_params = CandidateParams::for_spec(&spec);
-        let mut cand = CandidateController::new(init_params);
+        let init_params = HybridAfParams::for_profile(gr_sim_camera::profile_for_model(spec.model));
+        let mut cand = HybridAfController::new(init_params);
         let (candidate_default_holdout, candidate_default_per_regime) =
             evaluate_suite(spec, split.locked_holdout(), &optics, &mut cand);
 

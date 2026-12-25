@@ -16,7 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 gr-af-core = { path = "../../../af/core" }
-gr-af-hooks = { path = "../../../af/hooks" }
+gr-fw-hooks = { path = "../../../fw/hooks" }
 gr-fw = { path = "../../../fw" }
 gr-sim-camera = { path = "../../../sim/camera" }
 gr-sim-eval = { path = "../../../sim/eval" }

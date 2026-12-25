@@ -1,0 +1,167 @@
+# Declarative CameraProfile preset: Ricoh GR IIIx (fixed 26.1 mm f/2.8, APS-C 24.2 MP Bayer).
+# Parity-checked against `gr_af_core::profiles::RICOH_GR3X` in `af/core/tests/profiles_parity.rs`.
+# Same GR III APS-C body paired with the 26.1 mm (40 mm equiv.) f/2.8 lens (2.03x extension vs 18.3 mm).
+
+id = "ricoh_gr3x"
+display_name = "Ricoh GR IIIx"
+
+[body]
+mount = "fixed"
+shutter = "leaf"
+stabilization = "ibis"
+ibis_max_shift_um = 380.0
+shutter_lag_us = 45000
+capture_open_base_us = 112000
+default_snap_distance_mm = 2000.0
+has_focus_limiter = false
+
+[body.sensor]
+width_mm = 23.5
+height_mm = 15.6
+active_width_px = 6000
+active_height_px = 4000
+pixel_pitch_um = 3.91
+cfa = "bayer_2x2"
+quantum_efficiency = 0.5
+read_noise_e = 1.5
+shot_noise_gain = 1.0
+dark_current_e_per_s = 0.14
+row_noise_e = 0.35
+full_well_e = 45000.0
+saturation_code_u16 = 16383
+base_iso = 100.0
+max_iso = 102400.0
+live_view_width_px = 128
+live_view_height_px = 96
+live_view_rate_hz = 60.0
+max_contrast_rate_hz = 60.0
+min_live_view_rate_hz = 7.5
+min_exposure_us = 125
+max_af_exposure_us = 133333
+ev_min_ev = -2.0
+ev_max_ev = 18.0
+
+[body.phase_detect]
+kind = "masked_pixel_1d"
+strip_length_px = 96
+strip_rows = 8
+max_disparity_px = 20
+pairs_per_row = 251
+num_rows = 11
+grid_cols = 16
+grid_rows = 11
+pair_density = 0.00023
+coverage_x0_norm = 0.2491665310329861
+coverage_x1_norm = 0.7509999593098959
+coverage_y0_norm = 0.2375
+coverage_y1_norm = 0.7625
+pupil_throughput = 0.5
+base_length_ratio = 0.4244131815783876
+ref_phase_slope_f28_um_per_px = 25.795617282720755
+ref_flux_ev2_e_per_s = 188.0
+min_ev = -1.0
+tick_rate_hz = 60.0
+max_tick_rate_hz = 60.0
+compute_latency_us = 1200
+adc_pedestal_u16 = 16384
+adc_scale_u16 = 32768
+adc_clip_u16 = 48497
+ring_slots = 4
+contrast_gate_primary = 6.956521739130435
+contrast_gate_secondary = 8.695652173913043
+
+[body.imu]
+present = true
+axes = 3
+sample_rate_hz = 500.0
+gyro_noise_rad_s = 0.003
+pan_veto_rad_s = 0.55
+
+[body.compute]
+isa = "armv7_neon"
+af_cores = 1
+clock_mhz = 600
+has_npu_dsp = false
+peak_int8_gops = 4.8
+active_latency_budget_us = 15000
+fast_phase_budget_us = 2500
+ram_cap_bytes = 67108864
+storage_cap_bytes = 67108864
+active_power_mw = 340.0
+idle_power_mw = 0.0
+
+[body.contrast_scan]
+confirm_steps = [
+    23,
+    23,
+    15,
+    10,
+    9,
+    9,
+]
+defoc_cap_um = [
+    2500.0,
+    2500.0,
+    9200.0,
+    14500.0,
+    7641.0,
+    4819.0,
+]
+fine_step_steps = 14
+coarse_step_steps = 48
+
+[lens]
+name = "GR 26.1mm f/2.8"
+focus_mechanism = "unit_focus"
+focal_length_mm = 26.1
+min_f_number = 2.8
+max_f_number = 16.0
+min_focus_distance_mm = 200.0
+macro_min_focus_distance_mm = 120.0
+image_plane_um_per_step = 10.911675000496809
+focus_shift_um_per_stop = 0.0
+breathing_pct_at_mfd = 2.4
+coc_limit_um = 8.0
+coc_standard_um = 19.0
+built_in_nd_stops = 2.0
+has_ois = false
+ois_max_shift_um = 0.0
+aperture_settle_us = 30000
+
+[lens.actuator]
+kind = "stepper"
+pos_min_steps = -100
+pos_max_steps = 359
+hard_min_steps = -110
+hard_max_steps = 369
+home_pos_steps = -58
+infinity_pos_steps = 0
+max_velocity_sps = 1500
+scan_velocity_sps = 1000
+cold_max_velocity_sps = 1000
+cold_derate_below_c = 5.0
+accel_sps2 = 250000.0
+ramp_us = 6000
+settle_us = 10000
+settle_steps = 10
+wobble_steps = 10
+backlash_steps = 28.0
+hysteresis_steps = 0.75
+drive_power_mw = 460.0
+hold_power_mw = 0.0
+
+[[lens.actuator.ramp_table]]
+steps = 2
+velocity_sps = 500
+
+[[lens.actuator.ramp_table]]
+steps = 2
+velocity_sps = 800
+
+[[lens.actuator.ramp_table]]
+steps = 2
+velocity_sps = 1000
+
+[[lens.actuator.ramp_table]]
+steps = 0
+velocity_sps = 1500

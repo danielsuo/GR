@@ -1,0 +1,180 @@
+# Declarative CameraProfile preset: Fujifilm X-T30 III + XC 15-45mm f/3.5-5.6 OIS PZ (X-mount zoom).
+# Parity-checked against `gr_af_core::profiles::FUJI_XT30III_XC15_45` in `af/core/tests/profiles_parity.rs`.
+# Exercises interchangeable body+lens composition (`bodies::FUJI_XT30III` + `lenses::FUJI_XC15_45_OIS_PZ`),
+# lens-only OIS on a non-IBIS body, and variable-aperture zoom scaling via `at_focal_length_mm(15..=45)`.
+
+id = "fuji_xt30iii_xc15_45"
+display_name = "Fujifilm X-T30 III + XC 15-45mm f/3.5-5.6 OIS PZ"
+
+[body]
+mount = "interchangeable"
+shutter = "focal_plane"
+stabilization = "none"
+ibis_max_shift_um = 0.0
+shutter_lag_us = 38000
+capture_open_base_us = 68000
+default_snap_distance_mm = 2000.0
+has_focus_limiter = true
+
+[body.sensor]
+width_mm = 23.5
+height_mm = 15.6
+active_width_px = 6240
+active_height_px = 4160
+pixel_pitch_um = 3.76
+cfa = "xtrans_6x6"
+quantum_efficiency = 0.64
+read_noise_e = 1.15
+shot_noise_gain = 1.0
+dark_current_e_per_s = 0.09
+row_noise_e = 0.22
+full_well_e = 48000.0
+saturation_code_u16 = 16383
+base_iso = 160.0
+max_iso = 51200.0
+live_view_width_px = 192
+live_view_height_px = 128
+live_view_rate_hz = 60.0
+max_contrast_rate_hz = 240.0
+min_live_view_rate_hz = 7.5
+min_exposure_us = 100
+max_af_exposure_us = 133333
+ev_min_ev = -6.0
+ev_max_ev = 19.0
+
+[body.phase_detect]
+kind = "masked_pixel_1d"
+strip_length_px = 128
+strip_rows = 8
+max_disparity_px = 24
+pairs_per_row = 520
+num_rows = 34
+grid_cols = 25
+grid_rows = 17
+pair_density = 0.0014
+coverage_x0_norm = 0.05
+coverage_x1_norm = 0.95
+coverage_y0_norm = 0.05
+coverage_y1_norm = 0.95
+pupil_throughput = 0.5
+base_length_ratio = 0.4244131815783876
+ref_phase_slope_f28_um_per_px = 24.806015596682872
+ref_flux_ev2_e_per_s = 235.0
+min_ev = -6.0
+tick_rate_hz = 120.0
+max_tick_rate_hz = 240.0
+compute_latency_us = 650
+adc_pedestal_u16 = 4096
+adc_scale_u16 = 49152
+adc_clip_u16 = 52265
+ring_slots = 8
+contrast_gate_primary = 5.5
+contrast_gate_secondary = 7.5
+
+[body.imu]
+present = true
+axes = 3
+sample_rate_hz = 500.0
+gyro_noise_rad_s = 0.0025
+pan_veto_rad_s = 0.6
+
+[body.compute]
+isa = "arm64_neon"
+af_cores = 4
+clock_mhz = 1200
+has_npu_dsp = true
+peak_int8_gops = 256.0
+active_latency_budget_us = 8000
+fast_phase_budget_us = 1000
+ram_cap_bytes = 268435456
+storage_cap_bytes = 536870912
+active_power_mw = 620.0
+idle_power_mw = 0.0
+
+[body.contrast_scan]
+confirm_steps = [
+    12,
+    12,
+    10,
+    10,
+    9,
+    9,
+]
+defoc_cap_um = [
+    9200.0,
+    9200.0,
+    9200.0,
+    9200.0,
+    7200.0,
+    5200.0,
+]
+fine_step_steps = 10
+coarse_step_steps = 36
+
+[lens]
+name = "XC 15-45mm f/3.5-5.6 OIS PZ"
+focus_mechanism = "internal_focus"
+focal_length_mm = 15.0
+focal_range_mm = [
+    15.0,
+    45.0,
+]
+min_f_number = 3.5
+zoom_min_f_range = [
+    3.5,
+    5.6,
+]
+zoom_mfd_range_mm = [
+    130.0,
+    350.0,
+]
+max_f_number = 22.0
+min_focus_distance_mm = 130.0
+macro_min_focus_distance_mm = 130.0
+image_plane_um_per_step = 4.076086956521739
+focus_shift_um_per_stop = 0.8
+breathing_pct_at_mfd = 2.0
+coc_limit_um = 7.5
+coc_standard_um = 19.0
+built_in_nd_stops = 0.0
+has_ois = true
+ois_max_shift_um = 320.0
+aperture_settle_us = 22000
+
+[lens.actuator]
+kind = "stepper"
+pos_min_steps = -40
+pos_max_steps = 480
+hard_min_steps = -56
+hard_max_steps = 496
+home_pos_steps = -24
+infinity_pos_steps = 0
+max_velocity_sps = 3600
+scan_velocity_sps = 2400
+cold_max_velocity_sps = 2600
+cold_derate_below_c = 0.0
+accel_sps2 = 1200000.0
+ramp_us = 3000
+settle_us = 3500
+settle_steps = 4
+wobble_steps = 6
+backlash_steps = 4.0
+hysteresis_steps = 0.4
+drive_power_mw = 310.0
+hold_power_mw = 0.0
+
+[[lens.actuator.ramp_table]]
+steps = 2
+velocity_sps = 900
+
+[[lens.actuator.ramp_table]]
+steps = 2
+velocity_sps = 1800
+
+[[lens.actuator.ramp_table]]
+steps = 2
+velocity_sps = 2700
+
+[[lens.actuator.ramp_table]]
+steps = 0
+velocity_sps = 3600

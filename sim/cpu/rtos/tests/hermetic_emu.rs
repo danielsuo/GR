@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use gr_af_hooks::{
+use gr_fw_hooks::{
     build_gr3_sw_focus_limiter_cave, build_gr3_zaf_conf_neon_cave, build_gr4_zaf_conf_neon_cave,
     compile_inline_cpp_cave, CaveBuildError, CaveIsa, CaveToolchain, InlineCaveSpec,
     GR3_SW_FOCUS_LIMITER_CAVE_MAX, ZAF_CONF_NEON_CAVE_MAX,
@@ -645,7 +645,7 @@ fn production_gr3_and_gr4_cpp17_neon_caves_compile_hermetically_within_budget() 
 
 #[test]
 fn zaf_conf_and_limiter_caves_handle_lagged_tight_buffers_and_extreme_overflows() {
-    use gr_af_hooks::{
+    use gr_fw_hooks::{
         hooks_root_dir, CaveBuildSpec, CompiledCave, FocusLimitMode, SwFocusLimiterConfig,
         SwFocusLimiterTelemetry, ZafConfConfig, ZafConfTelemetry, SW_FOCUS_LIMITER_CFG_VA,
         SW_FOCUS_LIMITER_TEL_VA, ZAF_CONF_CFG_VA, ZAF_CONF_TEL_VA,
@@ -1022,7 +1022,7 @@ fn cpsr_it_recovery_and_invariant_plus_bump_alloc_and_layout_bounds() {
 
 #[test]
 fn self_trained_phase_conf_mlp_provenance_and_hermetic_neon_parity() {
-    use gr_af_hooks::{
+    use gr_fw_hooks::{
         build_gr3_sw_focus_limiter_cave, build_gr3_zaf_conf_neon_cave,
         build_gr4_zaf_conf_neon_cave, extract_phase_conf_features_q7, PhaseConfMlpWeights,
         ZafConfConfig, ZAF_CONF_NEON_CAVE_MAX,
@@ -1047,7 +1047,7 @@ fn self_trained_phase_conf_mlp_provenance_and_hermetic_neon_parity() {
     assert_eq!(
         committed_hdr,
         weights.render_cpp_header(),
-        "af/hooks/cpp/phase_conf_mlp_weights.hpp must match phase_conf_mlp_v1.json byte-for-byte"
+        "fw/hooks/cpp/phase_conf_mlp_weights.hpp must match phase_conf_mlp_v1.json byte-for-byte"
     );
 
     // 2. Compile all 3 production C++17+NEON caves hermetically (no stock firmware needed).

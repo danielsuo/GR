@@ -1,6 +1,6 @@
 //! Offline end-to-end closed-loop tests for `SubjectHint` and `PersonHead-Nano` -> 2D AF coupling.
 
-use gr_af_core::{AfStatus, CandidateController, SubjectHint, SubjectKind};
+use gr_af_core::{AfStatus, HybridAfController, SubjectHint, SubjectKind};
 use gr_af_vision::decode::{AfAnchorKind, AfTarget, DecodeConfig};
 use gr_fw::CameraModel;
 use gr_sim_camera::{
@@ -165,7 +165,7 @@ fn disjoint_and_full_hints_are_bit_identical_to_unhinted() {
 
     let mut run = |hint: Option<SubjectHint>| {
         scene.subject_hint = hint;
-        let mut ctrl = CandidateController::new(params);
+        let mut ctrl = HybridAfController::new(params);
         run_rgbd_trial(
             &scene,
             &spec,
@@ -244,7 +244,7 @@ fn subject_hint_suppresses_busy_bg_and_closer_distractor_in_pdaf_and_cdaf() {
         assert_eq!(hint.active_partial_mask(), (1 << 0) | (1 << 3) | (1 << 6));
         let mut scene = PreparedRgbdScene::new(&patch, &spec, 2.8);
         let mut scratch = ReadoutScratch::default();
-        let mut c_no = CandidateController::new(params);
+        let mut c_no = HybridAfController::new(params);
         let out_no = run_rgbd_trial(
             &scene,
             &spec,
@@ -255,7 +255,7 @@ fn subject_hint_suppresses_busy_bg_and_closer_distractor_in_pdaf_and_cdaf() {
             &mut c_no,
         );
         scene.subject_hint = Some(hint);
-        let mut c_yes = CandidateController::new(params);
+        let mut c_yes = HybridAfController::new(params);
         let out_yes = run_rgbd_trial(
             &scene,
             &spec,
@@ -309,7 +309,7 @@ fn subject_hint_suppresses_busy_bg_and_closer_distractor_in_pdaf_and_cdaf() {
             roi_bbox_norm: patch2.roi_bbox_norm,
         };
         let scene2 = PreparedRgbdScene::new(&patch2, &spec, 2.8).with_subject_hint(Some(hint2));
-        let mut c2 = CandidateController::new(params);
+        let mut c2 = HybridAfController::new(params);
         let out2 = run_rgbd_trial(
             &scene2,
             &spec,

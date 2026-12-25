@@ -34,6 +34,28 @@ impl PlantConfig {
         }
     }
 
+    /// Constructs an actuator plant directly from any camera-agnostic [`gr_af_core::CameraProfile`],
+    /// supporting unit-focus & internal-focus steppers, low-lash VCMs, linear motors, and piezos.
+    pub fn from_profile(profile: &gr_af_core::CameraProfile) -> Self {
+        let act = profile.actuator();
+        let lens = crate::profile_loader::fw_lens_from_profile(profile);
+        let reversal_settle_ms = if !act.requires_anti_backlash() {
+            // Near-zero-lash VCM / linear / piezo drives have no gear-train reversal slap.
+            0.0
+        } else if act.settle_steps <= 5 {
+            10.0
+        } else {
+            18.0
+        };
+        Self {
+            lens,
+            um_per_pulse: profile.nominal_um_per_step(),
+            true_backlash_pulses: act.backlash_steps.round().clamp(0.0, 1024.0) as u16,
+            base_settle_ms: act.settle_ms(),
+            reversal_settle_ms,
+        }
+    }
+
     pub fn with_backlash_drift(mut self, drift_pulses: i32) -> Self {
         let b = (i32::from(self.lens.backlash_pulses) + drift_pulses).clamp(0, 128);
         self.true_backlash_pulses = b as u16;
@@ -259,8 +281,9 @@ impl LeadscrewPlant {
         target_pulse: i32,
         margin_pulses: i32,
     ) -> Option<i32> {
+        let act = crate::profile_loader::actuator_from_fw_lens(lens);
         gr_af_core::plan_canonical_near_via(
-            lens,
+            &act,
             current_motor_pulse,
             current_dir,
             target_pulse,

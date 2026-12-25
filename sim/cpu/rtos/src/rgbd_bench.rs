@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gr_af_core::{AfFrameRateTier, AfStatus, MotorDir};
-use gr_af_hooks::{
+use gr_fw::{CameraModel, CameraSpec};
+use gr_fw_hooks::{
     build_gr3_sw_focus_limiter_cave, build_gr3_zaf_conf_neon_cave, build_gr4_zaf_conf_neon_cave,
     extract_phase_conf_features_q7, CaveBuildError, CaveIsa, CaveToolchain, CompiledCave,
     FocusLimitMode, PhaseConfMlpWeights, PhaseConfOperatingConfig, SwFocusLimiterConfig,
@@ -30,7 +31,6 @@ use gr_af_hooks::{
     GR3_SW_FOCUS_LIMITER_HOOK_VA, GR3_ZAF_CONF_HOOK_SHA256, GR3_ZAF_CONF_HOOK_VA,
     GR4_ZAF_CONF_HOOK_SHA256, GR4_ZAF_CONF_HOOK_VA, ZAF_CONF_NEON_CAVE_MAX,
 };
-use gr_fw::{CameraModel, CameraSpec};
 use gr_sim_camera::{
     compute_cdaf_2d, roi_tile_centers_norm, split_pupil_k_pd_um_per_px, CalibratedExposure,
     CdafSample, LeadscrewPlant, NoiseCalibrationError, NoiselessFrame, PatchGeometry, PlantConfig,
@@ -74,7 +74,7 @@ pub const ZAF_WAVEFORM_MAX_ADU: u16 = (1u16 << ZAF_WAVEFORM_BITS) - 1;
 pub const ZAF_BLACK_PEDESTAL_ADU: u16 = 256;
 /// Active signal full scale above [`ZAF_BLACK_PEDESTAL_ADU`] (`3839.0` ADU).
 pub const ZAF_ACTIVE_SPAN_ADU: f64 = (ZAF_WAVEFORM_MAX_ADU - ZAF_BLACK_PEDESTAL_ADU) as f64;
-/// Stock AF-S timeout ceiling in milliseconds (matches `StockController`).
+/// Stock AF-S timeout ceiling in milliseconds (matches `BaselineAfController`).
 const STOCK_AF_TIMEOUT_MS: f64 = 1_200.0;
 /// Maximum closed-loop AF steps per trial.
 const MAX_LOOP_STEPS: usize = 96;

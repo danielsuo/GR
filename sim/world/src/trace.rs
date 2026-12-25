@@ -346,12 +346,13 @@ pub fn replay_bracket(
     let spec = bracket.camera_spec();
     let mut plant = LeadscrewPlant::new(plant_cfg, initial_optical_pulse, initial_dir);
     let ctx = ControllerContext {
-        spec,
+        profile: *gr_sim_camera::profile_for_model(spec.model),
         um_per_pulse: plant_cfg.um_per_pulse,
         aperture_f: bracket.aperture_f(),
         snap_distance_m: bracket.snap_distance_m(),
         macro_mode: bracket.macro_mode(),
         shutter_lag_ms: 45.0,
+        operating_knob: None,
     };
     controller.reset(&ctx);
 
@@ -490,7 +491,7 @@ pub fn write_jsonl<T: Serialize>(mut writer: impl Write, items: &[T]) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gr_af_core::{CandidateController, CandidateParams};
+    use gr_af_core::{HybridAfController, HybridAfParams};
     use std::io::Cursor;
 
     fn make_point(
@@ -583,7 +584,9 @@ mod tests {
         assert_eq!(cal.estimated_backlash_pulses, Some(28));
         assert!(cal.estimated_um_per_pulse.unwrap() > 10.0);
 
-        let mut ctrl = CandidateController::new(CandidateParams::for_spec(&spec));
+        let mut ctrl = HybridAfController::new(HybridAfParams::for_profile(
+            gr_sim_camera::profile_for_model(spec.model),
+        ));
         let out = replay_bracket(
             &decoded[0],
             &mut ctrl,
@@ -604,12 +607,13 @@ mod tests {
             .map(|p| p.telemetry.clone())
             .collect();
         let ctx = ControllerContext {
-            spec,
+            profile: *gr_sim_camera::profile_for_model(spec.model),
             um_per_pulse: um_pp,
             aperture_f: 2.8,
             snap_distance_m: 2.0,
             macro_mode: false,
             shutter_lag_ms: 45.0,
+            operating_knob: None,
         };
         let steps = replay_trace(&ctx, &recs, &mut ctrl);
         assert!(!steps.is_empty());

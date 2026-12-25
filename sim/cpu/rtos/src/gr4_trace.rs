@@ -1,13 +1,13 @@
 //! Host-side reader, CRC-32 verifier, and reference encoder for the Ricoh GR IV
 //! (`KB636`, `v1.21`) Stage A compact binary per-frame AF telemetry format
-//! (`gr4_af_trace_v1`, matched byte-for-byte to `af/hooks/cpp/gr4_v121_hooks_abi.hpp`).
+//! (`gr4_af_trace_v1`, matched byte-for-byte to `fw/hooks/cpp/gr4_v121_hooks_abi.hpp`).
 //!
 //! Fixed `288 B` little-endian, 4-byte-aligned, zero-padding, IEEE 802.3
 //! CRC-32-framed records carrying the exact lossless `49 × u32` `ZafCorrelation`
 //! SAD curve, H/V/Y CDAF, sensor mode & SVR, lens pulse/pps/dir, gyro, Core 3
 //! seqlock status, and S1/lock/S2 timestamps. Zero `unsafe`, zero firmware bytes.
 
-use gr_af_hooks::gr4_v121::{
+use gr_fw_hooks::gr4_v121::{
     GR4_TRACE_V1_MAGIC, GR4_TRACE_V1_RECORD_LEN, GR4_TRACE_V1_RING_HEADER_LEN,
     GR4_TRACE_V1_RING_MAGIC, GR4_TRACE_V1_SAD_TAPS, GR4_TRACE_V1_VERSION,
 };
@@ -28,7 +28,7 @@ pub const TRACE_FLAG_H9_BYPASSED: u8 = 1 << 4;
 pub const TRACE_FLAG_PRE_S1: u8 = 1 << 5;
 
 /// Standard IEEE 802.3 CRC-32 (reflected polynomial `0xedb8_8320`), matching
-/// the freestanding `crc32_ieee` in `af/hooks/cpp/gr4_v121_hooks.cpp`.
+/// the freestanding `crc32_ieee` in `fw/hooks/cpp/gr4_v121_hooks.cpp`.
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &byte in data {
@@ -201,7 +201,7 @@ impl Default for Gr4AfTraceV1 {
 }
 
 impl Gr4AfTraceV1 {
-    /// Reconstructs the 64-bit packed `Gr4CaveCmd` carried by this record.
+    /// Reconstructs the 64-bit packed `PackedAfCommand` carried by this record.
     pub const fn cave_cmd(&self) -> u64 {
         (self.cave_cmd_lo as u64) | ((self.cave_cmd_hi as u64) << 32)
     }

@@ -17,17 +17,14 @@ use crate::stats2d::{
     PdafZoneInput, ReadoutScratch, PDAF_HALF_PUPIL_THROUGHPUT, TILE_WEIGHTS,
 };
 use gr_af_core::{
-    encode_zaf_strip_u16, gr4_caf_gain_q13, gr4_exposure_time_s, gr4_idle_lv_mode,
-    gr4_mode0_pre_s1_move_energy, gr4_motor_drive_ms, gr4_motor_drive_profile,
-    gr4_pdaf_flux_e_per_s, gr4_pdaf_photoelectrons, gr4_s2_shutter_open_breakdown, AfFrameObs,
-    AfObservation, AfStatus, CdafDetail, CdafSample, Gr4AfCommand, Gr4AfController,
-    Gr4ControllerContext, Gr4PdspClass, Gr4S2LatencyBreakdown, Gr4ZafRawStrips, MotorDir,
-    PdafCorrCurve, PdafZoneSample, SensorModeRequest, SubjectPrior, ZafCorrProfile49,
-    GR4_CAF_SCAN_PPS, GR4_IMX571_READ_NOISE_E, GR4_INF_PULSE, GR4_MIN_COMPUTE_MS,
-    GR4_NOMINAL_BACKLASH_PULSES, GR4_PRE_S1_DUTY_WINDOW_MS, GR4_PRE_S1_MAX_DUTY, GR4_SETTLE_MS,
-    GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE, GR4_UM_PER_PULSE, GR4_ZAF_COMPUTE_MS,
-    GR4_ZAF_CORR_TAPS, GR4_ZAF_RAW_MAX_ROWS, GR4_ZAF_RAW_MAX_W, GR4_ZAF_SLEW_PPS, GR4_ZAF_U16_CLIP,
-    GR4_ZAF_WAVE_RING_SLOTS, PDAF_CORR_CURVE_BINS,
+    actuator_drive_ms, actuator_drive_profile, caf_gain_q13, encode_phase_strip_u16,
+    exposure_time_s, idle_lv_mode, phase_flux_e_per_s, phase_photoelectrons,
+    pre_trigger_move_energy, shutter_open_breakdown, AfFrameObs, AfObservation, AfStatus,
+    CdafDetail, CdafSample, FrameAfCommand, FrameAfController, FrameControllerContext, MotorDir,
+    PdafZoneSample, PhaseCorrCurve, PhaseCorrProfile49, PhaseRawStrips, PhaseStreamClass,
+    SensorModeRequest, ShutterLatencyBreakdown, SubjectPrior, PHASE_CORR_CURVE_BINS,
+    PHASE_CORR_TAPS, PHASE_RAW_MAX_ROWS, PHASE_RAW_MAX_W, PHASE_WAVE_RING_SLOTS,
+    PRE_TRIGGER_DUTY_WINDOW_MS, PRE_TRIGGER_MAX_DUTY,
 };
 use gr_fw::{CameraModel, CameraSpec};
 use serde::{Deserialize, Serialize};
@@ -71,7 +68,7 @@ pub fn gr4_coc_um(defocus_um: f64, shooting_aperture_f: f64) -> f64 {
 
 /// Integrated masked-PDAF correlation SNR for an explicit exposure duration `exp_s` (`s`).
 #[inline]
-pub fn gr4_pdaf_snr_at_exp_s(
+pub fn ricoh_gr4_phase_snr_at_exp_s(
     ev: f64,
     af_aperture_f: f64,
     exp_s: f64,
@@ -79,7 +76,8 @@ pub fn gr4_pdaf_snr_at_exp_s(
     contrast: f64,
     sigma_read_e: f64,
 ) -> f64 {
-    let n_pe = gr4_pdaf_flux_e_per_s(ev, af_aperture_f) * exp_s.max(0.0);
+    let n_pe =
+        phase_flux_e_per_s(&gr_af_core::profiles::RICOH_GR4, ev, af_aperture_f) * exp_s.max(0.0);
     let denom = (n_pe + sigma_read_e * sigma_read_e).max(1e-12).sqrt();
     n_eff.max(0.0).sqrt() * (contrast.max(0.0) * n_pe) / denom
 }
@@ -151,12 +149,14 @@ impl Gr4PlantTolerance {
 
     #[inline]
     pub fn true_backlash_pulses(self) -> i32 {
-        (i32::from(GR4_NOMINAL_BACKLASH_PULSES) + self.backlash_delta_pulses).clamp(0, 24)
+        (i32::from(gr_af_core::profiles::ricoh_gr4::NOMINAL_BACKLASH_STEPS)
+            + self.backlash_delta_pulses)
+            .clamp(0, 24)
     }
 
     #[inline]
     pub fn cal_offset_um(self) -> f64 {
-        self.cal_offset_pulses * GR4_UM_PER_PULSE
+        self.cal_offset_pulses * gr_af_core::profiles::ricoh_gr4::UM_PER_STEP
     }
 }
 
@@ -192,11 +192,11 @@ impl Gr4SafetyAudit {
         self.hard_limit_violations == 0
             && self.clamped_pulse_commands == 0
             && self.clamped_rate_commands == 0
-            && self.min_motor_pulse >= GR4_SOFT_MIN_PULSE
-            && self.max_motor_pulse <= GR4_SOFT_MAX_PULSE
+            && self.min_motor_pulse >= gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS
+            && self.max_motor_pulse <= gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS
             && self.min_optical_pulse >= GR4_HARD_MIN_PULSE
             && self.max_optical_pulse <= GR4_HARD_MAX_PULSE
-            && self.max_applied_pps <= GR4_ZAF_SLEW_PPS
+            && self.max_applied_pps <= gr_af_core::profiles::ricoh_gr4::MAX_SLEW_SPS
     }
 }
 
@@ -224,7 +224,7 @@ pub struct Gr4MultiRatePlant {
     motor_pulse: i32,
     optical_pulse: i32,
     dir: MotorDir,
-    /// `true` after a `flyby == true` move that has not yet paid `GR4_SETTLE_MS` (`5.0 ms`).
+    /// `true` after a `flyby == true` move that has not yet paid `gr_af_core::profiles::ricoh_gr4::SETTLE_MS` (`5.0 ms`).
     unsettled: bool,
     /// Achieved stepping rate (`pps`) of an ongoing continuous `flyby` motion (`0` when stopped).
     cruise_pps: u16,
@@ -297,18 +297,22 @@ impl Gr4MultiRatePlant {
         // Play-operator convention matches `LeadscrewPlant`, `plan_canonical_near_via`, and
         // `nominal_opt_pulse`: `motor <= opt <= motor + B` (`Near` flank: `opt == motor`;
         // `Far` flank: `opt == motor + B`).
-        let opt = init
-            .start_optical_pulse
-            .clamp(GR4_SOFT_MIN_PULSE + b, GR4_SOFT_MAX_PULSE);
+        let opt = init.start_optical_pulse.clamp(
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS + b,
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+        );
         let motor = match init.start_dir {
             MotorDir::Near => opt,
-            MotorDir::Far => (opt - b).clamp(GR4_SOFT_MIN_PULSE, GR4_SOFT_MAX_PULSE),
+            MotorDir::Far => (opt - b).clamp(
+                gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+            ),
         };
         let af_ap = init.af_aperture_f.clamp(spec.optics.max_aperture_f, 16.0);
         let shoot_ap = init
             .shooting_aperture_f
             .clamp(spec.optics.max_aperture_f, 16.0);
-        let idle = gr4_idle_lv_mode(init.ev, af_ap);
+        let idle = idle_lv_mode(init.ev, af_ap);
         let t_lv = idle.period_ms();
         let u = init.s1_phase_u_ms.clamp(0.0, (t_lv - 1e-6).max(0.0));
         let pdaf_on = idle.mode.pdaf_enabled(init.l1_unlocked);
@@ -411,14 +415,20 @@ impl Gr4MultiRatePlant {
     /// True optical flange extension from infinity focus (`µm`, positive = near/macro).
     #[inline]
     pub fn optical_extension_um(&self) -> f64 {
-        f64::from(self.optical_pulse - GR4_INF_PULSE) * GR4_UM_PER_PULSE
+        f64::from(self.optical_pulse - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS)
+            * gr_af_core::profiles::ricoh_gr4::UM_PER_STEP
     }
 
     /// Age (`ms`) of the most recent completed pre-S1 LiveView frame at S1 (`t = 0`):
     /// `u + 0.5 * T_exp_ms`.
     #[inline]
     pub fn pre_s1_frame_age_ms(&self) -> f64 {
-        let exp_ms = gr4_exposure_time_s(self.ev, self.af_aperture_f, self.idle_lv_mode) * 1e3;
+        let exp_ms = exposure_time_s(
+            &gr_af_core::profiles::RICOH_GR4,
+            self.ev,
+            self.af_aperture_f,
+            self.idle_lv_mode,
+        ) * 1e3;
         self.s1_phase_u_ms + 0.5 * exp_ms
     }
 
@@ -427,7 +437,7 @@ impl Gr4MultiRatePlant {
         &self,
         obs: AfObservation,
         stamp: Gr4FrameStamp,
-        corr_curve: Option<PdafCorrCurve>,
+        corr_curve: Option<PhaseCorrCurve>,
     ) -> AfFrameObs {
         let m = stamp.mode.normalized();
         let subject_prior = obs.subject_hint;
@@ -442,7 +452,7 @@ impl Gr4MultiRatePlant {
             shooting_aperture_f: self.shooting_aperture_f,
             in_motion_blur_um: stamp.in_motion_blur_um,
             lens_velocity_pps: stamp.lens_velocity_pps,
-            caf_gain_q13: gr4_caf_gain_q13(self.ev, self.af_aperture_f),
+            caf_gain_q13: caf_gain_q13(self.ev, self.af_aperture_f),
             corr_curve,
             zaf_profile: None,
             zaf_raw: None,
@@ -468,8 +478,9 @@ impl Gr4MultiRatePlant {
         &self,
         direct_s2_handoff: bool,
         wait_unmasked_ae: bool,
-    ) -> Gr4S2LatencyBreakdown {
-        gr4_s2_shutter_open_breakdown(
+    ) -> ShutterLatencyBreakdown {
+        shutter_open_breakdown(
+            &gr_af_core::profiles::RICOH_GR4,
             self.active_mode.mode,
             self.active_mode.svr,
             self.shooting_aperture_f,
@@ -484,7 +495,7 @@ impl Gr4MultiRatePlant {
     pub fn apply_pre_s1_move(&mut self, target_pulse: i32, max_pps: u16) -> Gr4MoveRecord {
         self.apply_pre_s1_move_at(
             self.s1_phase_u_ms,
-            GR4_PRE_S1_DUTY_WINDOW_MS,
+            PRE_TRIGGER_DUTY_WINDOW_MS,
             target_pulse,
             max_pps,
         )
@@ -493,7 +504,7 @@ impl Gr4MultiRatePlant {
     /// Executes an opt-in `SetFocusCtrlMode(0)` + `cmd 0x590a(1)` 1-leg pre-S1 tracking move
     /// initiated at `t = -trigger_before_s1_ms` within a `window_ms` steady framing interval.
     ///
-    /// Enforces the hard `<= 2.5%` (`GR4_PRE_S1_MAX_DUTY`) rolling coil duty ceiling (`0` pulses &
+    /// Enforces the hard `<= 2.5%` (`PRE_TRIGGER_MAX_DUTY`) rolling coil duty ceiling (`0` pulses &
     /// `0` mWh if the move would exceed `2.5%`), charges exact `1.0 W` active-only coil energy
     /// (`0.0058 mWh` per `20p @ 2,500 pps`, `0.0 W` post-settle hold), and carries any mechanical
     /// travel + settle spillover past `t = 0` directly into post-S1 `time_ms` / `motor_ms`.
@@ -505,14 +516,21 @@ impl Gr4MultiRatePlant {
         max_pps: u16,
     ) -> Gr4MoveRecord {
         let win = window_ms.max(100.0);
-        let clamped_target = target_pulse.clamp(GR4_SOFT_MIN_PULSE, GR4_SOFT_MAX_PULSE);
-        let applied_pps = max_pps.clamp(1, GR4_ZAF_SLEW_PPS);
+        let clamped_target = target_pulse.clamp(
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+        );
+        let applied_pps = max_pps.clamp(1, gr_af_core::profiles::ricoh_gr4::MAX_SLEW_SPS);
         let planned = (clamped_target - self.motor_pulse).unsigned_abs();
         if planned == 0 {
             return self.drive_motor(target_pulse, max_pps, false, true);
         }
-        let (t_on_ms, mode0_mwh) = gr4_mode0_pre_s1_move_energy(planned, applied_pps);
-        if self.pre_s1_energized_ms + t_on_ms > GR4_PRE_S1_MAX_DUTY * win + 1e-9 {
+        let (t_on_ms, mode0_mwh) = pre_trigger_move_energy(
+            gr_af_core::profiles::RICOH_GR4.actuator(),
+            planned,
+            applied_pps,
+        );
+        if self.pre_s1_energized_ms + t_on_ms > PRE_TRIGGER_MAX_DUTY * win + 1e-9 {
             return Gr4MoveRecord {
                 motor_pulses_moved: 0,
                 optical_pulses_moved: 0,
@@ -533,7 +551,8 @@ impl Gr4MultiRatePlant {
             self.pre_s1_window_ms = self.pre_s1_window_ms.max(win);
             self.extra_pre_s1_mwh += mode0_mwh;
             let lead = trigger_before_s1_ms.max(0.0);
-            let spillover_ms = (GR4_MIN_COMPUTE_MS + t_on_ms - lead).max(0.0);
+            let spillover_ms =
+                (gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS + t_on_ms - lead).max(0.0);
             if spillover_ms > 0.0 {
                 self.time_ms += spillover_ms;
                 self.motor_ms += spillover_ms;
@@ -550,9 +569,10 @@ impl Gr4MultiRatePlant {
         self.flyby_active = false;
         if self.unsettled {
             self.unsettled = false;
-            self.motor_ms += GR4_SETTLE_MS;
-            self.time_ms += GR4_SETTLE_MS;
-            self.post_s1_mwh += BU24038GW_SETTLE_MW * GR4_SETTLE_MS * MW_MS_TO_MWH;
+            self.motor_ms += gr_af_core::profiles::ricoh_gr4::SETTLE_MS;
+            self.time_ms += gr_af_core::profiles::ricoh_gr4::SETTLE_MS;
+            self.post_s1_mwh +=
+                BU24038GW_SETTLE_MW * gr_af_core::profiles::ricoh_gr4::SETTLE_MS * MW_MS_TO_MWH;
         }
     }
 
@@ -563,12 +583,15 @@ impl Gr4MultiRatePlant {
         flyby: bool,
         is_pre_s1: bool,
     ) -> Gr4MoveRecord {
-        let clamped_target = target_pulse.clamp(GR4_SOFT_MIN_PULSE, GR4_SOFT_MAX_PULSE);
+        let clamped_target = target_pulse.clamp(
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+        );
         if clamped_target != target_pulse {
             self.safety.clamped_pulse_commands += 1;
         }
-        let applied_pps = max_pps.clamp(1, GR4_ZAF_SLEW_PPS);
-        if max_pps == 0 || max_pps > GR4_ZAF_SLEW_PPS {
+        let applied_pps = max_pps.clamp(1, gr_af_core::profiles::ricoh_gr4::MAX_SLEW_SPS);
+        if max_pps == 0 || max_pps > gr_af_core::profiles::ricoh_gr4::MAX_SLEW_SPS {
             self.safety.clamped_rate_commands += 1;
         }
 
@@ -578,7 +601,7 @@ impl Gr4MultiRatePlant {
                 self.unsettled = false;
                 self.cruise_pps = 0;
                 self.flyby_active = false;
-                GR4_SETTLE_MS
+                gr_af_core::profiles::ricoh_gr4::SETTLE_MS
             } else {
                 0.0
             };
@@ -636,14 +659,14 @@ impl Gr4MultiRatePlant {
         let moved = delta.unsigned_abs();
         // Stop-before-retarget on reversal: same-direction fly-by updates continue with zero
         // intermediate settle, whereas ANY direction reversal out of an active fly-by move MUST
-        // stop and pay `GR4_SETTLE_MS` (5.0 ms) before paying the new direction's full ramp and
+        // stop and pay `gr_af_core::profiles::ricoh_gr4::SETTLE_MS` (5.0 ms) before paying the new direction's full ramp and
         // directional backlash `B`.
         let pre_reverse_settle_ms = if self.unsettled && reversed && self.flyby_active && !is_pre_s1
         {
             self.unsettled = false;
             self.cruise_pps = 0;
             self.flyby_active = false;
-            GR4_SETTLE_MS
+            gr_af_core::profiles::ricoh_gr4::SETTLE_MS
         } else {
             0.0
         };
@@ -652,10 +675,14 @@ impl Gr4MultiRatePlant {
         // short pull-in move always pays the full ramp.
         let continuous_same_dir = self.unsettled
             && !reversed
-            && self.cruise_pps > GR4_CAF_SCAN_PPS
+            && self.cruise_pps > gr_af_core::profiles::ricoh_gr4::SCAN_SPS
             && self.cruise_pps >= applied_pps;
-        let (drive_ms, achieved_pps) =
-            gr4_motor_drive_profile(moved, applied_pps, continuous_same_dir);
+        let (drive_ms, achieved_pps) = actuator_drive_profile(
+            gr_af_core::profiles::RICOH_GR4.actuator(),
+            moved,
+            applied_pps,
+            continuous_same_dir,
+        );
         let post_settle_ms = if flyby {
             self.unsettled = true;
             self.cruise_pps = achieved_pps;
@@ -664,7 +691,7 @@ impl Gr4MultiRatePlant {
             self.unsettled = false;
             self.cruise_pps = 0;
             self.flyby_active = false;
-            GR4_SETTLE_MS
+            gr_af_core::profiles::ricoh_gr4::SETTLE_MS
         };
         let settle_ms = pre_reverse_settle_ms + post_settle_ms;
         let elapsed_ms = drive_ms + settle_ms;
@@ -702,8 +729,8 @@ impl Gr4MultiRatePlant {
 
     fn charge_zaf_compute(&mut self) {
         if self.last_frame_had_pdaf {
-            self.time_ms += GR4_ZAF_COMPUTE_MS;
-            self.compute_ms += GR4_ZAF_COMPUTE_MS;
+            self.time_ms += gr_af_core::profiles::ricoh_gr4::PHASE_COMPUTE_MS;
+            self.compute_ms += gr_af_core::profiles::ricoh_gr4::PHASE_COMPUTE_MS;
         }
     }
 
@@ -720,12 +747,12 @@ impl Gr4MultiRatePlant {
     }
 
     /// Executes one multi-rate motor + sensor scheduling command on the GR IV plant.
-    pub fn execute(&mut self, cmd: Gr4AfCommand) -> Gr4StepTransition {
+    pub fn execute(&mut self, cmd: FrameAfCommand) -> Gr4StepTransition {
         let was_s1 = self.at_s1_entry;
         self.at_s1_entry = false;
 
         match cmd {
-            Gr4AfCommand::Finish(status) => {
+            FrameAfCommand::Finish(status) => {
                 self.charge_zaf_compute();
                 self.settle_if_unsettled();
                 Gr4StepTransition {
@@ -737,7 +764,7 @@ impl Gr4MultiRatePlant {
                     integration_mid_ms: self.time_ms,
                 }
             }
-            Gr4AfCommand::WaitFrames {
+            FrameAfCommand::WaitFrames {
                 mode_req,
                 coadd_frames,
                 discard_inflight,
@@ -770,8 +797,12 @@ impl Gr4MultiRatePlant {
                 };
                 self.time_ms += dt_ms;
                 self.sensor_ms += dt_ms;
-                let exp_ms =
-                    gr4_exposure_time_s(self.ev, self.af_aperture_f, self.active_mode) * 1e3;
+                let exp_ms = exposure_time_s(
+                    &gr_af_core::profiles::RICOH_GR4,
+                    self.ev,
+                    self.af_aperture_f,
+                    self.active_mode,
+                ) * 1e3;
                 let mid = self.time_ms - 0.5 * exp_ms * f64::from(k);
                 self.record_read(k);
                 Gr4StepTransition {
@@ -783,7 +814,7 @@ impl Gr4MultiRatePlant {
                     integration_mid_ms: mid,
                 }
             }
-            Gr4AfCommand::MoveTo {
+            FrameAfCommand::MoveTo {
                 target_pulse,
                 max_pps,
                 flyby,
@@ -799,7 +830,8 @@ impl Gr4MultiRatePlant {
                 // fly-by commands).
                 if flyby
                     && rec.motor_pulses_moved > 0
-                    && (in_motion_read || rec.applied_pps > GR4_CAF_SCAN_PPS)
+                    && (in_motion_read
+                        || rec.applied_pps > gr_af_core::profiles::ricoh_gr4::SCAN_SPS)
                 {
                     self.flyby_active = true;
                 }
@@ -812,7 +844,12 @@ impl Gr4MultiRatePlant {
                     mask_ms
                 };
                 let t_vd = self.active_mode.period_ms();
-                let exp_s = gr4_exposure_time_s(self.ev, self.af_aperture_f, self.active_mode);
+                let exp_s = exposure_time_s(
+                    &gr_af_core::profiles::RICOH_GR4,
+                    self.ev,
+                    self.af_aperture_f,
+                    self.active_mode,
+                );
                 let exp_ms = exp_s * 1e3;
                 // 1-VD mode-switch mask (including any initial S1 `T_LV - u` VD sync) overlaps
                 // motor slew when issued at slew start; post-mask integration cannot begin before
@@ -842,8 +879,8 @@ impl Gr4MultiRatePlant {
                     }
                     (
                         (pre_ms - rec.elapsed_ms) + tail_ms,
-                        true_slew_p * GR4_UM_PER_PULSE,
-                        obs_slew_p * GR4_UM_PER_PULSE,
+                        true_slew_p * gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
+                        obs_slew_p * gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
                         signed_v,
                     )
                 } else {
@@ -865,7 +902,7 @@ impl Gr4MultiRatePlant {
                     integration_mid_ms: mid,
                 }
             }
-            Gr4AfCommand::SwitchThenMove {
+            FrameAfCommand::SwitchThenMove {
                 mode_req,
                 target_pulse,
                 max_pps,
@@ -880,8 +917,12 @@ impl Gr4MultiRatePlant {
                 let rec = self.drive_motor(target_pulse, max_pps, flyby, false);
                 self.cruise_pps = 0;
                 let t_vd = self.active_mode.period_ms();
-                let exp_ms =
-                    gr4_exposure_time_s(self.ev, self.af_aperture_f, self.active_mode) * 1e3;
+                let exp_ms = exposure_time_s(
+                    &gr_af_core::profiles::RICOH_GR4,
+                    self.ev,
+                    self.af_aperture_f,
+                    self.active_mode,
+                ) * 1e3;
                 self.motor_ms += rec.elapsed_ms;
                 self.sensor_ms += mask_ms + t_vd;
                 self.time_ms += mask_ms + rec.elapsed_ms + t_vd;
@@ -896,7 +937,7 @@ impl Gr4MultiRatePlant {
                     integration_mid_ms: mid,
                 }
             }
-            Gr4AfCommand::MoveVia {
+            FrameAfCommand::MoveVia {
                 via_pulse,
                 target_pulse,
                 max_pps,
@@ -913,8 +954,12 @@ impl Gr4MultiRatePlant {
                     mask_ms
                 };
                 let t_vd = self.active_mode.period_ms();
-                let exp_ms =
-                    gr4_exposure_time_s(self.ev, self.af_aperture_f, self.active_mode) * 1e3;
+                let exp_ms = exposure_time_s(
+                    &gr_af_core::profiles::RICOH_GR4,
+                    self.ev,
+                    self.af_aperture_f,
+                    self.active_mode,
+                ) * 1e3;
                 let non_overlap = (switch_ready_ms - tot_motor).max(0.0);
                 self.motor_ms += tot_motor;
                 self.sensor_ms += non_overlap + t_vd;
@@ -930,7 +975,7 @@ impl Gr4MultiRatePlant {
                     integration_mid_ms: mid,
                 }
             }
-            Gr4AfCommand::MoveAndFinish {
+            FrameAfCommand::MoveAndFinish {
                 via_pulse,
                 target_pulse,
                 max_pps,
@@ -989,7 +1034,7 @@ pub fn gr4_mode_exposures(
 }
 
 /// Renders a noiseless 2D patch frame at infinity-relative `rel_pulse_from_inf`
-/// (`plant.optical_pulse() - GR4_INF_PULSE`, spanning `[-30, +530]` inside soft limits and
+/// (`plant.optical_pulse() - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS`, spanning `[-30, +530]` inside soft limits and
 /// `[-46, +546]` inside hard limits; zero-copy `Arc` when stationary, 3-tap axial boxcar average
 /// across `in_motion_blur_um` during in-motion fly-by reads).
 pub fn render_gr4_frame_2d(
@@ -1000,9 +1045,9 @@ pub fn render_gr4_frame_2d(
     if in_motion_blur_um <= 3.0 {
         return renderer.frame_at_pulse(rel_pulse_from_inf);
     }
-    let min_rel = GR4_HARD_MIN_PULSE - GR4_INF_PULSE;
-    let max_rel = GR4_HARD_MAX_PULSE - GR4_INF_PULSE;
-    let dp = ((0.35 * in_motion_blur_um) / GR4_UM_PER_PULSE)
+    let min_rel = GR4_HARD_MIN_PULSE - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
+    let max_rel = GR4_HARD_MAX_PULSE - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
+    let dp = ((0.35 * in_motion_blur_um) / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP)
         .round()
         .max(1.0) as i32;
     let f0 = renderer.frame_at_pulse((rel_pulse_from_inf - dp).clamp(min_rel, max_rel));
@@ -1048,13 +1093,13 @@ pub fn render_gr4_pdaf_strips_2d(
     if (gain - 1.0).abs() <= 1e-9 {
         return None;
     }
-    let min_rel = GR4_HARD_MIN_PULSE - GR4_INF_PULSE;
-    let max_rel = GR4_HARD_MAX_PULSE - GR4_INF_PULSE;
+    let min_rel = GR4_HARD_MIN_PULSE - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
+    let max_rel = GR4_HARD_MAX_PULSE - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
     let mid = rel_pulse_from_inf.clamp(min_rel, max_rel);
     if in_motion_blur_um <= 3.0 {
         return renderer.pdaf_strips_at_pulse_with_gain(mid, gain);
     }
-    let dp = ((0.35 * in_motion_blur_um) / GR4_UM_PER_PULSE)
+    let dp = ((0.35 * in_motion_blur_um) / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP)
         .round()
         .max(1.0) as i32;
     let (l0, r0) =
@@ -1143,7 +1188,7 @@ struct RawStripGeom {
 /// storing strictly quantized `u16` sensor strips (`0` ground-truth or `Gr4PlantTolerance` fields),
 /// enforcing `motor_dir`/`commanded_pulse`/mode/aperture/`±5%` exposure/`AfPanDetect` flushes,
 /// real inter-frame horizontal gyro displacement across stacked slots, `sum(coadd) <= 8`, and
-/// observable `encode_zaf_strip_u16(0.98) = 48,497` per-pixel saturation flags.
+/// observable `encode_phase_strip_u16(0.98) = 48,497` per-pixel saturation flags.
 #[derive(Debug, Clone, Default)]
 struct ZafWaveRawU16Ring {
     enabled: bool,
@@ -1213,7 +1258,7 @@ impl ZafWaveRawU16Ring {
         let n = left_u16.len();
         self.slots
             .retain(|s| s.left_u16.len() == n && s.meta.compatible_with(&meta));
-        if self.slots.len() >= GR4_ZAF_WAVE_RING_SLOTS {
+        if self.slots.len() >= PHASE_WAVE_RING_SLOTS {
             self.slots.remove(0);
         }
         self.slots.push(ZafWaveRawU16Slot {
@@ -1224,20 +1269,20 @@ impl ZafWaveRawU16Ring {
     }
 
     /// Sums the most recent `min(stack_cap, valid_slots)` slots (`sum(coadd) <= 8`) into a
-    /// strictly observable [`Gr4ZafRawStrips`] with `GR4_ZAF_U16_CLIP = 48,497` saturation masks.
+    /// strictly observable [`PhaseRawStrips`] with `gr_af_core::profiles::ricoh_gr4::PHASE_ADC_CLIP_U16 = 48,497` saturation masks.
     fn coadd_recent(
         &self,
         stack_cap: u8,
         allow_stack: bool,
         g: RawStripGeom,
-    ) -> Box<Gr4ZafRawStrips> {
-        let mut out = Box::new(Gr4ZafRawStrips::EMPTY);
-        let sw = g.strip_w.min(GR4_ZAF_RAW_MAX_W);
+    ) -> Box<PhaseRawStrips> {
+        let mut out = Box::new(PhaseRawStrips::EMPTY);
+        let sw = g.strip_w.min(PHASE_RAW_MAX_W);
         let rpt_f = g.rpt_full.min(3);
         let rpt_a = g.rpt_active.min(rpt_f);
-        let n_rows = (3 * rpt_f).min(GR4_ZAF_RAW_MAX_ROWS);
+        let n_rows = (3 * rpt_f).min(PHASE_RAW_MAX_ROWS);
         out.k_pd_q6 = (g.k_pd_um_per_px * 64.0).round().clamp(64.0, 65_000.0) as u16;
-        out.clip_u16 = GR4_ZAF_U16_CLIP;
+        out.clip_u16 = gr_af_core::profiles::ricoh_gr4::PHASE_ADC_CLIP_U16;
         out.in_box_mask = g.in_box_mask & 0x01ff;
         out.strip_w = sw as u8;
         out.roi_w = g.roi_w.min(sw) as u8;
@@ -1248,9 +1293,9 @@ impl ZafWaveRawU16Ring {
         if self.slots.is_empty() || sw == 0 || rpt_a == 0 {
             return out;
         }
-        let valid = self.slots.len().min(GR4_ZAF_WAVE_RING_SLOTS);
+        let valid = self.slots.len().min(PHASE_WAVE_RING_SLOTS);
         let cap = if allow_stack {
-            (stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8)) as usize
+            (stack_cap.clamp(1, PHASE_WAVE_RING_SLOTS as u8)) as usize
         } else {
             1
         };
@@ -1259,7 +1304,7 @@ impl ZafWaveRawU16Ring {
         let mut total_k = 0usize;
         while start > self.slots.len() - max_slots {
             let nk = usize::from(self.slots[start - 1].meta.coadd.max(1));
-            if start < self.slots.len() && total_k + nk > GR4_ZAF_WAVE_RING_SLOTS {
+            if start < self.slots.len() && total_k + nk > PHASE_WAVE_RING_SLOTS {
                 break;
             }
             start -= 1;
@@ -1289,10 +1334,10 @@ impl ZafWaveRawU16Ring {
                     let rv = rs[x];
                     ld[x] += ck * u32::from(lv);
                     rd[x] += ck * u32::from(rv);
-                    if lv >= GR4_ZAF_U16_CLIP {
+                    if lv >= gr_af_core::profiles::ricoh_gr4::PHASE_ADC_CLIP_U16 {
                         lc[x >> 5] |= 1u32 << (x & 31);
                     }
-                    if rv >= GR4_ZAF_U16_CLIP {
+                    if rv >= gr_af_core::profiles::ricoh_gr4::PHASE_ADC_CLIP_U16 {
                         rc[x >> 5] |= 1u32 << (x & 31);
                     }
                 }
@@ -1321,8 +1366,8 @@ impl ZafWaveRawU16Ring {
         let mean_t = sum_t / f64::from(sum_k.max(1));
         let eff_age_ms = (g.eff_age_ref_ms - mean_t).max(g.min_age_ms).max(0.0);
         out.effective_age_q2 = (eff_age_ms * 4.0).round().clamp(0.0, 65_000.0) as u16;
-        out.stack_n = sum_k.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u32) as u8;
-        out.stacked_slots = used.len().clamp(1, GR4_ZAF_WAVE_RING_SLOTS) as u8;
+        out.stack_n = sum_k.clamp(1, PHASE_WAVE_RING_SLOTS as u32) as u8;
+        out.stacked_slots = used.len().clamp(1, PHASE_WAVE_RING_SLOTS) as u8;
         out.valid_ring_slots = if allow_stack { valid as u8 } else { 1 };
         out.sat_q8 = (clip_cnt * 256 + (tot_cnt >> 1))
             .checked_div(tot_cnt)
@@ -1419,7 +1464,7 @@ impl ZafWave2dRing {
         }
         self.slots
             .retain(|s| s.left.len() == left.len() && s.meta.compatible_with(&meta));
-        if self.slots.len() >= GR4_ZAF_WAVE_RING_SLOTS {
+        if self.slots.len() >= PHASE_WAVE_RING_SLOTS {
             self.slots.remove(0);
         }
         self.slots.push(ZafWave2dSlot {
@@ -1427,15 +1472,15 @@ impl ZafWave2dRing {
             left: left.to_vec(),
             right: right.to_vec(),
         });
-        let valid = self.slots.len().min(GR4_ZAF_WAVE_RING_SLOTS);
-        let cap = (stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8)) as usize;
+        let valid = self.slots.len().min(PHASE_WAVE_RING_SLOTS);
+        let cap = (stack_cap.clamp(1, PHASE_WAVE_RING_SLOTS as u8)) as usize;
         // Non-stalling `lr = min(target, valid_count)` with `<= 8` raw-frame physical ring cap.
         let max_slots = cap.min(valid).max(1);
         let mut start = self.slots.len();
         let mut budget = 0usize;
         while start > self.slots.len() - max_slots {
             let next_k = usize::from(self.slots[start - 1].meta.coadd.max(1));
-            if start < self.slots.len() && budget + next_k > GR4_ZAF_WAVE_RING_SLOTS {
+            if start < self.slots.len() && budget + next_k > PHASE_WAVE_RING_SLOTS {
                 break;
             }
             start -= 1;
@@ -1482,14 +1527,14 @@ impl VecZeroExt for Vec<f32> {
 /// around the primary peak) and sub-tap parabolic peak `(defocus_um, at_edge, sec_ratio)` strictly
 /// from the 49-tap profile (zero hidden `read_noise_scale` or ground-truth dependence).
 fn summarize_49tap_profile(
-    taps: &[f32; GR4_ZAF_CORR_TAPS],
+    taps: &[f32; PHASE_CORR_TAPS],
     valid_mask: u64,
     lag_step_um: f32,
 ) -> (f32, bool, f32, f32) {
     let mut best_i = 24usize;
     let mut best_v = f32::NEG_INFINITY;
     let mut min_v = f32::INFINITY;
-    let mut first_valid = GR4_ZAF_CORR_TAPS;
+    let mut first_valid = PHASE_CORR_TAPS;
     let mut last_valid = 0usize;
     for (i, &v) in taps.iter().enumerate() {
         if ((valid_mask >> i) & 1) != 0 {
@@ -1520,7 +1565,7 @@ fn summarize_49tap_profile(
     } else {
         0.0
     };
-    let center = (GR4_ZAF_CORR_TAPS / 2) as f32;
+    let center = (PHASE_CORR_TAPS / 2) as f32;
     let defocus_um = ((best_i as f32) - center + sub) * lag_step_um;
 
     // Prominent secondary local maximum separated by `>= 2` taps with a real intervening dip.
@@ -1556,7 +1601,7 @@ fn summarize_49tap_profile(
     };
 
     // Robust off-peak MAD sigma over valid taps outside `±3` of `best_i`.
-    let mut off = [0.0f32; GR4_ZAF_CORR_TAPS];
+    let mut off = [0.0f32; PHASE_CORR_TAPS];
     let mut noff = 0usize;
     for (i, &v) in taps.iter().enumerate() {
         if ((valid_mask >> i) & 1) != 0 && i.abs_diff(best_i) > 3 {
@@ -1587,7 +1632,7 @@ pub fn gr4_pre_s1_stationary_ring_slots(
     pre_s1_gyro_omega_rad_s: f64,
     stack_cap: u8,
 ) -> u8 {
-    let cap = stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
+    let cap = stack_cap.clamp(1, PHASE_WAVE_RING_SLOTS as u8);
     if cap <= 1 || pre_s1_gyro_omega_rad_s > ZAF_RING_PAN_INVALIDATE_RAD_S {
         return 1;
     }
@@ -1615,7 +1660,7 @@ pub fn gr4_pre_s1_raw_ring_slots(
             stack_cap,
         );
     }
-    let cap = stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
+    let cap = stack_cap.clamp(1, PHASE_WAVE_RING_SLOTS as u8);
     if cap <= 1 || pre_s1_gyro_omega_rad_s > ZAF_RING_PAN_INVALIDATE_RAD_S {
         return 1;
     }
@@ -1625,8 +1670,8 @@ pub fn gr4_pre_s1_raw_ring_slots(
 }
 
 /// Draws calibrated IMX571 shot + read noise over a rendered 2D [`NoiselessFrame`] and builds a
-/// strictly camera-observable [`AfFrameObs`] (including the 15-bin [`PdafCorrCurve`], full 49-tap
-/// [`ZafCorrProfile49`], H/V 3×3 CDAF, PDSP grid class density, and hidden unit tolerances).
+/// strictly camera-observable [`AfFrameObs`] (including the 15-bin [`PhaseCorrCurve`], full 49-tap
+/// [`PhaseCorrProfile49`], H/V 3×3 CDAF, PDSP grid class density, and hidden unit tolerances).
 pub fn sample_gr4_frame_2d(
     frame: &NoiselessFrame,
     plant: &Gr4MultiRatePlant,
@@ -1693,9 +1738,9 @@ pub fn sample_gr4_frame_2d_with_ring(
     let half_lag = g.pdaf_half_lag();
     let rpt_full = g.pdaf_rows_per_tile.max(1);
     let rpt_active = match mode.mode.timing().pdsp_class {
-        Gr4PdspClass::Off => 0,
-        Gr4PdspClass::Class2Grid16x12 => ((rpt_full * 12).div_ceil(14)).clamp(1, rpt_full),
-        Gr4PdspClass::Class3Grid16x14 => rpt_full,
+        PhaseStreamClass::Off => 0,
+        PhaseStreamClass::Class2Grid16x12 => ((rpt_full * 12).div_ceil(14)).clamp(1, rpt_full),
+        PhaseStreamClass::Class3Grid16x14 => rpt_full,
     };
     let k_pd = split_pupil_k_pd_um_per_px(&spec.optics, params.nominal_exposure.aperture_f);
 
@@ -1731,8 +1776,7 @@ pub fn sample_gr4_frame_2d_with_ring(
     let mut zaf_ring = zaf_ring;
     if has_strips {
         if let Some(ring) = zaf_ring.as_deref_mut() {
-            if ring.raw_u16.enabled && rpt_active > 0 && in_box_mask != 0 && pw <= GR4_ZAF_RAW_MAX_W
-            {
+            if ring.raw_u16.enabled && rpt_active > 0 && in_box_mask != 0 && pw <= PHASE_RAW_MAX_W {
                 let (base_l, base_r, has_gain) = match (
                     params.raw_pdaf_lr,
                     frame.pdaf_left.as_deref(),
@@ -1762,12 +1806,12 @@ pub fn sample_gr4_frame_2d_with_ring(
                     let lu: Vec<u16> = scratch
                         .noisy_left
                         .iter()
-                        .map(|&v| encode_zaf_strip_u16(v))
+                        .map(|&v| encode_phase_strip_u16(v))
                         .collect();
                     let ru: Vec<u16> = scratch
                         .noisy_right
                         .iter()
-                        .map(|&v| encode_zaf_strip_u16(v))
+                        .map(|&v| encode_phase_strip_u16(v))
                         .collect();
                     ring.raw_u16
                         .push_one_u16_slot(slot_meta.clone(), lu, ru, allow_ring_stack);
@@ -1826,8 +1870,8 @@ pub fn sample_gr4_frame_2d_with_ring(
                                 *dst += src * inv_k;
                             }
                         }
-                        let lu: Vec<u16> = nl.iter().map(|&v| encode_zaf_strip_u16(v)).collect();
-                        let ru: Vec<u16> = nr.iter().map(|&v| encode_zaf_strip_u16(v)).collect();
+                        let lu: Vec<u16> = nl.iter().map(|&v| encode_phase_strip_u16(v)).collect();
+                        let ru: Vec<u16> = nr.iter().map(|&v| encode_phase_strip_u16(v)).collect();
                         ring.raw_u16
                             .push_one_u16_slot(sub_meta, lu, ru, allow_ring_stack);
                     }
@@ -2086,13 +2130,13 @@ pub fn sample_gr4_frame_2d_with_ring(
                 }
             }
             if best_v.is_finite() {
-                let half = PDAF_CORR_CURVE_BINS / 2;
-                let center_i = if n_lags >= PDAF_CORR_CURVE_BINS {
+                let half = PHASE_CORR_CURVE_BINS / 2;
+                let center_i = if n_lags >= PHASE_CORR_CURVE_BINS {
                     best_i.clamp(half, n_lags - 1 - half)
                 } else {
                     g.pdaf_max_lag
                 };
-                let mut bins = [-1.0f32; PDAF_CORR_CURVE_BINS];
+                let mut bins = [-1.0f32; PHASE_CORR_CURVE_BINS];
                 let mut valid = 0u8;
                 for (bi, slot) in bins.iter_mut().enumerate() {
                     let idx = center_i as isize + bi as isize - half as isize;
@@ -2108,7 +2152,7 @@ pub fn sample_gr4_frame_2d_with_ring(
                 // nominal integer `m * k_pd` grid.
                 let center_lag_px = (center_i as isize - max_lag_isize) as f64;
                 let center_lag_um = center_lag_px * k_pd;
-                corr_curve = Some(PdafCorrCurve {
+                corr_curve = Some(PhaseCorrCurve {
                     center_lag_um: center_lag_um as f32,
                     lag_step_um: k_pd as f32,
                     zncc_bins: bins,
@@ -2117,7 +2161,7 @@ pub fn sample_gr4_frame_2d_with_ring(
                 });
             }
 
-            // Build full fixed-grid 49-tap `ZafCorrProfile49` from pooled raw-strip coadded L/R
+            // Build full fixed-grid 49-tap `PhaseCorrProfile49` from pooled raw-strip coadded L/R
             // waveforms (zero hidden `tol` or ground-truth leak: fixed nominal `m * k_pd` grid and
             // fixed geometry `valid_mask`).
             let (raw_curve, pooled_sigma_base, pooled_ac_snr) = if !pooled_l.is_empty()
@@ -2155,9 +2199,9 @@ pub fn sample_gr4_frame_2d_with_ring(
             } else {
                 (agg_zncc.clone(), 999.0, 0.0)
             };
-            let prof_half = (GR4_ZAF_CORR_TAPS / 2) as isize;
+            let prof_half = (PHASE_CORR_TAPS / 2) as isize;
             let reach = (g.pdaf_max_lag as isize).min(prof_half);
-            let mut taps = [0.0f32; GR4_ZAF_CORR_TAPS];
+            let mut taps = [0.0f32; PHASE_CORR_TAPS];
             let mut valid_mask = 0u64;
             for m in -reach..=reach {
                 let j = (prof_half + m) as usize;
@@ -2211,7 +2255,7 @@ pub fn sample_gr4_frame_2d_with_ring(
                 params.timestamp_ms
             };
             let eff_age = (eff_ref - ring_status.3).max(params.frame_age_ms) as f32;
-            zaf_profile = Some(ZafCorrProfile49 {
+            zaf_profile = Some(PhaseCorrProfile49 {
                 lag_step_um: k_pd as f32,
                 taps,
                 valid_mask,
@@ -2325,7 +2369,7 @@ pub struct Gr4RegimeScene {
 /// Synthesizes a single-exposure quantized `u16` `9 × 116` L/R `ZafWaveData` strip pair for a
 /// 14-regime trial strictly from physical disparity `(z_layer - z_lens) * g + cal + pan`, common
 /// lateral gyro shift `cam_dx_px`, IMX571 photon+read noise (including hidden `read_noise_scale`,
-/// Fisher-matched to `48 * row_frac` px/tile `<= PhysicsOracleEnvelope`), `GR4_ZAF_U16_CLIP`
+/// Fisher-matched to `48 * row_frac` px/tile `<= PhysicsOracleEnvelope`), `gr_af_core::profiles::ricoh_gr4::PHASE_ADC_CLIP_U16`
 /// specular saturation, and `moire_period_um` grating aliasing. Texture phases depend solely on
 /// camera-fixed scene appearance (zero `z_subj`, `z_lens`, or `Gr4PlantTolerance` leak).
 struct RegimeRawStripSpec<'a> {
@@ -2351,11 +2395,11 @@ struct RegimeRawStripSpec<'a> {
 fn raw_b1_zncc_curve(
     left: &[u32],
     right: &[u32],
-    l_clip: &[[u32; 4]; GR4_ZAF_RAW_MAX_ROWS],
-    r_clip: &[[u32; 4]; GR4_ZAF_RAW_MAX_ROWS],
-    raw: &Gr4ZafRawStrips,
+    l_clip: &[[u32; 4]; PHASE_RAW_MAX_ROWS],
+    r_clip: &[[u32; 4]; PHASE_RAW_MAX_ROWS],
+    raw: &PhaseRawStrips,
     tile_mask: u16,
-) -> ([f32; GR4_ZAF_CORR_TAPS], u64) {
+) -> ([f32; PHASE_CORR_TAPS], u64) {
     let (sw, rw, pad) = (
         usize::from(raw.strip_w),
         usize::from(raw.roi_w),
@@ -2364,9 +2408,9 @@ fn raw_b1_zncc_curve(
     let (rpt_f, rpt_a) = (usize::from(raw.rpt_full), usize::from(raw.rpt_active));
     let mlag = isize::from(raw.max_lag.clamp(4, 24));
     let clip_at = |bits: &[u32; 4], x: usize| ((bits[(x >> 5) & 3] >> (x & 31)) & 1) != 0;
-    let mut taps = [0.0f32; GR4_ZAF_CORR_TAPS];
+    let mut taps = [0.0f32; PHASE_CORR_TAPS];
     let mut valid_mask = 0u64;
-    let prof_half = (GR4_ZAF_CORR_TAPS / 2) as isize;
+    let prof_half = (PHASE_CORR_TAPS / 2) as isize;
     let eff = raw.in_box_mask & tile_mask;
     for d in -mlag..=mlag {
         let ml = d.div_euclid(2);
@@ -2381,7 +2425,7 @@ fn raw_b1_zncc_curve(
             }
             for ri in 0..rpt_a.min(rpt_f) {
                 let row = ty * rpt_f + ri;
-                if row >= GR4_ZAF_RAW_MAX_ROWS {
+                if row >= PHASE_RAW_MAX_ROWS {
                     break;
                 }
                 let base = row * sw;
@@ -2436,15 +2480,15 @@ fn raw_b1_zncc_curve(
 /// and `raw_cur` for the single-read 15-bin curve), eliminating best-of-2 independent noise draws
 /// on the `zaf_raw -> zaf_profile` fallback while keeping `pdaf_zones` bit-identical to `F5`.
 fn sync_regime_zaf_from_raw_b1(
-    zp: Option<&mut ZafCorrProfile49>,
-    cc: Option<&mut PdafCorrCurve>,
-    raw: &Gr4ZafRawStrips,
-    raw_cur: &Gr4ZafRawStrips,
+    zp: Option<&mut PhaseCorrProfile49>,
+    cc: Option<&mut PhaseCorrCurve>,
+    raw: &PhaseRawStrips,
+    raw_cur: &PhaseRawStrips,
     step_um: f64,
 ) {
     let (sw, rw) = (usize::from(raw.strip_w), usize::from(raw.roi_w));
     let (rpt_f, rpt_a) = (usize::from(raw.rpt_full), usize::from(raw.rpt_active));
-    if sw < 24 || rw < 12 || rpt_f == 0 || rpt_a == 0 || sw > GR4_ZAF_RAW_MAX_W {
+    if sw < 24 || rw < 12 || rpt_f == 0 || rpt_a == 0 || sw > PHASE_RAW_MAX_W {
         return;
     }
     let step_f = step_um as f32;
@@ -2457,7 +2501,7 @@ fn sync_regime_zaf_from_raw_b1(
             raw_cur,
             0x01ff,
         );
-        let (mut best_j, mut best_v) = (GR4_ZAF_CORR_TAPS / 2, f32::NEG_INFINITY);
+        let (mut best_j, mut best_v) = (PHASE_CORR_TAPS / 2, f32::NEG_INFINITY);
         for (j, &v) in ct.iter().enumerate() {
             if v > best_v {
                 best_v = v;
@@ -2470,10 +2514,10 @@ fn sync_regime_zaf_from_raw_b1(
                 sec_v = v;
             }
         }
-        let half = PDAF_CORR_CURVE_BINS / 2;
-        let cj = best_j.clamp(half, GR4_ZAF_CORR_TAPS - 1 - half);
+        let half = PHASE_CORR_CURVE_BINS / 2;
+        let cj = best_j.clamp(half, PHASE_CORR_TAPS - 1 - half);
         curve.center_lag_um =
-            ((cj as isize - (GR4_ZAF_CORR_TAPS / 2) as isize) as f64 * step_um) as f32;
+            ((cj as isize - (PHASE_CORR_TAPS / 2) as isize) as f64 * step_um) as f32;
         curve.lag_step_um = step_f;
         curve
             .zncc_bins
@@ -2577,7 +2621,7 @@ fn synth_regime_raw_u16_slot(
     };
     let n_pe = rs.n_pe.max(0.0);
     // Match total ROI Fisher information across `32 * rpt_active` active samples/tile to the
-    // physical `48 * row_frac` PDAF pairs/tile in `gr4_pdaf_snr_at_exp_s` at every EV & sensor mode:
+    // physical `48 * row_frac` PDAF pairs/tile in `ricoh_gr4_phase_snr_at_exp_s` at every EV & sensor mode:
     // each strip sample aggregates `m_pair` independent half-shielded PDAF reads of `n_pe` e-.
     let m_pair = rs.pair_mult.max(0.05);
     let noise_e = ((n_pe + rs.true_read_e * rs.true_read_e) / m_pair).sqrt();
@@ -2615,19 +2659,19 @@ fn synth_regime_raw_u16_slot(
                 let spec_s1 = (spec_s0 + spec_w).min(tx0 + 31.0);
                 // Specular highlight clips each half-pupil along its own displaced bokeh projection.
                 lu[base + x] = if spec_w > 0.0 && xl >= spec_s0 && xl < spec_s1 {
-                    encode_zaf_strip_u16(1.0)
+                    encode_phase_strip_u16(1.0)
                 } else {
                     let sl = mu_norm + amp * profile(xl, ty, ri, is_d);
-                    encode_zaf_strip_u16(
-                        (sl + sig_norm * rng.standard_normal()).clamp(-0.49, 1.0) as f32
+                    encode_phase_strip_u16(
+                        (sl + sig_norm * rng.standard_normal()).clamp(-0.49, 1.0) as f32,
                     )
                 };
                 ru[base + x] = if spec_w > 0.0 && xr >= spec_s0 && xr < spec_s1 {
-                    encode_zaf_strip_u16(1.0)
+                    encode_phase_strip_u16(1.0)
                 } else {
                     let sr = mu_norm + amp * profile(xr, ty, ri, is_d);
-                    encode_zaf_strip_u16(
-                        (sr + sig_norm * rng.standard_normal()).clamp(-0.49, 1.0) as f32
+                    encode_phase_strip_u16(
+                        (sr + sig_norm * rng.standard_normal()).clamp(-0.49, 1.0) as f32,
                     )
                 };
             }
@@ -2692,7 +2736,7 @@ pub struct ZafWaveRegimeRing {
 #[derive(Debug, Clone)]
 struct ZafWaveRegimeSlot {
     meta: ZafWaveSlotMeta,
-    taps: [f32; GR4_ZAF_CORR_TAPS],
+    taps: [f32; PHASE_CORR_TAPS],
 }
 
 impl ZafWaveRegimeRing {
@@ -2720,24 +2764,24 @@ impl ZafWaveRegimeRing {
     fn push_and_coadd(
         &mut self,
         meta: &ZafWaveSlotMeta,
-        taps: &[f32; GR4_ZAF_CORR_TAPS],
+        taps: &[f32; PHASE_CORR_TAPS],
         allow_stack: bool,
         stack_cap: u8,
-    ) -> ([f32; GR4_ZAF_CORR_TAPS], u8, u8, f64) {
+    ) -> ([f32; PHASE_CORR_TAPS], u8, u8, f64) {
         if !allow_stack {
             self.slots.clear();
             return (*taps, 1, 1, meta.t_mid_ms);
         }
         self.slots.retain(|s| s.meta.compatible_with(meta));
-        if self.slots.len() >= GR4_ZAF_WAVE_RING_SLOTS {
+        if self.slots.len() >= PHASE_WAVE_RING_SLOTS {
             self.slots.remove(0);
         }
         self.slots.push(ZafWaveRegimeSlot {
             meta: meta.clone(),
             taps: *taps,
         });
-        let valid = self.slots.len().min(GR4_ZAF_WAVE_RING_SLOTS);
-        let cap = (stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8)) as usize;
+        let valid = self.slots.len().min(PHASE_WAVE_RING_SLOTS);
+        let cap = (stack_cap.clamp(1, PHASE_WAVE_RING_SLOTS as u8)) as usize;
         // Byte-true non-stalling `lr = min(target, valid_count)` (`0x536402fc`) with `<= 8`
         // raw-frame physical ring cap.
         let max_slots = cap.min(valid).max(1);
@@ -2745,14 +2789,14 @@ impl ZafWaveRegimeRing {
         let mut budget = 0usize;
         while start > self.slots.len() - max_slots {
             let next_k = usize::from(self.slots[start - 1].meta.coadd.max(1));
-            if start < self.slots.len() && budget + next_k > GR4_ZAF_WAVE_RING_SLOTS {
+            if start < self.slots.len() && budget + next_k > PHASE_WAVE_RING_SLOTS {
                 break;
             }
             start -= 1;
             budget += next_k;
         }
         let used = self.slots.len() - start;
-        let mut out = [0.0f32; GR4_ZAF_CORR_TAPS];
+        let mut out = [0.0f32; PHASE_CORR_TAPS];
         let mut total_k = 0u32;
         let mut sum_t = 0.0_f64;
         for sl in &self.slots[start..] {
@@ -2810,7 +2854,12 @@ pub fn sample_gr4_frame_regime_with_ring(
     let pdaf_on = m.mode.pdaf_enabled(plant.l1_unlocked());
 
     // Exact `T_exp <= T_VD` cap for `(mode, svr)`.
-    let exp_s = gr4_exposure_time_s(scene.ev, scene.af_aperture_f, m);
+    let exp_s = exposure_time_s(
+        &gr_af_core::profiles::RICOH_GR4,
+        scene.ev,
+        scene.af_aperture_f,
+        m,
+    );
     let exposure_us = (exp_s * 1e6).round().max(1.0) as u32;
     let t_100_s = (scene.af_aperture_f * scene.af_aperture_f) / scene.ev.exp2();
     let iso = ((100.0 * (t_100_s / exp_s).max(1.0)).round() as u32).clamp(100, 204_800);
@@ -2846,14 +2895,20 @@ pub fn sample_gr4_frame_regime_with_ring(
     let bbox = gr4_regime_roi_bbox_norm(scene.roi_norm);
     let centers = roi_tile_centers_norm(bbox);
 
-    let true_read_e = GR4_IMX571_READ_NOISE_E * tol.read_noise_scale;
-    let nom_read_e = GR4_IMX571_READ_NOISE_E;
+    let true_read_e = gr_af_core::profiles::ricoh_gr4::READ_NOISE_E * tol.read_noise_scale;
+    let nom_read_e = gr_af_core::profiles::ricoh_gr4::READ_NOISE_E;
     let row_frac = m.mode.timing().pdsp_class.vertical_row_fraction();
 
     // Full-aperture CDAF focus value (`2x` masked-PD photon count). Strict monotonic
     // `var = (N_pe + k * σ_read²) / N_pe²` down through `EV -4` `SM=26` (`N_pe = 0.0177 e⁻`)
     // so shortening `T_VD` in low light never reduces the CDAF noise floor.
-    let n_pe_full = 2.0 * gr4_pdaf_photoelectrons(scene.ev, scene.af_aperture_f, m) * kf;
+    let n_pe_full =
+        2.0 * phase_photoelectrons(
+            &gr_af_core::profiles::RICOH_GR4,
+            scene.ev,
+            scene.af_aperture_f,
+            m,
+        ) * kf;
     let denom_pe = n_pe_full.max(1e-4);
     let var_true = (n_pe_full + kf * true_read_e * true_read_e) / (denom_pe * denom_pe);
     let var_nom = (n_pe_full + kf * nom_read_e * nom_read_e) / (denom_pe * denom_pe);
@@ -3080,7 +3135,7 @@ pub fn sample_gr4_frame_regime_with_ring(
             };
             raw_tile_dist[ti] = is_dist;
             let c_tile = (c_horiz * cm).min(0.98);
-            let snr_true = gr4_pdaf_snr_at_exp_s(
+            let snr_true = ricoh_gr4_phase_snr_at_exp_s(
                 scene.ev,
                 scene.af_aperture_f,
                 exp_s,
@@ -3119,7 +3174,7 @@ pub fn sample_gr4_frame_regime_with_ring(
 
             let blur_atten_obs =
                 pan_atten * obs_slew_atten / (1.0 + (meas_dz.abs() / 1_400.0).powf(1.35));
-            let snr_nom = gr4_pdaf_snr_at_exp_s(
+            let snr_nom = ricoh_gr4_phase_snr_at_exp_s(
                 scene.ev,
                 scene.af_aperture_f,
                 exp_s,
@@ -3169,7 +3224,7 @@ pub fn sample_gr4_frame_regime_with_ring(
             let step_um = 1.5 * k_pd;
             // Exact sum of `n_eff_tile = 48 * row_frac * kf` over the `n_lobes` unclipped tiles
             // (`<= 48 * in_tiles = 432` used by `PhysicsOracleEnvelope`; Stock/Day-0 untouched).
-            let snr_roi = gr4_pdaf_snr_at_exp_s(
+            let snr_roi = ricoh_gr4_phase_snr_at_exp_s(
                 scene.ev,
                 scene.af_aperture_f,
                 exp_s,
@@ -3210,22 +3265,22 @@ pub fn sample_gr4_frame_regime_with_ring(
                     sec_v = vf;
                 }
             }
-            let half = PDAF_CORR_CURVE_BINS / 2;
+            let half = PHASE_CORR_CURVE_BINS / 2;
             let center_j = best_j.clamp(half, GLOBAL_BINS - 1 - half);
             let center_um = ((center_j as isize - GLOBAL_HALF) as f64) * step_um;
-            let mut bins = [0.0f32; PDAF_CORR_CURVE_BINS];
+            let mut bins = [0.0f32; PHASE_CORR_CURVE_BINS];
             bins.copy_from_slice(&global[(center_j - half)..=(center_j + half)]);
             let sec_ratio = if best_v > 0.05 {
                 (sec_v / best_v).clamp(0.0, 1.0)
             } else {
                 1.0
             };
-            corr_curve = Some(PdafCorrCurve {
+            corr_curve = Some(PhaseCorrCurve {
                 center_lag_um: center_um as f32,
                 lag_step_um: step_um as f32,
                 zncc_bins: bins,
                 secondary_peak_ratio: sec_ratio,
-                valid_bins: PDAF_CORR_CURVE_BINS as u8,
+                valid_bins: PHASE_CORR_CURVE_BINS as u8,
             });
 
             // Update 8-slot `ZafWaveData` circular ring and emit the full 49-tap profile
@@ -3249,7 +3304,7 @@ pub fn sample_gr4_frame_regime_with_ring(
                 } else {
                     (global, 1, 1, t_mid_ms)
                 };
-            let valid_mask = (1u64 << GR4_ZAF_CORR_TAPS) - 1;
+            let valid_mask = (1u64 << PHASE_CORR_TAPS) - 1;
             let (p_defocus, _p_edge, p_sec, p_tap_sd) =
                 summarize_49tap_profile(&stacked_taps, valid_mask, step_um as f32);
             let peak_v = stacked_taps
@@ -3297,7 +3352,7 @@ pub fn sample_gr4_frame_regime_with_ring(
                 0.0
             };
             let eff_age = (delivery_ms - mean_t).max(0.0) as f32;
-            zaf_profile = Some(ZafCorrProfile49 {
+            zaf_profile = Some(PhaseCorrProfile49 {
                 lag_step_um: step_um as f32,
                 taps: stacked_taps,
                 valid_mask,
@@ -3334,14 +3389,18 @@ pub fn sample_gr4_frame_regime_with_ring(
                     let step_um = 1.5 * k_pd;
                     let rpt_full = 3usize;
                     let rpt_active = match m.mode.timing().pdsp_class {
-                        Gr4PdspClass::Off => 0,
-                        Gr4PdspClass::Class2Grid16x12 => 3,
-                        Gr4PdspClass::Class3Grid16x14 => 3,
+                        PhaseStreamClass::Off => 0,
+                        PhaseStreamClass::Class2Grid16x12 => 3,
+                        PhaseStreamClass::Class3Grid16x14 => 3,
                     };
-                    let n_pe =
-                        (gr4_pdaf_flux_e_per_s(scene.ev, scene.af_aperture_f) * exp_s).max(0.0);
+                    let n_pe = (phase_flux_e_per_s(
+                        &gr_af_core::profiles::RICOH_GR4,
+                        scene.ev,
+                        scene.af_aperture_f,
+                    ) * exp_s)
+                        .max(0.0);
                     let pair_mult = if rpt_active > 0 {
-                        // Exact 1:1 per-tile photoelectron conservation with `gr4_pdaf_snr_at_exp_s`
+                        // Exact 1:1 per-tile photoelectron conservation with `ricoh_gr4_phase_snr_at_exp_s`
                         // and `PhysicsOracleEnvelope`: `32 * rpt_active * pair_mult == 48.0 * row_frac`
                         // pairs/tile per sub-exposure (`k = 1 + svr_k` sub-exposures pushed below,
                         // giving `48.0 * row_frac * kf` total pairs/tile — zero extra photons).
@@ -3522,7 +3581,7 @@ pub struct Gr4EpisodeOpts {
 
 /// Runs a complete GR IV closed-loop episode on a [`Gr4RegimeScene`].
 pub fn run_gr4_regime_episode(
-    controller: &mut dyn Gr4AfController,
+    controller: &mut dyn FrameAfController,
     scene: &Gr4RegimeScene,
     opts: Gr4EpisodeOpts,
     rng: &mut SimRng,
@@ -3538,8 +3597,11 @@ pub fn run_gr4_regime_episode(
         tol: opts.tol,
         l1_unlocked: l1,
     });
-    let mut ctx =
-        Gr4ControllerContext::default_gr4(scene.shooting_aperture_f, opts.t_s2_capture_overhead_ms);
+    let mut ctx = FrameControllerContext::for_profile(
+        &gr_af_core::profiles::RICOH_GR4,
+        scene.shooting_aperture_f,
+        opts.t_s2_capture_overhead_ms,
+    );
     ctx.af_aperture_f = scene.af_aperture_f;
     ctx.base.macro_mode = scene.macro_mode;
     ctx.l1_fast_pdaf_unlocked = l1;
@@ -3554,13 +3616,18 @@ pub fn run_gr4_regime_episode(
             scene
         };
     let stack_cap = controller
-        .zaf_wave_stack_cap()
-        .clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
-    let use_raw = controller.uses_zaf_raw_strips();
+        .phase_strip_stack_cap()
+        .clamp(1, PHASE_WAVE_RING_SLOTS as u8);
+    let use_raw = controller.uses_phase_raw_strips();
     let mut zaf_ring = ZafWaveRegimeRing::with_raw_strips(use_raw);
     let idle_mode = plant.idle_lv_mode();
     let t_lv = idle_mode.period_ms();
-    let idle_exp_ms = gr4_exposure_time_s(scene.ev, scene.af_aperture_f, idle_mode) * 1e3;
+    let idle_exp_ms = exposure_time_s(
+        &gr_af_core::profiles::RICOH_GR4,
+        scene.ev,
+        scene.af_aperture_f,
+        idle_mode,
+    ) * 1e3;
 
     // Strictly causal pre-S1 path:
     // - Default `0-mWh` controllers (`uses_pre_s1_tracking() == false`) never move pre-S1; they
@@ -3583,7 +3650,7 @@ pub fn run_gr4_regime_episode(
     let on_s1_cache = if stack_cap > 1 && controller.supports_pre_s1_mode0() {
         let lead_ms = plant.s1_phase_u_ms() + (6.0 * t_lv).min(120.0);
         // Feed consecutive steady-framing idle `SM=9` deliveries ending at `-lead_ms` spanning
-        // `>= GR4_PRE_S1_MIN_STABLE_MS` (`100 ms`, e.g. `6` frames at `SVR=0`, `3` at `SVR=1`,
+        // `>= PRE_TRIGGER_MIN_STABLE_MS` (`100 ms`, e.g. `6` frames at `SVR=0`, `3` at `SVR=1`,
         // `2` at `SVR=3`, `1` at `SVR=7`) with strictly causal integration-to-delivery
         // `frame_age_ms = 0.5 * exp_ms` (`is_pre_s1_cached = false`, zero future time-to-S1 leak).
         let svr_slots = u32::from(idle_mode.svr.saturating_add(1).min(8)).max(1);
@@ -3619,18 +3686,20 @@ pub fn run_gr4_regime_episode(
             if let Some(via) = pre_cmd.via_pulse {
                 let r1 = plant.apply_pre_s1_move_at(
                     rem_lead,
-                    GR4_PRE_S1_DUTY_WINDOW_MS,
+                    PRE_TRIGGER_DUTY_WINDOW_MS,
                     via,
                     pre_cmd.max_pps,
                 );
                 total_moved += r1.motor_pulses_moved;
                 total_elapsed += r1.elapsed_ms;
                 n_legs = 2;
-                rem_lead = (rem_lead - (GR4_MIN_COMPUTE_MS + r1.elapsed_ms)).max(0.0);
+                rem_lead = (rem_lead
+                    - (gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS + r1.elapsed_ms))
+                    .max(0.0);
             }
             let r2 = plant.apply_pre_s1_move_at(
                 rem_lead,
-                GR4_PRE_S1_DUTY_WINDOW_MS,
+                PRE_TRIGGER_DUTY_WINDOW_MS,
                 pre_cmd.target_pulse,
                 pre_cmd.max_pps,
             );
@@ -3638,8 +3707,9 @@ pub fn run_gr4_regime_episode(
             total_elapsed += r2.elapsed_ms;
             if total_moved > 0 {
                 zaf_ring.clear();
-                let rem_before_s1 =
-                    lead_ms - (f64::from(n_legs) * GR4_MIN_COMPUTE_MS + total_elapsed);
+                let rem_before_s1 = lead_ms
+                    - (f64::from(n_legs) * gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS
+                        + total_elapsed);
                 if rem_before_s1 >= t_lv {
                     let raw_completed = (rem_before_s1 / t_lv).floor() as u32;
                     let last_u = (rem_before_s1 - f64::from(raw_completed) * t_lv).max(0.0);
@@ -3758,7 +3828,8 @@ pub fn run_gr4_regime_episode(
             let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
             if rec.motor_pulses_moved > 0 {
                 zaf_ring.clear();
-                let rem_before_s1 = plant.s1_phase_u_ms() - (GR4_MIN_COMPUTE_MS + rec.elapsed_ms);
+                let rem_before_s1 = plant.s1_phase_u_ms()
+                    - (gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS + rec.elapsed_ms);
                 if rem_before_s1 >= t_lv {
                     let post_move_req = Gr4RegimeReadReq {
                         t_mid_ms: -(rem_before_s1 - t_lv + 0.5 * idle_exp_ms),
@@ -3935,7 +4006,8 @@ impl PhysicsOracleEnvelope {
         min_snr: f64,
         sigma_target_um: f64,
     ) -> (f64, f64) {
-        let flux = gr4_pdaf_flux_e_per_s(ev, af_aperture_f).max(1e-9);
+        let flux =
+            phase_flux_e_per_s(&gr_af_core::profiles::RICOH_GR4, ev, af_aperture_f).max(1e-9);
         let n = n_eff_px.max(1.0);
         let c = contrast.clamp(0.03, 1.0);
         let k_pd = split_pupil_k_pd_um_per_px(
@@ -3950,7 +4022,8 @@ impl PhysicsOracleEnvelope {
         let n_pe = 0.5 * (a + (a * a + 4.0 * a * read_noise_e * read_noise_e).sqrt());
         // Physical IMX571 electronic shutter floor (1/8000 s = 125 µs); bounded at 400 ms in EV -4.
         let t_s = (n_pe / flux).clamp(1.25e-4, 0.400);
-        let snr = gr4_pdaf_snr_at_exp_s(ev, af_aperture_f, t_s, n, c, read_noise_e).max(0.05);
+        let snr =
+            ricoh_gr4_phase_snr_at_exp_s(ev, af_aperture_f, t_s, n, c, read_noise_e).max(0.05);
         let sigma_crb_um = (k_pd / snr).min(999.0);
         (t_s, sigma_crb_um)
     }
@@ -3974,8 +4047,13 @@ impl PhysicsOracleEnvelope {
             let wait_ms = match inp.pre_s1_mode {
                 OraclePreS1Mode::NoPreS1 => t_ms,
                 OraclePreS1Mode::WithPreS1 => {
-                    let idle = gr4_idle_lv_mode(inp.ev, inp.af_aperture_f);
-                    let pre_ms = gr4_exposure_time_s(inp.ev, inp.af_aperture_f, idle) * 1e3;
+                    let idle = idle_lv_mode(inp.ev, inp.af_aperture_f);
+                    let pre_ms = exposure_time_s(
+                        &gr_af_core::profiles::RICOH_GR4,
+                        inp.ev,
+                        inp.af_aperture_f,
+                        idle,
+                    ) * 1e3;
                     (t_ms - pre_ms).max(0.0)
                 }
             };
@@ -3995,12 +4073,22 @@ impl PhysicsOracleEnvelope {
             let first_ms = match inp.pre_s1_mode {
                 OraclePreS1Mode::NoPreS1 => t_ms,
                 OraclePreS1Mode::WithPreS1 => {
-                    let idle = gr4_idle_lv_mode(inp.ev, inp.af_aperture_f);
-                    let pre_ms = gr4_exposure_time_s(inp.ev, inp.af_aperture_f, idle) * 1e3;
+                    let idle = idle_lv_mode(inp.ev, inp.af_aperture_f);
+                    let pre_ms = exposure_time_s(
+                        &gr_af_core::profiles::RICOH_GR4,
+                        inp.ev,
+                        inp.af_aperture_f,
+                        idle,
+                    ) * 1e3;
                     (t_ms - pre_ms).max(0.0)
                 }
             };
-            let probe_ms = gr4_motor_drive_ms(4, GR4_ZAF_SLEW_PPS, true) + GR4_MIN_COMPUTE_MS;
+            let probe_ms = actuator_drive_ms(
+                gr_af_core::profiles::RICOH_GR4.actuator(),
+                4,
+                gr_af_core::profiles::ricoh_gr4::MAX_SLEW_SPS,
+                true,
+            ) + gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS;
             (first_ms + t_ms, sig * 1.10, probe_ms)
         };
 
@@ -4016,28 +4104,42 @@ impl PhysicsOracleEnvelope {
             let rev = (inp.start_dir == MotorDir::Near && d < 0)
                 || (inp.start_dir == MotorDir::Far && d > 0);
             let moved = d.unsigned_abs() + if rev { b } else { 0 };
-            gr4_motor_drive_ms(moved, GR4_ZAF_SLEW_PPS, false) + GR4_SETTLE_MS
+            actuator_drive_ms(
+                gr_af_core::profiles::RICOH_GR4.actuator(),
+                moved,
+                gr_af_core::profiles::ricoh_gr4::MAX_SLEW_SPS,
+                false,
+            ) + gr_af_core::profiles::ricoh_gr4::SETTLE_MS
         };
 
-        let min_opt = f64::from(GR4_SOFT_MIN_PULSE + b as i32);
-        let max_opt = f64::from(GR4_SOFT_MAX_PULSE);
-        let p0 = (f64::from(GR4_INF_PULSE)
-            + (inp.subject_ext_um_at_s1 + est_err_um) / GR4_UM_PER_PULSE)
+        let min_opt = f64::from(gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS + b as i32);
+        let max_opt = f64::from(gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS);
+        let p0 = (f64::from(gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS)
+            + (inp.subject_ext_um_at_s1 + est_err_um)
+                / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP)
             .round()
             .clamp(min_opt, max_opt) as i32;
-        let t_est = photon_wait_ms + GR4_MIN_COMPUTE_MS + extra_probe_ms + motor_time_for(p0);
+        let t_est = photon_wait_ms
+            + gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS
+            + extra_probe_ms
+            + motor_time_for(p0);
         let pred_ext =
             (inp.subject_ext_um_at_s1 + inp.subject_ext_vel_um_per_ms * t_est + est_err_um)
                 .max(0.0);
-        let final_opt = (f64::from(GR4_INF_PULSE) + pred_ext / GR4_UM_PER_PULSE)
+        let final_opt = (f64::from(gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS)
+            + pred_ext / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP)
             .round()
             .clamp(min_opt, max_opt) as i32;
         let motor_ms = motor_time_for(final_opt);
-        let latency_ms = photon_wait_ms + GR4_MIN_COMPUTE_MS + extra_probe_ms + motor_ms;
+        let latency_ms = photon_wait_ms
+            + gr_af_core::profiles::ricoh_gr4::MIN_COMPUTE_MS
+            + extra_probe_ms
+            + motor_ms;
 
         let true_ext =
             (inp.subject_ext_um_at_s1 + inp.subject_ext_vel_um_per_ms * latency_ms).max(0.0);
-        let final_ext = f64::from(final_opt - GR4_INF_PULSE) * GR4_UM_PER_PULSE;
+        let final_ext = f64::from(final_opt - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS)
+            * gr_af_core::profiles::ricoh_gr4::UM_PER_STEP;
         let residual_defocus_um = (final_ext - true_ext).abs();
         let coc_um = gr4_coc_um(residual_defocus_um, shoot_ap);
 

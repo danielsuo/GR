@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+use gr_af_core::profiles as af_profiles;
 use gr_fw::{
     apply_patch_manifest_in_ram, build_diagnostics_bundle, build_stage_a_pack, build_stage_a_zip,
     build_stock_backup_zip, check_sd_root_clean, evaluate_preflight_gates, inspect_firmware_input,
@@ -139,6 +140,20 @@ pub fn inspect_firmware_wasm(
         inspection_json,
         packed_bytes,
     })
+}
+
+/// Return all validated built-in `#![no_std]` AF [`gr_af_core::CameraProfile`] presets as JSON.
+#[wasm_bindgen]
+pub fn camera_profiles_json() -> Result<String, JsError> {
+    to_json(&af_profiles::ALL).map_err(js_err)
+}
+
+/// Look up a single validated built-in AF [`gr_af_core::CameraProfile`] by `id` (or alias) and return JSON.
+#[wasm_bindgen]
+pub fn camera_profile_json(id: &str) -> Result<String, JsError> {
+    let profile = af_profiles::by_id_or_alias(id.trim())
+        .ok_or_else(|| JsError::new(&format!("unknown camera profile id: {}", id.trim())))?;
+    to_json(profile).map_err(js_err)
 }
 
 /// Streaming SHA-256 hasher for chunked SD-card readback verification.
@@ -586,5 +601,29 @@ mod tests {
             out["sha256"],
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn camera_profiles_json_exposes_all_validated_no_std_profiles() {
+        let all: serde_json::Value =
+            serde_json::from_str(&to_json(&af_profiles::ALL).expect("profiles")).expect("parse");
+        let arr = all.as_array().expect("array");
+        assert_eq!(arr.len(), af_profiles::ALL.len());
+        let ids: Vec<&str> = arr.iter().map(|v| v["id"].as_str().expect("id")).collect();
+        for expected in [
+            "ricoh_gr4",
+            "ricoh_gr3",
+            "ricoh_gr3x",
+            "fuji_x100vi",
+            "fuji_xt30iii",
+            "fuji_xt30iii_xc15_45",
+            "ref_ff_dualpixel",
+            "ref_compact_cdaf",
+        ] {
+            assert!(ids.contains(&expected), "missing {expected} in {ids:?}");
+            let p = af_profiles::by_id(expected).expect(expected);
+            assert!(p.validate().is_ok());
+        }
+        assert!(af_profiles::by_id("unknown_camera").is_none());
     }
 }

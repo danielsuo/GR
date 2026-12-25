@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use gr_af_hooks::{compile_inline_cpp_cave, CaveIsa, CaveToolchain, InlineCaveSpec};
+use gr_fw_hooks::{compile_inline_cpp_cave, CaveIsa, CaveToolchain, InlineCaveSpec};
 use gr_sim_camera::ReadNoiseMode;
 use gr_sim_cpu_rtos::af_functions::{
     exec_gr3_caf_refine_peak_index, exec_gr3_runtime_model_probe,
