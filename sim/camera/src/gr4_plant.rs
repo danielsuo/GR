@@ -17,15 +17,17 @@ use crate::stats2d::{
     PdafZoneInput, ReadoutScratch, PDAF_HALF_PUPIL_THROUGHPUT, TILE_WEIGHTS,
 };
 use gr_af_core::{
-    gr4_caf_gain_q13, gr4_exposure_time_s, gr4_idle_lv_mode, gr4_mode0_pre_s1_move_energy,
-    gr4_motor_drive_ms, gr4_motor_drive_profile, gr4_pdaf_flux_e_per_s, gr4_pdaf_photoelectrons,
-    gr4_s2_shutter_open_breakdown, AfFrameObs, AfObservation, AfStatus, CdafDetail, CdafSample,
-    Gr4AfCommand, Gr4AfController, Gr4ControllerContext, Gr4PdspClass, Gr4S2LatencyBreakdown,
-    MotorDir, PdafCorrCurve, PdafZoneSample, SensorModeRequest, SubjectPrior, ZafCorrProfile49,
+    encode_zaf_strip_u16, gr4_caf_gain_q13, gr4_exposure_time_s, gr4_idle_lv_mode,
+    gr4_mode0_pre_s1_move_energy, gr4_motor_drive_ms, gr4_motor_drive_profile,
+    gr4_pdaf_flux_e_per_s, gr4_pdaf_photoelectrons, gr4_s2_shutter_open_breakdown, AfFrameObs,
+    AfObservation, AfStatus, CdafDetail, CdafSample, Gr4AfCommand, Gr4AfController,
+    Gr4ControllerContext, Gr4PdspClass, Gr4S2LatencyBreakdown, Gr4ZafRawStrips, MotorDir,
+    PdafCorrCurve, PdafZoneSample, SensorModeRequest, SubjectPrior, ZafCorrProfile49,
     GR4_CAF_SCAN_PPS, GR4_IMX571_READ_NOISE_E, GR4_INF_PULSE, GR4_MIN_COMPUTE_MS,
     GR4_NOMINAL_BACKLASH_PULSES, GR4_PRE_S1_DUTY_WINDOW_MS, GR4_PRE_S1_MAX_DUTY, GR4_SETTLE_MS,
     GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE, GR4_UM_PER_PULSE, GR4_ZAF_COMPUTE_MS,
-    GR4_ZAF_CORR_TAPS, GR4_ZAF_SLEW_PPS, GR4_ZAF_WAVE_RING_SLOTS, PDAF_CORR_CURVE_BINS,
+    GR4_ZAF_CORR_TAPS, GR4_ZAF_RAW_MAX_ROWS, GR4_ZAF_RAW_MAX_W, GR4_ZAF_SLEW_PPS, GR4_ZAF_U16_CLIP,
+    GR4_ZAF_WAVE_RING_SLOTS, PDAF_CORR_CURVE_BINS,
 };
 use gr_fw::{CameraModel, CameraSpec};
 use serde::{Deserialize, Serialize};
@@ -443,6 +445,7 @@ impl Gr4MultiRatePlant {
             caf_gain_q13: gr4_caf_gain_q13(self.ev, self.af_aperture_f),
             corr_curve,
             zaf_profile: None,
+            zaf_raw: None,
             subject_prior,
         }
     }
@@ -1032,6 +1035,66 @@ pub fn render_gr4_frame_2d(
     })
 }
 
+/// Renders forward-optics 1D split-pupil L/R PDAF strips for `plant`'s physical unit baseline
+/// tolerance (`None` when nominal `phase_gain_scale == 1.0`, reusing the cached frame, or when the
+/// ROI lies outside the sensor's PDAF coverage rectangle). Never exposes `tolerance()` to callers.
+pub fn render_gr4_pdaf_strips_2d(
+    renderer: &CachedPatchRenderer,
+    rel_pulse_from_inf: i32,
+    in_motion_blur_um: f64,
+    plant: &Gr4MultiRatePlant,
+) -> Option<(Vec<f32>, Vec<f32>)> {
+    let gain = plant.tolerance().phase_gain_scale;
+    if (gain - 1.0).abs() <= 1e-9 {
+        return None;
+    }
+    let min_rel = GR4_HARD_MIN_PULSE - GR4_INF_PULSE;
+    let max_rel = GR4_HARD_MAX_PULSE - GR4_INF_PULSE;
+    let mid = rel_pulse_from_inf.clamp(min_rel, max_rel);
+    if in_motion_blur_um <= 3.0 {
+        return renderer.pdaf_strips_at_pulse_with_gain(mid, gain);
+    }
+    let dp = ((0.35 * in_motion_blur_um) / GR4_UM_PER_PULSE)
+        .round()
+        .max(1.0) as i32;
+    let (l0, r0) =
+        renderer.pdaf_strips_at_pulse_with_gain((mid - dp).clamp(min_rel, max_rel), gain)?;
+    let (l1, r1) = renderer.pdaf_strips_at_pulse_with_gain(mid, gain)?;
+    let (l2, r2) =
+        renderer.pdaf_strips_at_pulse_with_gain((mid + dp).clamp(min_rel, max_rel), gain)?;
+    let mut l = vec![0.0f32; l1.len()];
+    let mut r = vec![0.0f32; r1.len()];
+    for i in 0..l1.len() {
+        l[i] = (l0[i] + l1[i] + l2[i]) * (1.0 / 3.0);
+        r[i] = (r0[i] + r1[i] + r2[i]) * (1.0 / 3.0);
+    }
+    Some((l, r))
+}
+
+/// Residual LiveView lateral angular shake after GR IV 5-axis SR (`~3.6` stops of the rated
+/// `6`-stop IBIS active during AF LV): zero on tripod, sub-pixel at `0.006 rad/s`, and multi-pixel
+/// smear across `K` stacked frames under coherent sub-threshold camera drift (`0.08..0.12 rad/s`).
+const GR4_LV_SR_RESIDUAL_GAIN: f64 = 0.08;
+
+/// Piecewise-linear horizontal resample `dst[x] = src[clamp(x + delta_px, 0, w - 1)]` per row.
+fn shift_rows_1d_clamped(src: &[f32], dst: &mut [f32], w: usize, delta_px: f64) {
+    debug_assert_eq!(src.len(), dst.len());
+    if w == 0 || delta_px.abs() <= 1e-6 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let max_x = (w - 1) as f64;
+    for (s_row, d_row) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        for (x, out) in d_row.iter_mut().enumerate() {
+            let u = ((x as f64) + delta_px).clamp(0.0, max_x);
+            let i0 = (u.floor() as usize).min(w - 1);
+            let i1 = (i0 + 1).min(w - 1);
+            let frac = (u - (i0 as f64)) as f32;
+            *out = s_row[i0] + frac * (s_row[i1] - s_row[i0]);
+        }
+    }
+}
+
 /// Per-frame GR IV 2D RGB-D readout configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Gr4Readout2dParams<'a> {
@@ -1051,6 +1114,219 @@ pub struct Gr4Readout2dParams<'a> {
     /// Transient pre-S1 camera-pan aiming parallax defocus bias (`µm`; `0.0` when stationary).
     pub pan_parallax_bias_um: f64,
     pub subject_hint: Option<SubjectPrior>,
+    /// Optional forward-optics DR L/R strips from [`render_gr4_pdaf_strips_2d`] (`None` -> `frame`).
+    pub raw_pdaf_lr: Option<(&'a [f32], &'a [f32])>,
+}
+
+#[derive(Debug, Clone)]
+struct ZafWaveRawU16Slot {
+    meta: ZafWaveSlotMeta,
+    left_u16: Vec<u16>,
+    right_u16: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawStripGeom {
+    strip_w: usize,
+    roi_w: usize,
+    half_lag_pad: usize,
+    max_lag: u8,
+    rpt_full: usize,
+    rpt_active: usize,
+    in_box_mask: u16,
+    k_pd_um_per_px: f64,
+    eff_age_ref_ms: f64,
+    min_age_ms: f64,
+}
+
+/// Shared hardware-faithful 8-slot raw `u16` `ZafWaveData` circular ring (`H1` `0x536402fc`)
+/// storing strictly quantized `u16` sensor strips (`0` ground-truth or `Gr4PlantTolerance` fields),
+/// enforcing `motor_dir`/`commanded_pulse`/mode/aperture/`±5%` exposure/`AfPanDetect` flushes,
+/// real inter-frame horizontal gyro displacement across stacked slots, `sum(coadd) <= 8`, and
+/// observable `encode_zaf_strip_u16(0.98) = 48,497` per-pixel saturation flags.
+#[derive(Debug, Clone, Default)]
+struct ZafWaveRawU16Ring {
+    enabled: bool,
+    slots: Vec<ZafWaveRawU16Slot>,
+    cam_dx_px: f64,
+}
+
+impl ZafWaveRawU16Ring {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.cam_dx_px = 0.0;
+    }
+
+    /// Prepares the ring for `meta` and returns the cumulative horizontal camera-motion shift
+    /// (`px`) relative to the first retained stationary slot (`0.0` after any flush or on tripod).
+    fn prepare_and_cam_dx(
+        &mut self,
+        meta: &ZafWaveSlotMeta,
+        n_samp: usize,
+        allow_stack: bool,
+        gyro_x_rad_s: f64,
+        f_over_pitch_px: f64,
+    ) -> f64 {
+        if !allow_stack || n_samp == 0 {
+            self.clear();
+            return 0.0;
+        }
+        self.slots
+            .retain(|s| s.left_u16.len() == n_samp && s.meta.compatible_with(meta));
+        let Some(prev) = self.slots.last() else {
+            self.cam_dx_px = 0.0;
+            return 0.0;
+        };
+        let dt_s = ((meta.t_mid_ms - prev.meta.t_mid_ms).max(0.0) * 1e-3).min(0.25);
+        self.cam_dx_px = (self.cam_dx_px
+            + gyro_x_rad_s * dt_s * f_over_pitch_px * GR4_LV_SR_RESIDUAL_GAIN)
+            .clamp(-48.0, 48.0);
+        self.cam_dx_px
+    }
+
+    /// Pushes one literal quantized `u16` L/R slot (`coadd == 1`) without building the coadd yet.
+    fn push_one_u16_slot(
+        &mut self,
+        meta: ZafWaveSlotMeta,
+        left_u16: Vec<u16>,
+        right_u16: Vec<u16>,
+        allow_stack: bool,
+    ) {
+        if left_u16.is_empty() || left_u16.len() != right_u16.len() {
+            self.clear();
+            return;
+        }
+        if !allow_stack {
+            self.slots.clear();
+            self.cam_dx_px = 0.0;
+            self.slots.push(ZafWaveRawU16Slot {
+                meta,
+                left_u16,
+                right_u16,
+            });
+            return;
+        }
+        let n = left_u16.len();
+        self.slots
+            .retain(|s| s.left_u16.len() == n && s.meta.compatible_with(&meta));
+        if self.slots.len() >= GR4_ZAF_WAVE_RING_SLOTS {
+            self.slots.remove(0);
+        }
+        self.slots.push(ZafWaveRawU16Slot {
+            meta,
+            left_u16,
+            right_u16,
+        });
+    }
+
+    /// Sums the most recent `min(stack_cap, valid_slots)` slots (`sum(coadd) <= 8`) into a
+    /// strictly observable [`Gr4ZafRawStrips`] with `GR4_ZAF_U16_CLIP = 48,497` saturation masks.
+    fn coadd_recent(
+        &self,
+        stack_cap: u8,
+        allow_stack: bool,
+        g: RawStripGeom,
+    ) -> Box<Gr4ZafRawStrips> {
+        let mut out = Box::new(Gr4ZafRawStrips::EMPTY);
+        let sw = g.strip_w.min(GR4_ZAF_RAW_MAX_W);
+        let rpt_f = g.rpt_full.min(3);
+        let rpt_a = g.rpt_active.min(rpt_f);
+        let n_rows = (3 * rpt_f).min(GR4_ZAF_RAW_MAX_ROWS);
+        out.k_pd_q6 = (g.k_pd_um_per_px * 64.0).round().clamp(64.0, 65_000.0) as u16;
+        out.clip_u16 = GR4_ZAF_U16_CLIP;
+        out.in_box_mask = g.in_box_mask & 0x01ff;
+        out.strip_w = sw as u8;
+        out.roi_w = g.roi_w.min(sw) as u8;
+        out.half_lag_pad = g.half_lag_pad.min(sw / 2) as u8;
+        out.max_lag = g.max_lag.min(24);
+        out.rpt_full = rpt_f as u8;
+        out.rpt_active = rpt_a as u8;
+        if self.slots.is_empty() || sw == 0 || rpt_a == 0 {
+            return out;
+        }
+        let valid = self.slots.len().min(GR4_ZAF_WAVE_RING_SLOTS);
+        let cap = if allow_stack {
+            (stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8)) as usize
+        } else {
+            1
+        };
+        let max_slots = cap.min(valid).max(1);
+        let mut start = self.slots.len();
+        let mut total_k = 0usize;
+        while start > self.slots.len() - max_slots {
+            let nk = usize::from(self.slots[start - 1].meta.coadd.max(1));
+            if start < self.slots.len() && total_k + nk > GR4_ZAF_WAVE_RING_SLOTS {
+                break;
+            }
+            start -= 1;
+            total_k += nk;
+        }
+        let used = &self.slots[start..];
+        let mut sum_t = 0.0_f64;
+        let mut sum_k = 0u32;
+        for sl in used {
+            let ck = u32::from(sl.meta.coadd.max(1));
+            sum_k += ck;
+            sum_t += f64::from(ck) * sl.meta.t_mid_ms;
+            for r in 0..n_rows {
+                let off = r * g.strip_w;
+                let dst_off = r * sw;
+                if off + sw > sl.left_u16.len() {
+                    break;
+                }
+                let ls = &sl.left_u16[off..off + sw];
+                let rs = &sl.right_u16[off..off + sw];
+                let ld = &mut out.left_sum[dst_off..dst_off + sw];
+                let rd = &mut out.right_sum[dst_off..dst_off + sw];
+                let lc = &mut out.left_clip[r];
+                let rc = &mut out.right_clip[r];
+                for x in 0..sw {
+                    let lv = ls[x];
+                    let rv = rs[x];
+                    ld[x] += ck * u32::from(lv);
+                    rd[x] += ck * u32::from(rv);
+                    if lv >= GR4_ZAF_U16_CLIP {
+                        lc[x >> 5] |= 1u32 << (x & 31);
+                    }
+                    if rv >= GR4_ZAF_U16_CLIP {
+                        rc[x >> 5] |= 1u32 << (x & 31);
+                    }
+                }
+            }
+        }
+        let mut clip_cnt = 0u32;
+        let mut tot_cnt = 0u32;
+        for ty in 0..3usize {
+            for tx in 0..3usize {
+                if (out.in_box_mask & (1u16 << (ty * 3 + tx))) == 0 {
+                    continue;
+                }
+                let x0 = (g.half_lag_pad + (tx * g.roi_w) / 3).min(sw);
+                let x1 = (g.half_lag_pad + ((tx + 1) * g.roi_w) / 3).min(sw);
+                for ri in 0..rpt_a {
+                    let r = ty * rpt_f + ri;
+                    for x in x0..x1 {
+                        let bit = 1u32 << (x & 31);
+                        clip_cnt += u32::from((out.left_clip[r][x >> 5] & bit) != 0);
+                        clip_cnt += u32::from((out.right_clip[r][x >> 5] & bit) != 0);
+                        tot_cnt += 2;
+                    }
+                }
+            }
+        }
+        let mean_t = sum_t / f64::from(sum_k.max(1));
+        let eff_age_ms = (g.eff_age_ref_ms - mean_t).max(g.min_age_ms).max(0.0);
+        out.effective_age_q2 = (eff_age_ms * 4.0).round().clamp(0.0, 65_000.0) as u16;
+        out.stack_n = sum_k.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u32) as u8;
+        out.stacked_slots = used.len().clamp(1, GR4_ZAF_WAVE_RING_SLOTS) as u8;
+        out.valid_ring_slots = if allow_stack { valid as u8 } else { 1 };
+        out.sat_q8 = if tot_cnt > 0 {
+            ((clip_cnt * 256 + (tot_cnt >> 1)) / tot_cnt).min(255) as u8
+        } else {
+            0
+        };
+        out
+    }
 }
 
 /// Hardware-faithful 8-slot `ZafWaveData` raw L/R strip circular ring buffer for 2D RGB-D split-pupil
@@ -1061,6 +1337,7 @@ pub struct ZafWave2dRing {
     slots: Vec<ZafWave2dSlot>,
     coadd_left: Vec<f32>,
     coadd_right: Vec<f32>,
+    raw_u16: ZafWaveRawU16Ring,
 }
 
 #[derive(Debug, Clone)]
@@ -1105,8 +1382,21 @@ impl ZafWave2dRing {
         Self::default()
     }
 
+    /// Creates an 8-slot 2D `ZafWaveData` ring with optional raw `u16` strip export (`+F7`).
+    pub fn with_raw_strips(enabled: bool) -> Self {
+        let mut s = Self::default();
+        s.raw_u16.enabled = enabled;
+        s
+    }
+
+    #[inline]
+    pub const fn raw_strips_enabled(&self) -> bool {
+        self.raw_u16.enabled
+    }
+
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.raw_u16.clear();
     }
 
     fn push_and_coadd(
@@ -1304,6 +1594,34 @@ pub fn gr4_pre_s1_stationary_ring_slots(
     (1u8.saturating_add(extra)).min(cap).min(4)
 }
 
+/// Variant of [`gr4_pre_s1_stationary_ring_slots`] allowing up to all 8 stationary `ZafWaveData`
+/// ring slots within `ZAF_PRE_S1_RING_FRESH_MS` when raw-strip pyramid (`+F7`) is active (keeps
+/// `F1..=F6` bit-identical at `<= 4` pre-S1 slots).
+#[inline]
+pub fn gr4_pre_s1_raw_ring_slots(
+    idle_mode: SensorModeRequest,
+    s1_phase_u_ms: f64,
+    pre_s1_gyro_omega_rad_s: f64,
+    stack_cap: u8,
+    raw_strips: bool,
+) -> u8 {
+    if !raw_strips {
+        return gr4_pre_s1_stationary_ring_slots(
+            idle_mode,
+            s1_phase_u_ms,
+            pre_s1_gyro_omega_rad_s,
+            stack_cap,
+        );
+    }
+    let cap = stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
+    if cap <= 1 || pre_s1_gyro_omega_rad_s > ZAF_RING_PAN_INVALIDATE_RAD_S {
+        return 1;
+    }
+    let t_lv = idle_mode.period_ms().max(1.0);
+    let extra = ((ZAF_PRE_S1_RING_FRESH_MS - s1_phase_u_ms).max(0.0) / t_lv).floor() as u8;
+    (1u8.saturating_add(extra)).min(cap)
+}
+
 /// Draws calibrated IMX571 shot + read noise over a rendered 2D [`NoiselessFrame`] and builds a
 /// strictly camera-observable [`AfFrameObs`] (including the 15-bin [`PdafCorrCurve`], full 49-tap
 /// [`ZafCorrProfile49`], H/V 3×3 CDAF, PDSP grid class density, and hidden unit tolerances).
@@ -1376,6 +1694,7 @@ pub fn sample_gr4_frame_2d_with_ring(
     let mut pdaf_zones = Vec::with_capacity(9);
     let mut corr_curve = None;
     let mut zaf_profile = None;
+    let mut zaf_raw = None;
     let gyro_mag = params.gyro_rad_s.iter().map(|w| w * w).sum::<f64>().sqrt();
     let allow_ring_stack =
         params.in_motion_blur_um <= 0.0 && gyro_mag <= ZAF_RING_PAN_INVALIDATE_RAD_S;
@@ -1391,10 +1710,133 @@ pub fn sample_gr4_frame_2d_with_ring(
         coadd: k,
         t_mid_ms: params.timestamp_ms - params.frame_age_ms,
     };
+    let mut in_box_mask = 0u16;
+    for (ti, &[nx, ny]) in centers.iter().enumerate() {
+        if spec.pdaf.contains_normalized(nx, ny) {
+            in_box_mask |= 1u16 << ti;
+        }
+    }
     let mut ring_status: (u8, u8, u8, f64) = (1, 1, k, slot_meta.t_mid_ms);
     let mut zaf_ring = zaf_ring;
     if has_strips {
         if let Some(ring) = zaf_ring.as_deref_mut() {
+            if ring.raw_u16.enabled && rpt_active > 0 && in_box_mask != 0 && pw <= GR4_ZAF_RAW_MAX_W
+            {
+                let (base_l, base_r) = match (
+                    params.raw_pdaf_lr,
+                    frame.pdaf_left.as_deref(),
+                    frame.pdaf_right.as_deref(),
+                ) {
+                    (Some((rl, rr)), _, _) if rl.len() == rr.len() => (rl, rr),
+                    (_, Some(fl), Some(fr)) => (fl, fr),
+                    _ => (&[][..], &[][..]),
+                };
+                let n_samp = base_l.len();
+                let shift_px = (tol.cal_offset_um() + params.pan_parallax_bias_um) / k_pd.max(1e-6);
+                let f_over_pitch =
+                    (spec.optics.focal_length_mm * 1e3) / spec.optics.pixel_pitch_um.max(0.5);
+                let exact_reuse = k == 1
+                    && params.raw_pdaf_lr.is_none()
+                    && shift_px.abs() <= 1e-6
+                    && params.gyro_rad_s[0].abs() <= 1e-9
+                    && ring.raw_u16.cam_dx_px.abs() <= 1e-6;
+                if exact_reuse {
+                    let _ = ring.raw_u16.prepare_and_cam_dx(
+                        &slot_meta,
+                        n_samp,
+                        allow_ring_stack,
+                        0.0,
+                        f_over_pitch,
+                    );
+                    let lu: Vec<u16> = scratch
+                        .noisy_left
+                        .iter()
+                        .map(|&v| encode_zaf_strip_u16(v))
+                        .collect();
+                    let ru: Vec<u16> = scratch
+                        .noisy_right
+                        .iter()
+                        .map(|&v| encode_zaf_strip_u16(v))
+                        .collect();
+                    ring.raw_u16
+                        .push_one_u16_slot(slot_meta.clone(), lu, ru, allow_ring_stack);
+                } else if n_samp > 0 {
+                    // Isolated deterministic sub-stream so `cdaf` / baseline RNG stays untouched.
+                    let mut raw_rng = SimRng::from_seed(
+                        rng.next_u64()
+                            ^ 0x5A41_4652_4157_3136
+                            ^ (slot_meta.commanded_pulse as i64 as u64).rotate_left(17),
+                    );
+                    let mut sh_l = vec![0.0f32; n_samp];
+                    let mut sh_r = vec![0.0f32; n_samp];
+                    let mut nl = vec![0.0f32; n_samp];
+                    let mut nr = vec![0.0f32; n_samp];
+                    let dt_sub = mode.period_ms();
+                    for sub in 0..k {
+                        let back = f64::from(k - 1 - sub) - 0.5 * f64::from(k - 1);
+                        let sub_meta = ZafWaveSlotMeta {
+                            coadd: 1,
+                            t_mid_ms: slot_meta.t_mid_ms - back * dt_sub,
+                            ..slot_meta.clone()
+                        };
+                        let cam_dx = ring.raw_u16.prepare_and_cam_dx(
+                            &sub_meta,
+                            n_samp,
+                            allow_ring_stack,
+                            params.gyro_rad_s[0],
+                            f_over_pitch,
+                        );
+                        shift_rows_1d_clamped(base_l, &mut sh_l, pw, cam_dx + 0.5 * shift_px);
+                        shift_rows_1d_clamped(base_r, &mut sh_r, pw, cam_dx - 0.5 * shift_px);
+                        params.true_exposure.sample_noisy_into(
+                            &sh_l,
+                            &mut nl,
+                            PDAF_HALF_PUPIL_THROUGHPUT,
+                            1,
+                            &mut raw_rng,
+                        );
+                        params.true_exposure.sample_noisy_into(
+                            &sh_r,
+                            &mut nr,
+                            PDAF_HALF_PUPIL_THROUGHPUT,
+                            1,
+                            &mut raw_rng,
+                        );
+                        let lu: Vec<u16> = nl.iter().map(|&v| encode_zaf_strip_u16(v)).collect();
+                        let ru: Vec<u16> = nr.iter().map(|&v| encode_zaf_strip_u16(v)).collect();
+                        ring.raw_u16
+                            .push_one_u16_slot(sub_meta, lu, ru, allow_ring_stack);
+                    }
+                }
+                let eff_ref = if params.is_pre_s1_cached {
+                    0.0
+                } else {
+                    params.timestamp_ms
+                };
+                // Full 49-tap `±24 px` correlation fits strictly in-bounds whenever `pw >= 48`
+                // (`valid_lo = ml + 12`, `valid_hi = pw - mr - 12`, e.g. `116 px -> 92 px` span).
+                let raw_max_lag = if pw >= 48 {
+                    24u8
+                } else {
+                    (g.pdaf_max_lag.min(24)) as u8
+                };
+                zaf_raw = Some(ring.raw_u16.coadd_recent(
+                    stack_cap,
+                    allow_ring_stack,
+                    RawStripGeom {
+                        strip_w: pw,
+                        roi_w: g.roi_w,
+                        half_lag_pad: half_lag,
+                        max_lag: raw_max_lag,
+                        rpt_full,
+                        rpt_active,
+                        in_box_mask,
+                        k_pd_um_per_px: k_pd,
+                        eff_age_ref_ms: eff_ref,
+                        min_age_ms: params.frame_age_ms,
+                    },
+                ));
+            }
             ring_status = ring.push_and_coadd(
                 slot_meta,
                 &scratch.noisy_left,
@@ -1715,7 +2157,12 @@ pub fn sample_gr4_frame_2d_with_ring(
             } else {
                 0.0
             };
-            let eff_age = (params.timestamp_ms - ring_status.3).max(params.frame_age_ms) as f32;
+            let eff_ref = if params.is_pre_s1_cached {
+                0.0
+            } else {
+                params.timestamp_ms
+            };
+            let eff_age = (eff_ref - ring_status.3).max(params.frame_age_ms) as f32;
             zaf_profile = Some(ZafCorrProfile49 {
                 lag_step_um: k_pd as f32,
                 taps,
@@ -1782,6 +2229,7 @@ pub fn sample_gr4_frame_2d_with_ring(
         corr_curve,
     );
     out.zaf_profile = zaf_profile;
+    out.zaf_raw = zaf_raw;
     out
 }
 
@@ -1824,6 +2272,146 @@ pub struct Gr4RegimeScene {
     pub macro_mode: bool,
     /// Optional 0-ms async Core 3 subject-detection prior (reserved for M2C; never oracle truth).
     pub subject_hint: Option<SubjectPrior>,
+}
+
+/// Synthesizes a single-exposure quantized `u16` `9 × 116` L/R `ZafWaveData` strip pair for a
+/// 14-regime trial strictly from physical disparity `(z_layer - z_lens) * g + cal + pan`, common
+/// lateral gyro shift `cam_dx_px`, IMX571 photon+read noise (including hidden `read_noise_scale`,
+/// Fisher-matched to `48 * row_frac` px/tile `<= PhysicsOracleEnvelope`), `GR4_ZAF_U16_CLIP`
+/// specular saturation, and `moire_period_um` grating aliasing. Texture phases depend solely on
+/// camera-fixed scene appearance (zero `z_subj`, `z_lens`, or `Gr4PlantTolerance` leak).
+struct RegimeRawStripSpec<'a> {
+    scene: &'a Gr4RegimeScene,
+    tile_dz_um: [f64; 9],
+    tile_contrast_mult: [f64; 9],
+    tile_blur_atten: [f64; 9],
+    tile_spec_frac: [f64; 9],
+    tile_is_dist: [bool; 9],
+    in_box_mask: u16,
+    c_horiz: f64,
+    step_um: f64,
+    n_pe: f64,
+    pair_mult: f64,
+    true_read_e: f64,
+    rpt_full: usize,
+    rpt_active: usize,
+}
+
+fn synth_regime_raw_u16_slot(
+    rs: &RegimeRawStripSpec<'_>,
+    cam_dx_px: f64,
+    rng: &mut SimRng,
+) -> (Vec<u16>, Vec<u16>) {
+    const SW: usize = 116;
+    const ROI_W: usize = 96;
+    const PAD: usize = 10;
+    let n_rows = 3 * rs.rpt_full;
+    let mut lu = vec![16_384u16; n_rows * SW];
+    let mut ru = vec![16_384u16; n_rows * SW];
+    // Deterministic camera-fixed appearance seed (independent of focus distance & unit tolerance).
+    let mut tex_h = 0x9E37_79B9_7F4A_7C15u64
+        ^ ((rs.scene.scene_contrast * 4_096.0).round() as i64 as u64)
+        ^ (((rs.scene.hv_ratio * 4_096.0).round() as i64 as u64).rotate_left(13))
+        ^ ((rs.scene.distractor_tiles as u64).rotate_left(29))
+        ^ ((rs.scene.specular_tiles as u64).rotate_left(37));
+    if let Some(mp) = rs.scene.moire_period_um {
+        tex_h ^= ((mp * 16.0).round() as i64 as u64).rotate_left(47);
+    }
+    let hash_u = |k: i64, salt: u64| -> f64 {
+        let mut z = tex_h
+            .wrapping_add((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            .wrapping_add(salt.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+        z = (z ^ (z >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        // Zero-mean unit-variance uniform in `[-sqrt(3), +sqrt(3)]`.
+        (((z >> 11) as f64) * (2.0 / ((1u64 << 53) as f64)) - 1.0) * 1.732_050_807_568_877_2
+    };
+    let oct_1d = |u: f64, scale_px: f64, salt: u64| -> f64 {
+        let s = u / scale_px;
+        let k0 = s.floor();
+        let f = s - k0;
+        let t = f * f * (3.0 - 2.0 * f);
+        let i0 = k0 as i64;
+        // Normalize Hermite interpolation variance (`E[(1-t)^2 + t^2] = 26/35`) back to `1.0`.
+        ((1.0 - t) * hash_u(i0, salt) + t * hash_u(i0 + 1, salt)) * 1.160_238_702_230_642_8
+    };
+    let profile = |u: f64, ty: usize, ri: usize, is_dist: bool| -> f64 {
+        let grp = (ty as u64) * 19 + if is_dist { 400 } else { 0 };
+        let r_salt = grp * 7 + (ri as u64) * 31 + 1_000;
+        // Continuous-spectrum aperiodic `1/f` natural-image texture (3 vertically coherent octaves
+        // across `B in {1, 2, 4, 8}` + per-row fine micro-texture), normalized to unit RMS (`sum w^2 = 1.0`).
+        let mut v = 0.50 * oct_1d(u, 18.0, grp + 1)
+            + 0.52 * oct_1d(u, 7.5, grp + 2)
+            + 0.52 * oct_1d(u, 3.2, grp + 3)
+            + 0.46 * oct_1d(u, 1.6, r_salt);
+        if let Some(period_um) = rs.scene.moire_period_um {
+            let p_px = (period_um / rs.step_um.max(1.0)).clamp(3.2, 40.0);
+            let lr = rs.scene.moire_lobe_ratio.clamp(0.0, 0.95);
+            let ph = hash_u(7, grp + 9) * 1.813_799_364_234_217_8;
+            // Periodic grating + weaker aperiodic mortar/envelope (real brick/grille spectrum).
+            v = (1.0 - 0.62 * lr) * v + (1.25 * lr) * (std::f64::consts::TAU * u / p_px + ph).cos();
+        }
+        v
+    };
+    let n_pe = rs.n_pe.max(0.0);
+    // Match total ROI Fisher information across `32 * rpt_active` active samples/tile to the
+    // physical `48 * row_frac` PDAF pairs/tile in `gr4_pdaf_snr_at_exp_s` at every EV & sensor mode:
+    // each strip sample aggregates `m_pair` independent half-shielded PDAF reads of `n_pe` e-.
+    let m_pair = rs.pair_mult.max(0.05);
+    let noise_e = ((n_pe + rs.true_read_e * rs.true_read_e) / m_pair).sqrt();
+    let iso_scale = (0.34 / (n_pe + 3.5 * noise_e).max(1.0)).min(0.055);
+    let mu_norm = n_pe * iso_scale;
+    let sig_norm = noise_e * iso_scale;
+    let inv_step = 1.0 / rs.step_um.max(1.0);
+
+    for ty in 0..3usize {
+        for ri in 0..rs.rpt_active {
+            let r = ty * rs.rpt_full + ri;
+            let base = r * SW;
+            for x in 0..SW {
+                let tx = if x < PAD + ROI_W / 3 {
+                    0
+                } else if x < PAD + (2 * ROI_W) / 3 {
+                    1
+                } else {
+                    2
+                };
+                let ti = ty * 3 + tx;
+                if (rs.in_box_mask & (1u16 << ti)) == 0 {
+                    continue;
+                }
+                let d_px = rs.tile_dz_um[ti] * inv_step;
+                let tx0 = (PAD + (tx * ROI_W) / 3) as f64;
+                let spec_w = (rs.tile_spec_frac[ti].clamp(0.0, 0.95) * 32.0).round();
+                let xf = (x as f64) + cam_dx_px;
+                let (xl, xr) = (xf + 0.5 * d_px, xf - 0.5 * d_px);
+                let amp = (rs.c_horiz * rs.tile_contrast_mult[ti] * rs.tile_blur_atten[ti])
+                    .clamp(0.0, 0.95)
+                    * mu_norm;
+                let is_d = rs.tile_is_dist[ti];
+                let spec_s0 = tx0 + 2.0;
+                let spec_s1 = (spec_s0 + spec_w).min(tx0 + 31.0);
+                // Specular highlight clips each half-pupil along its own displaced bokeh projection.
+                lu[base + x] = if spec_w > 0.0 && xl >= spec_s0 && xl < spec_s1 {
+                    encode_zaf_strip_u16(1.0)
+                } else {
+                    let sl = mu_norm + amp * profile(xl, ty, ri, is_d);
+                    encode_zaf_strip_u16(
+                        (sl + sig_norm * rng.standard_normal()).clamp(-0.49, 1.0) as f32
+                    )
+                };
+                ru[base + x] = if spec_w > 0.0 && xr >= spec_s0 && xr < spec_s1 {
+                    encode_zaf_strip_u16(1.0)
+                } else {
+                    let sr = mu_norm + amp * profile(xr, ty, ri, is_d);
+                    encode_zaf_strip_u16(
+                        (sr + sig_norm * rng.standard_normal()).clamp(-0.49, 1.0) as f32
+                    )
+                };
+            }
+        }
+    }
+    (lu, ru)
 }
 
 /// Canonical normalized `±0.03` ROI bounding box `[x0, y0, x1, y1]` for a 14-regime `roi_norm`.
@@ -1876,6 +2464,7 @@ pub struct Gr4RegimeReadReq {
 #[derive(Debug, Clone, Default)]
 pub struct ZafWaveRegimeRing {
     slots: Vec<ZafWaveRegimeSlot>,
+    raw_u16: ZafWaveRawU16Ring,
 }
 
 #[derive(Debug, Clone)]
@@ -1889,8 +2478,21 @@ impl ZafWaveRegimeRing {
         Self::default()
     }
 
+    /// Creates an 8-slot 14-regime `ZafWaveData` ring with optional raw `u16` strip export (`+F7`).
+    pub fn with_raw_strips(enabled: bool) -> Self {
+        let mut s = Self::default();
+        s.raw_u16.enabled = enabled;
+        s
+    }
+
+    #[inline]
+    pub const fn raw_strips_enabled(&self) -> bool {
+        self.raw_u16.enabled
+    }
+
     pub fn clear(&mut self) {
         self.slots.clear();
+        self.raw_u16.clear();
     }
 
     fn push_and_coadd(
@@ -2155,9 +2757,18 @@ pub fn sample_gr4_frame_regime_with_ring(
     let mut pdaf_zones = Vec::with_capacity(9);
     let mut corr_curve = None;
     let mut zaf_profile = None;
+    let mut zaf_raw = None;
     let mut zaf_ring = zaf_ring;
+    // Strictly causal delivery reference for `effective_age_ms`:
+    // - cached pre-S1 frame (`on_s1`): delivered at `t_S1 = 0.0` (`u + 0.5*exp + 0.5*(K-1)*t_lv`);
+    // - live pre-S1 frame (`observe_pre_s1`, `t_mid_ms < 0` while `plant.time_ms == 0`): delivered
+    //   at its own readout completion `t_mid_ms + 0.5*exp*k <= 0` (`0.5*exp + 0.5*(K-1)*t_lv`,
+    //   zero future time-to-S1 leak);
+    // - post-S1 live VD frame (`plant.time_ms > 0`): delivered at `plant.time_ms`.
     let delivery_ms = if is_pre_s1_cached {
-        -plant.s1_phase_u_ms()
+        0.0
+    } else if plant.time_ms == 0.0 && req.t_mid_ms < 0.0 {
+        (req.t_mid_ms + 0.5 * exp_s * 1e3 * kf).min(0.0)
     } else {
         plant.time_ms
     };
@@ -2171,6 +2782,12 @@ pub fn sample_gr4_frame_regime_with_ring(
         let mut curve_lobes: [(f64, f64); 9] = [(0.0, 0.0); 9];
         let mut n_lobes = 0usize;
         let mut lobe_w_sum = 0.0;
+        let mut raw_in_mask = 0u16;
+        let mut raw_tile_dz = [0.0f64; 9];
+        let mut raw_tile_cm = [1.0f64; 9];
+        let mut raw_tile_atten = [0.0f64; 9];
+        let mut raw_tile_spec = [0.0f64; 9];
+        let mut raw_tile_dist = [false; 9];
 
         for (ti, &[nx, ny]) in centers.iter().enumerate() {
             let roi_weight = TILE_WEIGHTS[ti];
@@ -2227,6 +2844,19 @@ pub fn sample_gr4_frame_regime_with_ring(
             // GR IV PDSP H_log2=6 zones maintain correlation across ±1,400 µm (~±190p) ZAF range.
             let blur_atten_true =
                 pan_atten * slew_atten / (1.0 + (true_dz.abs() / 1_400.0).powf(1.35));
+            raw_in_mask |= 1u16 << ti;
+            // Raw strip disparity carries only true physical optical defocus + unit slope/offset +
+            // pan parallax; specular pixels are physically saturated to `>= 48,497` instead of a
+            // synthetic shift on unclipped neighbors.
+            raw_tile_dz[ti] = true_dz * tol.phase_gain_scale + tol.cal_offset_um() + pan_bias;
+            raw_tile_cm[ti] = cm.max(0.1);
+            raw_tile_atten[ti] = blur_atten_true;
+            raw_tile_spec[ti] = if is_spec {
+                scene.specular_clip_frac
+            } else {
+                tile_clip[ti]
+            };
+            raw_tile_dist[ti] = is_dist;
             let c_tile = (c_horiz * cm).min(0.98);
             let snr_true = gr4_pdaf_snr_at_exp_s(
                 scene.ev,
@@ -2466,6 +3096,110 @@ pub fn sample_gr4_frame_regime_with_ring(
         } else if let Some(ring) = zaf_ring.as_deref_mut() {
             ring.clear();
         }
+
+        // Populate raw quantized `u16` L/R `ZafWaveData` 8-slot ring strips when opted into (`+F7`),
+        // including pure-horizontal `hv < 0.12` scenes (whose near-zero `c_horiz` honestly yields
+        // noise-only strips that must be rejected without oracle hints). Zero RNG draws when off.
+        if raw_in_mask != 0 {
+            if let Some(ring) = zaf_ring.as_deref_mut() {
+                if ring.raw_u16.enabled {
+                    let allow_stack =
+                        req.in_motion_blur_um <= 0.0 && omega <= ZAF_RING_PAN_INVALIDATE_RAD_S;
+                    let av_x10 = (scene.af_aperture_f * 10.0).round().clamp(10.0, 320.0) as u16;
+                    let k_pd = split_pupil_k_pd_um_per_px(&spec.optics, scene.af_aperture_f);
+                    let step_um = 1.5 * k_pd;
+                    let rpt_full = 3usize;
+                    let rpt_active = match m.mode.timing().pdsp_class {
+                        Gr4PdspClass::Off => 0,
+                        Gr4PdspClass::Class2Grid16x12 => 3,
+                        Gr4PdspClass::Class3Grid16x14 => 3,
+                    };
+                    let n_pe =
+                        (gr4_pdaf_flux_e_per_s(scene.ev, scene.af_aperture_f) * exp_s).max(0.0);
+                    let pair_mult = if rpt_active > 0 {
+                        // Exact 1:1 per-tile photoelectron conservation with `gr4_pdaf_snr_at_exp_s`
+                        // and `PhysicsOracleEnvelope`: `32 * rpt_active * pair_mult == 48.0 * row_frac`
+                        // pairs/tile per sub-exposure (`k = 1 + svr_k` sub-exposures pushed below,
+                        // giving `48.0 * row_frac * kf` total pairs/tile — zero extra photons).
+                        (48.0 * row_frac) / (32.0 * (rpt_active as f64))
+                    } else {
+                        0.5
+                    };
+                    let _ = spec.optics.pixel_pitch_um;
+                    let rs = RegimeRawStripSpec {
+                        scene,
+                        tile_dz_um: raw_tile_dz,
+                        tile_contrast_mult: raw_tile_cm,
+                        tile_blur_atten: raw_tile_atten,
+                        tile_spec_frac: raw_tile_spec,
+                        tile_is_dist: raw_tile_dist,
+                        in_box_mask: raw_in_mask,
+                        // Pure horizontal stripes (`hv < 0.08`) have near-zero horizontal gradient.
+                        c_horiz: if hv < 0.09 {
+                            scene.scene_contrast * 0.03
+                        } else {
+                            c_horiz
+                        },
+                        step_um,
+                        n_pe,
+                        pair_mult,
+                        true_read_e,
+                        rpt_full,
+                        rpt_active,
+                    };
+                    let mut raw_rng = SimRng::from_seed(
+                        rng.next_u64()
+                            ^ 0x5245_4752_4157_3136
+                            ^ (plant.motor_pulse() as i64 as u64).rotate_left(19),
+                    );
+                    let dt_sub = m.period_ms();
+                    let n_samp = 3 * rpt_full * 116;
+                    for sub in 0..k {
+                        let back = f64::from(k - 1 - sub) - 0.5 * f64::from(k - 1);
+                        let sub_meta = ZafWaveSlotMeta {
+                            commanded_pulse: plant.motor_pulse(),
+                            motor_dir: plant.dir(),
+                            mode: m,
+                            av_x10,
+                            exposure_us,
+                            coadd: 1,
+                            t_mid_ms: req.t_mid_ms - back * dt_sub,
+                        };
+                        let cam_dx = ring.raw_u16.prepare_and_cam_dx(
+                            &sub_meta,
+                            n_samp,
+                            allow_stack,
+                            gyro[0],
+                            f_over_pitch,
+                        );
+                        let (lu, ru) = synth_regime_raw_u16_slot(&rs, cam_dx, &mut raw_rng);
+                        ring.raw_u16
+                            .push_one_u16_slot(sub_meta, lu, ru, allow_stack);
+                    }
+                    let min_age = if is_pre_s1_cached {
+                        plant.pre_s1_frame_age_ms()
+                    } else {
+                        0.5 * exp_s * 1e3 * kf
+                    };
+                    zaf_raw = Some(ring.raw_u16.coadd_recent(
+                        stack_cap,
+                        allow_stack,
+                        RawStripGeom {
+                            strip_w: 116,
+                            roi_w: 96,
+                            half_lag_pad: 10,
+                            max_lag: 24,
+                            rpt_full,
+                            rpt_active,
+                            in_box_mask: raw_in_mask,
+                            k_pd_um_per_px: step_um,
+                            eff_age_ref_ms: delivery_ms,
+                            min_age_ms: min_age,
+                        },
+                    ));
+                }
+            }
+        }
     } else {
         if let Some(ring) = zaf_ring {
             ring.clear();
@@ -2524,6 +3258,7 @@ pub fn sample_gr4_frame_regime_with_ring(
         corr_curve,
     );
     out.zaf_profile = zaf_profile;
+    out.zaf_raw = zaf_raw;
     out
 }
 
@@ -2574,7 +3309,8 @@ pub fn run_gr4_regime_episode(
     let stack_cap = controller
         .zaf_wave_stack_cap()
         .clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
-    let mut zaf_ring = ZafWaveRegimeRing::new();
+    let use_raw = controller.uses_zaf_raw_strips();
+    let mut zaf_ring = ZafWaveRegimeRing::with_raw_strips(use_raw);
     let idle_mode = plant.idle_lv_mode();
     let t_lv = idle_mode.period_ms();
     let idle_exp_ms = gr4_exposure_time_s(scene.ev, scene.af_aperture_f, idle_mode) * 1e3;
@@ -2715,11 +3451,12 @@ pub fn run_gr4_regime_episode(
     } else {
         // Seed older stationary pre-S1 `SM=9` `ZafWaveData` ring slots when `stack_cap > 1` (each
         // at its exact earlier negative `t_mid_ms`; zero extra RNG draws when `stack_cap == 1`).
-        let n_pre_slots = gr4_pre_s1_stationary_ring_slots(
+        let n_pre_slots = gr4_pre_s1_raw_ring_slots(
             idle_mode,
             plant.s1_phase_u_ms(),
             scene.pre_s1_gyro_rad_s[0].hypot(scene.pre_s1_gyro_rad_s[1]),
             stack_cap,
+            use_raw,
         );
         if n_pre_slots > 1 {
             let mut pre_rng = SimRng::from_seed(rng.next_u64() ^ 0x5A41_4638_5249_4E47);
@@ -2746,7 +3483,7 @@ pub fn run_gr4_regime_episode(
                 let _ = controller.observe_pre_s1(&slot_f);
             }
         }
-        let pre_frame = if stack_cap > 1 {
+        let pre_frame = if stack_cap > 1 || use_raw {
             sample_gr4_frame_regime_with_ring(
                 scene,
                 &plant,
@@ -2761,6 +3498,15 @@ pub fn run_gr4_regime_episode(
         let mut obs_pre = pre_frame.clone();
         obs_pre.is_pre_s1_cached = false;
         obs_pre.frame_age_ms = 0.5 * idle_exp_ms;
+        let u_ms = plant.s1_phase_u_ms();
+        if let Some(ref mut p) = obs_pre.zaf_profile {
+            p.effective_age_ms =
+                (f64::from(p.effective_age_ms) - u_ms).max(0.5 * idle_exp_ms) as f32;
+        }
+        if let Some(ref mut r) = obs_pre.zaf_raw {
+            let u_q2 = (u_ms * 4.0).round().max(0.0) as u16;
+            r.effective_age_q2 = r.effective_age_q2.saturating_sub(u_q2);
+        }
         if let Some(pre_cmd) = controller.observe_pre_s1(&obs_pre) {
             let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
             if rec.motor_pulses_moved > 0 {
@@ -2771,7 +3517,18 @@ pub fn run_gr4_regime_episode(
                         t_mid_ms: -(rem_before_s1 - t_lv + 0.5 * idle_exp_ms),
                         ..pre_req
                     };
-                    Some(sample_gr4_frame_regime(scene, &plant, post_move_req, rng))
+                    Some(if use_raw {
+                        sample_gr4_frame_regime_with_ring(
+                            scene,
+                            &plant,
+                            post_move_req,
+                            Some(&mut zaf_ring),
+                            stack_cap,
+                            rng,
+                        )
+                    } else {
+                        sample_gr4_frame_regime(scene, &plant, post_move_req, rng)
+                    })
                 } else {
                     None
                 }
@@ -2802,7 +3559,7 @@ pub fn run_gr4_regime_episode(
             obs_in_motion_blur_um: tr.obs_in_motion_blur_um,
             lens_velocity_pps: tr.lens_velocity_pps,
         };
-        let frame = if stack_cap > 1 {
+        let frame = if stack_cap > 1 || use_raw {
             sample_gr4_frame_regime_with_ring(
                 scene,
                 &plant,
@@ -4329,6 +5086,7 @@ mod tests {
                     lens_velocity_pps: 0.0,
                     pan_parallax_bias_um: 0.0,
                     subject_hint: None,
+                    raw_pdaf_lr: None,
                 },
                 &mut scratch,
                 &mut SimRng::from_seed(0x2D_5E45),
@@ -5067,5 +5825,153 @@ mod tests {
             (sa, pa.optical_pulse, pa.time_ms.to_bits()),
             (sb, pb.optical_pulse, pb.time_ms.to_bits())
         );
+    }
+
+    #[test]
+    fn m2d_raw_u16_ring_cap8_pulse_dir_flush_pan_shift_clip_and_causal_pre_s1_age() {
+        use gr_af_core::gr4::{encode_zaf_strip_u16, GR4_ZAF_U16_CLIP};
+
+        // 1. Canonical 16-bit ZafWaveData saturation code: `encode_zaf_strip_u16(0.98) == 48,497`.
+        assert_eq!(encode_zaf_strip_u16(0.98), GR4_ZAF_U16_CLIP);
+        assert_eq!(GR4_ZAF_U16_CLIP, 48_497);
+
+        // 2. Stationary stacking caps at `stack_n <= 8`, flushes on `commanded_pulse` or
+        //    `motor_dir` change, and invalidates/shifts under fast gyro pan.
+        let mut ring = ZafWaveRawU16Ring {
+            enabled: true,
+            ..Default::default()
+        };
+        let n = 48usize;
+        let mk_meta = |pulse: i32, dir: MotorDir, t_mid: f64| ZafWaveSlotMeta {
+            commanded_pulse: pulse,
+            motor_dir: dir,
+            mode: SensorModeRequest::new(Gr4SensorMode::Sm9Lv60, 0),
+            av_x10: 28,
+            exposure_us: 16_000,
+            coadd: 1,
+            t_mid_ms: t_mid,
+        };
+        let geom = |t_ref: f64| RawStripGeom {
+            strip_w: n,
+            roi_w: 24,
+            half_lag_pad: 12,
+            max_lag: 12,
+            rpt_full: 1,
+            rpt_active: 1,
+            in_box_mask: 0x0001,
+            k_pd_um_per_px: 24.81,
+            eff_age_ref_ms: t_ref,
+            min_age_ms: 8.0,
+        };
+        let mut lu = vec![20_000u16; n];
+        let mut ru = vec![20_000u16; n];
+        lu[20] = GR4_ZAF_U16_CLIP;
+        ru[24] = GR4_ZAF_U16_CLIP + 100;
+        let mut last = None;
+        for k in 0..10 {
+            let t_end = (k as f64 + 1.0) * 16.675;
+            let meta = mk_meta(120, MotorDir::Near, t_end - 8.0);
+            let dx = ring.prepare_and_cam_dx(&meta, n, true, 0.0, 0.0);
+            assert_eq!(dx, 0.0);
+            ring.push_one_u16_slot(meta, lu.clone(), ru.clone(), true);
+            last = Some(ring.coadd_recent(8, true, geom(t_end)));
+        }
+        let st8 = last.expect("stationary stack");
+        assert_eq!(
+            (st8.stack_n, st8.stacked_slots, st8.valid_ring_slots),
+            (8, 8, 8)
+        );
+        assert_eq!(st8.clip_u16, 48_497);
+        assert_ne!(st8.left_clip[0][0] & (1u32 << 20), 0);
+        assert_ne!(st8.right_clip[0][0] & (1u32 << 24), 0);
+        assert_eq!(st8.left_clip[0][0] & (1u32 << 19), 0);
+
+        // `commanded_pulse` change flushes the ring to 1 slot.
+        let m_pulse = mk_meta(121, MotorDir::Near, 200.0);
+        let _ = ring.prepare_and_cam_dx(&m_pulse, n, true, 0.0, 0.0);
+        ring.push_one_u16_slot(m_pulse, lu.clone(), ru.clone(), true);
+        let st_p = ring.coadd_recent(8, true, geom(208.0));
+        assert_eq!((st_p.stack_n, st_p.valid_ring_slots), (1, 1));
+
+        // `motor_dir` reversal at identical `commanded_pulse` also flushes the ring to 1 slot.
+        let m_dir = mk_meta(121, MotorDir::Far, 216.675);
+        let _ = ring.prepare_and_cam_dx(&m_dir, n, true, 0.0, 0.0);
+        ring.push_one_u16_slot(m_dir, lu.clone(), ru.clone(), true);
+        let st_d = ring.coadd_recent(8, true, geom(224.675));
+        assert_eq!((st_d.stack_n, st_d.valid_ring_slots), (1, 1));
+
+        // Mild handshake accumulates non-zero horizontal pixel shift; fast pan flushes to 1 slot.
+        let m_h = mk_meta(121, MotorDir::Far, 233.350);
+        let dx_shake = ring.prepare_and_cam_dx(&m_h, n, true, 0.08, 608.4);
+        let want_dx = 0.08 * 0.016_675 * 608.4 * GR4_LV_SR_RESIDUAL_GAIN;
+        assert!(
+            (dx_shake - want_dx).abs() < 1e-6 && dx_shake > 0.05,
+            "handshake must shift raw strips: dx={dx_shake} vs {want_dx}"
+        );
+        ring.push_one_u16_slot(m_h, lu.clone(), ru.clone(), true);
+        let m_pan = mk_meta(121, MotorDir::Far, 250.025);
+        let dx_pan = ring.prepare_and_cam_dx(&m_pan, n, false, 0.9, 0.9);
+        assert_eq!(dx_pan, 0.0);
+        ring.push_one_u16_slot(m_pan, lu, ru, false);
+        let st_pan = ring.coadd_recent(8, false, geom(258.025));
+        assert_eq!((st_pan.stack_n, st_pan.valid_ring_slots), (1, 1));
+
+        // 3. AC1(b): live pre-S1 `effective_age_ms` at negative timestamp `-u_ms` is strictly
+        //    causal (`0.5*exp + 0.5*(K-1)*T_LV`, zero leak of future time-to-S1 `u_ms`).
+        let mut reg_ring = ZafWaveRegimeRing::with_raw_strips(true);
+        let sc = jump_67p_scene(6.0, 0.72);
+        let plant = Gr4MultiRatePlant::new_engaged(Gr4PlantInit {
+            start_optical_pulse: GR4_INF_PULSE + 30,
+            start_dir: MotorDir::Near,
+            ev: 6.0,
+            af_aperture_f: 2.8,
+            shooting_aperture_f: 2.8,
+            s1_phase_u_ms: 9.5,
+            tol: Gr4PlantTolerance::nominal(),
+            l1_unlocked: true,
+        });
+        let mut rng = SimRng::from_seed(4242);
+        let exp_ms = gr4_exposure_time_s(6.0, 2.8, plant.active_mode()) * 1e3;
+        let mk_req = |t_mid_ms: f64| Gr4RegimeReadReq {
+            mode: plant.active_mode(),
+            t_mid_ms,
+            coadd_frames: 1,
+            in_motion_blur_um: 0.0,
+            obs_in_motion_blur_um: 0.0,
+            lens_velocity_pps: 0.0,
+            is_pre_s1_cached: false,
+        };
+        let f1 = sample_gr4_frame_regime_with_ring(
+            &sc,
+            &plant,
+            mk_req(-9.5 - 16.675 - 0.5 * exp_ms),
+            Some(&mut reg_ring),
+            8,
+            &mut rng,
+        );
+        let zp1 = f1.zaf_profile.expect("zaf1");
+        assert!(
+            (f64::from(zp1.effective_age_ms) - 0.5 * exp_ms).abs() < 0.05,
+            "live pre-S1 K=1 age {} != {}",
+            zp1.effective_age_ms,
+            0.5 * exp_ms
+        );
+        let f2 = sample_gr4_frame_regime_with_ring(
+            &sc,
+            &plant,
+            mk_req(-9.5 - 0.5 * exp_ms),
+            Some(&mut reg_ring),
+            8,
+            &mut rng,
+        );
+        let zp2 = f2.zaf_profile.expect("zaf2");
+        let want_k2 = 0.5 * exp_ms + 0.5 * 16.675;
+        assert!(
+            (f64::from(zp2.effective_age_ms) - want_k2).abs() < 0.1,
+            "live pre-S1 K=2 age {} != {}",
+            zp2.effective_age_ms,
+            want_k2
+        );
+        assert!(f2.zaf_raw.as_ref().is_some_and(|r| r.stack_n == 2));
     }
 }

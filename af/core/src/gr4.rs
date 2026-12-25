@@ -553,6 +553,16 @@ pub const GR4_ZAF_CORR_TAPS: usize = 49;
 pub const GR4_PRIMARY_RO_CAVE_BYTES: usize = 7_680;
 /// Secondary reserve GR IV `v1.21` A7RTOS RO-executable cave (`0x53000d50..0x53002000`, `AP=6`).
 pub const GR4_SECONDARY_RO_CAVE_BYTES: usize = 4_784;
+/// Default 2-cave GR IV `v1.21` A7RTOS `AP=6` RO-executable code budget (`7,680 + 4,784 = 12,464 B`).
+pub const GR4_TOTAL_RO_CAVE_BYTES: usize = GR4_PRIMARY_RO_CAVE_BYTES + GR4_SECONDARY_RO_CAVE_BYTES;
+/// Post-image `AP=6` RO (`XN=0`) `PARTPARA` `RTOS` L1 MMU tail VA (`0x54412000..0x54415200`,
+/// descriptor attrs `0x1c826`, strictly past the `0x5440ce00` stock `A7RTOS` payload end with `0`
+/// stock xrefs, disjoint from `GR4_HOOKS_RO_EXT_VA` `0x54410000..0x54412000` and `< 0x55000000`
+/// `.data` VMA; on-camera tail-loader packaging `[BENCH-VERIFY]`) hosting the standalone
+/// pure-integer `#![no_std]` `gr4_cave_raw_pyramid` `R1 BoxLp+R3` correlator ELF.
+pub const GR4_PYRAMID_RO_EXT_ADDR: u32 = 0x5441_2000;
+/// Reserved byte capacity of [`GR4_PYRAMID_RO_EXT_ADDR`] (`0x54412000..0x54415200`, `12,800 B`).
+pub const GR4_PYRAMID_RO_EXT_BYTES: usize = 12_800;
 
 /// Warm open-aperture `AF lock -> exposure start` base latency (`ms`, `f/2.8`, `SM=9`, `SVR=0`,
 /// ND & AE sequence unchanged): `2.0 ms` IMX571 still-service ready polls + `15.0 ms` leaf-shutter
@@ -793,11 +803,7 @@ pub fn decode_core3_seqlock_q16(
     fast_pan_since_src: bool,
     roi_q16: [u16; 4],
 ) -> Result<Core3PriorQ16, Core3SeqlockFallback> {
-    let max_tries = if attempts.len() < GR4_CORE3_SEQLOCK_MAX_RETRIES as usize {
-        attempts.len()
-    } else {
-        GR4_CORE3_SEQLOCK_MAX_RETRIES as usize
-    };
+    let max_tries = attempts.len().min(GR4_CORE3_SEQLOCK_MAX_RETRIES as usize);
     if max_tries == 0 {
         return Err(Core3SeqlockFallback::BadMagicOrVersion);
     }
@@ -825,39 +831,33 @@ pub fn decode_core3_seqlock_q16(
     if n == 0 || n > GR4_CORE3_SEQLOCK_MAX_BOXES {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
     }
-    let mut best: Option<Core3SeqlockBox> = None;
+    let mut best: Option<&Core3SeqlockBox> = None;
     let mut best_rank = 0u32;
-    for &b in pkt.boxes.iter().take(n) {
+    for b in pkt.boxes.iter().take(n) {
         if b.cls <= 1 && b.x0_q16 < b.x1_q16 && b.y0_q16 < b.y1_q16 && b.score_q15 >= min_score_q15
         {
-            let rank = u32::from(b.score_q15) + if b.cls == 0 { 4_096 } else { 0 };
+            let rank = u32::from(b.score_q15) + ((u32::from(b.cls == 0)) << 12);
             if rank > best_rank {
-                best_rank = rank;
-                best = Some(b);
+                (best_rank, best) = (rank, Some(b));
             }
         }
     }
     let Some(b) = best else {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
     };
-    let age_i = age_frames as i32;
-    let dx = i32::from(b.vx_q15) * 2 * age_i;
-    let dy = i32::from(b.vy_q15) * 2 * age_i;
-    let sat_q16 = |v: u16, d: i32| -> u32 {
-        let s = i32::from(v) + d;
-        if s < 0 {
-            0
-        } else if s > 65_535 {
-            65_535
-        } else {
-            s as u32
-        }
-    };
+    let (dx, dy) = (
+        i32::from(b.vx_q15) * 2 * (age_frames as i32),
+        i32::from(b.vy_q15) * 2 * (age_frames as i32),
+    );
+    #[inline(never)]
+    fn sat16(v: u16, d: i32) -> u32 {
+        (i32::from(v) + d).clamp(0, 65_535) as u32
+    }
     let (bx0, by0, bx1, by1) = (
-        sat_q16(b.x0_q16, dx),
-        sat_q16(b.y0_q16, dy),
-        sat_q16(b.x1_q16, dx),
-        sat_q16(b.y1_q16, dy),
+        sat16(b.x0_q16, dx),
+        sat16(b.y0_q16, dy),
+        sat16(b.x1_q16, dx),
+        sat16(b.y1_q16, dy),
     );
     if bx1 <= bx0 + 6 || by1 <= by0 + 6 {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
@@ -865,26 +865,29 @@ pub fn decode_core3_seqlock_q16(
     // 3x3 ROI tile bitmask in pure u32/u64 Q0.16 arithmetic aligned with
     // `SubjectHint::tile_mask_3x3`: selects tiles with `>= 50%` area coverage (falling back to the
     // anchor tile when a small box lies inside the ROI below 50% of any tile, else `0x01ff`).
-    let [rx0, ry0, rx1, ry1] = roi_q16.map(u32::from);
-    let rw = rx1.saturating_sub(rx0);
-    let rh = ry1.saturating_sub(ry0);
+    let [rx0, ry0, rx1, ry1] = [
+        u32::from(roi_q16[0]),
+        u32::from(roi_q16[1]),
+        u32::from(roi_q16[2]),
+        u32::from(roi_q16[3]),
+    ];
+    let (rw, rh) = (rx1.saturating_sub(rx0), ry1.saturating_sub(ry0));
     let mut mask = 0u16;
     if rw > 0 && rh > 0 {
-        let sh = if rw.max(rh) >= 10_922 { 2u32 } else { 0u32 };
-        let half_tile = (((rw >> sh) * (rh >> sh)) + 1) >> 1;
-        let (bx0_3, by0_3, bx1_3, by1_3) = (bx0 * 3, by0 * 3, bx1 * 3, by1 * 3);
+        let sh = (u32::from(rw.max(rh) >= 10_922)) << 1;
+        let half_tile = ((((rw >> sh) * (rh >> sh)) + 1) >> 1).max(1);
+        #[inline(never)]
+        fn ov3(b0: u32, b1: u32, r0: u32, span: u32, idx: u32, sh: u32) -> u32 {
+            let t0 = r0 * 3 + span * idx;
+            b1.min(t0 + span).saturating_sub(b0.max(t0)) >> sh
+        }
         let mut cy = 0u32;
         while cy < 3 {
-            let ty0 = ry0 * 3 + rh * cy;
-            let ty1 = ty0 + rh;
-            let oy = by1_3.min(ty1).saturating_sub(by0_3.max(ty0));
+            let oy = ov3(by0 * 3, by1 * 3, ry0, rh, cy, sh);
             if oy > 0 {
                 let mut cx = 0u32;
                 while cx < 3 {
-                    let tx0 = rx0 * 3 + rw * cx;
-                    let tx1 = tx0 + rw;
-                    let ox = bx1_3.min(tx1).saturating_sub(bx0_3.max(tx0));
-                    if (ox >> sh) * (oy >> sh) >= half_tile.max(1) {
+                    if ov3(bx0 * 3, bx1 * 3, rx0, rw, cx, sh) * oy >= half_tile {
                         mask |= 1u16 << (cy * 3 + cx);
                     }
                     cx += 1;
@@ -892,15 +895,16 @@ pub fn decode_core3_seqlock_q16(
             }
             cy += 1;
         }
-        if mask == 0 {
+        if mask == 0 && bx0 + bx1 >= rx0 * 2 && bx0 + bx1 <= rx1 * 2 {
             let ax = (bx0 + bx1) >> 1;
             let ay = by0 + (((by1 - by0) * if b.cls == 0 { 108 } else { 61 }) >> 8);
-            if ax >= rx0 && ax <= rx1 && ay >= ry0 && ay <= ry1 {
-                let d_cx = (ax - rx0) * 3;
-                let cx = u32::from(d_cx >= rw) + u32::from(d_cx >= rw * 2);
-                let d_cy = (ay - ry0) * 3;
-                let cy = u32::from(d_cy >= rh) + u32::from(d_cy >= rh * 2);
-                mask = 1u16 << (cy * 3 + cx);
+            if ay >= ry0 && ay <= ry1 {
+                #[inline(never)]
+                fn idx3(a: u32, r0: u32, s: u32) -> u32 {
+                    let d = (a - r0) * 3;
+                    u32::from(d >= s) + u32::from(d >= s * 2)
+                }
+                mask = 1u16 << (idx3(ay, ry0, rh) * 3 + idx3(ax, rx0, rw));
             }
         }
     }
@@ -909,7 +913,7 @@ pub fn decode_core3_seqlock_q16(
         y0_q16: by0 as u16,
         x1_q16: bx1 as u16,
         y1_q16: by1 as u16,
-        ..b
+        ..*b
     };
     Ok(Core3PriorQ16 {
         bbox: proj_bbox,
@@ -1067,6 +1071,118 @@ pub struct PdafCorrCurve {
     pub valid_bins: u8,
 }
 
+/// Maximum raw `ZafWaveData` horizontal strip width (native pixels; `PatchGeometry` default `116`).
+pub const GR4_ZAF_RAW_MAX_W: usize = 128;
+/// Maximum raw `ZafWaveData` active PDAF rows (`3` tile-rows × `3` rows/tile = `9`).
+pub const GR4_ZAF_RAW_MAX_ROWS: usize = 9;
+/// Total flattened sample capacity per L/R buffer (`9 * 128 = 1,152`).
+pub const GR4_ZAF_RAW_CAP: usize = GR4_ZAF_RAW_MAX_ROWS * GR4_ZAF_RAW_MAX_W;
+/// Fixed `u16` black-level pedestal mapping signed black-subtracted ADC `[-0.5, 1.0]` into
+/// `[0, 49,152]` so dark negative read-noise tails stay unclipped before multi-frame coadding.
+pub const GR4_ZAF_U16_PEDESTAL: i32 = 16_384;
+/// Fixed `u16` full-scale gain (`32,768` LSB per `1.0` normalized ADC unit).
+pub const GR4_ZAF_U16_SCALE: i32 = 32_768;
+/// Observable single-frame `u16` specular saturation code `encode_zaf_strip_u16(0.98) = 48,497`.
+pub const GR4_ZAF_U16_CLIP: u16 = 48_497;
+
+/// Quantizes a normalized black-subtracted ADC sample `[-0.5, 1.0]` into a raw `ZafWaveData` `u16`
+/// (`0.98 -> 48,497 = GR4_ZAF_U16_CLIP`, `0.0 -> 16,384`, `-0.5 -> 0`, `1.0 -> 49,152`).
+#[inline]
+pub fn encode_zaf_strip_u16(v: f32) -> u16 {
+    if !v.is_finite() {
+        return GR4_ZAF_U16_PEDESTAL as u16;
+    }
+    let scaled = f64::from(v) * f64::from(GR4_ZAF_U16_SCALE) + f64::from(GR4_ZAF_U16_PEDESTAL);
+    let q = if scaled >= 0.0 {
+        (scaled + 0.5) as i64
+    } else {
+        0
+    };
+    q.clamp(0, 65_535) as u16
+}
+
+/// Strictly camera-observable `K <= 8` coherently-accumulated `u16` L/R `ZafWaveData` strip buffer
+/// (`H1` `0x536402fc` 8-slot circular ring, `#![no_std]`, zero-`alloc`, FFI-safe `#[repr(C)]`).
+///
+/// Active sample `(row, x)` (`row < 3 * rpt_full`, `x < strip_w`) sits at `row * strip_w + x` and
+/// equals the exact integer sum of `stack_n` (`1..=8`) quantized `u16` exposures from compatible
+/// stationary ring slots (`<= 8 * 65,535 = 524,280`). Bit `x & 31` of `left_clip[row][x >> 5]` /
+/// `right_clip[row][x >> 5]` is `1` iff any stacked slot reached `clip_u16` (`48,497`). Contains
+/// zero ground-truth depth, true focal plane, or hidden plant-tolerance fields.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gr4ZafRawStrips {
+    pub left_sum: [u32; GR4_ZAF_RAW_CAP],
+    pub right_sum: [u32; GR4_ZAF_RAW_CAP],
+    pub left_clip: [[u32; 4]; GR4_ZAF_RAW_MAX_ROWS],
+    pub right_clip: [[u32; 4]; GR4_ZAF_RAW_MAX_ROWS],
+    /// Nominal `K_pd` lag-to-defocus scale (`µm/px`) in `Q6` (`1/64 µm` LSB; `24.81 -> 1,588`).
+    pub k_pd_q6: u16,
+    /// Per-frame `u16` specular saturation code (`GR4_ZAF_U16_CLIP = 48,497`).
+    pub clip_u16: u16,
+    /// Effective integration-to-delivery mean age across stacked slots (`0.25 ms` `Q2` ticks).
+    pub effective_age_q2: u16,
+    /// `9`-bit row-major bitmask of ROI tiles inside the physical `IMX571_PDAF` rectangle.
+    pub in_box_mask: u16,
+    pub strip_w: u8,
+    pub roi_w: u8,
+    pub half_lag_pad: u8,
+    /// Maximum symmetric lag (`<= 24` -> `49` taps).
+    pub max_lag: u8,
+    pub rpt_full: u8,
+    pub rpt_active: u8,
+    /// Total raw `u16` frame exposures summed (`1..=8`, `sum(coadd)` across `stacked_slots`).
+    pub stack_n: u8,
+    /// Ring slots summed (`1..=8`).
+    pub stacked_slots: u8,
+    /// Total compatible stationary slots currently resident in the 8-slot ring (`1..=8`).
+    pub valid_ring_slots: u8,
+    /// Observable clipped-sample fraction across active in-box tiles in `Q8` (`0..=255`).
+    pub sat_q8: u8,
+    pub _pad: [u8; 2],
+}
+
+impl Gr4ZafRawStrips {
+    /// Empty zero-initialized raw-strip record (`in_box_mask = 0`, `stack_n = 0`).
+    pub const EMPTY: Self = Self {
+        left_sum: [0; GR4_ZAF_RAW_CAP],
+        right_sum: [0; GR4_ZAF_RAW_CAP],
+        left_clip: [[0; 4]; GR4_ZAF_RAW_MAX_ROWS],
+        right_clip: [[0; 4]; GR4_ZAF_RAW_MAX_ROWS],
+        k_pd_q6: 1_588,
+        clip_u16: GR4_ZAF_U16_CLIP,
+        effective_age_q2: 0,
+        in_box_mask: 0,
+        strip_w: 0,
+        roi_w: 0,
+        half_lag_pad: 0,
+        max_lag: 24,
+        rpt_full: 0,
+        rpt_active: 0,
+        stack_n: 0,
+        stacked_slots: 0,
+        valid_ring_slots: 0,
+        sat_q8: 0,
+        _pad: [0; 2],
+    };
+
+    /// Marks `left_clip[row]` bit `x` (`row < 9`, `x < 128`).
+    #[inline]
+    pub fn set_left_clip(&mut self, row: usize, x: usize) {
+        if row < GR4_ZAF_RAW_MAX_ROWS && x < GR4_ZAF_RAW_MAX_W {
+            self.left_clip[row][x >> 5] |= 1u32 << (x & 31);
+        }
+    }
+
+    /// Marks `right_clip[row]` bit `x` (`row < 9`, `x < 128`).
+    #[inline]
+    pub fn set_right_clip(&mut self, row: usize, x: usize) {
+        if row < GR4_ZAF_RAW_MAX_ROWS && x < GR4_ZAF_RAW_MAX_W {
+            self.right_clip[row][x >> 5] |= 1u32 << (x & 31);
+        }
+    }
+}
+
 /// Complete observable per-VD frame delivered to a [`Gr4AfController`].
 ///
 /// Contains strictly camera-observable data (zero true focal plane, unit tolerance, depth, or
@@ -1102,6 +1218,10 @@ pub struct AfFrameObs {
     /// Optional full 49-tap `ZafCorrelation` curve + `1..=8`-slot `ZafWaveData` raw-strip coadd.
     #[serde(default)]
     pub zaf_profile: Option<ZafCorrProfile49>,
+    /// Optional strictly observable `K <= 8` quantized `u16` L/R `ZafWaveData` raw-strip coadd
+    /// (`H1` `0x536402fc`, populated when [`Gr4AfController::uses_zaf_raw_strips`] is `true`).
+    #[serde(skip)]
+    pub zaf_raw: Option<alloc::boxed::Box<Gr4ZafRawStrips>>,
     /// Optional 0-ms async Core 3 subject-detection prior (mirrors `obs.subject_hint`).
     pub subject_prior: Option<SubjectPrior>,
 }
@@ -1238,6 +1358,12 @@ pub trait Gr4AfController {
     /// (clamped non-stallingly to `min(cap, valid_ring_slots)`). Stock and Day-0 use `1`.
     fn zaf_wave_stack_cap(&self) -> u8 {
         1
+    }
+
+    /// Whether this controller consumes raw quantized `u16` L/R `ZafWaveData` ring strips (`+F7`
+    /// multi-scale raw pyramid; `false` on Stock, Day-0, and `F1..=F6` for exact baseline parity).
+    fn uses_zaf_raw_strips(&self) -> bool {
+        false
     }
 
     /// Whether this controller enables the S2-held direct `SM=26/23/21/20 -> still` handoff with

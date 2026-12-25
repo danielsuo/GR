@@ -33,7 +33,7 @@ use gr_af_vision::decode::SubjectClass;
 use gr_fw::{CameraModel, CameraSpec};
 use gr_sim_camera::gr4_plant::{
     gr4_coc_um, gr4_mode_exposures, gr4_pre_s1_stationary_ring_slots, gr4_regime_roi_bbox_norm,
-    render_gr4_frame_2d, run_gr4_regime_episode, sample_gr4_frame_2d,
+    render_gr4_frame_2d, render_gr4_pdaf_strips_2d, run_gr4_regime_episode, sample_gr4_frame_2d,
     sample_gr4_frame_2d_with_ring, Gr4EpisodeOpts, Gr4MultiRatePlant, Gr4PlantInit,
     Gr4PlantTolerance, Gr4Readout2dParams, Gr4RegimeScene, OraclePreS1Mode, PhysicsOracleEnvelope,
     PhysicsOracleInput, PlantRealism, ZafWave2dRing, GR4_COC_CRIT_UM, GR4_COC_DOF_UM,
@@ -532,12 +532,25 @@ pub struct SliceGapRow {
     pub frontier_f6_pres1_hit_crit_pct: f64,
     pub frontier_f6_pres1_false_lock_pct: f64,
     pub frontier_f6_pres1_extra_mwh: f64,
+    pub frontier_f7_p50_ms: f64,
+    pub frontier_f7_p95_ms: f64,
+    pub frontier_f7_shutter_p50_ms: f64,
+    pub frontier_f7_hit_crit_pct: f64,
+    pub frontier_f7_hit_dof_pct: f64,
+    pub frontier_f7_false_lock_pct: f64,
+    pub frontier_f7_median_coc_um: f64,
+    pub frontier_f7_mtf50: f64,
+    pub frontier_f7_pct_latency_gap_closed: f64,
+    pub frontier_f7_pres1_p50_ms: f64,
+    pub frontier_f7_pres1_hit_crit_pct: f64,
+    pub frontier_f7_pres1_false_lock_pct: f64,
+    pub frontier_f7_pres1_extra_mwh: f64,
     pub physics_no_pre_s1_p50_ms: f64,
     pub physics_with_pre_s1_p50_ms: f64,
     pub physics_with_pre_s1_hit_crit_pct: f64,
-    /// Remaining latency gap `day0_best_p50_ms - physics_with_pre_s1_p50_ms` (`ms`).
+    /// Remaining latency gap `frontier_f7_p50_ms - physics_with_pre_s1_p50_ms` (`ms`).
     pub remaining_p50_gap_ms: f64,
-    /// Remaining critical hit-rate gap `physics_hit_crit - day0_best_hit_crit` (`pp`).
+    /// Remaining critical hit-rate gap `physics_hit_crit - frontier_f7_hit_crit` (`pp`).
     pub remaining_hit_crit_gap_pp: f64,
     /// `%` of `stock_p50_ms - physics_with_pre_s1_p50_ms` closed by `+L4+L2+L1`.
     pub pct_latency_gap_closed: f64,
@@ -586,8 +599,11 @@ pub struct Headline67pRow {
     pub sim_l4_l2_l1_p50_ms: f64,
     pub sim_frontier_f5_p50_ms: f64,
     pub sim_frontier_f6_pres1_p50_ms: f64,
+    pub sim_frontier_f7_p50_ms: f64,
+    pub sim_frontier_f7_pres1_p50_ms: f64,
     pub sim_stock_shutter_p50_ms: f64,
     pub sim_frontier_f5_shutter_p50_ms: f64,
+    pub sim_frontier_f7_shutter_p50_ms: f64,
     pub physics_no_pre_s1_p50_ms: f64,
     pub physics_with_pre_s1_p50_ms: f64,
 }
@@ -611,6 +627,32 @@ pub struct PairedFrontierBootstrap {
     pub f5_vs_stock_delta_p50_ms: [f64; 3],
     /// `F5 hit_crit - Stock v1.21 hit_crit` (`pp`, positive = sharper).
     pub f5_vs_stock_delta_hit_crit_pp: [f64; 3],
+    /// `F7 p50 - M2C F5 p50` (`ms`, negative = faster).
+    pub f7_vs_f5_delta_p50_ms: [f64; 3],
+    /// `F7 p95 - M2C F5 p95` (`ms`, negative = faster).
+    pub f7_vs_f5_delta_p95_ms: [f64; 3],
+    /// `F7 S1->S2 shutter p50 - M2C F5 shutter p50` (`ms`, negative = faster).
+    pub f7_vs_f5_delta_shutter_p50_ms: [f64; 3],
+    /// `F7 hit_crit - M2C F5 hit_crit` (`pp`, positive = sharper).
+    pub f7_vs_f5_delta_hit_crit_pp: [f64; 3],
+    /// `F7 false_lock - M2C F5 false_lock` (`pp`, negative = safer).
+    pub f7_vs_f5_delta_false_lock_pp: [f64; 3],
+    /// `F7 p50 - Day-0 best p50` (`ms`, negative = faster).
+    pub f7_vs_day0_delta_p50_ms: [f64; 3],
+    /// `F7 p95 - Day-0 best p95` (`ms`, negative = faster).
+    pub f7_vs_day0_delta_p95_ms: [f64; 3],
+    /// `F7 S1->S2 shutter p50 - Day-0 best shutter p50` (`ms`, negative = faster).
+    pub f7_vs_day0_delta_shutter_p50_ms: [f64; 3],
+    /// `F7 hit_crit - Day-0 best hit_crit` (`pp`, positive = sharper).
+    pub f7_vs_day0_delta_hit_crit_pp: [f64; 3],
+    /// `F7 false_lock - Day-0 best false_lock` (`pp`, negative = safer).
+    pub f7_vs_day0_delta_false_lock_pp: [f64; 3],
+    /// `F7 p50 - Stock v1.21 p50` (`ms`, negative = faster).
+    pub f7_vs_stock_delta_p50_ms: [f64; 3],
+    /// `F7 hit_crit - Stock v1.21 hit_crit` (`pp`, positive = sharper).
+    pub f7_vs_stock_delta_hit_crit_pp: [f64; 3],
+    /// `F7 false_lock - Stock v1.21 false_lock` (`pp`, negative = safer).
+    pub f7_vs_stock_delta_false_lock_pp: [f64; 3],
 }
 
 /// Summary of a strict `--split train --tune` multi-objective Pareto hypervolume optimization run.
@@ -944,7 +986,7 @@ fn build_family_summaries(
     false_lock_cap_pct: f64,
     tune_selection: bool,
 ) -> Vec<FamilyFrontierSummary> {
-    let ordered_ids: [&str; 12] = [
+    let ordered_ids: [&str; 14] = [
         Gr4Day0Rung::StockV121.id(),
         Gr4Day0Rung::L4SkipCaf.id(),
         Gr4Day0Rung::L4L2PreS1.id(),
@@ -954,7 +996,9 @@ fn build_family_summaries(
         Gr4FrontierRung::F3FlybyCdaf.id(),
         Gr4FrontierRung::F4KalmanFlyby.id(),
         Gr4FrontierRung::F5VisionPrior.id(),
+        Gr4FrontierRung::F7RawPyramid.id(),
         Gr4FrontierRung::F6PreS1Mode0.id(),
+        Gr4FrontierRung::F7PreS1Mode0.id(),
         OraclePreS1Mode::NoPreS1.id(),
         OraclePreS1Mode::WithPreS1.id(),
     ];
@@ -1221,15 +1265,17 @@ fn pre_s1_fronts(
 
 /// Computes deterministic paired trial-level bootstrap (`B = 1,000`) 95% confidence intervals
 /// `[point, ci_lo_2.5%, ci_hi_97.5%]` comparing DR `frontier_f5_vision_prior` against
-/// `day0_l4_l2_l1` and `stock_gr4_v121` on the exact same trial draws.
+/// Paired `B = 1,000` trial-level bootstrap 95% CIs comparing `F7` and `F5` against each other,
+/// `day0_l4_l2_l1`, and `stock_gr4_v121` on the exact same domain-randomized trial draws.
 fn compute_paired_bootstrap(
     stock: &[RawTrial],
     day0: &[RawTrial],
     f5: &[RawTrial],
+    f7: &[RawTrial],
     seed: u64,
 ) -> Option<PairedFrontierBootstrap> {
     let n = stock.len();
-    if n == 0 || day0.len() != n || f5.len() != n {
+    if n == 0 || day0.len() != n || f5.len() != n || f7.len() != n {
         return None;
     }
     const B: usize = 1_000;
@@ -1252,6 +1298,7 @@ fn compute_paired_bootstrap(
     let ps = point_stats(stock);
     let pd = point_stats(day0);
     let pf = point_stats(f5);
+    let p7 = point_stats(f7);
 
     let mut rng = SimRng::from_seed(seed ^ 0xB007_57AA_6843_F5D0);
     let mut d_p50 = Vec::with_capacity(B);
@@ -1261,47 +1308,92 @@ fn compute_paired_bootstrap(
     let mut d_fl = Vec::with_capacity(B);
     let mut s_p50 = Vec::with_capacity(B);
     let mut s_hc = Vec::with_capacity(B);
+    let mut m_p50 = Vec::with_capacity(B);
+    let mut m_p95 = Vec::with_capacity(B);
+    let mut m_sh = Vec::with_capacity(B);
+    let mut m_hc = Vec::with_capacity(B);
+    let mut m_fl = Vec::with_capacity(B);
+    let mut d7_p50 = Vec::with_capacity(B);
+    let mut d7_p95 = Vec::with_capacity(B);
+    let mut d7_sh = Vec::with_capacity(B);
+    let mut d7_hc = Vec::with_capacity(B);
+    let mut d7_fl = Vec::with_capacity(B);
+    let mut s7_p50 = Vec::with_capacity(B);
+    let mut s7_hc = Vec::with_capacity(B);
+    let mut s7_fl = Vec::with_capacity(B);
     let mut ls = vec![0.0f64; n];
     let mut ld = vec![0.0f64; n];
     let mut lf = vec![0.0f64; n];
+    let mut l7 = vec![0.0f64; n];
     let mut shd = vec![0.0f64; n];
     let mut shf = vec![0.0f64; n];
+    let mut sh7 = vec![0.0f64; n];
 
     for _ in 0..B {
-        let mut hc_s = 0usize;
-        let mut hc_d = 0usize;
-        let mut hc_f = 0usize;
-        let mut fl_d = 0usize;
-        let mut fl_f = 0usize;
+        let (mut hc_s, mut hc_d, mut hc_f, mut hc_7) = (0usize, 0usize, 0usize, 0usize);
+        let (mut fl_s, mut fl_d, mut fl_f, mut fl_7) = (0usize, 0usize, 0usize, 0usize);
         for j in 0..n {
             let idx = (rng.next_u64() as usize) % n;
-            let ts = &stock[idx];
-            let td = &day0[idx];
-            let tf = &f5[idx];
+            let (ts, td, tf, t7) = (&stock[idx], &day0[idx], &f5[idx], &f7[idx]);
             ls[j] = ts.latency_ms;
             ld[j] = td.latency_ms;
             lf[j] = tf.latency_ms;
+            l7[j] = t7.latency_ms;
             shd[j] = td.shutter_ms;
             shf[j] = tf.shutter_ms;
+            sh7[j] = t7.shutter_ms;
             hc_s += usize::from(ts.hit_crit);
             hc_d += usize::from(td.hit_crit);
             hc_f += usize::from(tf.hit_crit);
+            hc_7 += usize::from(t7.hit_crit);
+            fl_s += usize::from(ts.false_lock);
             fl_d += usize::from(td.false_lock);
             fl_f += usize::from(tf.false_lock);
+            fl_7 += usize::from(t7.false_lock);
         }
         ls.sort_by(f64::total_cmp);
         ld.sort_by(f64::total_cmp);
         lf.sort_by(f64::total_cmp);
+        l7.sort_by(f64::total_cmp);
         shd.sort_by(f64::total_cmp);
         shf.sort_by(f64::total_cmp);
-        let lf50 = quantile_sorted(&lf, 0.50);
-        d_p50.push(lf50 - quantile_sorted(&ld, 0.50));
-        d_p95.push(quantile_sorted(&lf, 0.95) - quantile_sorted(&ld, 0.95));
-        d_sh.push(quantile_sorted(&shf, 0.50) - quantile_sorted(&shd, 0.50));
+        sh7.sort_by(f64::total_cmp);
+        let (ls50, ld50, lf50, l750) = (
+            quantile_sorted(&ls, 0.50),
+            quantile_sorted(&ld, 0.50),
+            quantile_sorted(&lf, 0.50),
+            quantile_sorted(&l7, 0.50),
+        );
+        let (ld95, lf95, l795) = (
+            quantile_sorted(&ld, 0.95),
+            quantile_sorted(&lf, 0.95),
+            quantile_sorted(&l7, 0.95),
+        );
+        let (sd50, sf50, s750) = (
+            quantile_sorted(&shd, 0.50),
+            quantile_sorted(&shf, 0.50),
+            quantile_sorted(&sh7, 0.50),
+        );
+        d_p50.push(lf50 - ld50);
+        d_p95.push(lf95 - ld95);
+        d_sh.push(sf50 - sd50);
         d_hc.push(100.0 * ((hc_f as f64) - (hc_d as f64)) / nf);
         d_fl.push(100.0 * ((fl_f as f64) - (fl_d as f64)) / nf);
-        s_p50.push(lf50 - quantile_sorted(&ls, 0.50));
+        s_p50.push(lf50 - ls50);
         s_hc.push(100.0 * ((hc_f as f64) - (hc_s as f64)) / nf);
+        m_p50.push(l750 - lf50);
+        m_p95.push(l795 - lf95);
+        m_sh.push(s750 - sf50);
+        m_hc.push(100.0 * ((hc_7 as f64) - (hc_f as f64)) / nf);
+        m_fl.push(100.0 * ((fl_7 as f64) - (fl_f as f64)) / nf);
+        d7_p50.push(l750 - ld50);
+        d7_p95.push(l795 - ld95);
+        d7_sh.push(s750 - sd50);
+        d7_hc.push(100.0 * ((hc_7 as f64) - (hc_d as f64)) / nf);
+        d7_fl.push(100.0 * ((fl_7 as f64) - (fl_d as f64)) / nf);
+        s7_p50.push(l750 - ls50);
+        s7_hc.push(100.0 * ((hc_7 as f64) - (hc_s as f64)) / nf);
+        s7_fl.push(100.0 * ((fl_7 as f64) - (fl_s as f64)) / nf);
     }
     let ci = |pt: f64, mut v: Vec<f64>| -> [f64; 3] {
         v.sort_by(f64::total_cmp);
@@ -1317,13 +1409,26 @@ fn compute_paired_bootstrap(
         f5_vs_day0_delta_false_lock_pp: ci(pf.4 - pd.4, d_fl),
         f5_vs_stock_delta_p50_ms: ci(pf.0 - ps.0, s_p50),
         f5_vs_stock_delta_hit_crit_pp: ci(pf.3 - ps.3, s_hc),
+        f7_vs_f5_delta_p50_ms: ci(p7.0 - pf.0, m_p50),
+        f7_vs_f5_delta_p95_ms: ci(p7.1 - pf.1, m_p95),
+        f7_vs_f5_delta_shutter_p50_ms: ci(p7.2 - pf.2, m_sh),
+        f7_vs_f5_delta_hit_crit_pp: ci(p7.3 - pf.3, m_hc),
+        f7_vs_f5_delta_false_lock_pp: ci(p7.4 - pf.4, m_fl),
+        f7_vs_day0_delta_p50_ms: ci(p7.0 - pd.0, d7_p50),
+        f7_vs_day0_delta_p95_ms: ci(p7.1 - pd.1, d7_p95),
+        f7_vs_day0_delta_shutter_p50_ms: ci(p7.2 - pd.2, d7_sh),
+        f7_vs_day0_delta_hit_crit_pp: ci(p7.3 - pd.3, d7_hc),
+        f7_vs_day0_delta_false_lock_pp: ci(p7.4 - pd.4, d7_fl),
+        f7_vs_stock_delta_p50_ms: ci(p7.0 - ps.0, s7_p50),
+        f7_vs_stock_delta_hit_crit_pp: ci(p7.3 - ps.3, s7_hc),
+        f7_vs_stock_delta_false_lock_pp: ci(p7.4 - ps.4, s7_fl),
     })
 }
 
 fn build_slice_row(
     slice_id: &str,
     realism: PlantRealism,
-    by_fam: &[(&str, &[RawTrial]); 8],
+    by_fam: &[(&str, &[RawTrial]); 10],
 ) -> SliceGapRow {
     let sp = |idx: usize| -> ParetoPoint {
         summarize_trials(
@@ -1333,10 +1438,12 @@ fn build_slice_row(
                 config_name: "canonical",
                 alpha: 0.55,
                 realism,
-                is_oracle: idx >= 6,
-                uses_pre_s1_cache: matches!(idx, 2..=5 | 7),
-                uses_pre_s1_motor: idx == 5,
-                uses_l1_fast_pdaf: matches!(idx, 2..=6),
+                is_oracle: idx >= 8,
+                uses_pre_s1_cache: matches!(idx, 2..=7 | 9),
+                uses_pre_s1_motor: matches!(idx, 5 | 7),
+                // `idx`: 0=Stock, 1=L4, 2=L4+L2 (no L1), 3=L4+L2+L1, 4=F5, 5=F6, 6=F7, 7=F7+PreS1, 8..=9=Oracles.
+                // (For the 8-entry M2C prefix, strictly `3..=5` — `L4+L2` and Oracles do NOT use L1.)
+                uses_l1_fast_pdaf: matches!(idx, 3..=7),
             },
             by_fam[idx].1,
         )
@@ -1347,10 +1454,12 @@ fn build_slice_row(
     let s3 = sp(3);
     let f5 = sp(4);
     let f6 = sp(5);
-    let on = sp(6);
-    let ow = sp(7);
-    let rem_ms = f5.p50_ms - ow.p50_ms;
-    let rem_hit = ow.hit_crit_11_4um_pct - f5.hit_crit_11_4um_pct;
+    let f7 = sp(6);
+    let f7p = sp(7);
+    let on = sp(8);
+    let ow = sp(9);
+    let rem_ms = f7.p50_ms - ow.p50_ms;
+    let rem_hit = ow.hit_crit_11_4um_pct - f7.hit_crit_11_4um_pct;
     let denom = s0.p50_ms - ow.p50_ms;
     let pct = if denom > 1e-6 {
         100.0 * (s0.p50_ms - s3.p50_ms) / denom
@@ -1359,6 +1468,11 @@ fn build_slice_row(
     };
     let f5_pct = if denom > 1e-6 {
         100.0 * (s0.p50_ms - f5.p50_ms) / denom
+    } else {
+        0.0
+    };
+    let f7_pct = if denom > 1e-6 {
+        100.0 * (s0.p50_ms - f7.p50_ms) / denom
     } else {
         0.0
     };
@@ -1391,6 +1505,19 @@ fn build_slice_row(
         frontier_f6_pres1_hit_crit_pct: f6.hit_crit_11_4um_pct,
         frontier_f6_pres1_false_lock_pct: f6.false_lock_30um_pct,
         frontier_f6_pres1_extra_mwh: f6.extra_mwh_per_shot,
+        frontier_f7_p50_ms: f7.p50_ms,
+        frontier_f7_p95_ms: f7.p95_ms,
+        frontier_f7_shutter_p50_ms: f7.s1_to_shutter_p50_ms,
+        frontier_f7_hit_crit_pct: f7.hit_crit_11_4um_pct,
+        frontier_f7_hit_dof_pct: f7.hit_dof_19um_pct,
+        frontier_f7_false_lock_pct: f7.false_lock_30um_pct,
+        frontier_f7_median_coc_um: f7.median_coc_um,
+        frontier_f7_mtf50: f7.median_mtf50_ratio,
+        frontier_f7_pct_latency_gap_closed: f7_pct,
+        frontier_f7_pres1_p50_ms: f7p.p50_ms,
+        frontier_f7_pres1_hit_crit_pct: f7p.hit_crit_11_4um_pct,
+        frontier_f7_pres1_false_lock_pct: f7p.false_lock_30um_pct,
+        frontier_f7_pres1_extra_mwh: f7p.extra_mwh_per_shot,
         physics_no_pre_s1_p50_ms: on.p50_ms,
         physics_with_pre_s1_p50_ms: ow.p50_ms,
         physics_with_pre_s1_hit_crit_pct: ow.hit_crit_11_4um_pct,
@@ -1607,19 +1734,13 @@ fn generate_gr4_regime_trial(
     let (start_opt, start_dir) = match kind {
         ScenarioKind::MacroInfinityJump => {
             if dist_m < 0.5 {
-                (
-                    GR4_INF_PULSE + rng.int_inclusive(0, 25) as i32,
-                    MotorDir::Far,
-                )
+                (GR4_INF_PULSE + rng.int_inclusive(0, 25), MotorDir::Far)
             } else {
-                (
-                    GR4_INF_PULSE + rng.int_inclusive(180, 360) as i32,
-                    MotorDir::Near,
-                )
+                (GR4_INF_PULSE + rng.int_inclusive(180, 360), MotorDir::Near)
             }
         }
         ScenarioKind::NearPeakBacklashReversal => {
-            let delta = rng.int_inclusive(14, 48) as i32;
+            let delta = rng.int_inclusive(14, 48);
             if rng.uniform(0.0, 1.0) < 0.5 {
                 (
                     (subj_pulse + delta).clamp(GR4_INF_PULSE, GR4_SOFT_MAX_PULSE - 16),
@@ -1633,7 +1754,7 @@ fn generate_gr4_regime_trial(
             }
         }
         _ => {
-            let delta = rng.int_inclusive(18, 95) as i32;
+            let delta = rng.int_inclusive(18, 95);
             let sign = if rng.uniform(0.0, 1.0) < 0.5 { 1 } else { -1 };
             let raw = subj_pulse + sign * delta;
             let clamped = if raw < GR4_INF_PULSE {
@@ -2183,20 +2304,22 @@ fn run_regimes_pareto(
     let per_reg = range.len() as usize;
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
         let mut rows = Vec::with_capacity(ScenarioKind::ALL.len());
-        let ids: [&str; 8] = [
+        let ids: [&str; 10] = [
             Gr4Day0Rung::StockV121.id(),
             Gr4Day0Rung::L4SkipCaf.id(),
             Gr4Day0Rung::L4L2PreS1.id(),
             Gr4Day0Rung::L4L2L1FastVerify.id(),
             Gr4FrontierRung::F5VisionPrior.id(),
             Gr4FrontierRung::F6PreS1Mode0.id(),
+            Gr4FrontierRung::F7RawPyramid.id(),
+            Gr4FrontierRung::F7PreS1Mode0.id(),
             OraclePreS1Mode::NoPreS1.id(),
             OraclePreS1Mode::WithPreS1.id(),
         ];
         for (ri, kind) in ScenarioKind::ALL.iter().enumerate() {
             let s = ri * per_reg;
             let e = s + per_reg;
-            let slices: [(&str, &[RawTrial]); 8] = std::array::from_fn(|fi| {
+            let slices: [(&str, &[RawTrial]); 10] = std::array::from_fn(|fi| {
                 let v = &canonical_trials[&(realism, ids[fi])][s..e];
                 (ids[fi], v)
             });
@@ -2232,6 +2355,10 @@ fn run_regimes_pareto(
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
             Gr4FrontierRung::F5VisionPrior.id(),
+        )],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            Gr4FrontierRung::F7RawPyramid.id(),
         )],
         cfg.base_seed ^ 0x14,
     );
@@ -2420,7 +2547,8 @@ fn eval_rgbd_2d_trial(
     let stack_cap = controller
         .zaf_wave_stack_cap()
         .clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
-    let mut zaf_ring = ZafWave2dRing::new();
+    let use_raw = controller.uses_zaf_raw_strips();
+    let mut zaf_ring = ZafWave2dRing::with_raw_strips(use_raw);
 
     let mut plant = Gr4MultiRatePlant::new_engaged(Gr4PlantInit {
         start_optical_pulse: setup.start_opt,
@@ -2477,6 +2605,11 @@ fn eval_rgbd_2d_trial(
             gr4_mode_exposures(cal, spec, setup.ev, af_ap, cfg.noise_mode, freq.mode, tol);
         let rel_pulse = pl.optical_pulse() - GR4_INF_PULSE;
         let frame = render_gr4_frame_2d(&scene.renderer, rel_pulse, freq.true_blur_um);
+        let raw_lr_buf = if use_raw && ring.is_some() {
+            render_gr4_pdaf_strips_2d(&scene.renderer, rel_pulse, freq.true_blur_um, pl)
+        } else {
+            None
+        };
         // Preserve pre-S1 pan gyro & parallax bias when an in-flight LV frame's exposure midpoint
         // preceded S1 (`t_mid_ms < 0`, e.g. `WaitFrames { discard_inflight: false }`).
         let in_pre_pan = freq.is_pre || freq.t_mid_ms < 0.0;
@@ -2518,6 +2651,9 @@ fn eval_rgbd_2d_trial(
             } else {
                 scene_prior_post
             },
+            raw_pdaf_lr: raw_lr_buf
+                .as_ref()
+                .map(|(l, rr)| (l.as_slice(), rr.as_slice())),
         };
         if let Some(rg) = ring {
             sample_gr4_frame_2d_with_ring(&frame, pl, &rd_params, sc_buf, Some(rg), stack_cap, r)
@@ -2716,7 +2852,17 @@ fn eval_rgbd_2d_trial(
         pre_obs.frame_age_ms = plant.pre_s1_frame_age_ms();
         let mut obs_pre_live = pre_obs.clone();
         obs_pre_live.is_pre_s1_cached = false;
-        obs_pre_live.frame_age_ms = 0.5 * idle_exp_ms;
+        let live_age_ms = 0.5 * idle_exp_ms;
+        obs_pre_live.frame_age_ms = live_age_ms;
+        let u_ms = plant.s1_phase_u_ms();
+        if let Some(ref mut zp) = obs_pre_live.zaf_profile {
+            zp.effective_age_ms = (zp.effective_age_ms - (u_ms as f32)).max(live_age_ms as f32);
+        }
+        if let Some(ref mut zr) = obs_pre_live.zaf_raw {
+            let sub_q2 = (u_ms * 4.0).round().clamp(0.0, 65_535.0) as u16;
+            let min_q2 = (live_age_ms * 4.0).round().clamp(0.0, 65_535.0) as u16;
+            zr.effective_age_q2 = zr.effective_age_q2.saturating_sub(sub_q2).max(min_q2);
+        }
         if let Some(pre_cmd) = controller.observe_pre_s1(&obs_pre_live) {
             let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
             if rec.motor_pulses_moved > 0 {
@@ -3156,13 +3302,15 @@ fn run_rgbd_2d_pareto(
         }
     }
 
-    let ids: [&str; 8] = [
+    let ids: [&str; 10] = [
         Gr4Day0Rung::StockV121.id(),
         Gr4Day0Rung::L4SkipCaf.id(),
         Gr4Day0Rung::L4L2PreS1.id(),
         Gr4Day0Rung::L4L2L1FastVerify.id(),
         Gr4FrontierRung::F5VisionPrior.id(),
         Gr4FrontierRung::F6PreS1Mode0.id(),
+        Gr4FrontierRung::F7RawPyramid.id(),
+        Gr4FrontierRung::F7PreS1Mode0.id(),
         OraclePreS1Mode::NoPreS1.id(),
         OraclePreS1Mode::WithPreS1.id(),
     ];
@@ -3182,11 +3330,11 @@ fn run_rgbd_2d_pareto(
             if idxs.is_empty() {
                 continue;
             }
-            let bufs: [Vec<RawTrial>; 8] = std::array::from_fn(|fi| {
+            let bufs: [Vec<RawTrial>; 10] = std::array::from_fn(|fi| {
                 let src = &canonical_trials[&(realism, ids[fi])];
                 idxs.iter().map(|&i| src[i]).collect()
             });
-            let slices: [(&str, &[RawTrial]); 8] =
+            let slices: [(&str, &[RawTrial]); 10] =
                 std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
             tag_rows.push(build_slice_row(tag, realism, &slices));
         }
@@ -3199,11 +3347,11 @@ fn run_rgbd_2d_pareto(
                 .map(|(i, _)| i)
                 .collect();
             if !idxs.is_empty() {
-                let bufs: [Vec<RawTrial>; 8] = std::array::from_fn(|fi| {
+                let bufs: [Vec<RawTrial>; 10] = std::array::from_fn(|fi| {
                     let src = &canonical_trials[&(realism, ids[fi])];
                     idxs.iter().map(|&i| src[i]).collect()
                 });
-                let slices: [(&str, &[RawTrial]); 8] =
+                let slices: [(&str, &[RawTrial]); 10] =
                     std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
                 tag_rows.push(build_slice_row(label, realism, &slices));
             }
@@ -3221,11 +3369,11 @@ fn run_rgbd_2d_pareto(
             if idxs.is_empty() {
                 continue;
             }
-            let bufs: [Vec<RawTrial>; 8] = std::array::from_fn(|fi| {
+            let bufs: [Vec<RawTrial>; 10] = std::array::from_fn(|fi| {
                 let src = &canonical_trials[&(realism, ids[fi])];
                 idxs.iter().map(|&i| src[i]).collect()
             });
-            let slices: [(&str, &[RawTrial]); 8] =
+            let slices: [(&str, &[RawTrial]); 10] =
                 std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
             ev_leaderboard.push(build_slice_row(&format!("EV{ev:+.0}"), realism, &slices));
         }
@@ -3255,6 +3403,10 @@ fn run_rgbd_2d_pareto(
         &canonical_trials[&(
             PlantRealism::DomainRandomized,
             Gr4FrontierRung::F5VisionPrior.id(),
+        )],
+        &canonical_trials[&(
+            PlantRealism::DomainRandomized,
+            Gr4FrontierRung::F7RawPyramid.id(),
         )],
         cfg.base_seed ^ 0x2D,
     );
@@ -3434,6 +3586,8 @@ fn compute_headline_67p_anchor(
         };
         let (f5_ms, f5_sh_ms) = frontier_p50(Gr4FrontierRung::F5VisionPrior);
         let (f6_ms, _) = frontier_p50(Gr4FrontierRung::F6PreS1Mode0);
+        let (f7_ms, f7_sh_ms) = frontier_p50(Gr4FrontierRung::F7RawPyramid);
+        let (f7p_ms, _) = frontier_p50(Gr4FrontierRung::F7PreS1Mode0);
         rows.push(Headline67pRow {
             ev,
             ref_stock_ms: ref_ms,
@@ -3444,8 +3598,11 @@ fn compute_headline_67p_anchor(
             sim_l4_l2_l1_p50_ms: rung_p50(Gr4Day0Rung::L4L2L1FastVerify),
             sim_frontier_f5_p50_ms: f5_ms,
             sim_frontier_f6_pres1_p50_ms: f6_ms,
+            sim_frontier_f7_p50_ms: f7_ms,
+            sim_frontier_f7_pres1_p50_ms: f7p_ms,
             sim_stock_shutter_p50_ms: stock_shutter_p50,
             sim_frontier_f5_shutter_p50_ms: f5_sh_ms,
+            sim_frontier_f7_shutter_p50_ms: f7_sh_ms,
             physics_no_pre_s1_p50_ms: ora_p50(OraclePreS1Mode::NoPreS1),
             physics_with_pre_s1_p50_ms: ora_p50(OraclePreS1Mode::WithPreS1),
         });
@@ -3546,7 +3703,7 @@ fn optimize_frontier_tune_on_train(
                         ts,
                         spec,
                         &optics,
-                        Gr4FrontierRung::F5VisionPrior,
+                        Gr4FrontierRung::F7RawPyramid,
                         tune,
                         RegimeEvalMeta {
                             base_seed: cfg.base_seed,
@@ -3559,8 +3716,8 @@ fn optimize_frontier_tune_on_train(
                 });
                 pts.push(summarize_trials(
                     TrialSummaryMeta {
-                        family_id: Gr4FrontierRung::F5VisionPrior.id(),
-                        family_label: Gr4FrontierRung::F5VisionPrior.short_label(),
+                        family_id: Gr4FrontierRung::F7RawPyramid.id(),
+                        family_label: Gr4FrontierRung::F7RawPyramid.short_label(),
                         config_name: cname,
                         alpha,
                         realism: PlantRealism::DomainRandomized,
@@ -3586,7 +3743,7 @@ fn optimize_frontier_tune_on_train(
                 let trials = par_map_indexed(setups, cfg.threads, |_, st| {
                     let mut scratch = ReadoutScratch::default();
                     let mut ctrl = Gr4FrontierController::new(Gr4FrontierParams::from_alpha_tuned(
-                        Gr4FrontierRung::F5VisionPrior,
+                        Gr4FrontierRung::F7RawPyramid,
                         alpha,
                         tune,
                     ));
@@ -3606,8 +3763,8 @@ fn optimize_frontier_tune_on_train(
                 });
                 pts.push(summarize_trials(
                     TrialSummaryMeta {
-                        family_id: Gr4FrontierRung::F5VisionPrior.id(),
-                        family_label: Gr4FrontierRung::F5VisionPrior.short_label(),
+                        family_id: Gr4FrontierRung::F7RawPyramid.id(),
+                        family_label: Gr4FrontierRung::F7RawPyramid.short_label(),
                         config_name: cname,
                         alpha,
                         realism: PlantRealism::DomainRandomized,
@@ -3929,8 +4086,12 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
     }
     let _ = writeln!(s);
 
-    let mut sec = 2usize;
-    for bench in [&rep.rgbd_2d, &rep.regimes_14].into_iter().flatten() {
+    for (sec_idx, bench) in [&rep.rgbd_2d, &rep.regimes_14]
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let sec = sec_idx + 2;
         let title = if bench.benchmark_id == "rgbd_2d" {
             format!(
                 "Real RGB-D 2D Forward-Optics Benchmark (`{}` scenes, `{}` trials/point)",
@@ -3947,12 +4108,15 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
             "## {sec}. {title} — Safety Violations: `{}`\n",
             bench.total_safety_violations
         );
-        sec += 1;
+
+        let is_pre_s1_fam = |fid: &str| {
+            fid == Gr4FrontierRung::F6PreS1Mode0.id() || fid == Gr4FrontierRung::F7PreS1Mode0.id()
+        };
 
         for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
             let _ = writeln!(
                 s,
-                "### Day-0 + M2C Frontier Ablation Ladder & Hypervolume (`{}`, zero-pre-S1-motor; opt-in F6 separated below)\n",
+                "### Day-0 + M2C/M2D Frontier Ablation Ladder & Hypervolume (`{}`, zero-pre-S1-motor; opt-in F6/F7+PreS1 separated below)\n",
                 realism.slug()
             );
             let _ = writeln!(
@@ -3963,9 +4127,11 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
                 s,
                 "|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
             );
-            for f in bench.families.iter().filter(|f| {
-                f.realism == realism && f.family_id != Gr4FrontierRung::F6PreS1Mode0.id()
-            }) {
+            for f in bench
+                .families
+                .iter()
+                .filter(|f| f.realism == realism && !is_pre_s1_fam(&f.family_id))
+            {
                 let c = &f.canonical;
                 let _ = writeln!(
                     s,
@@ -3990,9 +4156,11 @@ pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
                     c.max_pre_s1_duty_pct,
                 );
             }
-            for f in bench.families.iter().filter(|f| {
-                f.realism == realism && f.family_id == Gr4FrontierRung::F6PreS1Mode0.id()
-            }) {
+            for f in bench
+                .families
+                .iter()
+                .filter(|f| f.realism == realism && is_pre_s1_fam(&f.family_id))
+            {
                 let c = &f.canonical;
                 let _ = writeln!(
                     s,

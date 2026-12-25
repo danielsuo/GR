@@ -32,10 +32,11 @@
 //! Strict anti-cheat invariant: reads exclusively noisy ISP phase/contrast/gyro/seqlock fields.
 
 use crate::gr4::{
-    Gr4AfCommand, Gr4SensorMode, PreS1MotorCmd, SensorModeRequest, GR4_CAF_SCAN_PPS,
-    GR4_COLD_MAX_PPS, GR4_INF_PULSE, GR4_NOMINAL_BACKLASH_PULSES, GR4_PRE_S1_DEADBAND_PULSES,
-    GR4_PRE_S1_DUTY_WINDOW_MS, GR4_PRE_S1_MAX_DUTY, GR4_PRE_S1_MIN_PERIOD_MS, GR4_SETTLE_MS,
-    GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE, GR4_ZAF_CORR_TAPS, GR4_ZAF_SLEW_PPS,
+    Gr4AfCommand, Gr4SensorMode, Gr4ZafRawStrips, PreS1MotorCmd, SensorModeRequest,
+    GR4_CAF_SCAN_PPS, GR4_COLD_MAX_PPS, GR4_INF_PULSE, GR4_NOMINAL_BACKLASH_PULSES,
+    GR4_PRE_S1_DEADBAND_PULSES, GR4_PRE_S1_DUTY_WINDOW_MS, GR4_PRE_S1_MAX_DUTY,
+    GR4_PRE_S1_MIN_PERIOD_MS, GR4_SETTLE_MS, GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE,
+    GR4_ZAF_CORR_TAPS, GR4_ZAF_RAW_MAX_W, GR4_ZAF_SLEW_PPS,
 };
 #[cfg(feature = "alloc")]
 use crate::gr4::{Gr4ControllerContext, GR4_ZAF_WAVE_RING_SLOTS};
@@ -119,7 +120,7 @@ fn sdiv_nz(num: i32, den: i32) -> i32 {
     }
 }
 
-/// Exact integer `floor(sqrt(x))` for `u32` (34 B Thumb-2, zero table, zero FPU).
+/// Exact CLZ-seeded integer `floor(sqrt(x))` for `u32` (34 B Thumb-2, zero table, zero FPU).
 #[inline(never)]
 fn isqrt_u32(mut x: u32) -> u32 {
     let mut res = 0u32;
@@ -158,12 +159,12 @@ fn norm_shift(v: u32) -> u32 {
 #[inline(never)]
 fn fv_ge_q8(lhs: u32, rhs: u32, mult_q8: i32) -> bool {
     let sh = norm_shift(lhs | rhs);
-    ((lhs >> sh) << 8) >= (rhs >> sh).saturating_mul(mult_q8 as u32)
+    ((lhs >> sh) << 8) >= (rhs >> sh) * (mult_q8 as u32)
 }
 
 /// Rescales CDAF `fv` by `(to_luma / from_luma)^2` (both `Q14`, ratio clamped `[0.12, 8.0]`).
 #[inline(never)]
-fn luma_rescale(fv: u32, from_q14: u16, to_q14: u16) -> u32 {
+fn push_sw_luma(fv: u32, from_q14: u16, to_q14: u16) -> u32 {
     if from_q14 < 4 || to_q14 < 4 {
         return fv;
     }
@@ -172,23 +173,16 @@ fn luma_rescale(fv: u32, from_q14: u16, to_q14: u16) -> u32 {
         16,
         1_024,
     ) as u32;
-    let m = imax(((r * r) >> 6) as i32, 1) as u32;
-    let sh = norm_shift(fv);
-    let p = (fv >> sh).saturating_mul(m);
-    if sh <= 8 {
-        p >> (8 - sh)
+    let p = ((fv as u64) * (((r * r) >> 6).max(1) as u64)) >> 8;
+    if p > u32::MAX as u64 {
+        u32::MAX
     } else {
-        let k = sh - 8;
-        if k >= 32 || p > (u32::MAX >> k) {
-            u32::MAX
-        } else {
-            p << k
-        }
+        p as u32
     }
 }
 
-#[inline(always)]
-fn mask_bit(lo: u32, hi: u32, i: usize) -> bool {
+#[inline(never)]
+fn fuse_zaf_bit(lo: u32, hi: u32, i: usize) -> bool {
     ((if i < 32 { lo >> i } else { hi >> (i - 32) }) & 1) != 0
 }
 
@@ -241,12 +235,12 @@ const fn make_cmd(target: i32, via: i16, max_pps: u16, op: u8, pm: u8) -> Gr4Cav
     Gr4CaveCmd((lo as u64) | ((hi as u64) << 32))
 }
 
-#[inline(always)]
+#[inline(never)]
 const fn cmd_status(kind: u8) -> Gr4CaveCmd {
     Gr4CaveCmd(((CAVE_NO_VIA as u16 as u64) << 16) | ((kind as u64) << 48))
 }
 
-#[inline(always)]
+#[inline(never)]
 const fn cmd_wait(pm: u8, coadd: u8) -> Gr4CaveCmd {
     let (op, arg) = if pm != PM_NONE_U8 {
         (32u64, pm as u64)
@@ -325,7 +319,8 @@ impl Gr4CaveCmd {
     }
 }
 
-/// Ordered M2C frontier-pushing ablation ladder (`F1 -> F2 -> F3 -> F4 -> F5`, + opt-in `F6`).
+/// Ordered M2C/M2D frontier-pushing ablation ladder (`F1 -> F2 -> F3 -> F4 -> F5 -> F7`, plus
+/// strictly separated opt-in Mode-0 pre-S1 `F6` and `F7+PreS1`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Gr4FrontierRung {
@@ -335,24 +330,34 @@ pub enum Gr4FrontierRung {
     F4KalmanFlyby = 4,
     F5VisionPrior = 5,
     F6PreS1Mode0 = 6,
+    /// M2D Wave-2 default `0.0-mWh` frontier: `F5` + pure-integer `R1 BoxLpRowPool`
+    /// (`B ∈ {1,2,4,8}`, `K <= 8`) coherent raw `u16` `ZafWaveData` pyramid + Knapp-Carter `σ_d`
+    /// + `3×3` near-cluster bimodal foreground selector + multi-scale harmonic periodic veto.
+    F7RawPyramid = 7,
+    /// Strictly separated opt-in `SetFocusCtrlMode(0)` pre-S1 tracking on top of
+    /// [`Self::F7RawPyramid`] (`<= 2.5%` rolling coil duty; never merged into `0.0-mWh` frontier).
+    F7PreS1Mode0 = 8,
 }
 
 impl Gr4FrontierRung {
-    pub const ZERO_PRE_S1_LADDER: [Self; 5] = [
+    pub const ZERO_PRE_S1_LADDER: [Self; 6] = [
         Self::F1BayesSprt,
         Self::F2InfoStack,
         Self::F3FlybyCdaf,
         Self::F4KalmanFlyby,
         Self::F5VisionPrior,
+        Self::F7RawPyramid,
     ];
 
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::F1BayesSprt,
         Self::F2InfoStack,
         Self::F3FlybyCdaf,
         Self::F4KalmanFlyby,
         Self::F5VisionPrior,
         Self::F6PreS1Mode0,
+        Self::F7RawPyramid,
+        Self::F7PreS1Mode0,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -363,6 +368,8 @@ impl Gr4FrontierRung {
             Self::F4KalmanFlyby => "frontier_f4_kalman_flyby",
             Self::F5VisionPrior => "frontier_f5_vision_prior",
             Self::F6PreS1Mode0 => "frontier_f6_pre_s1_mode0",
+            Self::F7RawPyramid => "frontier_f7_raw_pyramid",
+            Self::F7PreS1Mode0 => "frontier_f7_pre_s1_mode0",
         }
     }
 
@@ -374,6 +381,8 @@ impl Gr4FrontierRung {
             Self::F4KalmanFlyby => "+F4 Kalman+FlyBy",
             Self::F5VisionPrior => "+F5 Core3-Vision",
             Self::F6PreS1Mode0 => "+F6 PreS1-Mode0",
+            Self::F7RawPyramid => "+F7 Raw-Pyramid",
+            Self::F7PreS1Mode0 => "+F7+PreS1-Mode0",
         }
     }
 
@@ -395,7 +404,11 @@ impl Gr4FrontierRung {
     }
     #[inline(always)]
     pub const fn has_f6(self) -> bool {
-        (self as u8) >= 6
+        matches!(self, Self::F6PreS1Mode0 | Self::F7PreS1Mode0)
+    }
+    #[inline(always)]
+    pub const fn has_f7(self) -> bool {
+        (self as u8) >= 7
     }
 }
 
@@ -661,6 +674,1664 @@ pub struct Gr4FrontierFrame<'a> {
     pub zaf: Option<&'a Gr4FrontierZaf49>,
 }
 
+/// Packed flag bits in the upper nibble of [`Gr4FrontierZaf49::stacked_slots`] when populated by
+/// `+F7` [`Gr4RawPyramidEst::to_zaf49`] (lower nibble `0x0f` always holds `stack_n ∈ 0..=8`,
+/// preserving 100% wire compatibility with stock `F1..F6` `Gr4FrontierZaf49` frames).
+pub const ZAF49_FLAG_RAW_PYR: u8 = 0x10;
+pub const ZAF49_FLAG_RAW_VALID: u8 = 0x20;
+pub const ZAF49_FLAG_RAW_NEAR: u8 = 0x40;
+pub const ZAF49_FLAG_RAW_COARSE: u8 = 0x80;
+
+/// Bitflags controlling [`gr4_correlate_raw_strips`] (`RAW_PYR_FULL` = canonical `+F7`).
+pub const RAW_PYR_MULTISCALE: u8 = 1;
+pub const RAW_PYR_NEAR_CLUSTER: u8 = 2;
+pub const RAW_PYR_FULL: u8 = RAW_PYR_MULTISCALE | RAW_PYR_NEAR_CLUSTER;
+
+/// Pure-integer `#![no_std]` output of [`gr4_correlate_raw_strips`] (`0` float/FPU/alloc).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gr4RawPyramidEst {
+    /// 49-tap ZNCC curve of the selected scale in `Q10` (`[-1024, +1024]`, index `24 + d`).
+    pub taps_q10: [i16; GR4_ZAF_CORR_TAPS],
+    /// Selected defocus (`µm` in `Q2`, after coarse-to-fine + near-cluster foreground selection).
+    pub defocus_q2: i16,
+    /// Full-ROI defocus before near-cluster foreground override (`µm` in `Q2`).
+    pub roi_defocus_q2: i16,
+    /// Strongest prominent secondary-peak defocus (`µm` in `Q2`, for periodic/bimodal veto).
+    pub alt_defocus_q2: i16,
+    /// Self-calibrated two-channel Knapp-Carter + curvature `1σ` uncertainty (`µm` in `Q2`).
+    pub sigma_q2: u16,
+    /// Lag spacing (`µm` in `Q2`).
+    pub lag_step_q2: u16,
+    /// Null correlation `1σ = 1024 / sqrt(n_eff)` in `Q10` (exact Kish + Bartlett DOF).
+    pub tap_sd_q10: u16,
+    /// Studentized Bartlett `z_peak = best_r * sqrt(n_eff)` in `Q5` (`32 = 1.0σ`).
+    pub z_peak_q5: u16,
+    /// Studentized Bartlett `z_prom = (best_r - min_r) * sqrt(n_eff)` in `Q5` (`32 = 1.0σ`).
+    pub z_prom_q5: u16,
+    /// Peak-to-second prominence ratio `Q8` (`0..=255`).
+    pub pkr_q8: u8,
+    /// Secondary-to-primary correlation ratio `Q8` (`0..=255`, elevated on harmonic aliasing).
+    pub sec_q8: u8,
+    /// Selected scale `B ∈ {0, 1, 2, 4, 8}`.
+    pub selected_b: u8,
+    /// Evaluated symmetric lag half-span (`0..=24`).
+    pub max_lag: u8,
+    /// `b0=valid, b1=at_boundary, b2=near_used, b3=has_alt, b4=periodic_alias`.
+    pub flags: u8,
+    /// Count of valid `3×3` `B = 2` tiles (`0..=9`).
+    pub n_valid_tiles: u8,
+    /// Coherently stacked raw `ZafWaveData` ring slots (`1..=8`, `0` = empty).
+    pub stack_n: u8,
+}
+
+impl Gr4RawPyramidEst {
+    pub const EMPTY: Self = Self {
+        taps_q10: [0; GR4_ZAF_CORR_TAPS],
+        defocus_q2: 0,
+        roi_defocus_q2: 0,
+        alt_defocus_q2: 0,
+        sigma_q2: 4_000,
+        lag_step_q2: 99,
+        tap_sd_q10: 1_024,
+        z_peak_q5: 0,
+        z_prom_q5: 0,
+        pkr_q8: 0,
+        sec_q8: 255,
+        selected_b: 0,
+        max_lag: 0,
+        flags: 2,
+        n_valid_tiles: 0,
+        stack_n: 0,
+    };
+
+    #[inline]
+    pub const fn valid(&self) -> bool {
+        (self.flags & 1) != 0
+    }
+    #[inline]
+    pub const fn at_boundary(&self) -> bool {
+        (self.flags & 2) != 0
+    }
+    #[inline]
+    pub const fn near_used(&self) -> bool {
+        (self.flags & 4) != 0
+    }
+    #[inline]
+    pub const fn periodic_alias(&self) -> bool {
+        (self.flags & 16) != 0
+    }
+
+    /// Packs this `+F7` multi-scale raw-pyramid estimate into a wire-compatible
+    /// [`Gr4FrontierZaf49`] (preserving any `sat_q8`/`asym_q8` + `tile_*` from `base`).
+    #[inline(always)]
+    pub fn to_zaf49(&self, base: Option<&Gr4FrontierZaf49>) -> Gr4FrontierZaf49 {
+        let ml = self.max_lag.min(24) as u32;
+        let (vlo, vhi) = if ml >= 8 {
+            (!0u32 << (24 - ml), (1u32 << (ml - 7)) - 1)
+        } else {
+            (0, 0)
+        };
+        let (z_min, zm_min, pk_min): (u16, u16, u8) = (99, 86, 30);
+        let gate_ok = self.valid()
+            && self.pkr_q8 >= pk_min
+            && self.z_peak_q5 >= z_min
+            && self.z_prom_q5 >= zm_min;
+        // Studentized `Q6` confidence mapping `(z_peak, z_prom, pkr)` smoothly across `α`:
+        // `α = 0.00 -> pc >= 348` (`z >= 3.63, prom >= 3.11, pkr >= 0.08`),
+        // `α = 0.55 -> pc >= 385` (`z >= 4.01, prom >= 3.44, pkr >= 0.12`, `0.0%` white-noise FP),
+        // `α = 1.00 -> pc >= 416` (`z >= 4.33, prom >= 3.71, pkr >= 0.125`); sub-threshold frames
+        // still pass `min(z*3, 296)` so `step_acq` executes `stack_abort_z_after_2` (`z < 1.85`).
+        let zp_c = i32::from(self.z_peak_q5) * 3;
+        let zm_c = (i32::from(self.z_prom_q5) * 7) >> 1;
+        let pk_c = i32::from(self.pkr_q8) * 6;
+        let eff_c = if gate_ok {
+            iclamp(imin(zp_c, imin(zm_c, pk_c + 228)), 0, 65_000) as u16
+        } else {
+            iclamp(zp_c, 0, 296) as u16
+        };
+        let fl = ZAF49_FLAG_RAW_PYR
+            | if gate_ok { ZAF49_FLAG_RAW_VALID } else { 0 }
+            | if self.near_used() {
+                ZAF49_FLAG_RAW_NEAR
+            } else {
+                0
+            }
+            | if self.selected_b >= 2 {
+                ZAF49_FLAG_RAW_COARSE
+            } else {
+                0
+            };
+        let (sat_q8, asym_q8, sec0, tile_dz_q2, tile_c_q6, tile_pkr_q8) = match base {
+            Some(b) => (
+                b.sat_q8,
+                b.asym_q8,
+                b.sec_q8,
+                b.tile_dz_q2,
+                b.tile_c_q6,
+                b.tile_pkr_q8,
+            ),
+            None => (0, 0, 0, [0; 9], [0; 9], [0; 9]),
+        };
+        let sec_q8 = if self.periodic_alias() {
+            imax(212, imax(i32::from(self.sec_q8), i32::from(sec0))) as u8
+        } else if sec0 >= 205 {
+            sec0
+        } else {
+            self.sec_q8
+        };
+        Gr4FrontierZaf49 {
+            taps_q10: self.taps_q10,
+            valid_lo: vlo,
+            valid_hi: vhi,
+            tap_sd_q10: self.tap_sd_q10,
+            lag_step_q2: self.lag_step_q2,
+            pooled_dz_q2: self.defocus_q2,
+            pooled_sig_q2: self.sigma_q2,
+            pooled_c_q6: eff_c,
+            sec_q8,
+            sat_q8,
+            asym_q8,
+            stacked_slots: (self.stack_n.min(8) & 0x0f) | fl,
+            tile_dz_q2,
+            tile_c_q6,
+            tile_pkr_q8,
+        }
+    }
+}
+
+/// Compact per-scale internal summary (`B ∈ {1, 2, 4, 8}`).
+#[derive(Clone, Copy)]
+struct BandEst {
+    disp_q8: i16,
+    sigma_q8: u16,
+    best_r_q10: i16,
+    z_peak_q5: u16,
+    z_prom_q5: u16,
+    sqn_q5: u16,
+    pkr_q8: u8,
+    sec_q8: u8,
+    alt_d: i8,
+    scale_b: u8,
+    /// `b0=valid, b1=at_boundary, b2=has_alt`.
+    flags: u8,
+}
+
+impl BandEst {
+    const EMPTY: Self = Self {
+        disp_q8: 0,
+        sigma_q8: 25_000,
+        best_r_q10: 0,
+        z_peak_q5: 0,
+        z_prom_q5: 0,
+        sqn_q5: 16,
+        pkr_q8: 0,
+        sec_q8: 255,
+        alt_d: 0,
+        scale_b: 1,
+        flags: 2,
+    };
+}
+
+const RAW_TILE_W_Q6: [u8; 9] = [50, 58, 50, 59, 64, 59, 50, 58, 50];
+
+#[inline(never)]
+fn clip_bit(bits: &[u32; 4], x: usize) -> bool {
+    ((bits[(x >> 5) & 3] >> (x & 31)) & 1) != 0
+}
+
+#[inline(always)]
+fn set_bit4(bits: &mut [u32; 4], x: usize) {
+    bits[(x >> 5) & 3] |= 1u32 << (x & 31);
+}
+
+#[inline(never)]
+fn tap_at(c: &[i16; GR4_ZAF_CORR_TAPS], i: usize) -> i32 {
+    i32::from(
+        c[if i < GR4_ZAF_CORR_TAPS {
+            i
+        } else {
+            GR4_ZAF_CORR_TAPS - 1
+        }],
+    )
+}
+
+#[inline(always)]
+fn pat_i16(row: &[i16; 132], x: usize) -> i32 {
+    i32::from(row[x & 127])
+}
+
+#[inline(always)]
+fn ps_at(ps: &[i32; 132], i: usize) -> i32 {
+    ps[if i < 132 { i } else { 131 }]
+}
+
+#[inline(never)]
+fn box_filter_row(
+    sp: &[i32; 132],
+    sw: usize,
+    b: usize,
+    bsh: u32,
+    dst: &mut [i16; 132],
+    ps: &mut [i32; 132],
+    p2: &mut [i32; 132],
+) {
+    let (swc, ml) = (sw.min(128), b >> 1);
+    let mr = b - 1 - ml;
+    let x_end = swc.saturating_sub(mr);
+    let (mut z, mut s, mut q2, step_hi, mut x) = (0usize, 0i32, 0i32, mr + 1, ml);
+    while z <= ml {
+        let zi = z & 127;
+        (ps[zi], p2[zi]) = (0, 0);
+        z += 1;
+    }
+    while x < x_end {
+        let iv = iclamp(
+            (sp[(x + step_hi).min(128)] - sp[(x - ml) & 127]) >> bsh,
+            -2_048,
+            2_048,
+        );
+        dst[x & 127] = iv as i16;
+        s += iv;
+        q2 += iv * iv;
+        x += 1;
+        let pi = x.min(131);
+        (ps[pi], p2[pi]) = (s, q2);
+    }
+}
+
+#[inline(always)]
+fn set_tap_bit(lo: &mut u32, hi: &mut u32, i: usize) {
+    if i < 32 {
+        *lo |= 1u32 << i;
+    } else if i < 64 {
+        *hi |= 1u32 << (i - 32);
+    }
+}
+
+/// Pre-centered per-row (`9`) and coherently tile-row-pooled (`3`, `R = rpt_a`) `i16` strips
+/// built once per frame and shared across all 4 pyramid scales, gated refinement, and `3×3` `NC`.
+struct RawPre {
+    // 11-bit (`±2048/px`) `i32` prefix sums: incoherent per-row (`9`) for `B ∈ {1, 2}` (`3x` DOF,
+    // zero diagonal-edge phase washout) + coherent `R = rpt_a` tile-row-pooled (`3`) for `B ∈ {4, 8}`.
+    spl: [[i32; 132]; 3],
+    spr: [[i32; 132]; 3],
+    rpl: [[i32; 132]; 9],
+    rpr: [[i32; 132]; 9],
+    c3: [[u32; 4]; 3],
+    ok9: u16,
+    ok3: u8,
+    sw: u8,
+    rw: u8,
+    pad: u8,
+    rpt_f: u8,
+    rpt_a: u8,
+}
+
+#[inline(never)]
+fn norm_strip_pair(
+    src: &[[i32; GR4_ZAF_RAW_MAX_W]; 2],
+    cl: &[[u32; 4]; 2],
+    sw: usize,
+    sp_l: &mut [i32; 132],
+    sp_r: &mut [i32; 132],
+) -> bool {
+    let (mut dc, mut pk, mut s) = ([0i32; 2], 0i32, 0usize);
+    while s < 2 {
+        let cb = &cl[s];
+        let any = (cb[0] | cb[1] | cb[2] | cb[3]) != 0;
+        let (mut sum, mut n, mut x) = (0i32, 0i32, 0usize);
+        while x < sw {
+            let xi = x & 127;
+            if !any || !clip_bit(cb, xi) {
+                sum += src[s][xi];
+                n += 1;
+            }
+            x += 1;
+        }
+        if n < 4 {
+            return false;
+        }
+        let d = sdiv_pos(sum, n);
+        dc[s] = d;
+        x = 0;
+        while x < sw {
+            let xi = x & 127;
+            if !any || !clip_bit(cb, xi) {
+                pk = imax(pk, (src[s][xi] - d).abs());
+            }
+            x += 1;
+        }
+        s += 1;
+    }
+    if pk <= 0 {
+        return false;
+    }
+    let sh = 32u32.saturating_sub(((pk as u32) >> 11).leading_zeros());
+    s = 0;
+    while s < 2 {
+        let (dst, cb, d) = (if s == 0 { &mut *sp_l } else { &mut *sp_r }, &cl[s], dc[s]);
+        let any = (cb[0] | cb[1] | cb[2] | cb[3]) != 0;
+        let (mut acc, mut x) = (0i32, 0usize);
+        dst[0] = 0;
+        while x < sw {
+            let xi = x & 127;
+            if !any || !clip_bit(cb, xi) {
+                acc += (src[s][xi] - d) >> sh;
+            }
+            dst[(xi + 1).min(131)] = acc;
+            x += 1;
+        }
+        s += 1;
+    }
+    true
+}
+
+#[inline(never)]
+fn prep_raw_strips(raw: &Gr4ZafRawStrips, out: &mut RawPre) -> bool {
+    let sw = (raw.strip_w as usize).min(GR4_ZAF_RAW_MAX_W);
+    let rw = (raw.roi_w as usize).min(sw);
+    let pad = (raw.half_lag_pad as usize).min(sw >> 1);
+    let rpt_f = (raw.rpt_full as usize).min(3);
+    let rpt_a = (raw.rpt_active as usize).min(rpt_f);
+    let k = u32::from(raw.stack_n.clamp(1, 8));
+    if rpt_a == 0 || sw < 24 || rw < 12 {
+        return false;
+    }
+    (
+        out.sw, out.rw, out.pad, out.rpt_f, out.rpt_a, out.ok3, out.ok9,
+    ) = (
+        sw as u8,
+        rw as u8,
+        pad as u8,
+        rpt_f as u8,
+        rpt_a as u8,
+        0,
+        0,
+    );
+    let clip_thr = if raw.clip_u16 == 0 {
+        crate::gr4::GR4_ZAF_U16_CLIP
+    } else {
+        raw.clip_u16
+    };
+    let clip_sum = u32::from(clip_thr).saturating_mul(k);
+    let max_samp = k * 65_535;
+    let mut ty = 0usize;
+    while ty < 3 {
+        let mut p_c = [[0u32; 4]; 2];
+        let mut pool = [[0i32; GR4_ZAF_RAW_MAX_W]; 2];
+        let mut cnt = [[0u8; GR4_ZAF_RAW_MAX_W]; 2];
+        let mut ri = 0usize;
+        while ri < rpt_a {
+            let r = (ty * rpt_f + ri).min(8);
+            let mut r_c = [raw.left_clip[r], raw.right_clip[r]];
+            let mut row = [[0i32; GR4_ZAF_RAW_MAX_W]; 2];
+            let base = r * sw;
+            let mut side = 0usize;
+            while side < 2 {
+                let src = if side == 0 {
+                    &raw.left_sum
+                } else {
+                    &raw.right_sum
+                };
+                let cb = (r_c[side][0] | r_c[side][1] | r_c[side][2] | r_c[side][3]) != 0;
+                let mut x = 0usize;
+                while x < sw && base + x < src.len() {
+                    let xi = x & 127;
+                    let v = src[(base + xi).min(src.len() - 1)].min(max_samp);
+                    row[side][xi] = v as i32;
+                    pool[side][xi] += v as i32;
+                    if v >= clip_sum || (cb && clip_bit(&r_c[side], xi)) {
+                        set_bit4(&mut r_c[side], xi);
+                        cnt[side][xi] += 1;
+                    }
+                    x += 1;
+                }
+                side += 1;
+            }
+            let rslot = (ty * 3 + ri).min(8);
+            if norm_strip_pair(&row, &r_c, sw, &mut out.rpl[rslot], &mut out.rpr[rslot]) {
+                out.ok9 |= 1u16 << rslot;
+            }
+            ri += 1;
+        }
+        let maj = rpt_a.div_ceil(2) as u8;
+        let mut x = 0usize;
+        while x < sw {
+            let xi = x & 127;
+            if cnt[0][xi] >= maj {
+                set_bit4(&mut p_c[0], xi);
+            }
+            if cnt[1][xi] >= maj {
+                set_bit4(&mut p_c[1], xi);
+            }
+            x += 1;
+        }
+        out.c3[ty] = [
+            p_c[0][0] | p_c[1][0],
+            p_c[0][1] | p_c[1][1],
+            p_c[0][2] | p_c[1][2],
+            p_c[0][3] | p_c[1][3],
+        ];
+        if norm_strip_pair(&pool, &p_c, sw, &mut out.spl[ty], &mut out.spr[ty]) {
+            out.ok3 |= 1u8 << ty;
+        }
+        ty += 1;
+    }
+    out.ok3 != 0
+}
+
+#[inline(always)]
+fn dot_i16_128(a: &[i16; 132], ai: usize, b: &[i16; 132], bi: usize, n: usize) -> i32 {
+    let (mut s, mut k, a0, b0) = (0i32, 0usize, ai & 127, bi & 127);
+    let ns = n.min(128 - a0.max(b0));
+    while k + 1 < ns {
+        let (x, y) = ((a0 + k) & 127, (b0 + k) & 127);
+        s += i32::from(a[x]) * i32::from(b[y]) + i32::from(a[x + 1]) * i32::from(b[y + 1]);
+        k += 2;
+    }
+    if k < ns {
+        s += i32::from(a[(a0 + k) & 127]) * i32::from(b[(b0 + k) & 127]);
+    }
+    s
+}
+
+/// Reusable scratch for [`corr_raw_band`] (allocated once per `gr4_correlate_raw_strips` call
+/// instead of zeroing 14 KB on every band/tile evaluation — `12x` lower Cortex-A7 dynamic insns).
+struct BandBuf {
+    // Supports all `9` incoherent per-row bands (`B ∈ {1, 2}`, `pool_r3 = false`) and `3` coherent
+    // `R = rpt_a` tile-row-pooled bands (`B ∈ {4, 8}`, `pool_r3 = true`) with zero heap allocation.
+    fl: [[i16; 132]; 9],
+    fr: [[i16; 132]; 9],
+    psl: [[i32; 132]; 9],
+    psr: [[i32; 132]; 9],
+    p2l: [[i32; 132]; 9],
+    p2r: [[i32; 132]; 9],
+    x0: [u8; 9],
+    x1: [u8; 9],
+    rw: [u8; 9],
+    src: [u8; 9],
+    row_ix: [u8; 9],
+    nb: u8,
+}
+
+#[inline(never)]
+fn eval_band_lag(bb: &BandBuf, d: i32) -> i16 {
+    let dl = d >> 1;
+    let dr = d - dl;
+    let nb = bb.nb as usize;
+    let (mut num, mut den_l, mut den_r, mut ri0) = (0i64, 0i64, 0i64, 0usize);
+    while ri0 < 9 {
+        if ri0 >= nb {
+            break;
+        }
+        let r = (bb.row_ix[ri0] as usize).min(8);
+        ri0 += 1;
+        let (ax0, ax1) = (bb.x0[r] as usize, bb.x1[r] as usize);
+        let (lx0, rx0, cnt) = (
+            (ax0 as i32 - dl) as usize,
+            (ax0 as i32 + dr) as usize,
+            ax1 - ax0,
+        );
+        if cnt > 3 {
+            let dot = i64::from(dot_i16_128(&bb.fl[r], lx0, &bb.fr[r], rx0, cnt));
+            let sl_s = i64::from(ps_at(&bb.psl[r], lx0 + cnt) - ps_at(&bb.psl[r], lx0));
+            let sr_s = i64::from(ps_at(&bb.psr[r], rx0 + cnt) - ps_at(&bb.psr[r], rx0));
+            let s2l = i64::from(ps_at(&bb.p2l[r], lx0 + cnt) - ps_at(&bb.p2l[r], lx0));
+            let s2r = i64::from(ps_at(&bb.p2r[r], rx0 + cnt) - ps_at(&bb.p2r[r], rx0));
+            let (n, w) = (cnt as i64, i64::from(bb.rw[r]));
+            num += (dot * n - sl_s * sr_s) * w;
+            den_l += (s2l * n - sl_s * sl_s).max(0) * w;
+            den_r += (s2r * n - sr_s * sr_s).max(0) * w;
+        }
+    }
+    let pk_d = den_l.max(den_r) as u64;
+    if pk_d == 0 {
+        return 0;
+    }
+    #[inline(always)]
+    fn shr_u64_32(x: u64, sh: u32) -> u32 {
+        let (lo, hi) = (x as u32, (x >> 32) as u32);
+        if sh == 0 {
+            lo
+        } else if sh < 32 {
+            (lo >> sh) | (hi << (32 - sh))
+        } else {
+            ((hi as i32) >> (sh - 32)) as u32
+        }
+    }
+    let pk_hi = (pk_d >> 32) as u32;
+    let dsh = if pk_hi == 0 {
+        32u32
+            .saturating_sub((pk_d as u32).leading_zeros())
+            .saturating_sub(30)
+    } else {
+        34 - pk_hi.leading_zeros()
+    };
+    let dp = isqrt_u32(shr_u64_32(den_l as u64, dsh))
+        .saturating_mul(isqrt_u32(shr_u64_32(den_r as u64, dsh)));
+    let nm32 = shr_u64_32(num as u64, dsh) as i32;
+    if dp > 0 {
+        let ksh = if nm32.unsigned_abs() < (1 << 20) {
+            10u32
+        } else {
+            0u32
+        };
+        iclamp(
+            sdiv_nz(nm32 << ksh, (dp >> (10 - ksh)).max(1) as i32),
+            -1_024,
+            1_024,
+        ) as i16
+    } else {
+        0
+    }
+}
+
+/// Single-band `O(1)` prefix-sum + parity-packed `BoxLp(b)` ZNCC + OLS quadratic sub-pixel peak +
+/// valley-prominent secondary peak + self-calibrated two-channel Knapp-Carter `σ_d`.
+#[inline(never)]
+fn corr_raw_band(
+    pre: &RawPre,
+    bb: &mut BandBuf,
+    active_mask: u16,
+    spec: u16,
+    s_lo: i8,
+    s_hi: i8,
+    curve_out: Option<&mut [i16; GR4_ZAF_CORR_TAPS]>,
+) -> BandEst {
+    let mut est = BandEst::EMPTY;
+    let b = ((spec & 15) as usize).max(1);
+    est.scale_b = b as u8;
+    let pool = (spec & 16) != 0;
+    let lag_s2 = (spec & 64) != 0;
+    let reuse_bb = (spec & 128) != 0;
+    let mlag = (((spec >> 8) & 31) as usize).min(24) as i32;
+    let (sw, rw, pad, rpt_a) = (
+        pre.sw as usize,
+        pre.rw as usize,
+        pre.pad as usize,
+        pre.rpt_a as usize,
+    );
+    let (ml, mr, hlag) = (b >> 1, b - 1 - (b >> 1), ((mlag + 1) >> 1) as usize);
+    if active_mask == 0 || rpt_a == 0 || mlag < 1 || sw <= ml + mr + 2 * hlag + 4 {
+        return est;
+    }
+    let (vlo, vhi) = (ml + hlag, sw - mr - hlag);
+    let (t1, t2, t3) = (pad + rw / 3, pad + (2 * rw) / 3, (pad + rw).min(sw));
+    let bsh: u32 = if b >= 8 {
+        3
+    } else if b >= 4 {
+        2
+    } else if b >= 2 {
+        1
+    } else {
+        0
+    };
+
+    let (mut nb, mut sw1, mut sw2) = (0usize, 0i32, 0i32);
+
+    let mut ty = 0usize;
+    while ty < 3 {
+        let rb = (active_mask >> (ty * 3)) & 7;
+        if rb != 0 {
+            let cx0 = if (rb & 1) != 0 {
+                pad
+            } else if (rb & 2) != 0 {
+                t1
+            } else {
+                t2
+            };
+            let cx1 = if (rb & 4) != 0 {
+                t3
+            } else if (rb & 2) != 0 {
+                t2
+            } else {
+                t1
+            };
+            let (ax0, ax1) = (
+                if cx0 > vlo { cx0 } else { vlo },
+                if cx1 < vhi { cx1 } else { vhi },
+            );
+            if ax1 > ax0 + 3 {
+                let (mut ws, mut wc, mut tx) = (0i32, 0i32, 0usize);
+                while tx < 3 {
+                    if ((rb >> tx) & 1) != 0 {
+                        ws += i32::from(RAW_TILE_W_Q6[(ty * 3 + tx).min(8)]);
+                        wc += 1;
+                    }
+                    tx += 1;
+                }
+                let rw_q6 = sdiv_pos(ws, wc) as u8;
+                let n_rows = if pool { 1 } else { rpt_a.min(3) };
+                let mut ri = 0usize;
+                while ri < n_rows {
+                    if nb >= 9 {
+                        break;
+                    }
+                    let rslot = (ty * 3 + ri).min(8);
+                    let nbi = if reuse_bb {
+                        if pool {
+                            ty.min(2)
+                        } else {
+                            rslot
+                        }
+                    } else {
+                        nb.min(8)
+                    };
+                    let (sl, sr, ok) = if pool {
+                        (&pre.spl[ty], &pre.spr[ty], ((pre.ok3 >> ty) & 1) != 0)
+                    } else {
+                        (
+                            &pre.rpl[rslot],
+                            &pre.rpr[rslot],
+                            ((pre.ok9 >> rslot) & 1) != 0,
+                        )
+                    };
+                    let (cb, stag) = (&pre.c3[ty], ty as u8);
+                    if ok {
+                        if !reuse_bb {
+                            box_filter_row(
+                                sl,
+                                sw,
+                                b,
+                                bsh,
+                                &mut bb.fl[nbi],
+                                &mut bb.psl[nbi],
+                                &mut bb.p2l[nbi],
+                            );
+                            box_filter_row(
+                                sr,
+                                sw,
+                                b,
+                                bsh,
+                                &mut bb.fr[nbi],
+                                &mut bb.psr[nbi],
+                                &mut bb.p2r[nbi],
+                            );
+                        }
+                        let mut cnt = (ax1 - ax0) as i32;
+                        if (cb[0] | cb[1] | cb[2] | cb[3]) != 0 {
+                            cnt = 0;
+                            let mut x = ax0;
+                            while x < ax1 {
+                                cnt += i32::from(!clip_bit(cb, x));
+                                x += 1;
+                            }
+                        }
+                        if cnt > 3 {
+                            let (w, dof) = (i32::from(rw_q6), cnt - 1);
+                            sw1 += w * dof;
+                            sw2 += w * w * dof;
+                            (bb.x0[nbi], bb.x1[nbi], bb.rw[nbi], bb.src[nbi]) =
+                                (ax0 as u8, ax1 as u8, rw_q6, stag);
+                            bb.row_ix[nb.min(8)] = nbi as u8;
+                            nb += 1;
+                        }
+                    }
+                    ri += 1;
+                }
+            }
+        }
+        ty += 1;
+    }
+    bb.nb = nb as u8;
+    if nb == 0 || sw1 < 240 || sw2 <= 0 {
+        return est;
+    }
+
+    let n_kish_q4 = sdiv_pos((sw1 >> 2) * (sw1 >> 2), imax(sw2 >> 8, 1));
+    let c_h1_q6 = sdiv_pos(((2 * b * b + 1) as i32) << 6, (3 * b) as i32);
+    // Exact Bartlett autocorrelation factor `c_h(B, S) = sum_m max(0, 1 - |m*S|/B)^2` in `Q6`:
+    // - `sx_mode == 2` (`S = 4`): `c_h(8, 4) = 1 + 2*(0.5)^2 = 1.50` (`96`), `c_h(4, 4) = 1.00` (`64`)
+    // - `sx_mode == 1` (`S = 2`): `c_h(2, 2) = 1.00` (`64`)
+    // - `sx_mode == 0` (`S = 1`): `c_h(B, 1) = (2*B^2 + 1) / (3*B)`
+    let n_eff_q4 = imax(sdiv_pos(n_kish_q4 << 6, c_h1_q6), 16);
+    let sqn_q5 = imax(isqrt_u32((n_eff_q4 as u32) << 6) as i32, 16);
+    est.sqn_q5 = imin(sqn_q5, 65_000) as u16;
+
+    let mut curve = [0i16; GR4_ZAF_CORR_TAPS];
+    let (mut dlo, mut dhi) = (0u32, 0u32);
+    let (glo, ghi) = (
+        iclamp(i32::from(s_lo), -mlag, mlag),
+        iclamp(i32::from(s_hi), -mlag, mlag),
+    );
+    let gated = glo > -mlag || ghi < mlag;
+    let (mut best_d, mut best_r, mut run_d, mut run_r, mut min_r) =
+        (0i32, -2_048i32, 0i32, -2_048i32, 2_048i32);
+    let cmask = if b >= 8 { 3 } else { 1 };
+    let mut d = -mlag;
+    while d <= mlag {
+        let want = if gated && reuse_bb {
+            d >= glo - 1 && d <= ghi && (((d - glo) & cmask) == 0 || d == ghi)
+        } else if gated {
+            d >= glo - 1 && d <= ghi + 1
+        } else if lag_s2 {
+            ((d + mlag) & cmask) == 0 || d == mlag
+        } else {
+            true
+        };
+        if want {
+            let rv = eval_band_lag(bb, d);
+            let ci = ((24 + d) as usize).min(GR4_ZAF_CORR_TAPS - 1);
+            curve[ci] = rv;
+            set_tap_bit(&mut dlo, &mut dhi, ci);
+            let ri = i32::from(rv);
+            if d >= glo && d <= ghi {
+                if ri > best_r {
+                    if (d - best_d).abs() >= 2 {
+                        (run_r, run_d) = (best_r, best_d);
+                    }
+                    (best_r, best_d) = (ri, d);
+                } else if ri > run_r && (d - best_d).abs() >= 2 {
+                    (run_r, run_d) = (ri, d);
+                }
+            }
+            min_r = imin(min_r, ri);
+        }
+        d += 1;
+    }
+    // Fill odd lags around `best_d` (`±hwf`) and `run_d` (`±1`) in ONE shared loop.
+    // Skip exact odd lags on `sx == 2` (`b >= 4`) — `B = 8` and `B = 4` correlation peaks have
+    // FWHM `8..16 px`, so an even-step (`Δd = 2`) 3-point parabola `(r[d-2], r[d], r[d+2])` already
+    // gives sub-0.1-px precision while keeping `lx0` & `rx0` phase-locked on `{0, 2}`!
+    if lag_s2 && best_r > if reuse_bb { 180 } else { -2_000 } {
+        let c0 = best_d;
+        let has_run = !reuse_bb && run_r > 128 && (run_d - c0).abs() >= 3;
+        d = -mlag;
+        while d <= mlag {
+            let ci = ((24 + d) as usize).min(48);
+            let dc = (d - c0).abs();
+            if (dc <= 2 || (has_run && (d - run_d).abs() <= 1)) && !fuse_zaf_bit(dlo, dhi, ci) {
+                let rv = eval_band_lag(bb, d);
+                curve[ci] = rv;
+                set_tap_bit(&mut dlo, &mut dhi, ci);
+                let ri = i32::from(rv);
+                if dc <= 2 && d >= glo && d <= ghi && ri > best_r {
+                    (best_r, best_d) = (ri, d);
+                }
+                min_r = imin(min_r, ri);
+            }
+            d += 1;
+        }
+        let sd = best_d + if best_d > c0 { 1 } else { -1 };
+        if (best_d - c0).abs() == 2 && sd >= -mlag && sd <= mlag {
+            let ci = ((24 + sd) as usize).min(48);
+            if !fuse_zaf_bit(dlo, dhi, ci) {
+                curve[ci] = eval_band_lag(bb, sd);
+                set_tap_bit(&mut dlo, &mut dhi, ci);
+            }
+        }
+    }
+    if lag_s2 || gated {
+        let mut prev = -mlag;
+        d = -mlag + 1;
+        while d <= mlag {
+            let ci = (24 + d) as usize;
+            if fuse_zaf_bit(dlo, dhi, ci) {
+                let v0 = tap_at(&curve, (24 + prev) as usize);
+                let (dv, sp, mut m) = (tap_at(&curve, ci) - v0, d - prev, prev + 1);
+                while m < d {
+                    curve[((24 + m) as usize).min(48)] = (v0 + sdiv_nz(dv * (m - prev), sp)) as i16;
+                    m += 1;
+                }
+                prev = d;
+            }
+            d += 1;
+        }
+    }
+    let want_kc = (spec & 0x8000) != 0 && !reuse_bb;
+    if let Some(dst) = curve_out {
+        *dst = curve;
+    }
+    if best_r <= -2_000 {
+        return est;
+    }
+    est.best_r_q10 = best_r as i16;
+    est.z_peak_q5 = iclamp((best_r * sqn_q5) >> 10, 0, 65_000) as u16;
+    est.z_prom_q5 = iclamp(((best_r - min_r) * sqn_q5) >> 10, 0, 65_000) as u16;
+
+    let span = imax(best_r - min_r, 1);
+    let prom_min = imax((span * 10) >> 8, 15);
+    let sep = imax((b as i32 >> 1) + 1, 2);
+    let bi = ((24 + best_d) as usize).min(GR4_ZAF_CORR_TAPS - 1);
+    let (mut sec_r, mut sec_d) = (min_r, best_d);
+    let s_end = if gated { imin(ghi, mlag - 1) } else { mlag - 1 };
+    d = if gated {
+        imax(glo + 1, -mlag + 1)
+    } else {
+        -mlag + 1
+    };
+    while d < s_end {
+        if (d - best_d).abs() >= sep {
+            let ui = (24 + d) as usize;
+            let (v, vm, vp) = (
+                tap_at(&curve, ui),
+                tap_at(&curve, ui - 1),
+                tap_at(&curve, ui + 1),
+            );
+            if v >= vm && v >= vp && (v > vm || v > vp) && v > sec_r {
+                let (mut k, hi, mut val) = (
+                    if ui < bi { ui } else { bi },
+                    (if ui > bi { ui } else { bi }).min(GR4_ZAF_CORR_TAPS - 1),
+                    v,
+                );
+                while k <= hi {
+                    val = imin(val, tap_at(&curve, k));
+                    k += 1;
+                }
+                if v - val >= prom_min {
+                    (sec_r, sec_d) = (v, d);
+                }
+            }
+        }
+        d += 1;
+    }
+    est.pkr_q8 = iclamp(sdiv_pos((best_r - sec_r) << 8, imax(span, 154)), 0, 255) as u8;
+    est.sec_q8 = if best_r > 51 {
+        iclamp(sdiv_pos(imax(sec_r, 0) << 8, best_r), 0, 255) as u8
+    } else {
+        255
+    };
+    let has_alt = sec_d != best_d && sec_r > 120;
+    est.alt_d = sec_d as i8;
+
+    let at_edge = best_d <= -mlag || best_d >= mlag;
+    if at_edge || est.z_peak_q5 < 90 {
+        est.disp_q8 = (best_d << 8) as i16;
+        est.flags = (if at_edge { 2 } else { 1 }) | if has_alt { 4 } else { 0 };
+        return est;
+    }
+
+    // Exact parabolic sub-pixel peak + curvature:
+    // - on `even_only` (`sx_mode == 2 && lag_s2`), sample the UN-INTERPOLATED even taps at stride 2
+    //   (`bi ± 2` for `b <= 4`, `bi ± {2, 4}` for `b == 8`) so odd true disparities (e.g. `+3.0 px`)
+    //   have zero linear-interpolation bias;
+    // - otherwise sample unit-stride taps (`hw = 1` for `b = 1`, `2` for `b <= 5`, `3` for `b = 8`).
+    let even_only = false;
+    let ustep = if even_only { 2 } else { 1 };
+    let want_hw = if even_only {
+        if b <= 5 {
+            1
+        } else {
+            2
+        }
+    } else if b == 1 {
+        1
+    } else if b <= 5 {
+        2
+    } else {
+        3
+    };
+    let edge_room = imin(best_d + mlag, mlag - best_d);
+    let hw = imin(want_hw, if even_only { edge_room >> 1 } else { edge_room });
+    let (mut sy, mut suy, mut su2y, mut u) = (0i32, 0i32, 0i32, -hw);
+    while u <= hw && hw >= 1 {
+        let y = tap_at(&curve, (bi as i32 + u * ustep) as usize);
+        sy += y;
+        suy += u * y;
+        su2y += u * u * y;
+        u += 1;
+    }
+    // Normal-equation determinants `det = n*s4 - s2^2`:
+    // `hw=1: (n=3, s2=2, s4=2, det=2)`, `hw=2: (5, 10, 34, 70)`, `hw=3: (7, 28, 196, 588)`.
+    let (n_q, s2, det) = if hw <= 1 {
+        (3, 2, 2)
+    } else if hw == 2 {
+        (5, 10, 70)
+    } else {
+        (7, 28, 588)
+    };
+    let neg_c2_num = if hw >= 1 { s2 * sy - n_q * su2y } else { 0 };
+    let kappa_q10 = if neg_c2_num > 0 {
+        sdiv_pos(
+            if even_only {
+                neg_c2_num
+            } else {
+                2 * neg_c2_num
+            },
+            if even_only { 2 * det } else { det },
+        )
+    } else {
+        0
+    };
+    let sub_q8 = if neg_c2_num > 0 {
+        let cap = imin(hw * ustep * 144, 384);
+        iclamp(
+            sdiv_nz(
+                (suy * (det / s2)) << if even_only { 8 } else { 7 },
+                neg_c2_num,
+            ),
+            -cap,
+            cap,
+        )
+    } else {
+        0
+    };
+    est.disp_q8 = ((best_d << 8) + sub_q8) as i16;
+
+    let dl = best_d >> 1;
+    let dr = best_d - dl;
+    let (mut g_cr, mut g_w2, mut g2_w, mut eg2_w, mut e2_w, mut wc, mut w2c) =
+        (0i32, 0i32, 0i32, 0i32, 0i32, 0i32, 0i32);
+    let mut r = 0usize;
+    while want_kc && r < 9 {
+        if r >= nb {
+            break;
+        }
+        let (ax0, ax1) = (bb.x0[r] as usize, bb.x1[r] as usize);
+        let len = ax1 - ax0;
+        if len > 3 {
+            let (lx0, rx0, cnt) = (
+                (ax0 as i32 - dl) as usize,
+                (ax0 as i32 + dr) as usize,
+                len as i32,
+            );
+            let (ml_v, mr_v) = (
+                sdiv_nz(ps_at(&bb.psl[r], lx0 + len) - ps_at(&bb.psl[r], lx0), cnt),
+                sdiv_nz(ps_at(&bb.psr[r], rx0 + len) - ps_at(&bb.psr[r], rx0), cnt),
+            );
+            let cb = &pre.c3[(bb.src[r] as usize).min(2)];
+            let has_cl = (cb[0] | cb[1] | cb[2] | cb[3]) != 0;
+            let (flr, frr, w) = (&bb.fl[r], &bb.fr[r], i32::from(bb.rw[r]));
+            let w2 = (w * w) >> 6;
+            let mut x = ax0;
+            while x < ax1 {
+                let (lx, rx) = ((x as i32 - dl) as usize, (x as i32 + dr) as usize);
+                if lx > ml
+                    && lx + 1 + mr < sw
+                    && rx > ml
+                    && rx + 1 + mr < sw
+                    && (!has_cl || (!clip_bit(cb, lx) && !clip_bit(cb, rx)))
+                {
+                    let e = ((pat_i16(flr, lx) - ml_v) - (pat_i16(frr, rx) - mr_v)) >> 4;
+                    let gl = (pat_i16(flr, lx + 1) - pat_i16(flr, lx - 1)) >> 4;
+                    let gr = (pat_i16(frr, rx + 1) - pat_i16(frr, rx - 1)) >> 4;
+                    let (gm, eg) = ((gl + gr) >> 1, gl - gr);
+                    g_cr += (w * ((gl * gr) >> 3)) >> 6;
+                    g_w2 += (w2 * ((gm * gm) >> 3)) >> 6;
+                    g2_w += (w * ((gl * gl + gr * gr) >> 3)) >> 7;
+                    eg2_w += (w * ((eg * eg) >> 3)) >> 6;
+                    e2_w += (w * ((e * e) >> 4)) >> 5;
+                    wc += w;
+                    w2c += w2;
+                }
+                x += 1;
+            }
+        }
+        r += 1;
+    }
+    let kc_q8 = if wc > 256 && g_cr > 0 {
+        let (vng, mg2) = (sdiv_pos(eg2_w << 4, 2 * wc), sdiv_pos(g2_w << 4, wc));
+        let vp_sd = isqrt_u32((vng * imax(2 * mg2 - vng, vng)).max(0) as u32) as i32;
+        let cg_q6 = imax(c_h1_q6 >> 1, 96);
+        let se_g = ((isqrt_u32((cg_q6 * w2c).max(0) as u32) as i32) * vp_sd) >> 6;
+        let g_eff = g_cr - ((5 * se_g) >> 2);
+        if g_eff > 0 {
+            let n1 = isqrt_u32((c_h1_q6 * g_w2).max(0) as u32) as i32;
+            let n2 = isqrt_u32(sdiv_pos(e2_w << 4, wc).max(0) as u32) as i32;
+            imin(sdiv_pos(((n1 * n2) >> 2) << 8, g_eff), 25_000)
+        } else {
+            25_000
+        }
+    } else {
+        25_000
+    };
+    let bi32 = b as i32;
+    let kap_eff = kappa_q10 - sdiv_pos(2_048 << 5, sqn_q5 * bi32);
+    let curv_q8 = if kap_eff > 1 && best_r > 20 {
+        let eta = imax(1_024 - imin(best_r, 1_019), 5);
+        let num_s = isqrt_u32((2 * eta * (2_048 - eta)) as u32) as i32;
+        let sd_sl_q10 = sdiv_pos(num_s << 5, sqn_q5 * bi32);
+        iclamp(sdiv_pos(sd_sl_q10 << 8, kap_eff), 20, 25_000)
+    } else {
+        25_000
+    };
+    let raw_q8 = if kc_q8 < 23_000 {
+        if curv_q8 < 23_000 {
+            imax(kc_q8, (curv_q8 * 166) >> 8)
+        } else {
+            kc_q8
+        }
+    } else if !want_kc {
+        curv_q8
+    } else {
+        imax(curv_q8, 896)
+    };
+    // Per-scale sub-pixel floor (`B=1: 0.11 px`, `B=2: 0.16 px`, `B=4: 0.45 px`, `B=8: 0.90 px`):
+    // bright `B=1/2` locks in 1 shot; coarse `B=4/8` prefers `B=1/2` refine & takes a verify frame.
+    let fl_q8 = if b <= 2 {
+        28 + 14 * (bi32 - 1)
+    } else {
+        29 * bi32
+    };
+    let r_cl = imin(raw_q8, 25_000);
+    est.sigma_q8 = imin(
+        isqrt_u32((r_cl * r_cl + fl_q8 * fl_q8) as u32) as i32,
+        25_000,
+    ) as u16;
+    est.flags = 1 | if has_alt { 4 } else { 0 };
+    est
+}
+
+#[inline(never)]
+fn prep_bb_rows(pre: &RawPre, bb: &mut BandBuf, mask: u16, b: usize, pool: bool) {
+    let (sw, n_r, bsh) = (
+        pre.sw as usize,
+        if pool { 1 } else { (pre.rpt_a as usize).min(3) },
+        if b >= 4 { 2 } else { u32::from(b >= 2) },
+    );
+    let mut ty = 0usize;
+    while ty < 3 {
+        let mut ri = 0usize;
+        while ((mask >> (ty * 3)) & 7) != 0 && ri < n_r {
+            let k = if pool { ty } else { (ty * 3 + ri).min(8) };
+            let (sl, sr, ok) = if pool {
+                (&pre.spl[ty], &pre.spr[ty], ((pre.ok3 >> ty) & 1) != 0)
+            } else {
+                (&pre.rpl[k], &pre.rpr[k], ((pre.ok9 >> k) & 1) != 0)
+            };
+            if ok {
+                box_filter_row(
+                    sl,
+                    sw,
+                    b,
+                    bsh,
+                    &mut bb.fl[k],
+                    &mut bb.psl[k],
+                    &mut bb.p2l[k],
+                );
+                box_filter_row(
+                    sr,
+                    sw,
+                    b,
+                    bsh,
+                    &mut bb.fr[k],
+                    &mut bb.psr[k],
+                    &mut bb.p2r[k],
+                );
+            }
+            ri += 1;
+        }
+        ty += 1;
+    }
+}
+
+#[inline(never)]
+fn raw_multiscale(
+    pre: &RawPre,
+    bb: &mut BandBuf,
+    mask: u16,
+    mlag: u8,
+    scales: &mut [BandEst; 4],
+    out_taps: &mut [i16; GR4_ZAF_CORR_TAPS],
+    flags_out: &mut u8,
+) -> BandEst {
+    const SPECS: [(u8, bool, bool); 4] = [
+        (1, false, false),
+        (2, false, true),
+        (4, true, true),
+        (8, true, true),
+    ];
+    let mk = |i: usize, ls2: bool| -> u16 {
+        u16::from(SPECS[i].0)
+            | (u16::from(SPECS[i].1) << 4)
+            | (u16::from(ls2) << 6)
+            | (u16::from(mlag) << 8)
+            | 0x8000
+    };
+    let ml = mlag as i8;
+    let mut curves = [[0i16; GR4_ZAF_CORR_TAPS]; 4];
+    let (mut si, mut min_si, mut b2_cache) = (4usize, 1usize, true);
+    while si > min_si {
+        si -= 1;
+        scales[si] = corr_raw_band(
+            pre,
+            bb,
+            mask,
+            mk(si, SPECS[si].2),
+            -ml,
+            ml,
+            Some(&mut curves[si]),
+        );
+        if si == 1
+            && scales[1].z_peak_q5 < 112
+            && scales[2].z_peak_q5 < 112
+            && scales[3].z_peak_q5 < 112
+        {
+            (min_si, b2_cache) = (0, false);
+        }
+    }
+    let (mut anc_i, mut anc_sc) = (min_si, -1i32);
+    while si < 4 {
+        let s = scales[si];
+        if (s.flags & 1) != 0 && s.best_r_q10 > 0 && s.z_peak_q5 > 4 {
+            let r = imin(i32::from(s.best_r_q10), 1_018);
+            let r2 = (r * r) >> 10;
+            let at = if r <= 900 {
+                sdiv_pos(r * (15_360 - 4 * r2), imax(15_360 - 9 * r2, 256))
+            } else {
+                1_408 + sdiv_pos((r - 900) * 1_450, imax(1_036 - r, 16))
+            };
+            let zf = (at * i32::from(s.sqn_q5)) >> 10;
+            let pf = imin(
+                sdiv_pos(i32::from(s.z_prom_q5) << 8, i32::from(s.z_peak_q5)),
+                256,
+            );
+            let sc = (((zf * pf) >> 8) * (115 + ((141 * i32::from(s.pkr_q8)) >> 8))) >> 8;
+            if sc > anc_sc {
+                (anc_sc, anc_i) = (sc, si);
+            }
+        }
+        si += 1;
+    }
+    let mut ch_i = anc_i & 3;
+    let mut ch = scales[ch_i];
+    *out_taps = curves[ch_i];
+    if (ch.flags & 1) == 0 || ch.z_peak_q5 < 90 {
+        let (mut bz, mut k) = (0u16, 0usize);
+        while k < 4 {
+            if scales[k].z_peak_q5 >= bz {
+                (bz, ch, *out_taps) = (scales[k].z_peak_q5, scales[k], curves[k]);
+            }
+            k += 1;
+        }
+        return ch;
+    }
+    si = ch_i;
+    while si > usize::from(ch.z_peak_q5 < 134 && min_si == 1) {
+        si -= 1;
+        let (win, gs) = (iclamp(i32::from(ch.scale_b), 3, 6), scales[si]);
+        if si >= min_si
+            && (gs.flags & 1) != 0
+            && (i32::from(gs.disp_q8) - i32::from(ch.disp_q8)).abs() <= (win << 8)
+        {
+            if gs.z_peak_q5 >= 90
+                && gs.z_prom_q5 >= 70
+                && gs.pkr_q8 >= 38
+                && gs.sec_q8 <= 228
+                && i32::from(gs.sigma_q8) * 10 < i32::from(ch.sigma_q8) * 9
+            {
+                (ch, ch_i, *out_taps) = (gs, si, curves[si]);
+            }
+            continue;
+        }
+        let c = (i32::from(ch.disp_q8) + 128) >> 8;
+        let mut gc = [0i16; GR4_ZAF_CORR_TAPS];
+        b2_cache = false;
+        let mut g = corr_raw_band(
+            pre,
+            bb,
+            mask,
+            mk(si, false),
+            iclamp(c - win, -(ml as i32), ml as i32) as i8,
+            iclamp(c + win, -(ml as i32), ml as i32) as i8,
+            Some(&mut gc),
+        );
+        if (g.flags & 1) != 0
+            && g.z_peak_q5 >= 90
+            && g.z_prom_q5 >= 70
+            && g.pkr_q8 >= 38
+            && i32::from(g.sigma_q8) * 10 < i32::from(ch.sigma_q8) * 9
+        {
+            g.z_peak_q5 = imax(i32::from(g.z_peak_q5), (i32::from(ch.z_peak_q5) * 235) >> 8) as u16;
+            g.z_prom_q5 = imax(i32::from(g.z_prom_q5), (i32::from(ch.z_prom_q5) * 235) >> 8) as u16;
+            let mut h = 0usize;
+            while h < 2 {
+                let s = scales[if h == 0 { anc_i & 3 } else { si }];
+                if (s.flags & 1) != 0 && (h == 1 || s.sec_q8 >= 172) && s.sec_q8 > g.sec_q8 {
+                    g.sec_q8 = s.sec_q8;
+                    if (s.flags & 4) != 0 {
+                        (g.alt_d, g.flags) = (s.alt_d, g.flags | 4);
+                    }
+                }
+                h += 1;
+            }
+            (ch, ch_i, *out_taps) = (g, si, gc);
+        }
+    }
+    si = ch_i + 1;
+    while si < 4 {
+        let mut cs = scales[si];
+        let (sc, sh) = (i32::from(cs.sigma_q8) * 20, i32::from(ch.sigma_q8));
+        if (cs.flags & 1) != 0
+            && cs.z_peak_q5 >= 106
+            && cs.z_prom_q5 >= 70
+            && (i32::from(cs.disp_q8) - i32::from(ch.disp_q8)).abs() <= 1_536
+            && (sc < sh * 19 || (ch.pkr_q8 < 38 && cs.pkr_q8 >= 46 && sc <= sh * 27))
+        {
+            cs.z_peak_q5 = imax(
+                i32::from(cs.z_peak_q5),
+                (i32::from(ch.z_peak_q5) * 235) >> 8,
+            ) as u16;
+            cs.z_prom_q5 = imax(
+                i32::from(cs.z_prom_q5),
+                (i32::from(ch.z_prom_q5) * 235) >> 8,
+            ) as u16;
+            (ch, *out_taps) = (cs, curves[si]);
+        }
+        si += 1;
+    }
+    let (s1, c2, c3) = (scales[1], scales[2], scales[3]);
+    let s1_t = (s1.flags & 5) == 5
+        && s1.z_peak_q5 >= 134
+        && (i32::from(s1.alt_d) - ((i32::from(s1.disp_q8) + 128) >> 8)).abs() >= 3;
+    let s1_s = if s1_t { i32::from(s1.sec_q8) } else { 0 };
+    let fsec = imax(i32::from(ch.sec_q8), s1_s);
+    let cdis = ((c2.flags & 1) != 0
+        && c2.z_peak_q5 >= 134
+        && (i32::from(c2.disp_q8) - i32::from(ch.disp_q8)).abs() >= 640)
+        || ((c3.flags & 1) != 0
+            && c3.z_peak_q5 >= 134
+            && (i32::from(c3.disp_q8) - i32::from(ch.disp_q8)).abs() >= 768);
+    let mut s1_p = false;
+    if s1_s >= 176 {
+        let b1 = iclamp(24 + ((i32::from(s1.disp_q8) + 128) >> 8), 0, 48) as usize;
+        let a1 = iclamp(24 + i32::from(s1.alt_d), 0, 48) as usize;
+        let (mut k, hi, mut val) = (b1.min(a1), b1.max(a1), i32::from(s1.best_r_q10));
+        while k <= hi {
+            val = imin(val, tap_at(&curves[1], k));
+            k += 1;
+        }
+        s1_p = val * 4 < i32::from(s1.best_r_q10);
+    }
+    let per = fsec >= 184
+        && (cdis || (c2.sec_q8 >= 178 && c2.z_peak_q5 >= 120) || ch.sec_q8 >= 196 || s1_p);
+    if cdis
+        && fsec >= 180
+        && (c2.flags & 1) != 0
+        && u16::from(c2.sec_q8) + 24 < u16::from(ch.sec_q8)
+    {
+        (ch, *out_taps) = (c2, curves[2]);
+    }
+    if per && (ch.flags & 4) == 0 && (s1.flags & 4) != 0 {
+        (*out_taps, ch.alt_d, ch.flags) = (curves[1], s1.alt_d, ch.flags | 4);
+    }
+    *flags_out = u8::from(per) | (u8::from(b2_cache) << 1);
+    ch
+}
+
+#[inline(never)]
+fn raw_near_cluster(
+    pre: &RawPre,
+    bb: &mut BandBuf,
+    mask: u16,
+    mflags: u16,
+    roi_dq8: i32,
+    sel: &mut (i32, i32, u8),
+) -> bool {
+    let (mlag, ms, bb_b2, periodic) = (
+        (mflags & 0xff) as u8,
+        (mflags & 0x100) != 0,
+        (mflags & 0x200) != 0,
+        (mflags & 0x400) != 0,
+    );
+    let mk_s = |b: u8, pool: bool, ls2: bool| -> u16 {
+        (b as u16) | (u16::from(pool) << 4) | (u16::from(ls2) << 6) | ((mlag as u16) << 8)
+    };
+    let (tl, b_tile) = (mlag as i8, 1u8 + u8::from(ms));
+    if !(bb_b2 && b_tile == 2) {
+        prep_bb_rows(pre, bb, mask, b_tile as usize, false);
+    }
+    let tspec = mk_s(b_tile, false, b_tile >= 2) | 0x0080;
+    let tl_lo = iclamp(((roi_dq8 + 128) >> 8) - 4, -(tl as i32), (tl as i32) - 4) as i8;
+    const PROBES: [u16; 6] = [0x049, 0x092, 0x124, 0x010, 0x007, 0x1c0];
+    let (mut split, mut pmin, mut pmax) = (false, roi_dq8, roi_dq8);
+    let (mut col_d, mut col_s, mut col_m) = (roi_dq8, 25_000i32, 0u16);
+    #[inline(never)]
+    fn probe_ok(pe: &BandEst, zm: u16, pm: u16, pk: u8, sc: u8, sg: u16, md: i32) -> bool {
+        (pe.flags & 1) != 0
+            && pe.z_peak_q5 >= zm
+            && pe.z_prom_q5 >= pm
+            && pe.pkr_q8 >= pk
+            && pe.sec_q8 < sc
+            && pe.sigma_q8 <= sg
+            && i32::from(pe.disp_q8) >= md
+    }
+    let mut ci0 = 0usize;
+    while ci0 < 6 {
+        let pm = mask & PROBES[ci0];
+        if pm != 0 && pm != mask {
+            let pe = corr_raw_band(pre, bb, pm, tspec, tl_lo, tl, None);
+            if probe_ok(&pe, 88, 0, 36, 255, 65_000, -32_768) {
+                let pd = i32::from(pe.disp_q8);
+                (pmin, pmax) = (imin(pmin, pd), imax(pmax, pd));
+                split |= pd - roi_dq8 >= 448 || pmax - pmin >= 512;
+                let ok_c = if ci0 == 3 {
+                    probe_ok(&pe, 188, 148, 88, 146, 196, roi_dq8 + 1_088)
+                } else {
+                    ci0 < 4 && probe_ok(&pe, 150, 126, 62, 168, 420, roi_dq8 + 1_088)
+                };
+                if !periodic && ok_c && (col_m == 0 || pd > col_d) {
+                    (col_d, col_s, col_m) = (pd, i32::from(pe.sigma_q8), pm);
+                }
+            }
+        }
+        ci0 += 1;
+    }
+    let (mut cd, mut cs, mut cw, mut ct, mut cz) =
+        ([0i16; 16], [0u16; 16], [0u8; 16], [0u8; 16], [0u16; 16]);
+    let (mut nc, mut ti) = (0usize, 0usize);
+    while split && ti < 9 {
+        if ((mask >> ti) & 1) != 0 {
+            let tr = corr_raw_band(pre, bb, 1u16 << ti, tspec, tl_lo, tl, None);
+            if probe_ok(&tr, 96, 84, 42, 192, 768, -32_768) {
+                let k = nc & 15;
+                (cd[k], cs[k], cw[k], ct[k], cz[k]) = (
+                    tr.disp_q8,
+                    imax(i32::from(tr.sigma_q8), 46) as u16,
+                    RAW_TILE_W_Q6[ti],
+                    ti as u8,
+                    tr.z_peak_q5,
+                );
+                nc += 1;
+            }
+        }
+        ti += 1;
+    }
+    sel.2 = nc as u8;
+    let mut fg_m = 0u16;
+    if nc >= 2 && !periodic {
+        let mut i = 1usize;
+        while i < nc {
+            let mut j = i;
+            while j > 0 && cd[j & 15] > cd[(j - 1) & 15] {
+                let (a, b) = (j & 15, (j - 1) & 15);
+                (cd[a], cd[b]) = (cd[b], cd[a]);
+                (cs[a], cs[b]) = (cs[b], cs[a]);
+                (cw[a], cw[b]) = (cw[b], cw[a]);
+                (ct[a], ct[b]) = (ct[b], ct[a]);
+                (cz[a], cz[b]) = (cz[b], cz[a]);
+                j -= 1;
+            }
+            i += 1;
+        }
+        if i32::from(cd[0]) - i32::from(cd[(nc - 1) & 15]) > 563 {
+            let (mut dom_ws, mut dom_d) = (0i32, roi_dq8);
+            let (mut cl_md, mut cl_ws, mut cl_sig, mut cl_mk) =
+                ([0i32; 16], [0i32; 16], [0i32; 16], [0u16; 16]);
+            i = 0;
+            while i < nc {
+                let ii = i & 15;
+                let (seed, tol) = (
+                    i32::from(cd[ii]),
+                    iclamp((i32::from(cs[ii]) * 666) >> 8, 288, 922),
+                );
+                let (mut ws, mut ds, mut mk_i, mut j) = (0i32, 0i32, 0u16, 0usize);
+                while j < nc {
+                    let jj = j & 15;
+                    let diff = i32::from(cd[jj]) - seed;
+                    if diff.abs() <= tol {
+                        let sd = i32::from(cs[jj]);
+                        let w = sdiv_pos(i32::from(cw[jj]) << 14, imax((sd * sd) >> 4, 1)).max(1);
+                        ws += w;
+                        ds += w * diff;
+                        mk_i |= 1u16 << (ct[jj] & 15);
+                    }
+                    j += 1;
+                }
+                let md = seed + sdiv_nz(ds, ws);
+                (cl_md[ii], cl_ws[ii], cl_mk[ii]) = (md, ws, mk_i);
+                cl_sig[ii] = imax(
+                    sdiv_pos(4_096, isqrt_u32(ws as u32).max(1) as i32),
+                    (i32::from(cs[ii]) * 141) >> 8,
+                );
+                if ws > dom_ws {
+                    (dom_ws, dom_d) = (ws, md);
+                }
+                i += 1;
+            }
+            i = 0;
+            while i < nc {
+                let ii = i & 15;
+                let (md, ws, mk_i, sg) = (cl_md[ii], cl_ws[ii], cl_mk[ii], cl_sig[ii]);
+                let cnt = mk_i.count_ones();
+                let ok_fg = (cnt >= 2
+                    && md >= dom_d + 1_088
+                    && sg <= 384
+                    && (cnt >= 3 || ws * 36 >= dom_ws))
+                    || (mk_i == 0x010 && cz[ii] >= 164 && cs[ii] <= 210 && md >= dom_d + 1_152);
+                if ok_fg && (md - roi_dq8).abs() > 640 {
+                    (sel.0, sel.1, fg_m) = (md, sg, mk_i);
+                    break;
+                }
+                i += 1;
+            }
+        }
+    }
+    if fg_m == 0 && col_m == 0 && !periodic && ms {
+        prep_bb_rows(pre, bb, mask, 4, true);
+        let (c_spec, c_lo) = (
+            mk_s(4, true, false) | 0x0080,
+            iclamp(((roi_dq8 + 128) >> 8) - 2, -(tl as i32), (tl as i32) - 4) as i8,
+        );
+        let mut k4 = 0usize;
+        while k4 < 6 {
+            let pm = mask & PROBES[k4];
+            if k4 != 3 && pm.count_ones() >= 2 && pm != mask {
+                let pe = corr_raw_band(pre, bb, pm, c_spec, c_lo, tl, None);
+                let pd = i32::from(pe.disp_q8);
+                if probe_ok(&pe, 154, 122, 64, 164, 360, roi_dq8 + 1_152)
+                    && (col_m == 0 || pd > col_d)
+                {
+                    (col_d, col_s, col_m) = (pd, i32::from(pe.sigma_q8), pm);
+                }
+            }
+            k4 += 1;
+        }
+    }
+    if fg_m == 0 && col_m != 0 && (col_m == 0x010 || col_m.count_ones() >= 2) {
+        (sel.0, sel.1, fg_m) = (col_d, col_s, col_m);
+    }
+    if fg_m == 0 {
+        return false;
+    }
+    let cf = (sel.0 + 128) >> 8;
+    let rf = corr_raw_band(
+        pre,
+        bb,
+        fg_m,
+        mk_s(1, false, false) | 0x8000,
+        iclamp(cf - 3, -(tl as i32), tl as i32) as i8,
+        iclamp(cf + 3, -(tl as i32), tl as i32) as i8,
+        None,
+    );
+    if (rf.flags & 1) != 0
+        && rf.z_peak_q5 >= 120
+        && rf.pkr_q8 >= 44
+        && (i32::from(rf.disp_q8) - sel.0).abs() <= 640
+    {
+        (sel.0, sel.1) = (i32::from(rf.disp_q8), imin(sel.1, i32::from(rf.sigma_q8)));
+    }
+    true
+}
+
+/// Pure-integer `#![no_std]` 4-scale `R1 BoxLpRowPool` (`B ∈ {1, 2, 4, 8}`) coherent raw `u16`
+/// `ZafWaveData` pyramid correlator with Bartlett/Kish Studentized `z`, two-channel Knapp-Carter
+/// uncertainty, Fisher-z coarse-to-fine gated refinement, `3×3` near-cluster bimodal foreground
+/// selection, and multi-scale periodic harmonic consistency veto (`0` float/FPU/alloc/unsafe).
+#[inline(never)]
+pub fn gr4_correlate_raw_strips(
+    raw: &Gr4ZafRawStrips,
+    subj_mask: u16,
+    mode_flags: u8,
+) -> Gr4RawPyramidEst {
+    let mut out = Gr4RawPyramidEst::EMPTY;
+    let in_mask = raw.in_box_mask & 0x01ff;
+    if in_mask == 0 || raw.stack_n == 0 || raw.rpt_active == 0 || raw.strip_w < 24 {
+        return out;
+    }
+    let mut pre = RawPre {
+        spl: [[0; 132]; 3],
+        spr: [[0; 132]; 3],
+        rpl: [[0; 132]; 9],
+        rpr: [[0; 132]; 9],
+        c3: [[0; 4]; 3],
+        ok9: 0,
+        ok3: 0,
+        sw: 0,
+        rw: 0,
+        pad: 0,
+        rpt_f: 0,
+        rpt_a: 0,
+    };
+    if !prep_raw_strips(raw, &mut pre) {
+        return out;
+    }
+    let mlag = raw.max_lag.clamp(4, 24);
+    let ml = mlag as i8;
+    let k_q6 = imax(i32::from(raw.k_pd_q6), 64);
+    out.lag_step_q2 = ((k_q6 + 8) >> 4) as u16;
+    out.max_lag = mlag;
+    out.stack_n = raw.stack_n.clamp(1, 8);
+    let sm = in_mask & subj_mask;
+    let mut mask = if sm != 0 { sm } else { in_mask };
+    // Exclude specular-saturated tiles (`>= 40%` pixels above `clip_u16`, e.g. streetlamps or
+    // blown HDR windows behind an unclipped subject) whenever unclipped ROI tiles remain; if every
+    // tile is `>= 85%` saturated, return `EMPTY` so CDAF handles pure highlight saturation cleanly.
+    {
+        let (rw_c, pad_c) = (pre.rw as usize, pre.pad as usize);
+        let (mut clean_m, mut part_m, mut ti) = (0u16, 0u16, 0usize);
+        while ti < 9 {
+            let bit = 1u16 << ti;
+            if (mask & bit) != 0 {
+                let (ty, tx) = (ti / 3, ti % 3);
+                let (x0, x1) = ((tx * rw_c) / 3, ((tx + 1) * rw_c) / 3);
+                let cb = &pre.c3[ty];
+                let (mut cc, mut x) = (0usize, pad_c + x0);
+                while x < pad_c + x1 {
+                    cc += usize::from(clip_bit(cb, x));
+                    x += 1;
+                }
+                let tw = (x1 - x0).max(1);
+                if cc * 8 < tw * 3 {
+                    clean_m |= bit;
+                }
+                if cc * 10 < tw * 9 {
+                    part_m |= bit;
+                }
+            }
+            ti += 1;
+        }
+        mask = if clean_m != 0 {
+            clean_m
+        } else if part_m != 0 {
+            part_m
+        } else {
+            return out;
+        };
+    }
+    let mut bb = BandBuf {
+        fl: [[0; 132]; 9],
+        fr: [[0; 132]; 9],
+        psl: [[0; 132]; 9],
+        psr: [[0; 132]; 9],
+        p2l: [[0; 132]; 9],
+        p2r: [[0; 132]; 9],
+        x0: [0; 9],
+        x1: [0; 9],
+        rw: [0; 9],
+        src: [0; 9],
+        row_ix: [0; 9],
+        nb: 0,
+    };
+    let (mut ms_fl, mut scales) = (0u8, [BandEst::EMPTY; 4]);
+    let chosen = if (mode_flags & RAW_PYR_MULTISCALE) == 0 {
+        corr_raw_band(
+            &pre,
+            &mut bb,
+            mask,
+            1 | (u16::from(mlag) << 8) | 0x8000,
+            -ml,
+            ml,
+            Some(&mut out.taps_q10),
+        )
+    } else {
+        raw_multiscale(
+            &pre,
+            &mut bb,
+            mask,
+            mlag,
+            &mut scales,
+            &mut out.taps_q10,
+            &mut ms_fl,
+        )
+    };
+    let (periodic, bb_cached_b2) = ((ms_fl & 1) != 0, (ms_fl & 2) != 0);
+
+    // Populate pooled estimate fields in quarter-µm `Q2` (`disp_q8 * k_pd_q6 >> 12`).
+    let to_q2 = |dq8: i32| -> i16 { iclamp((dq8 * k_q6 + 2_048) >> 12, -32_000, 32_000) as i16 };
+    let roi_dq8 = i32::from(chosen.disp_q8);
+    let mut sel_dq8 = roi_dq8;
+    let mut sel_sq8 = i32::from(chosen.sigma_q8);
+    out.roi_defocus_q2 = to_q2(roi_dq8);
+    out.tap_sd_q10 = iclamp(
+        sdiv_pos(1_024 << 5, imax(i32::from(chosen.sqn_q5), 16)),
+        16,
+        1_024,
+    ) as u16;
+    out.z_peak_q5 = chosen.z_peak_q5;
+    out.z_prom_q5 = chosen.z_prom_q5;
+    out.pkr_q8 = chosen.pkr_q8;
+    out.sec_q8 = if periodic {
+        imax(i32::from(chosen.sec_q8), 226) as u8
+    } else {
+        chosen.sec_q8
+    };
+    out.selected_b = if (chosen.flags & 1) != 0 {
+        chosen.scale_b
+    } else {
+        0
+    };
+    let mut flg = (chosen.flags & 3)
+        | if (chosen.flags & 4) != 0 { 8 } else { 0 }
+        | if periodic { 16 } else { 0 };
+    if (chosen.flags & 4) != 0 {
+        out.alt_defocus_q2 = to_q2(i32::from(chosen.alt_d) << 8);
+    } else if periodic && (scales[0].flags & 4) != 0 {
+        out.alt_defocus_q2 = to_q2(i32::from(scales[0].alt_d) << 8);
+        flg |= 8;
+    }
+
+    // Step 4: `3×3` tile multi-scale near-cluster bimodal foreground-over-background selector (`NC`).
+    // Uses `B = 4` (defocus-resilient out to `±24 px`) to detect coherent foreground/background depth
+    // splits (including centered portrait/object subjects `{t4, t7}` surrounded by far background),
+    // then refines the winning foreground tile mask at `B = 1` with zero background bleed.
+    if (mode_flags & RAW_PYR_NEAR_CLUSTER) != 0
+        && (flg & 1) != 0
+        && chosen.z_peak_q5 >= 96
+        && mask.count_ones() >= 2
+    {
+        let mut sel = (sel_dq8, sel_sq8, 0u8);
+        let hit = raw_near_cluster(
+            &pre,
+            &mut bb,
+            mask,
+            u16::from(mlag)
+                | (u16::from((mode_flags & RAW_PYR_MULTISCALE) != 0) << 8)
+                | (u16::from(bb_cached_b2) << 9)
+                | (u16::from(periodic) << 10),
+            roi_dq8,
+            &mut sel,
+        );
+        out.n_valid_tiles = sel.2;
+        if hit {
+            (sel_dq8, sel_sq8, out.alt_defocus_q2) = (sel.0, sel.1, out.roi_defocus_q2);
+            flg |= 4 | 8;
+        }
+    }
+
+    out.defocus_q2 = to_q2(sel_dq8);
+    out.sigma_q2 = if (flg & 1) != 0 {
+        // Pure Knapp-Carter + bias-subtracted curvature measurement `σ_d` (`slew()` and `track()`
+        // already fold open-loop calibration-slope uncertainty `sm` and backlash variance `lv`).
+        iclamp((sel_sq8 * k_q6 + 2_048) >> 12, 12, 4_000) as u16
+    } else {
+        4_000
+    };
+    out.flags = flg;
+    out
+}
+
 /// 8-byte pure-integer per-shot static controller context.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -770,53 +2441,126 @@ pub const fn gr4_frontier_state_bytes() -> usize {
 impl Gr4FrontierController {
     /// Zero-FPU bare-metal constructor (safe in `const` and on A7RTOS without VFP save/restore).
     pub const fn new_cave(cfg: Gr4FrontierCaveConfig) -> Self {
+        Self::new_cave_ctx(cfg, Gr4FrontierCtx::DEFAULT_GR4)
+    }
+
+    #[cfg(feature = "cave-abi")]
+    #[inline(always)]
+    fn init_into(
+        slot: &mut core::mem::MaybeUninit<Self>,
+        cfg: Gr4FrontierCaveConfig,
+        ctx: Gr4FrontierCtx,
+    ) {
+        const ZCFG: Gr4FrontierCaveConfig = Gr4FrontierCaveConfig {
+            rung: Gr4FrontierRung::F1BayesSprt,
+            alpha_q8: 0,
+            cold_temp: false,
+            tune: Gr4FrontierTuneQ {
+                pooled_c_q6: 0,
+                tile_c_q6: 0,
+                sprt_lock_q8: 0,
+                slew_damp_q8: 0,
+                stack_scale_q8: 0,
+                kalman_gate_q6: 0,
+                kalman_lead_q7: 0,
+                fg_ratio_q8: 0,
+                periodic_sec_q8: 0,
+                sm23_ev_q4: 0,
+                flyby_step_p: 0,
+                cdaf_prom_q6: 0,
+            },
+        };
+        const ZCTX: Gr4FrontierCtx = Gr4FrontierCtx {
+            inf_pulse: 0,
+            max_scan_opt: 0,
+            s2_lag_q2: 0,
+            l1_unlocked: false,
+            macro_mode: false,
+        };
+        let s = slot.write(Self::zero_raw(ZCFG, ZCTX));
+        s.sw_dir = 1;
+        s.cdaf_pm = pack_mode(4, 0);
+        s.cfg = cfg;
+        s.ctx = ctx;
+        s.pm_sig_q2 = 1_600;
+        s.prev_pdaf_sig_q2 = 1_600;
+        s.subj_tile_mask = SubjectHint::ALL_TILES_MASK;
+        s.slope_q10 = 1_024;
+        s.slope_info = 120;
+        s.vetoed_opt = CAVE_NO_VIA;
+        s.pre_s1_prev_tgt = CAVE_NO_VIA;
+        s.kf_t_q2 = -4_000_000;
+        s.ref_fv_sd = 1;
+        s.pre_s1_last_q2 = -40_000;
+    }
+
+    const fn zero_raw(cfg: Gr4FrontierCaveConfig, ctx: Gr4FrontierCtx) -> Self {
         Self {
-            stage: ST_ACQUIRE,
+            stage: 0,
             st_a: 0,
             st_b: 0,
-            sw_dir: 1,
+            sw_dir: 0,
             bits: 0,
             kf_conf_q8: 0,
             subj_conf_q8: 0,
             sweep_len: 0,
-            cdaf_pm: pack_mode(4, 0),
+            cdaf_pm: 0,
             pre_s1_agree: 0,
             step_count: 0,
             pm_sec_q8: 0,
             cfg,
-            ctx: Gr4FrontierCtx::DEFAULT_GR4,
+            ctx,
             pm_dz_q2: 0,
-            pm_sig_q2: 1_600,
+            pm_sig_q2: 0,
             pm_c_q6: 0,
             pm_alt_q2: 0,
             post_gap_q6: 0,
-            subj_tile_mask: SubjectHint::ALL_TILES_MASK,
+            subj_tile_mask: 0,
             ref_luma_q14: 0,
             sweep_seed_luma_q14: 0,
-            slope_q10: 1_024,
-            slope_info: 120,
+            slope_q10: 0,
+            slope_info: 0,
             prev_pdaf_opt: 0,
             prev_pdaf_dz_q2: 0,
-            prev_pdaf_sig_q2: 1_600,
+            prev_pdaf_sig_q2: 0,
             ref_opt: 0,
             start_opt: 0,
-            vetoed_opt: CAVE_NO_VIA,
+            vetoed_opt: 0,
             flyby_opt: 0,
             pre_s1_duty_q2: 0,
-            pre_s1_prev_tgt: CAVE_NO_VIA,
+            pre_s1_prev_tgt: 0,
             kf_z_q2: 0,
             kf_v_q10: 0,
-            kf_t_q2: -4_000_000,
+            kf_t_q2: 0,
             ref_fv_hi: 0,
             ref_fv_lo: 0,
-            ref_fv_sd: 1,
+            ref_fv_sd: 0,
             sweep_near: 0,
             sweep_lo0: 0,
-            pre_s1_last_q2: -40_000,
+            pre_s1_last_q2: 0,
             log_post: [0; FRONTIER_POST_BINS],
             sweep_hi: [0; MAX_SWEEP_SAMPLES],
             sweep_p: [0; MAX_SWEEP_SAMPLES],
         }
+    }
+
+    pub const fn new_cave_ctx(cfg: Gr4FrontierCaveConfig, ctx: Gr4FrontierCtx) -> Self {
+        let mut s = Self::zero_raw(cfg, ctx);
+        s.sw_dir = 1;
+        s.cdaf_pm = pack_mode(4, 0);
+        s.cfg = cfg;
+        s.ctx = ctx;
+        s.pm_sig_q2 = 1_600;
+        s.prev_pdaf_sig_q2 = 1_600;
+        s.subj_tile_mask = SubjectHint::ALL_TILES_MASK;
+        s.slope_q10 = 1_024;
+        s.slope_info = 120;
+        s.vetoed_opt = CAVE_NO_VIA;
+        s.pre_s1_prev_tgt = CAVE_NO_VIA;
+        s.kf_t_q2 = -4_000_000;
+        s.ref_fv_sd = 1;
+        s.pre_s1_last_q2 = -40_000;
+        s
     }
 
     #[cfg(feature = "alloc")]
@@ -832,9 +2576,7 @@ impl Gr4FrontierController {
     /// Zero-FPU reset (100% safe `#![no_std]` Rust).
     #[inline(never)]
     pub fn reset_with_ctx(&mut self, ctx: Gr4FrontierCtx) {
-        let mut s = Self::new_cave(self.cfg);
-        s.ctx = ctx;
-        *self = s;
+        *self = Self::new_cave_ctx(self.cfg, ctx);
     }
 
     #[inline(always)]
@@ -866,7 +2608,7 @@ impl Gr4FrontierController {
         (x * self.al(b, d)) >> 8
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn cur_opt(fr: &Gr4FrontierFrame<'_>) -> i32 {
         i32::from(fr.commanded_pulse) + if fr.motor_near { 0 } else { NOM_LASH_P }
     }
@@ -881,23 +2623,8 @@ impl Gr4FrontierController {
     }
 
     #[inline(never)]
-    fn mcmd(
-        &self,
-        fr: &Gr4FrontierFrame<'_>,
-        tgt: i32,
-        op: u8,
-        h7: bool,
-        near: bool,
-        pm: u8,
-    ) -> Gr4CaveCmd {
-        self.mcmd_p(
-            fr,
-            tgt,
-            op,
-            u8::from(h7) | (u8::from(near) << 1),
-            self.pps(),
-            pm,
-        )
+    fn mcmd(&self, fr: &Gr4FrontierFrame<'_>, tgt: i32, op: u8, h7: bool, pm: u8) -> Gr4CaveCmd {
+        self.mcmd_p(fr, tgt, op, u8::from(h7) | 2, self.pps(), pm)
     }
 
     #[inline(never)]
@@ -910,25 +2637,26 @@ impl Gr4FrontierController {
         pps: u16,
         pm: u8,
     ) -> Gr4CaveCmd {
-        let (h7, near) = ((h7_flank & 1) != 0, (h7_flank & 2) != 0);
-        let opt = iclamp(tgt, i32::from(self.ctx.inf_pulse), GR4_SOFT_MAX_PULSE);
-        let co = Self::cur_opt(fr);
-        let pos = if h7 {
-            near
-        } else {
-            opt > co || (opt == co && fr.motor_near)
-        };
+        let (h7, mut pos) = ((h7_flank & 1) != 0, (h7_flank & 2) != 0);
+        let (opt, co, cm) = (
+            iclamp(tgt, i32::from(self.ctx.inf_pulse), GR4_SOFT_MAX_PULSE),
+            Self::cur_opt(fr),
+            i32::from(fr.commanded_pulse),
+        );
+        if !h7 {
+            pos = opt > co || (opt == co && fr.motor_near);
+        }
         let tm = iclamp(
-            if pos { opt } else { opt - NOM_LASH_P },
+            opt - if pos { 0 } else { NOM_LASH_P },
             GR4_SOFT_MIN_PULSE,
             GR4_SOFT_MAX_PULSE,
         );
         let mut via = CAVE_NO_VIA;
         if h7 {
-            let (cm, s) = (i32::from(fr.commanded_pulse), if pos { 1 } else { -1 });
-            if s * (tm - cm) < if fr.motor_near == pos { 0 } else { SEAT_P } {
+            let s = if pos { 1 } else { -1 };
+            if s * (tm - cm) < if fr.motor_near != pos { SEAT_P } else { 0 } {
                 let v = iclamp(tm - s * SEAT_P, GR4_SOFT_MIN_PULSE, GR4_SOFT_MAX_PULSE);
-                if s * (tm - v) > 0 && v != cm {
+                if v != tm && v != cm {
                     via = v as i16;
                 }
             }
@@ -942,7 +2670,7 @@ impl Gr4FrontierController {
     }
 
     #[inline(never)]
-    fn tol_q2(&self, ap_q4: u8) -> i32 {
+    fn sw_tol(&self, ap_q4: u8) -> i32 {
         let ap = imax(i32::from(ap_q4), 45);
         let base = imax(((ap * 91) >> 5) - iclamp((ap - 48) >> 1, 0, 18), 64);
         iclamp(
@@ -950,6 +2678,16 @@ impl Gr4FrontierController {
             34,
             520,
         )
+    }
+
+    #[inline(never)]
+    fn subj_ext(fr: &Gr4FrontierFrame<'_>) -> i32 {
+        let h = fr.subj_height_q8;
+        if h >= 8 && (fr.subj_is_head || h < 158) {
+            (i32::from(h) * if fr.subj_is_head { 178 } else { 24 }) >> 8
+        } else {
+            -1
+        }
     }
 
     /// `F5` `0.0-ms` async Core 3 subject-tile mask & weak pinhole-scale prior (zero GT).
@@ -964,16 +2702,13 @@ impl Gr4FrontierController {
         if fr.subj_tile_mask != 0 {
             self.subj_tile_mask = fr.subj_tile_mask;
         }
-        // Uncropped pinhole apparent-scale prior (skip person boxes `>= 62%` of frame height
-        // whose lower body is cropped by the sensor border).
-        if scale && fr.subj_height_q8 >= 8 && (fr.subj_is_head || fr.subj_height_q8 < 158) {
-            let ext = (i32::from(fr.subj_height_q8) * if fr.subj_is_head { 178 } else { 24 }) >> 8;
-            let mut i = 0usize;
-            while i < FRONTIER_POST_BINS {
+        // Uncropped pinhole apparent-scale prior (skip cropped person boxes `>= 62%` frame h).
+        let ext = if scale { Self::subj_ext(fr) } else { -1 };
+        if ext >= 0 {
+            for (i, lp) in self.log_post.iter_mut().enumerate() {
                 let d = (i as i32) * POST_STEP_P - ext;
                 let p = (i32::from(cf) * imin((d * d) >> 6, 128)) >> 11;
-                self.log_post[i] = imax(i32::from(self.log_post[i]) - p, -2_560) as i16;
-                i += 1;
+                *lp = imax(i32::from(*lp) - p, -2_560) as i16;
             }
         }
     }
@@ -983,47 +2718,37 @@ impl Gr4FrontierController {
         self.vetoed_opt != CAVE_NO_VIA && (opt_p - i32::from(self.vetoed_opt)).abs() < 6
     }
 
-    /// `F1`/`F2` 49-tap `ZafCorrelation` Bayesian log-posterior update + periodic/specular veto.
-    #[inline(never)]
-    fn fuse_zaf(&mut self, fr: &Gr4FrontierFrame<'_>, zp: &Gr4FrontierZaf49) {
-        self.pm_sec_q8 = zp.sec_q8;
-        if zp.sat_q8 > 77 || zp.asym_q8 > 82 {
-            self.bits |= 0x80;
-        }
-        let (vlo, vhi, st) = (zp.valid_lo, zp.valid_hi, zp.stacked_slots);
-        if (vlo | vhi) == 0
-            || zp.asym_q8 >= 108
-            || zp.sat_q8 >= 123
-            || (zp.pooled_c_q6 < 74 && st < 3)
-        {
-            return;
-        }
+    /// Shared 49-tap Bayesian log-posterior update (used by both `F1/F2` and `F7` `fuse_zaf`).
+    #[inline(always)]
+    fn fuse_zaf_post(
+        &mut self,
+        fr: &Gr4FrontierFrame<'_>,
+        zp: &Gr4FrontierZaf49,
+        vlo: u32,
+        vhi: u32,
+    ) -> (i32, usize, usize, usize) {
+        let (taps_q10, sd_q10, step_q2, sec_q8) =
+            (&zp.taps_q10, zp.tap_sd_q10, zp.lag_step_q2, zp.sec_q8);
         let (step, sd, sl, co) = (
-            imax(i32::from(zp.lag_step_q2), 4),
-            imax(i32::from(zp.tap_sd_q10), 15),
+            imax(i32::from(step_q2), 4),
+            imax(i32::from(sd_q10), 15),
             i32::from(self.slope_q10),
             Self::cur_opt(fr),
         );
-        let (mut pk, mut pki, mut fv, mut lv, mut i) =
-            (-4_096i32, 24usize, 49usize, 0usize, 0usize);
-        while i < GR4_ZAF_CORR_TAPS {
-            if mask_bit(vlo, vhi, i) {
+        let (mut pk, mut pki, mut fv, mut lv) = (-4_096i32, 24usize, 49usize, 0usize);
+        for (i, &tv) in taps_q10.iter().enumerate() {
+            if fuse_zaf_bit(vlo, vhi, i) {
                 if fv == 49 {
                     fv = i;
                 }
                 lv = i;
-                let v = i32::from(zp.taps_q10[i]);
+                let v = i32::from(tv);
                 if v > pk {
                     (pk, pki) = (v, i);
                 }
             }
-            i += 1;
         }
-        let num = if zp.sec_q8 > 180 {
-            12_288 << 10
-        } else {
-            27_648 << 10
-        };
+        let num = (if sec_q8 > 180 { 12 } else { 27 }) << 20;
         let g = iclamp(
             sdiv_pos(num, sd * sd * (1 + (i32::from(fr.blur_q2) >> 6))),
             16,
@@ -1035,72 +2760,127 @@ impl Gr4FrontierController {
             -3_000i32,
             0i32,
         );
-        i = 0;
-        while i < FRONTIER_POST_BINS {
+        for (i, lp) in self.log_post.iter_mut().enumerate() {
             let k = (tq >> 8) as usize;
-            let dlp = if tq >= 0 && k < 48 && mask_bit(vlo, vhi, k) && mask_bit(vlo, vhi, k + 1) {
-                let z0 = i32::from(zp.taps_q10[k]);
-                (g * (z0 + (((tq & 255) * (i32::from(zp.taps_q10[k + 1]) - z0)) >> 8) - pk)) >> 10
+            let dlp = if tq >= 0
+                && k < 48
+                && fuse_zaf_bit(vlo, vhi, k)
+                && fuse_zaf_bit(vlo, vhi, k + 1)
+            {
+                let z0 = i32::from(taps_q10[k]);
+                (g * (z0 + (((tq & 255) * (i32::from(taps_q10[k + 1]) - z0)) >> 8) - pk)) >> 10
             } else {
                 -((g * imax(pk, 0)) >> 11)
             };
-            let nv = iclamp(i32::from(self.log_post[i]) + dlp, -2_560, 0);
+            let nv = iclamp(i32::from(*lp) + dlp, -2_560, 0);
             if nv > mx {
                 (mx, mbi) = (nv, i as i32);
             }
-            self.log_post[i] = nv as i16;
+            *lp = nv as i16;
             tq += POST_STEP_P * d1p;
-            i += 1;
         }
-        let (rad, mut cat) = (
-            imax((imax(i32::from(fr.shooting_ap_q4), 45) * 23) >> 8, 4),
-            -2_560i32,
-        );
-        i = 0;
-        while i < FRONTIER_POST_BINS {
-            let nv = imax(i32::from(self.log_post[i]) - mx, -2_560);
-            self.log_post[i] = nv as i16;
+        self.post_norm(fr.shooting_ap_q4, mx, mbi);
+        (pk, pki, fv, lv)
+    }
+
+    #[inline(always)]
+    fn post_norm(&mut self, ap_q4: u8, mx: i32, mbi: i32) {
+        let (rad, mut cat) = (imax((imax(i32::from(ap_q4), 45) * 23) >> 8, 4), -2_560);
+        for (i, lp) in self.log_post.iter_mut().enumerate() {
+            let nv = imax(i32::from(*lp) - mx, -2_560);
+            *lp = nv as i16;
             if ((i as i32) - mbi).abs() * POST_STEP_P > rad && nv > cat {
                 cat = nv;
             }
-            i += 1;
         }
         self.post_gap_q6 = (-cat) as i16;
-        if pki <= fv || pki >= lv || pki >= 48 {
-            return;
+    }
+
+    /// `F1`/`F2`/`F7` 49-tap `ZafCorrelation` (incl. `+F7` [`Gr4RawPyramidEst::to_zaf49`])
+    /// Bayesian log-posterior update + Bartlett/Kish Studentized gate + periodic/specular veto.
+    #[inline(never)]
+    fn zaf_meta(&self, fr: &Gr4FrontierFrame<'_>, mut st: u8) -> (bool, u8, i32) {
+        let (mut r, mut c) = (false, 0);
+        if let Some(z) = fr.zaf {
+            r = self.rg() >= 7 && (z.stacked_slots & ZAF49_FLAG_RAW_PYR) != 0;
+            st = (z.stacked_slots & 0x0f).max(1);
+            c = imax(
+                i32::from(z.pooled_c_q6),
+                if r { i32::from(self.pm_c_q6) } else { 0 },
+            );
         }
-        let lr = i32::from(zp.taps_q10[pki - 1]) + i32::from(zp.taps_q10[pki + 1]);
-        let (m3, pks) = (
-            sdiv_pos((4 * pk + 3 * lr) * 45, sd << 2),
-            sdiv_pos(pk << 6, sd),
+        (r, st, c)
+    }
+
+    #[inline(never)]
+    fn fuse_zaf(&mut self, fr: &Gr4FrontierFrame<'_>, zp: &Gr4FrontierZaf49) {
+        self.pm_sec_q8 = zp.sec_q8;
+        let (vlo, vhi, rfl, st) = (
+            zp.valid_lo,
+            zp.valid_hi,
+            zp.stacked_slots & 0xf0,
+            zp.stacked_slots & 0x0f,
         );
-        let disc = if st >= 4 && m3 >= 250 {
-            154
-        } else if st >= 2 && m3 >= 256 {
-            194
-        } else {
-            256
-        };
-        let cg = (self.mal(i32::from(self.cfg.tune.pooled_c_q6), 200, 56) * disc) >> 8;
-        let cok = i32::from(zp.pooled_c_q6) >= cg
-            || (st >= 3 && m3 >= self.al(262, 34) && pks >= self.al(198, 32) && zp.sec_q8 < 222);
-        if !cok
-            || lr * 9 < pk * 4
-            || i32::from(zp.pooled_sig_q2) >= self.al(576, -72)
-            || pk < self.al(if st >= 3 { 58 } else { 124 }, 38)
-            || pks < self.al(194, 34)
-            || m3 < self.al(244, 36)
-            || zp.sec_q8 >= 236
+        let raw = self.rg() >= 7 && (rfl & ZAF49_FLAG_RAW_PYR) != 0;
+        let (asym_lim, sat_lim) = if raw { (116, 136) } else { (108, 123) };
+        if zp.sat_q8 > 77 || zp.asym_q8 > 82 {
+            self.bits |= 0x80;
+        }
+        if (vlo | vhi) == 0
+            || zp.asym_q8 >= asym_lim
+            || zp.sat_q8 >= sat_lim
+            || (!raw && zp.pooled_c_q6 < 74 && st < 3)
         {
             return;
         }
-        let (mut apk, mut ai) = (imax((pk * 154) >> 8, 168), 49usize);
-        i = 1;
+        let (step, sd, sl, co, pc, ps) = (
+            imax(i32::from(zp.lag_step_q2), 4),
+            imax(i32::from(zp.tap_sd_q10), 15),
+            i32::from(self.slope_q10),
+            Self::cur_opt(fr),
+            i32::from(zp.pooled_c_q6),
+            i32::from(zp.pooled_sig_q2),
+        );
+        let (pk, pki, fv, lv) = self.fuse_zaf_post(fr, zp, vlo, vhi);
+        let gate = if raw {
+            (rfl & ZAF49_FLAG_RAW_VALID) != 0
+                && pc >= self.al(348, 68)
+                && ps <= self.al(640, -92)
+                && zp.sec_q8 < 238
+        } else if pki > fv && pki < lv && pki < 48 && zp.sec_q8 < 236 && ps < self.al(576, -72) {
+            let lr = i32::from(zp.taps_q10[pki - 1]) + i32::from(zp.taps_q10[pki + 1]);
+            let (m3, pks) = (
+                sdiv_pos((4 * pk + 3 * lr) * 45, sd << 2),
+                sdiv_pos(pk << 6, sd),
+            );
+            let (p0, m0) = (self.al(194, 34), self.al(244, 36));
+            let disc = if m3 >= 250 && st >= 2 {
+                if st >= 4 {
+                    154
+                } else {
+                    194
+                }
+            } else {
+                256
+            };
+            let cg = (self.mal(i32::from(self.cfg.tune.pooled_c_q6), 200, 56) * disc) >> 8;
+            (pc >= cg || (st >= 3 && m3 >= m0 + 18 && pks >= p0 + 4 && zp.sec_q8 < 222))
+                && lr * 9 >= pk * 4
+                && pk >= self.al(if st >= 3 { 58 } else { 124 }, 38)
+                && pks >= p0
+                && m3 >= m0
+        } else {
+            false
+        };
+        if !gate {
+            return;
+        }
+        let (mut apk, mut ai, mut i) = (imax((pk * 154) >> 8, 168), 49usize, 1usize);
         while i < 48 {
             let v = i32::from(zp.taps_q10[i]);
             if (i as i32 - pki as i32).abs() >= 3
                 && v > apk
-                && mask_bit(vlo, vhi, i)
+                && fuse_zaf_bit(vlo, vhi, i)
                 && v >= i32::from(zp.taps_q10[i - 1])
                 && v > i32::from(zp.taps_q10[i + 1])
             {
@@ -1109,35 +2889,35 @@ impl Gr4FrontierController {
             i += 1;
         }
         let mut dz = sdiv_pos(i32::from(zp.pooled_dz_q2) << 10, sl);
+        let mut near = raw && (rfl & ZAF49_FLAG_RAW_NEAR) != 0;
         if ai < 49 {
             let alt = iclamp(
                 sdiv_pos(((ai as i32 - 24) * step) << 10, sl),
                 -32_000,
                 32_000,
             );
-            self.pm_alt_q2 = alt as i16;
-            self.bits |= 0x40;
+            (self.pm_alt_q2, self.bits) = (alt as i16, self.bits | 0x40);
             if self.is_vetoed(co + q2_to_pulses(dz)) {
-                dz = alt;
+                (dz, near) = (alt, false);
             }
         }
-        self.pm_dz_q2 = iclamp(dz, -32_000, 32_000) as i16;
-        self.pm_sig_q2 = iclamp(i32::from(zp.pooled_sig_q2), 14, 32_000) as i16;
-        self.pm_c_q6 = imin(i32::from(zp.pooled_c_q6), 32_000) as i16;
-        self.bits |= 0x10;
+        if !near || !self.is_vetoed(co + q2_to_pulses(dz)) {
+            self.pm_dz_q2 = iclamp(dz, -32_000, 32_000) as i16;
+            self.pm_sig_q2 = iclamp(ps, 12, 32_000) as i16;
+            self.pm_c_q6 = imin(pc, 32_000) as i16;
+            self.bits |= 0x10 | if near { 0x20 } else { 0 };
+        }
     }
 
     #[inline(never)]
-    fn cluster(dzs: &[i16; 9], ws: &[i32; 9], n: usize, c: i32) -> (i32, i32, u8) {
+    fn cluster(dzs: &[i16; 16], ws: &[i32; 16], n: usize, c: i32) -> (i32, i32, u8) {
         let (mut sw, mut sd, mut k, mut i) = (0i32, 0i32, 0u8, 0usize);
-        while i < 9 {
-            if i >= n {
-                break;
-            }
-            let diff = i32::from(dzs[i]) - c;
+        while i < n {
+            let diff = i32::from(dzs[i & 15]) - c;
             if diff.abs() <= 136 {
-                sw += ws[i];
-                sd += ws[i] * diff;
+                let w = ws[i & 15];
+                sw += w;
+                sd += w * diff;
                 k += 1;
             }
             i += 1;
@@ -1145,7 +2925,7 @@ impl Gr4FrontierController {
         (sw, c + sdiv_pos(sd, sw), k)
     }
 
-    /// Fuses 49-tap curve with `3×3` foreground cluster + `F2` tile coadd + `F5` Core 3 mask.
+    /// Fuses 49-tap curve (including `+F7` raw pyramid) with `3×3` foreground cluster + `F2/F5`.
     #[inline(never)]
     fn fuse_pdaf(&mut self, fr: &Gr4FrontierFrame<'_>) -> bool {
         self.bits &= 0x0f;
@@ -1159,8 +2939,13 @@ impl Gr4FrontierController {
         if !fr.pdaf_enabled {
             return false;
         }
+        let mut raw_ms = false;
         if let Some(zp) = fr.zaf {
             self.fuse_zaf(fr, zp);
+            if (self.bits & 0x20) != 0 {
+                return true;
+            }
+            raw_ms = (self.bits & 0x10) != 0 && (zp.stacked_slots & ZAF49_FLAG_RAW_COARSE) != 0;
         }
         let (sl, co, nt) = (
             i32::from(self.slope_q10),
@@ -1173,7 +2958,8 @@ impl Gr4FrontierController {
             self.al(342, -76),
         );
         let has_s = self.subj_tile_mask != SubjectHint::ALL_TILES_MASK && self.subj_conf_q8 >= 77;
-        let (mut z_dz, mut z_sig, mut z_pkr, mut z_w) = ([0i16; 9], [0i16; 9], [0u8; 9], [0i32; 9]);
+        let (mut z_dz, mut z_sig, mut z_pkr, mut z_w) =
+            ([0i16; 16], [0i16; 16], [0u8; 16], [0i32; 16]);
         let (mut fgm, mut max_c, mut nz, mut ti) = (0u16, i32::from(self.pm_c_q6), 0usize, 0usize);
         while ti < 9 {
             if ti >= nt {
@@ -1193,16 +2979,12 @@ impl Gr4FrontierController {
                 i32::from(z.conf_q8),
             );
             if let Some(zp) = fr.zaf {
-                if self.rg() >= 2 && zp.stacked_slots >= 2 {
+                if self.rg() >= 2 && (zp.stacked_slots & 0x0f) >= 2 {
                     let zc = i32::from(zp.tile_c_q6[id]);
                     if zc > cm && zc >= tc {
                         sig = imin(sdiv_pos(sig * imax(cm, 64), zc), 256);
-                        (dz, pkr, cm, cf) = (
-                            i32::from(zp.tile_dz_q2[id]),
-                            i32::from(zp.tile_pkr_q8[id]),
-                            zc,
-                            i32::from(zp.tile_pkr_q8[id]),
-                        );
+                        pkr = i32::from(zp.tile_pkr_q8[id]);
+                        (dz, cm, cf) = (i32::from(zp.tile_dz_q2[id]), zc, pkr);
                     }
                 }
             }
@@ -1225,9 +3007,9 @@ impl Gr4FrontierController {
                 let num = ((imax(i32::from(z.roi_w_q6), 6) * sw * (102 + pkr)) >> 6)
                     * (102 + i32::from(z.hv_q8));
                 (z_dz[nz], z_sig[nz], z_pkr[nz]) = (dz as i16, sig as i16, pkr as u8);
-                z_w[nz] = imax(sdiv_pos(num >> 2, ((sig * sig) >> 4) + 36), 1);
+                z_w[nz] = sdiv_pos(num >> 2, ((sig * sig) >> 4) + 36).max(1);
                 if pkr >= tp + 18 && cm * 4 >= tc * 5 {
-                    fgm |= (1 << nz) | if has_s && on_s { 0x200 } else { 0 };
+                    fgm |= (1 << nz) | ((u16::from(has_s && on_s)) << 9);
                 }
                 max_c = imax(max_c, cm);
                 nz += 1;
@@ -1240,38 +3022,40 @@ impl Gr4FrontierController {
         {
             return pl_ok && !(has_s && nz > 0 && (fgm & 0x200) == 0);
         }
-        let (mut bw, mut pm, mut pdz, mut i) = (0i32, 0i32, 0i32, 0usize);
-        while i < 9 {
-            if i < nz {
-                let d = i32::from(z_dz[i]);
-                let (cw, cm, _) = Self::cluster(&z_dz, &z_w, nz, d);
-                if cw > bw {
-                    (bw, pm, pdz) = (cw, cm, d);
+        let (mut bw, mut pm, mut pdz, mut pw, mut bim, sfg) =
+            (0i32, 0i32, 0i32, 0i32, false, (fgm & 0x200) != 0);
+        let mut pass = 0u8;
+        while pass < 2 {
+            let wm = ((bw >> 4) * (i32::from(self.cfg.tune.fg_ratio_q8) >> u8::from(sfg))) >> 4;
+            let mut i = 0usize;
+            while i < nz {
+                let j = i & 15;
+                let d = i32::from(z_dz[j]);
+                if pass == 0 {
+                    let (cw, cm, _) = Self::cluster(&z_dz, &z_w, nz, d);
+                    if cw > bw {
+                        (bw, pw, pm, pdz) = (cw, cw, cm, d);
+                    }
+                } else if ((fgm >> j) & 1) != 0 && d > pm + 124 {
+                    let (cw, cm, cnt) = Self::cluster(&z_dz, &z_w, nz, d);
+                    if (cnt >= 2 || sfg)
+                        && (cw >= wm || (cnt >= 2 && z_pkr[j] >= 104 && (cnt as usize) * 4 >= nz))
+                        && cm > pm + 116
+                    {
+                        (pdz, pm, pw, bim) = (d, cm, cw, true);
+                    }
                 }
+                i += 1;
             }
-            i += 1;
+            pass += 1;
         }
-        let (mut pw, mut bim, sfg) = (bw, false, (fgm & 0x200) != 0);
-        let w_min = ((bw >> 4) * (i32::from(self.cfg.tune.fg_ratio_q8) >> u8::from(sfg))) >> 4;
-        i = 0;
-        while i < 9 {
-            if i < nz && ((fgm >> i) & 1) != 0 && i32::from(z_dz[i]) > pm + 124 {
-                let d = i32::from(z_dz[i]);
-                let (cw, cm, cnt) = Self::cluster(&z_dz, &z_w, nz, d);
-                let sat2 = cnt >= 2 && z_pkr[i] >= 104 && (cnt as usize) * 4 >= nz;
-                if (cnt >= 2 || sfg) && (cw >= w_min || sat2) && cm > pm + 116 {
-                    (pdz, pm, pw, bim) = (d, cm, cw, true);
-                }
-            }
-            i += 1;
-        }
-        let (mut siv, mut wpkr) = (0i32, 0i32);
-        i = 0;
-        while i < 9 {
-            if i < nz && (i32::from(z_dz[i]) - pdz).abs() <= 136 {
-                let si = i32::from(z_sig[i]);
+        let (mut siv, mut wpkr, mut i) = (0i32, 0i32, 0usize);
+        while i < nz {
+            let j = i & 15;
+            if (i32::from(z_dz[j]) - pdz).abs() <= 136 {
+                let si = i32::from(z_sig[j]);
                 siv += sdiv_pos(65_536, imax((si * si) >> 4, 9));
-                wpkr += z_w[i] * i32::from(z_pkr[i]);
+                wpkr += z_w[j] * i32::from(z_pkr[j]);
             }
             i += 1;
         }
@@ -1280,27 +3064,24 @@ impl Gr4FrontierController {
         if !bim && pl_ok {
             let (pd, ps) = (i32::from(self.pm_dz_q2), i32::from(self.pm_sig_q2));
             if (pd - pm).abs() <= 128 {
-                let (wt, wp) = (
-                    sdiv_pos(65_536, tsig * tsig),
-                    sdiv_pos(58_982, imax(ps * ps, 192)),
-                );
+                let (wt, wp) = ((siv >> 4).max(1), sdiv_pos(58_982, imax(ps * ps, 192)));
                 pm = sdiv_pos(wt * pm + wp * pd, wt + wp);
                 tsig = iclamp(sdiv_pos(256, isqrt_u32((wt + wp) as u32) as i32), 12, 380);
-            } else if fr.ev_q4 <= 13 && nz <= 3 && mpkr < 141 {
+            } else if (raw_ms && (ps < tsig || (fr.ev_q4 <= 24 && nz <= 3)))
+                || (fr.ev_q4 <= 13 && nz <= 3 && mpkr < 141)
+            {
                 (pm, tsig) = (pd, ps);
             }
         }
-        let tsec = if (self.bits & 0x80) != 0 {
+        let tsec = (if (self.bits & 0x80) != 0 {
             192
         } else {
             imax(220 - mpkr, 0)
-        } as u8;
+        }) as u8;
+        self.pm_sec_q8 = self.pm_sec_q8.max(tsec);
         (self.pm_dz_q2, self.pm_sig_q2, self.pm_c_q6) =
             (pm as i16, tsig as i16, imin(max_c, 32_000) as i16);
-        if tsec > self.pm_sec_q8 {
-            self.pm_sec_q8 = tsec;
-        }
-        self.bits |= 0x10 | if bim { 0x20 } else { 0 };
+        self.bits |= 0x10 | (u8::from(bim) << 5);
         true
     }
 
@@ -1322,7 +3103,7 @@ impl Gr4FrontierController {
             let dm = pulses_to_q2(dp);
             if dm.abs() >= if same { 260 } else { 720 } {
                 let g = sdiv_nz((i32::from(self.prev_pdaf_dz_q2) - raw) << 10, dm);
-                if (778..=1_311).contains(&g) {
+                if (g.wrapping_sub(778) as u32) <= 533 {
                     let h2 = (dm >> 2) * (dm >> 2);
                     let nv = ((pvs * pvs + ps * ps) >> 4) + if same { 1 } else { 401 };
                     let (si, inf) = (
@@ -1340,56 +3121,44 @@ impl Gr4FrontierController {
         }
         if self.rg() >= 4 && ok {
             let z = pulses_to_q2(co - i32::from(self.ctx.inf_pulse)) + i32::from(self.pm_dz_q2);
-            // Unified causal integration-midpoint timestamp (`0.25 ms` ticks relative to S1 `t=0`):
-            // on `on_s1` cached pre-S1 frames `frame_age_q2 = u + 0.5*exp` (measured from `t=0`);
-            // on all live deliveries (`observe_pre_s1` and post-S1 `step`) `frame_age_q2` is the
-            // integration-to-delivery age measured from `fr.timestamp_q2`.
-            let t_ref = if fr.is_pre_s1_cached {
+            let t = (if fr.is_pre_s1_cached {
                 0
             } else {
                 fr.timestamp_q2
-            };
-            let t = t_ref - i32::from(fr.frame_age_q2);
+            }) - i32::from(fr.frame_age_q2);
             let dt = t - self.kf_t_q2;
-            if (self.bits & 4) != 0 && (12..=1_280).contains(&dt) {
+            if (self.bits & 4) == 0 {
+                (self.kf_z_q2, self.kf_t_q2, self.bits) = (z, t, self.bits | 4);
+            } else if (dt.wrapping_sub(12) as u32) <= 1_268 {
                 let m = (dp.abs() * if self.slope_info > 260 { 15 } else { 40 }) >> 4;
-                let sz = imax(
-                    isqrt_u32((ps * ps + pvs * pvs + m * m + if same { 256 } else { 5_440 }) as u32)
-                        as i32,
-                    20,
-                );
-                let dz = z - self.kf_z_q2;
-                let zsc = sdiv_pos((dz - ((self.kf_v_q10 * dt) >> 10)).abs() << 6, sz);
-                let dz_sc = sdiv_pos(dz.abs() << 6, sz);
-                let (v, gt) = (
+                let sz = (isqrt_u32(
+                    (ps * ps + pvs * pvs + m * m + if same { 256 } else { 5_440 }) as u32,
+                ) as i32)
+                    .max(20);
+                let (dz, gt) = (z - self.kf_z_q2, i32::from(self.cfg.tune.kalman_gate_q6));
+                let (zsc, dzs, v) = (
+                    sdiv_pos((dz - ((self.kf_v_q10 * dt) >> 10)).abs() << 6, sz),
+                    sdiv_pos(dz.abs() << 6, sz),
                     sdiv_pos(dz << 10, dt),
-                    i32::from(self.cfg.tune.kalman_gate_q6),
                 );
+                let same_v = (v ^ self.kf_v_q10) >= 0;
+                let cf = i32::from(self.kf_conf_q8);
                 if v.abs() <= 2_253 && zsc >= gt {
-                    if ps <= 76
-                        && (zsc >= gt + 92 || ((v ^ self.kf_v_q10) >= 0 && self.kf_v_q10 != 0))
-                    {
+                    if ps <= 76 && (zsc >= gt + 92 || (same_v && self.kf_v_q10 != 0)) {
                         self.kf_v_q10 = iclamp((self.kf_v_q10 * 102 + v * 154) >> 8, -1_843, 2_048);
-                        self.kf_conf_q8 = imin(
-                            i32::from(self.kf_conf_q8) + sdiv_pos(dz.abs() * 141, sz),
-                            255,
-                        ) as u8;
+                        self.kf_conf_q8 = imin(cf + sdiv_pos(dz.abs() * 141, sz), 255) as u8;
                     } else {
                         (self.kf_v_q10, self.kf_conf_q8) =
                             (iclamp((v * 115) >> 8, -1_229, 1_434), 64);
                     }
-                } else if zsc < 70 && dz_sc >= gt && ps <= 84 && (v ^ self.kf_v_q10) >= 0 {
-                    // Constant-velocity motion confirmed on-prediction: refine velocity & reinforce.
+                } else if zsc < 70 && dzs >= gt && ps <= 84 && same_v {
                     self.kf_v_q10 = iclamp((self.kf_v_q10 * 179 + v * 77) >> 8, -1_843, 2_048);
-                    self.kf_conf_q8 = imin(i32::from(self.kf_conf_q8) + 40, 255) as u8;
-                } else if dz_sc < 70 {
-                    // Stationary target (`|dz| < 1.1σ`): gently decay residual velocity toward 0.
-                    self.kf_v_q10 = (self.kf_v_q10 * 90) >> 8;
-                    self.kf_conf_q8 = ((i32::from(self.kf_conf_q8) * 102) >> 8) as u8;
+                    self.kf_conf_q8 = imin(cf + 40, 255) as u8;
+                } else if dzs < 70 {
+                    (self.kf_v_q10, self.kf_conf_q8) =
+                        ((self.kf_v_q10 * 90) >> 8, ((cf * 102) >> 8) as u8);
                 }
                 (self.kf_z_q2, self.kf_t_q2) = (z, t);
-            } else if (self.bits & 4) == 0 {
-                (self.kf_z_q2, self.kf_t_q2, self.bits) = (z, t, self.bits | 4);
             }
         }
         (
@@ -1416,10 +3185,7 @@ impl Gr4FrontierController {
 
     #[inline(never)]
     fn cdaf(&self, fr: &Gr4FrontierFrame<'_>) -> (u32, u32) {
-        if self.stage != ST_SWEEP
-            && self.subj_tile_mask != SubjectHint::ALL_TILES_MASK
-            && fr.cdaf_subj_sd > 0
-        {
+        if self.subj_tile_mask != SubjectHint::ALL_TILES_MASK && fr.cdaf_subj_sd > 0 {
             (fr.cdaf_subj_hi, fr.cdaf_subj_sd)
         } else {
             (fr.cdaf_hi, fr.cdaf_sd)
@@ -1433,13 +3199,13 @@ impl Gr4FrontierController {
             return false;
         }
         let (hi, sd) = self.cdaf(fr);
-        let rs = luma_rescale(self.ref_fv_hi, self.ref_luma_q14, fr.cdaf_luma_q14);
+        let rs = push_sw_luma(self.ref_fv_hi, self.ref_luma_q14, fr.cdaf_luma_q14);
         !fv_ge_q8(
             hi.saturating_add(sd.max(self.ref_fv_sd).saturating_mul(5) >> 1),
             rs,
             184,
         ) || (fr.gyro_q8 <= 28
-            && self.pm_sec_q8 >= self.cfg.tune.periodic_sec_q8.saturating_sub(6)
+            && i32::from(self.pm_sec_q8) + 6 >= i32::from(self.cfg.tune.periodic_sec_q8)
             && mv >= 14
             && !fv_ge_q8(hi, rs, 317))
     }
@@ -1447,23 +3213,35 @@ impl Gr4FrontierController {
     /// `F2` Fisher-info-per-ms EV/contrast-adaptive PDAF mode selector (`c_q6 < 0` => idle LV).
     #[inline(never)]
     fn pdaf_pm(&self, ev_q4: i16, c_q6: i32) -> u8 {
-        let (evq, f2) = (i32::from(ev_q4), self.rg() >= 2 && c_q6 >= 0);
+        let (evq, rg) = (i32::from(ev_q4), if c_q6 >= 0 { self.rg() } else { 0 });
+        let f2 = rg >= 2;
         if self.ctx.l1_unlocked && c_q6 >= 0 {
-            let ee = evq - if f2 && c_q6 > 0 && c_q6 < 256 { 20 } else { 0 };
-            if ee
-                >= if f2 {
-                    i32::from(self.cfg.tune.sm23_ev_q4)
+            let lc = f2 && c_q6 > 0 && c_q6 < 256;
+            let ee = evq
+                - if lc {
+                    20
+                } else if rg >= 7 {
+                    -5
                 } else {
-                    51
-                }
-            {
-                return pack_mode(3, 0);
-            }
-            if f2 && ee >= 12 {
-                return pack_mode(2, 0);
+                    0
+                };
+            let th = if f2 {
+                i32::from(self.cfg.tune.sm23_ev_q4)
+            } else {
+                51
+            };
+            if ee >= th || (f2 && ee >= 12) {
+                return pack_mode(2 + u8::from(ee >= th), 0);
             }
         }
-        let s = if evq >= if f2 { -3 } else { 16 } {
+        let s = if evq
+            >= if !f2 {
+                16
+            } else if rg >= 7 {
+                -5
+            } else {
+                -3
+            } {
             0
         } else if evq >= if f2 { -24 } else { -16 } {
             1
@@ -1479,14 +3257,14 @@ impl Gr4FrontierController {
     fn no_pdaf(fr: &Gr4FrontierFrame<'_>) -> bool {
         let (mut m, mut i) = (0u8, 0usize);
         while i < 9 {
-            if i < fr.n_tiles as usize && (fr.tiles[i].flags & 1) != 0 {
-                let z = fr.tiles[i];
-                m |=
-                    1 | if z.contrast_q6 >= 160 || z.hv_q8 > 2 {
-                        2
-                    } else {
-                        0
-                    } | if z.hv_q8 >= 56 { 4 } else { 0 };
+            if i >= fr.n_tiles as usize {
+                break;
+            }
+            let z = fr.tiles[i];
+            if (z.flags & 1) != 0 {
+                m |= 1
+                    | (u8::from(z.contrast_q6 >= 160 || z.hv_q8 > 2) << 1)
+                    | (u8::from(z.hv_q8 >= 56) << 2);
             }
             i += 1;
         }
@@ -1496,69 +3274,63 @@ impl Gr4FrontierController {
     /// Unified phase-driven SPRT lock / `F4` fly-by mid-slew / 1-shot finish / verify command.
     #[inline(never)]
     fn slew(&mut self, fr: &Gr4FrontierFrame<'_>, vd: u8) -> Gr4CaveCmd {
-        let (aq, co, init, tol) = (
+        let (aq, co, init, tol, dz0, sig, sec, kc, psec) = (
             self.aq(),
             Self::cur_opt(fr),
             vd == 0,
-            self.tol_q2(fr.shooting_ap_q4),
-        );
-        let (dz0, sig, sec) = (
+            self.sw_tol(fr.shooting_ap_q4),
             i32::from(self.pm_dz_q2),
             i32::from(self.pm_sig_q2),
             self.pm_sec_q8,
+            self.kf_conf_q8,
+            self.cfg.tune.periodic_sec_q8,
         );
-        let vpm = if init {
-            self.pdaf_pm(fr.ev_q4, i32::from(self.pm_c_q6))
+        let (vpm, dt, damp) = if init {
+            let m = self.pdaf_pm(fr.ev_q4, i32::from(self.pm_c_q6));
+            (
+                m,
+                (if (m >> 4) == 3 { 60 } else { 96 }) + ((dz0.abs() * 59) >> 10),
+                if self.slope_info < 200 {
+                    i32::from(self.cfg.tune.slew_damp_q8)
+                } else {
+                    256
+                },
+            )
         } else {
-            PM_NONE_U8
-        };
-        let sm23 = (vpm >> 4) == 3;
-        let dt = if !init {
-            if dz0.abs() > tol {
-                40
-            } else {
-                0
-            }
-        } else {
-            (if sm23 { 60 } else { 96 }) + ((dz0.abs() * 59) >> 10)
-        };
-        let damp = if init && self.slope_info < 200 {
-            i32::from(self.cfg.tune.slew_damp_q8)
-        } else {
-            256
+            (PM_NONE_U8, if dz0.abs() > tol { 40 } else { 0 }, 256)
         };
         let dz = ((dz0 * damp) >> 8) + self.lead(fr.frame_age_q2, dt);
-        let adz = dz.abs();
-        let clean = sec < self.cfg.tune.periodic_sec_q8 && (self.bits & 0x20) == 0;
+        let (adz, clean) = (dz.abs(), sec < psec && (self.bits & 0x20) == 0);
         let lock = if !init {
-            adz <= self.mal(tol, 269, -38) && (sig <= ((tol * 294) >> 8) || aq < 90)
+            adz <= self.mal(tol, 269, -38) && (sig * 256 <= tol * 294 || aq < 90)
         } else {
             (clean
                 && fr.gyro_q8 <= 20
-                && self.kf_conf_q8 < 102
+                && kc < 102
                 && aq < 200
                 && adz <= self.mal(tol, 243, -42)
                 && sig <= self.mal(tol, 230, -34))
                 || (sec < 220
-                    && self.kf_conf_q8 < 141
+                    && kc < 141
                     && adz + self.mal(sig, 166, 230) <= tol
-                    && (sig <= (tol >> 1) || i32::from(self.post_gap_q6) >= self.al(108, 224))
-                    && (aq < 230 || adz + sig <= ((tol * 184) >> 8)))
+                    && (sig * 2 <= tol || i32::from(self.post_gap_q6) >= self.al(108, 224))
+                    && (aq < 230 || (adz + sig) * 256 <= tol * 184))
         };
         if lock {
             return cmd_status(3);
         }
         let tgt = self.dz_opt(co, dz);
-        let (dp, adp) = (tgt - co, (tgt - co).abs());
+        let dp = tgt - co;
+        let adp = dp.abs();
         if !init && dp == 0 {
             return cmd_status(3);
         }
-        let (sfl, fbm) = (dp != 0 && (dp > 0) == fr.motor_near, (vpm >> 4) >= 2);
+        let (sfl, vm) = (dp != 0 && (dp > 0) == fr.motor_near, vpm >> 4);
         let mv = u8::from(aq >= 20) + u8::from(aq >= 90) + u8::from(aq >= 204);
         let fin = if vd >= mv {
             true
         } else if !init {
-            adz <= ((tol * 614) >> 8) && !(self.kf_conf_q8 >= 141 && aq >= 102 && vd == 1)
+            adz * 256 <= tol * 614 && !(kc >= 141 && aq >= 102 && vd == 1)
         } else {
             let sm = (adp * if self.slope_info > 260 { 12 } else { 35 }) >> 4;
             let lv = if sfl || aq < 13 || (aq >= 87 && dp < 0) {
@@ -1569,9 +3341,9 @@ impl Gr4FrontierController {
             let psd = isqrt_u32((sig * sig + sm * sm + lv) as u32) as i32;
             let stp = fr.shooting_ap_q4 >= 80;
             clean
-                && (self.kf_conf_q8 < 128 || aq < 13)
+                && (kc < 128 || aq < 13)
                 && (aq < 204 || stp)
-                && (aq < 72 || adp <= 7 || (stp && adp <= 28))
+                && (aq < 72 || adp <= if stp { 28 } else { 7 })
                 && (if aq < 13 {
                     (psd * 116) >> 8
                 } else {
@@ -1579,22 +3351,17 @@ impl Gr4FrontierController {
                 }) <= tol
         };
         if fin {
-            return self.mcmd(fr, tgt, 2, !sfl && aq >= 68, true, PM_NONE_U8);
+            return self.mcmd(fr, tgt, 2, !sfl && aq >= 68, PM_NONE_U8);
         }
-        if init
-            && self.rg() >= 4
-            && fbm
-            && sec < self.cfg.tune.periodic_sec_q8
-            && adp >= if sm23 { 16 } else { 26 }
-        {
+        if init && self.rg() >= 4 && vm >= 2 && sec < psec && adp >= if vm == 3 { 16 } else { 26 } {
             let ws = adp - iclamp((adp * 72) >> 8, 6, 120);
             if adp - ws >= 5 && ws >= 10 {
                 (self.stage, self.flyby_opt) = (ST_FLYBY_MID, tgt as i16);
-                return self.mcmd(fr, co + if dp > 0 { ws } else { -ws }, 25, false, true, vpm);
+                return self.mcmd(fr, co + if dp > 0 { ws } else { -ws }, 25, false, vpm);
             }
         }
         (self.stage, self.st_a) = (ST_VERIFY, vd + 1);
-        self.mcmd(fr, tgt, 1, !sfl && aq >= 215 && vd + 1 >= mv, true, vpm)
+        self.mcmd(fr, tgt, 1, !sfl && aq >= 215 && vd + 1 >= mv, vpm)
     }
 
     // =========================================================================
@@ -1624,24 +3391,22 @@ impl Gr4FrontierController {
         } else {
             2_000
         };
-        let op = if f3 && evq >= 19 && (m & 15) == 0 {
-            25
-        } else {
-            9
-        };
+        let op = 9 | (u8::from(f3 && evq >= 19 && (m & 15) == 0) << 4);
         self.mcmd_p(fr, tgt, op, 0, pps.min(cap), m)
     }
 
     #[inline(never)]
     fn push_sw(&mut self, fr: &Gr4FrontierFrame<'_>) -> (u32, u32) {
-        let (hi, sd) = self.cdaf(fr);
+        // Always use full-ROI CDAF across both `start_sw` seed `idx=0` and `step_sw` `idx>=1`.
+        let (hi, sd) = (fr.cdaf_hi, fr.cdaf_sd);
         let idx = self.sweep_len as usize;
         if idx == 0 {
             self.sweep_lo0 = fr.cdaf_lo;
         } else if idx == 1 && self.sweep_seed_luma_q14 > 0 {
             let l = fr.cdaf_luma_q14;
-            self.sweep_hi[0] = luma_rescale(self.sweep_hi[0], self.sweep_seed_luma_q14, l);
-            self.sweep_lo0 = luma_rescale(self.sweep_lo0, self.sweep_seed_luma_q14, l);
+            let sl0 = self.sweep_seed_luma_q14;
+            self.sweep_hi[0] = push_sw_luma(self.sweep_hi[0], sl0, l);
+            self.sweep_lo0 = push_sw_luma(self.sweep_lo0, sl0, l);
             self.sweep_seed_luma_q14 = 0;
         }
         if idx < MAX_SWEEP_SAMPLES {
@@ -1656,27 +3421,28 @@ impl Gr4FrontierController {
     #[inline(never)]
     fn start_sw(&mut self, fr: &Gr4FrontierFrame<'_>, nopdaf: bool) -> Gr4CaveCmd {
         (self.sweep_len, self.sweep_seed_luma_q14) = (0, 0);
-        let (evq, f3) = (i32::from(fr.ev_q4), self.rg() >= 3);
-        let ok = self.ctx.l1_unlocked || !f3;
-        self.cdaf_pm = if evq >= 82 {
+        let (evq, rg) = (i32::from(fr.ev_q4), self.rg());
+        let f3 = rg >= 3;
+        let low =
+            rg >= 7 && evq >= 36 && fr.cdaf_sd > 0 && !fv_ge_q8(fr.cdaf_hi, fr.cdaf_sd, 3_072);
+        let evs = evq - if low { 32 } else { 0 };
+        self.cdaf_pm = if evs >= 82 {
             pack_mode(4, 0)
-        } else if evq >= 50 && ok {
-            pack_mode(3, 0)
-        } else if evq >= 22 && ok {
-            pack_mode(2, 0)
+        } else if evs >= 22 && (self.ctx.l1_unlocked || !f3) {
+            pack_mode(2 + u8::from(evs >= 50), 0)
         } else if f3 {
             pack_mode(
                 0,
-                if evq >= -6 {
+                if evs >= -6 {
                     0
-                } else if evq >= -35 {
+                } else if evs >= -35 {
                     1
                 } else {
                     3
                 },
             )
         } else {
-            pack_mode(1, u8::from(evq < -8))
+            pack_mode(1, u8::from(evs < -8))
         };
         if fr.gyro_q8 <= 26 && (!fr.is_pre_s1_cached || (f3 && fr.cdaf_luma_q14 >= 256)) {
             let _ = self.push_sw(fr);
@@ -1688,22 +3454,15 @@ impl Gr4FrontierController {
             co + 16,
             GR4_SOFT_MAX_PULSE,
         );
-        let mut dir: i8 = if co - inf <= 22 || mx - co < co - inf {
+        let mut dir: i8 = if co - inf <= 22 || mx + inf < 2 * co {
             1
         } else {
             -1
         };
-        if !nopdaf
-            && self.subj_conf_q8 >= 154
-            && fr.subj_height_q8 >= 8
-            && (fr.subj_is_head || fr.subj_height_q8 < 158)
-            && co - inf > 12
-            && mx - co > 12
-        {
-            let g = inf
-                + ((i32::from(fr.subj_height_q8) * if fr.subj_is_head { 178 } else { 24 }) >> 8);
-            if (g - co).abs() >= 10 {
-                dir = if g >= co { 1 } else { -1 };
+        if !nopdaf && self.subj_conf_q8 >= 154 && co - inf > 12 && mx - co > 12 {
+            let dp = inf + Self::subj_ext(fr) - co;
+            if dp >= -co + inf && dp.abs() >= 10 {
+                dir = if dp >= 0 { 1 } else { -1 };
             }
         }
         let st = if f3 {
@@ -1721,7 +3480,7 @@ impl Gr4FrontierController {
 
     #[inline(never)]
     fn step_sw(&mut self, fr: &Gr4FrontierFrame<'_>) -> Gr4CaveCmd {
-        let (mut dir, mut drops, sf, f3) = (self.sw_dir, self.st_a, self.st_b, self.rg() >= 3);
+        let (dir, mut drops, sf, f3) = (self.sw_dir, self.st_a, self.st_b, self.rg() >= 3);
         let (fine, flp) = ((sf & SW_FINE) != 0, (sf & SW_FLIPPED) != 0);
         if (sf & SW_NOPDAF) == 0
             && fr.pdaf_enabled
@@ -1747,7 +3506,7 @@ impl Gr4FrontierController {
         );
         let (mut bhi, mut flr, mut bi, mut i) = (0u32, u32::MAX, 0usize, 0usize);
         while i < n {
-            let v = self.sweep_hi[i];
+            let v = self.sweep_hi[i & 31];
             if v > bhi {
                 (bhi, bi) = (v, i);
             }
@@ -1759,11 +3518,13 @@ impl Gr4FrontierController {
         let wsh = 32u32
             .saturating_sub((bhi | sd | (fr.cdaf_lo >> 2)).leading_zeros())
             .saturating_sub(14);
+        let f7_sw = self.rg() >= 7;
         let (mut esd, mut wsq, mut wn) = (imax((sd >> wsh) as i32, 1), 0i32, 0i32);
         i = 1;
         while i < n {
             if i + 2 <= bi || i >= bi + 3 {
-                let d = ((self.sweep_hi[i] >> wsh) as i32) - ((self.sweep_hi[i - 1] >> wsh) as i32);
+                let d = ((self.sweep_hi[i & 31] >> wsh) as i32)
+                    - ((self.sweep_hi[(i - 1) & 31] >> wsh) as i32);
                 wsq += (d * d) >> 1;
                 wn += 1;
             }
@@ -1784,7 +3545,10 @@ impl Gr4FrontierController {
             i32::from(self.cfg.tune.flyby_step_p),
             i32::from(self.sweep_p[0]),
         );
-        if !fine && fr.ev_q4 <= 3 && n >= 7 && net < esd * 3 {
+        if !fine
+            && net < esd * 3
+            && ((fr.ev_q4 <= 3 && n >= 7) || (f7_sw && fr.ev_q4 <= 8 && fr.timestamp_q2 >= 2_280))
+        {
             return cmd_status(4);
         }
         if f3 && !flp && !fine && n == 2 {
@@ -1834,21 +3598,29 @@ impl Gr4FrontierController {
             mx
         };
         let nxt = iclamp(co + i32::from(dir) * step, inf, dmax);
-        let rail = (nxt - co).abs() < 3;
-        if !flp && !fine && rail && drops < need && n + 4 < MAX_SWEEP_SAMPLES {
-            dir = -dir;
-            let alt = iclamp(sp + i32::from(dir) * step, inf, mx);
+        let (rail, f7f) = ((nxt - co).abs() < 3, f7_sw && fr.ev_q4 >= 8);
+        let low = (net << 8) < esd * prom;
+        if !flp
+            && !fine
+            && drops < need
+            && (f7f || n + 4 < MAX_SWEEP_SAMPLES)
+            && (rail || (f7f && n + 2 >= MAX_SWEEP_SAMPLES && low))
+        {
+            let alt = iclamp(sp - i32::from(dir) * step, inf, mx);
             if (alt - co).abs() >= 6 && alt != sp {
-                return self.sw_cmd(fr, alt, dir, 0, sf | SW_FLIPPED);
+                if f7f && bi != 0 && low {
+                    self.sweep_len = 1;
+                }
+                return self.sw_cmd(fr, alt, -dir, 0, sf | SW_FLIPPED);
             }
         }
         if drops < need && !rail && n + 2 < MAX_SWEEP_SAMPLES {
             return self.sw_cmd(fr, nxt, dir, drops, sf);
         }
-        let end = bi == 0 || bi + 1 == n;
+        let e = u8::from(bi == 0 || bi + 1 == n);
         if (bi + 1 == n && !fine)
-            || (net << 8) < esd * if end { prom * 2 } else { prom }
-            || (net << 8) < bh * self.al(if end { 168 } else { 108 }, 38)
+            || (net << 8) < esd * (prom << e)
+            || (net << 8) < bh * self.al(108 + 60 * i32::from(e), 38)
         {
             return cmd_status(4);
         }
@@ -1860,13 +3632,11 @@ impl Gr4FrontierController {
         i = 0;
         while i < n {
             let dx = i32::from(self.sweep_p[i]) * 4 - xm;
-            let adx = dx.abs();
-            if ((self.sweep_near >> i) & 1) == pfl && (12..=152).contains(&adx) {
+            if ((self.sweep_near >> i) & 1) == pfl && dx.abs() >= 12 && dx.abs() <= 152 {
                 let y = imax((self.sweep_hi[i] >> wsh) as i32 - fl, imax(net >> 4, 1));
                 if dx < 0 && dx > u0 {
                     (u0, yl) = (dx, y);
-                }
-                if dx > 0 && dx < u2 {
+                } else if dx > 0 && dx < u2 {
                     (u2, yr) = (dx, y);
                 }
             }
@@ -1874,7 +3644,11 @@ impl Gr4FrontierController {
         }
         let mut pf = xm;
         if yl > 0 && yr > 0 && net > 0 {
-            let (d0, d2) = (sdiv_pos((net - yl) << 8, yl), sdiv_pos((net - yr) << 8, yr));
+            #[inline(never)]
+            fn sw_cmd_ld(net: i32, y: i32) -> i32 {
+                sdiv_pos((net - y) << 8, y)
+            }
+            let (d0, d2) = (sw_cmd_ld(net, yl), sw_cmd_ld(net, yr));
             let den = 2 * (u2 * d0 - u0 * d2);
             if den.abs() >= 4 {
                 pf += iclamp(sdiv_nz(u2 * u2 * d0 - u0 * u0 * d2, den), u0 >> 1, u2 >> 1);
@@ -1885,50 +3659,54 @@ impl Gr4FrontierController {
             self.sweep_len = 0;
             return self.sw_cmd(fr, fit - 12, 1, 0, sf | SW_FLIPPED | SW_FINE);
         }
-        self.mcmd(fr, fit, 2, true, pfl != 0, PM_NONE_U8)
+        self.mcmd_p(fr, fit, 2, 1 | ((pfl as u8) << 1), self.pps(), PM_NONE_U8)
     }
 
     // =========================================================================
     // Public zero-alloc, zero-FPU bare-metal A7RTOS RO-cave entrypoints
     // =========================================================================
 
+    #[inline]
+    pub const fn subj_tile_mask(&self) -> u16 {
+        self.subj_tile_mask
+    }
+
     pub fn observe_pre_s1_cave(&mut self, fr: &Gr4FrontierFrame<'_>) -> Gr4CaveCmd {
-        let sm9 = matches!(fr.sensor_mode, Gr4SensorMode::Sm9Lv60);
-        if self.rg() < 6 {
-            if self.rg() >= 4 && sm9 && fr.gyro_q8 <= 26 {
-                self.sync_subj(fr, false);
-                if self.fuse_pdaf(fr)
-                    && (self.bits & 0x20) == 0
-                    && self.pm_sec_q8 < 180
-                    && self.pm_sig_q2 <= 128
-                {
-                    self.track(fr);
-                }
+        let (sm9, pre) = (
+            matches!(fr.sensor_mode, Gr4SensorMode::Sm9Lv60),
+            self.cfg.rung.has_f6(),
+        );
+        if !sm9 || fr.gyro_q8 > if pre { 14 } else { 26 } || (!pre && self.rg() < 4) {
+            if pre {
+                (self.pre_s1_agree, self.pre_s1_prev_tgt) = (0, CAVE_NO_VIA);
             }
             return cmd_status(4);
         }
-        if !sm9 || fr.gyro_q8 > 14 {
-            self.pre_s1_agree = 0;
-            return cmd_status(4);
-        }
         // Enforce `GR4_PRE_S1_MIN_STABLE_MS` (`100 ms` = 6 × `16.675 ms` stationary `SM=9` slots)
-        // and release the `10 s` rolling duty bucket once a full silent `10 s` window has elapsed
-        // since the last move (guaranteeing `<= 250 ms` active coil inside every sliding `10 s`).
-        let prev_stable = self.pre_s1_agree;
-        let stable = prev_stable.saturating_add(fr.svr.saturating_add(1).min(8));
-        self.pre_s1_agree = stable;
-        let since_last = fr.timestamp_q2.saturating_sub(self.pre_s1_last_q2);
-        if self.pre_s1_duty_q2 > 0 && since_last >= PRE_S1_DUTY_WIN_Q2 {
-            self.pre_s1_duty_q2 = 0;
-        }
-        if since_last < PRE_S1_PERIOD_Q2 {
-            return cmd_status(4);
+        // and release the `10 s` rolling duty bucket once a full silent `10 s` window has elapsed.
+        let mut stable = 0u8;
+        if pre {
+            stable = self
+                .pre_s1_agree
+                .saturating_add(fr.svr.saturating_add(1).min(8));
+            self.pre_s1_agree = stable;
+            let dt = fr.timestamp_q2.saturating_sub(self.pre_s1_last_q2);
+            if self.pre_s1_duty_q2 > 0 && dt >= PRE_S1_DUTY_WIN_Q2 {
+                self.pre_s1_duty_q2 = 0;
+            }
+            if dt < PRE_S1_PERIOD_Q2 {
+                return cmd_status(4);
+            }
         }
         self.sync_subj(fr, false);
-        let (ok, co) = (self.fuse_pdaf(fr), Self::cur_opt(fr));
+        let ok = self.fuse_pdaf(fr);
         if ok && (self.bits & 0x20) == 0 && self.pm_sec_q8 < 180 && self.pm_sig_q2 <= 128 {
             self.track(fr);
         }
+        if !pre {
+            return cmd_status(4);
+        }
+        let co = Self::cur_opt(fr);
         let tgt = self.dz_opt(
             co,
             i32::from(self.pm_dz_q2) + self.lead(fr.frame_age_q2, 112),
@@ -1945,23 +3723,25 @@ impl Gr4FrontierController {
         let ok2 = (self.pre_s1_prev_tgt != CAVE_NO_VIA
             && (tgt - i32::from(self.pre_s1_prev_tgt)).abs() <= 8)
             || (self.pm_sig_q2 <= 68 && self.pm_sec_q8 < 176)
-            || (matches!(fr.zaf, Some(z) if z.stacked_slots >= 2) && self.pm_sig_q2 <= 92);
+            || (self.zaf_meta(fr, 1).1 >= 2 && self.pm_sig_q2 <= 92);
         self.pre_s1_prev_tgt = tgt as i16;
         if stable < PRE_S1_STABLE_SLOTS || !ok2 {
             return cmd_status(4);
         }
-        let cmd = self.mcmd(fr, tgt, 1, true, true, PM_NONE_U8);
+        let cmd = self.mcmd(fr, tgt, 1, true, PM_NONE_U8);
         let (cm, tm, vp) = (
             i32::from(fr.commanded_pulse),
             i32::from(cmd.target_pulse()),
-            cmd.via_pulse(),
+            i32::from(cmd.via_pulse()),
         );
-        let (legs, mdp) = if vp != CAVE_NO_VIA {
-            (2, (i32::from(vp) - cm).abs() + (tm - i32::from(vp)).abs())
+        let hv = vp != i32::from(CAVE_NO_VIA);
+        let mdp = if hv {
+            (vp - cm).abs() + (tm - vp).abs()
         } else {
-            (1, (tm - cm).abs())
+            (tm - cm).abs()
         };
-        let tq = legs * SETTLE_RAMP_Q2 + sdiv_pos(mdp * 4_000, i32::from(cmd.max_pps()));
+        let tq =
+            (1 + i32::from(hv)) * SETTLE_RAMP_Q2 + sdiv_pos(mdp * 4_000, i32::from(cmd.max_pps()));
         if mdp < GR4_PRE_S1_DEADBAND_PULSES
             || i32::from(self.pre_s1_duty_q2) + tq > PRE_S1_MAX_DUTY_Q2
         {
@@ -1970,47 +3750,48 @@ impl Gr4FrontierController {
         self.pre_s1_duty_q2 += tq as i16;
         (self.pre_s1_last_q2, self.pre_s1_agree, self.pre_s1_prev_tgt) =
             (fr.timestamp_q2, 0, CAVE_NO_VIA);
-        let mut i = 0usize;
-        while i < FRONTIER_POST_BINS {
-            self.log_post[i] = ((i32::from(self.log_post[i]) * 3) >> 3) as i16;
-            i += 1;
+        for lp in &mut self.log_post {
+            *lp = ((*lp as i32 * 3) >> 3) as i16;
         }
         cmd
     }
 
     pub fn on_s1_cave(&mut self, cached_lv: Option<&Gr4FrontierFrame<'_>>) -> Gr4CaveCmd {
         (self.stage, self.st_a, self.st_b) = (ST_ACQUIRE, 0, 0);
-        let mut wpm = PM_NONE_U8;
-        if let Some(fr) = cached_lv {
-            self.latch(fr);
-            let lim = if fr.ev_q4 >= 32 {
-                168
-            } else if fr.ev_q4 >= -16 {
-                340
-            } else {
-                1_240
-            };
-            if fr.gyro_q8 <= 31 && fr.frame_age_q2 <= lim {
-                return self.step_acq(fr, true);
-            }
-            if self.rg() >= 2 && fr.ev_q4 >= i16::from(self.cfg.tune.sm23_ev_q4) {
-                wpm = self.pdaf_pm(fr.ev_q4, 512);
-            }
+        let Some(fr) = cached_lv else {
+            return cmd_wait(PM_NONE_U8, 1);
+        };
+        self.latch(fr);
+        let lim = if fr.ev_q4 >= 32 {
+            168
+        } else if fr.ev_q4 >= -16 {
+            340
+        } else {
+            1_240
+        };
+        if fr.gyro_q8 <= 31 && fr.frame_age_q2 <= lim {
+            return self.step_acq(fr, true);
         }
-        cmd_wait(wpm, 1)
+        let w = if self.rg() >= 2 && fr.ev_q4 >= i16::from(self.cfg.tune.sm23_ev_q4) {
+            self.pdaf_pm(fr.ev_q4, 512)
+        } else {
+            PM_NONE_U8
+        };
+        cmd_wait(w, 1)
     }
 
     pub fn step_cave(&mut self, fr: &Gr4FrontierFrame<'_>) -> Gr4CaveCmd {
         self.step_count = self.step_count.saturating_add(1);
         self.latch(fr);
         if self.step_count > 36 {
-            return cmd_status(4);
-        }
-        self.sync_subj(fr, false);
-        match self.stage {
-            ST_ACQUIRE => self.step_acq(fr, false),
-            ST_SWEEP => self.step_sw(fr),
-            _ => self.step_ver(fr),
+            cmd_status(4)
+        } else if self.stage == ST_ACQUIRE {
+            self.step_acq(fr, false)
+        } else if self.stage == ST_SWEEP {
+            self.step_sw(fr)
+        } else {
+            self.sync_subj(fr, false);
+            self.step_ver(fr)
         }
     }
 
@@ -2023,84 +3804,104 @@ impl Gr4FrontierController {
 
     #[inline(never)]
     fn step_acq(&mut self, fr: &Gr4FrontierFrame<'_>, at_s1: bool) -> Gr4CaveCmd {
-        let (waits, boosts, probed) = (self.st_a, self.st_b & 3, (self.st_b & 4) != 0);
+        let (w1, sb, sv, co) = (self.st_a + 1, self.st_b, fr.svr, Self::cur_opt(fr));
         self.sync_subj(fr, at_s1);
         if self.ref_fv_hi == 0 {
             (self.ref_fv_hi, self.ref_fv_sd) = self.cdaf(fr);
             (self.ref_fv_lo, self.ref_luma_q14, self.ref_opt) =
-                (fr.cdaf_lo, fr.cdaf_luma_q14, Self::cur_opt(fr) as i16);
+                (fr.cdaf_lo, fr.cdaf_luma_q14, co as i16);
         }
         if Self::no_pdaf(fr) {
             return self.start_sw(fr, true);
         }
-        let (evq, aq, f2, ok) = (
+        let (evq, aq, f2s, ok) = (
             i32::from(fr.ev_q4),
             self.aq(),
-            self.rg() >= 2,
+            self.rg() >= 2 && fr.gyro_q8 < 26,
             self.fuse_pdaf(fr),
         );
-        let (cst, pc) = match fr.zaf {
-            Some(z) => (z.stacked_slots, i32::from(z.pooled_c_q6)),
-            None => (1, 0),
-        };
-        if f2 && fr.gyro_q8 < 26 {
-            let cap = (1
+        let (f7, cst, pc) = self.zaf_meta(fr, 1);
+        if f2s {
+            let cap = 1
                 + u8::from(evq <= -20 && aq >= 48)
                 + u8::from(evq <= -32 && aq >= 120)
-                + ((aq + 12) >> 5) as u8)
-                .min(8);
+                + ((aq + 12) >> 5) as u8;
             let lim = if evq > 56 {
                 2
             } else if evq > 8 {
                 4
-            } else if fr.svr >= 7 {
-                5
-            } else if fr.svr >= 3 {
-                7
+            } else if sv >= 7 {
+                if f7 {
+                    1 + (((aq + 16) * 15) >> 10) as u8
+                } else {
+                    5
+                }
+            } else if sv >= 3 {
+                if f7 {
+                    2 + (imax(aq - 8, 0) >> 6) as u8
+                } else {
+                    7
+                }
             } else {
                 8
             };
-            let mst = cap.min(lim);
-            let tc = self.mal(
-                (i32::from(self.cfg.tune.pooled_c_q6) * i32::from(self.cfg.tune.stack_scale_q8))
-                    >> 8,
-                269,
-                97,
-            );
-            let want = if !ok {
-                evq <= 45 || (pc >= 80 && evq <= 120)
-            } else {
-                evq <= 13
-                    && i32::from(self.pm_sig_q2) > self.al(120, -36)
-                    && i32::from(self.pm_c_q6) < tc
-            };
-            if cst < mst && waits + 1 < mst && want {
-                let spm = self.pdaf_pm(fr.ev_q4, pc);
-                let sw =
-                    evq < -6 && fr.svr < 3 && spm != pack_mode(mode_to_u8(fr.sensor_mode), fr.svr);
-                self.st_a = waits + 1;
-                return cmd_wait(if sw { spm } else { PM_NONE_U8 }, 1);
+            let (mst, n_obs) = (cap.min(lim), if sv >= 3 { w1 } else { cst });
+            if n_obs < mst && (f7 || w1 < mst) {
+                let want = if !ok {
+                    !(f7 && n_obs >= 2 && pc < self.al(186, -20))
+                        && (evq <= 45 || (pc >= 80 && evq <= 120))
+                } else if evq <= if f7 { 4 } else { 13 }
+                    && i32::from(self.pm_sig_q2) > self.al(if f7 { 128 } else { 120 }, -36)
+                {
+                    let tc = if f7 {
+                        self.al(456, 120)
+                    } else {
+                        self.mal(
+                            (i32::from(self.cfg.tune.pooled_c_q6)
+                                * i32::from(self.cfg.tune.stack_scale_q8))
+                                >> 8,
+                            269,
+                            97,
+                        )
+                    };
+                    i32::from(self.pm_c_q6) < tc
+                } else {
+                    false
+                };
+                if want {
+                    let spm = self.pdaf_pm(fr.ev_q4, pc);
+                    let sw = evq < -6 && sv < 3 && spm != pack_mode(mode_to_u8(fr.sensor_mode), sv);
+                    self.st_a = w1;
+                    return cmd_wait(if sw { spm } else { PM_NONE_U8 }, 1);
+                }
             }
         }
         if ok {
             self.track(fr);
             return self.slew(fr, 0);
         }
-        if f2
+        if f2s
             && evq <= 10
             && aq >= 56
-            && fr.gyro_q8 < 26
             && matches!(fr.sensor_mode, Gr4SensorMode::Sm9Lv60)
-            && boosts < 2
+            && (sb & 3) < 2
         {
-            let ns = (fr.svr << 1) | 1;
-            if ns <= 3 || (ns == 7 && evq <= -24 && (evq >= -68 || pc >= 56)) {
-                (self.st_a, self.st_b) = (0, (self.st_b & 4) | (boosts + 1));
+            let ns = (sv << 1) | 1;
+            if ns <= 3
+                || (ns == 7
+                    && evq <= -24
+                    && (evq >= if f7 { -54 } else { -68 }
+                        || (pc >= if f7 { 156 } else { 56 } && (!f7 || aq >= 96))))
+            {
+                (self.st_a, self.st_b) = (0, sb + 1);
                 return cmd_wait(pack_mode(0, ns), 1);
             }
         }
-        if !probed && evq >= -53 && (evq < -8 || fv_ge_q8(self.ref_fv_lo, self.ref_fv_sd, 563)) {
-            let (co, inf) = (Self::cur_opt(fr), i32::from(self.ctx.inf_pulse));
+        if (sb & 4) == 0
+            && evq >= -53
+            && (evq < -8 || fv_ge_q8(self.ref_fv_lo, self.ref_fv_sd, 563))
+        {
+            let inf = i32::from(self.ctx.inf_pulse);
             let rel = co - inf;
             let jr = if self.ctx.macro_mode && rel < 120 {
                 128
@@ -2109,19 +3910,29 @@ impl Gr4FrontierController {
             } else if evq >= -13 && rel < 48 {
                 92
             } else {
-                -1
+                rel
             };
-            if jr >= 0 && (inf + jr - co).abs() >= 24 {
+            if (jr - rel).abs() >= 24 {
                 (self.st_a, self.st_b) = (0, 6);
-                let m = if evq >= 8 {
-                    self.pdaf_pm(fr.ev_q4, 384)
-                } else {
-                    PM_NONE_U8
-                };
-                return self.mcmd(fr, inf + jr, 1, false, true, m);
+                return self.mcmd(
+                    fr,
+                    inf + jr,
+                    1,
+                    false,
+                    if evq >= 8 {
+                        self.pdaf_pm(fr.ev_q4, 384)
+                    } else {
+                        PM_NONE_U8
+                    },
+                );
             }
         }
-        if evq <= -19 {
+        if evq <= -19
+            || (f7
+                && sv >= 3
+                && (self.bits & 0x80) == 0
+                && !fv_ge_q8(self.ref_fv_hi, self.ref_fv_sd, 2_048))
+        {
             cmd_status(4)
         } else {
             self.start_sw(fr, false)
@@ -2130,7 +3941,16 @@ impl Gr4FrontierController {
 
     #[inline(never)]
     fn step_ver(&mut self, fr: &Gr4FrontierFrame<'_>) -> Gr4CaveCmd {
-        let (vd, co, ok) = (self.st_a, Self::cur_opt(fr), self.fuse_pdaf(fr));
+        let (vd, co, evq, sv, aq, f2, ok) = (
+            self.st_a,
+            Self::cur_opt(fr),
+            i32::from(fr.ev_q4),
+            fr.svr,
+            self.aq(),
+            self.rg() >= 2,
+            self.fuse_pdaf(fr),
+        );
+        let (f7, cst, _) = self.zaf_meta(fr, 8);
         if self.stage == ST_FLYBY_MID {
             let mok = ok && self.pm_sec_q8 < 200;
             let goal = if mok {
@@ -2142,18 +3962,22 @@ impl Gr4FrontierController {
             } else {
                 i32::from(self.flyby_opt)
             };
-            let dp = goal - co;
+            let (dp, sig) = (goal - co, i32::from(self.pm_sig_q2));
             let same = (dp >= 0 && fr.motor_near) || (dp <= 0 && !fr.motor_near);
-            let sig = i32::from(self.pm_sig_q2);
             if same
                 && mok
-                && self.pm_sec_q8 < self.cfg.tune.periodic_sec_q8.min(148)
+                && self.pm_sec_q8
+                    < self
+                        .cfg
+                        .tune
+                        .periodic_sec_q8
+                        .min(if self.rg() >= 7 { 176 } else { 148 })
                 && !self.veto(fr)
                 && dp.abs() <= 50
-                && self.mal(sig, 212, 168) <= self.tol_q2(fr.shooting_ap_q4)
-                && (self.aq() < 204 || (dp.abs() <= 24 && sig <= 24))
+                && self.mal(sig, 212, 168) <= self.sw_tol(fr.shooting_ap_q4)
+                && (aq < 204 || (dp.abs() <= 24 && sig <= 24))
             {
-                return self.mcmd(fr, goal, 2, false, true, PM_NONE_U8);
+                return self.mcmd(fr, goal, 2, false, PM_NONE_U8);
             }
             (self.stage, self.st_a) = (ST_VERIFY, 1);
             return self.mcmd(
@@ -2161,40 +3985,44 @@ impl Gr4FrontierController {
                 goal,
                 1,
                 !same,
-                true,
                 self.pdaf_pm(fr.ev_q4, i32::from(self.pm_c_q6)),
             );
         }
-        if ok && self.vetoed_opt == CAVE_NO_VIA && self.veto(fr) {
+        self.st_a = vd + 1;
+        if ok && (self.bits & 0x20) == 0 && self.vetoed_opt == CAVE_NO_VIA && self.veto(fr) {
             self.vetoed_opt = co as i16;
-            if (self.bits & 0x40) != 0 && self.pm_alt_q2.abs() >= 96 && vd <= 1 {
-                self.st_a = vd + 1;
-                return self.mcmd(
+            return if (self.bits & 0x40) != 0 && self.pm_alt_q2.abs() >= 96 && vd <= 1 {
+                self.mcmd(
                     fr,
                     self.dz_opt(co, i32::from(self.pm_alt_q2)),
                     1,
                     true,
-                    true,
                     PM_NONE_U8,
-                );
-            }
-            return self.start_sw(fr, false);
+                )
+            } else {
+                self.start_sw(fr, false)
+            };
         }
-        let (evq, cst) = (
-            i32::from(fr.ev_q4),
-            match fr.zaf {
-                Some(z) => z.stacked_slots,
-                None => 8,
-            },
-        );
         if !ok {
             if vd <= 1 && !matches!(fr.sensor_mode, Gr4SensorMode::Sm9Lv60) {
-                self.st_a = vd + 1;
                 return cmd_wait(self.pdaf_pm(fr.ev_q4, -1), 1);
             }
-            if self.rg() >= 2 && evq <= 8 && vd <= 1 && cst < 3 {
-                self.st_a = vd + 1;
-                return cmd_wait(PM_NONE_U8, 2 + u8::from(evq <= -19 && self.aq() >= 102));
+            let more = if !f7 {
+                cst < 3
+            } else if sv >= 7 {
+                evq <= -24
+            } else {
+                cst < (4 << u8::from(sv >= 3))
+            };
+            if f2 && evq <= 8 && vd <= 1 + u8::from(f7 && sv <= 3) && more {
+                return cmd_wait(
+                    PM_NONE_U8,
+                    if f7 && sv >= 3 {
+                        1
+                    } else {
+                        2 + u8::from(evq <= -19 && aq >= 102)
+                    },
+                );
             }
             if let Some(zp) = fr.zaf {
                 let z0 = (2 * i32::from(zp.taps_q10[24])
@@ -2211,38 +4039,84 @@ impl Gr4FrontierController {
                     if pdz.abs() <= 272 && zp.pooled_sig_q2 <= 204 {
                         let g = self.dz_opt(co, sdiv_pos(pdz << 10, i32::from(self.slope_q10)));
                         if (g - co).abs() >= 2 {
-                            return self.mcmd(fr, g, 2, true, true, PM_NONE_U8);
+                            return self.mcmd(fr, g, 2, true, PM_NONE_U8);
                         }
                     }
                     return cmd_status(3);
                 }
             }
             let (hi, sd) = self.cdaf(fr);
-            let rs = luma_rescale(self.ref_fv_hi, self.ref_luma_q14, fr.cdaf_luma_q14);
-            if fv_ge_q8(hi, sd, 1_792) && fv_ge_q8(hi, rs, 358) {
-                return cmd_status(3);
-            }
-            return if evq >= 3 && vd <= 2 {
+            let rs = push_sw_luma(self.ref_fv_hi, self.ref_luma_q14, fr.cdaf_luma_q14);
+            return if fv_ge_q8(hi, sd, 1_792) && fv_ge_q8(hi, rs, 358) {
+                cmd_status(3)
+            } else if evq >= 3 && vd <= 2 {
                 self.start_sw(fr, false)
             } else {
                 cmd_status(4)
             };
         }
-        if self.rg() >= 2
+        if f2
             && evq <= -10
-            && self.aq() >= 88
+            && aq >= 88
             && vd <= 1
             && self.pm_sig_q2 > 34
-            && cst < 3
+            && cst < if f7 { 4 } else { 3 }
         {
-            self.st_a = vd + 1;
             return cmd_wait(
                 PM_NONE_U8,
-                2 + u8::from(self.aq() >= 180 && self.pm_sig_q2 > 52),
+                if f7 && sv >= 3 {
+                    1
+                } else {
+                    2 + u8::from(aq >= 180 && self.pm_sig_q2 > 52)
+                },
             );
         }
         self.track(fr);
         self.slew(fr, vd)
+    }
+
+    /// Evaluates `+F7` multi-scale raw pyramid and upgrades `zaf` in-place via
+    /// [`Gr4RawPyramidEst::to_zaf49`] (no-op on `F1..F6` or non-PDAF frames).
+    #[inline]
+    pub fn upgrade_zaf_with_raw(
+        &mut self,
+        fr: &Gr4FrontierFrame<'_>,
+        raw: Option<&Gr4ZafRawStrips>,
+        base: Option<&Gr4FrontierZaf49>,
+        at_s1: bool,
+    ) -> Option<Gr4FrontierZaf49> {
+        if self.rg() < 7 || !fr.pdaf_enabled || Self::no_pdaf(fr) {
+            return None;
+        }
+        let rw = raw?;
+        if let Some(zp) = base {
+            if zp.sat_q8 >= 136 || zp.asym_q8 >= 116 {
+                return Some(
+                    Gr4RawPyramidEst {
+                        stack_n: rw.stack_n.clamp(1, 8),
+                        ..Gr4RawPyramidEst::EMPTY
+                    }
+                    .to_zaf49(Some(zp)),
+                );
+            }
+        }
+        self.sync_subj(fr, at_s1);
+        let z = gr4_correlate_raw_strips(rw, self.subj_tile_mask, RAW_PYR_FULL).to_zaf49(base);
+        // When raw pyramid stays sub-threshold, fall back to a clean hardware PDSP
+        // `ZafCorrelation` read if present (`fuse_zaf` enforces the full Studentized `m3` gate;
+        // never overrides an active raw lock or raw periodic veto).
+        if (z.stacked_slots & ZAF49_FLAG_RAW_VALID) == 0 && z.sec_q8 < 224 {
+            if let Some(zp) = base {
+                let st = zp.stacked_slots & 0x0f;
+                if (zp.pooled_c_q6 >= 184 || (st >= 3 && zp.pooled_c_q6 >= 96))
+                    && zp.sec_q8 < 220
+                    && zp.sat_q8 < 120
+                {
+                    return Some(*zp);
+                }
+            }
+        }
+        Some(z)
     }
 
     pub fn observe_pre_s1_frame(&mut self, fr: &Gr4FrontierFrame<'_>) -> Option<PreS1MotorCmd> {
@@ -2474,26 +4348,57 @@ impl crate::gr4::Gr4AfController for Gr4FrontierController {
         self.cfg.rung.has_f6()
     }
 
+    fn uses_zaf_raw_strips(&self) -> bool {
+        self.cfg.rung.has_f7()
+    }
+
     fn reset(&mut self, ctx: &Gr4ControllerContext) {
         self.reset_with_ctx(Gr4FrontierCtx::from_controller_ctx(ctx));
     }
 
     fn observe_pre_s1(&mut self, obs: &crate::gr4::AfFrameObs) -> Option<PreS1MotorCmd> {
-        let zaf = obs.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
-        self.observe_pre_s1_frame(&Gr4FrontierFrame::from_obs(obs, zaf.as_ref()))
+        let mut zaf = obs.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
+        let probe = Gr4FrontierFrame::from_obs(obs, None);
+        if let Some(rz) =
+            self.upgrade_zaf_with_raw(&probe, obs.zaf_raw.as_deref(), zaf.as_ref(), false)
+        {
+            zaf = Some(rz);
+        }
+        self.observe_pre_s1_frame(&Gr4FrontierFrame {
+            zaf: zaf.as_ref(),
+            ..probe
+        })
     }
 
     fn on_s1(&mut self, cached_lv: Option<&crate::gr4::AfFrameObs>) -> Gr4AfCommand {
-        let zaf = cached_lv
-            .and_then(|o| o.zaf_profile.as_ref())
-            .map(Gr4FrontierZaf49::from_profile);
-        let fr = cached_lv.map(|o| Gr4FrontierFrame::from_obs(o, zaf.as_ref()));
-        self.on_s1_frame(fr.as_ref())
+        let Some(o) = cached_lv else {
+            return self.on_s1_frame(None);
+        };
+        let mut zaf = o.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
+        let probe = Gr4FrontierFrame::from_obs(o, None);
+        if let Some(rz) =
+            self.upgrade_zaf_with_raw(&probe, o.zaf_raw.as_deref(), zaf.as_ref(), true)
+        {
+            zaf = Some(rz);
+        }
+        self.on_s1_frame(Some(&Gr4FrontierFrame {
+            zaf: zaf.as_ref(),
+            ..probe
+        }))
     }
 
     fn step(&mut self, obs: &crate::gr4::AfFrameObs) -> Gr4AfCommand {
-        let zaf = obs.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
-        self.step_frame(&Gr4FrontierFrame::from_obs(obs, zaf.as_ref()))
+        let mut zaf = obs.zaf_profile.as_ref().map(Gr4FrontierZaf49::from_profile);
+        let probe = Gr4FrontierFrame::from_obs(obs, None);
+        if let Some(rz) =
+            self.upgrade_zaf_with_raw(&probe, obs.zaf_raw.as_deref(), zaf.as_ref(), false)
+        {
+            zaf = Some(rz);
+        }
+        self.step_frame(&Gr4FrontierFrame {
+            zaf: zaf.as_ref(),
+            ..probe
+        })
     }
 }
 
@@ -2508,20 +4413,21 @@ mod cave_abi {
     #![deny(improper_ctypes_definitions)]
 
     use super::{
-        gr4_frontier_state_bytes, Gr4CaveCmd, Gr4FrontierCaveConfig, Gr4FrontierController,
-        Gr4FrontierCtx, Gr4FrontierFrame,
+        gr4_correlate_raw_strips, gr4_frontier_state_bytes, Gr4CaveCmd, Gr4FrontierCaveConfig,
+        Gr4FrontierController, Gr4FrontierCtx, Gr4FrontierFrame, Gr4FrontierZaf49,
     };
-    use crate::gr4::{decode_core3_seqlock_q16, Core3PriorQ16, Core3SeqlockRead};
+    use crate::gr4::{decode_core3_seqlock_q16, Core3PriorQ16, Core3SeqlockRead, Gr4ZafRawStrips};
 
-    /// Initializes a caller-owned `380 B` [`Gr4FrontierController`] RW DRAM instance.
+    /// Initializes a caller-owned `380 B` [`Gr4FrontierController`] RW DRAM instance safely
+    /// without assuming initialized input memory (`MaybeUninit` is `#[repr(transparent)]`,
+    /// wire-identical to `*mut Gr4FrontierController`, `0` `unsafe`).
     #[no_mangle]
     pub extern "C" fn gr4_cave_init(
-        st: &mut Gr4FrontierController,
+        st: &mut core::mem::MaybeUninit<Gr4FrontierController>,
         cfg: &Gr4FrontierCaveConfig,
         ctx: &Gr4FrontierCtx,
     ) {
-        *st = Gr4FrontierController::new_cave(*cfg);
-        st.reset_with_ctx(*ctx);
+        Gr4FrontierController::init_into(st, *cfg, *ctx);
     }
 
     /// Runs one opt-in gyro-gated Mode-0 pre-S1 (`F6`) tick and returns an `8 B` `r0:r1` command.
@@ -2581,6 +4487,22 @@ mod cave_abi {
     pub extern "C" fn gr4_cave_state_bytes() -> u32 {
         gr4_frontier_state_bytes() as u32
     }
+
+    /// Runs standalone `+F7` 4-scale `R1 BoxLpRowPool` (`B ∈ {1,2,4,8}`, `K <= 8`) coherent raw
+    /// `u16` `ZafWaveData` pyramid correlation + Knapp-Carter `σ_d` + `3×3` near-cluster bimodal
+    /// selection and packs a wire-compatible [`Gr4FrontierZaf49`] into caller-owned `out` for
+    /// direct consumption by `gr4_cave_{pre_s1,on_s1,step}` (`0` float/FPU/alloc/unsafe;
+    /// links standalone in `PYRAMID_RO_EXT` `0x54412000..0x54415200 <= 12,800 B`).
+    #[no_mangle]
+    pub extern "C" fn gr4_cave_raw_pyramid(
+        raw: &Gr4ZafRawStrips,
+        base: Option<&Gr4FrontierZaf49>,
+        subj_mask: u16,
+        mode_flags: u8,
+        out: &mut Gr4FrontierZaf49,
+    ) {
+        *out = gr4_correlate_raw_strips(raw, subj_mask, mode_flags).to_zaf49(base);
+    }
 }
 
 #[cfg(test)]
@@ -2609,9 +4531,9 @@ mod tests {
     fn frontier_r2_kalman_constant_vel_pre_s1_stable_duty_and_overflow_guards() {
         // P2-3: `luma_rescale` saturates to `u32::MAX` (never wraps), and `cluster` avoids `i32`
         // overflow on worst-case large weights and defocus offsets.
-        assert_eq!(luma_rescale(1_000_000_000, 5_000, 15_000), u32::MAX);
-        let dzs = [12_000i16; 9];
-        let ws = [1_000_000i32; 9];
+        assert_eq!(push_sw_luma(1_000_000_000, 5_000, 15_000), u32::MAX);
+        let dzs = [12_000i16; 16];
+        let ws = [1_000_000i32; 16];
         let (sw, mean, k) = Gr4FrontierController::cluster(&dzs, &ws, 9, 11_950);
         assert_eq!((sw, mean, k), (9_000_000, 12_000, 9));
 
@@ -2726,5 +4648,215 @@ mod tests {
             1,
             "continuous LV must resume after 10 s window"
         );
+    }
+
+    #[test]
+    fn frontier_m2d_raw_pyramid_bimodal_periodic_clip_and_ac1_carryovers() {
+        use crate::gr4::{GR4_ZAF_U16_CLIP, GR4_ZAF_U16_PEDESTAL};
+
+        // AC1(a): `start_sw` seeds `sweep_hi[0]` from full-ROI `cdaf_hi` (consistent with `step_sw`),
+        // fast gyro pan resets `pre_s1_prev_tgt = CAVE_NO_VIA`, and `gr4_cave_init` safely initializes
+        // an uninitialized `MaybeUninit<Gr4FrontierController>` slot.
+        let cfg7 = Gr4FrontierCaveConfig {
+            tune: Gr4FrontierTuneQ::DEFAULT,
+            alpha_q8: 128,
+            rung: Gr4FrontierRung::F7RawPyramid,
+            cold_temp: false,
+        };
+        #[cfg(feature = "cave-abi")]
+        {
+            let mut slot = core::mem::MaybeUninit::<Gr4FrontierController>::uninit();
+            cave_abi::gr4_cave_init(&mut slot, &cfg7, &Gr4FrontierCtx::DEFAULT_GR4);
+            assert_eq!(
+                cave_abi::gr4_cave_state_bytes() as usize,
+                gr4_frontier_state_bytes()
+            );
+        }
+        let mut ctl = Gr4FrontierController::new_cave(cfg7);
+        let base_fr = Gr4FrontierFrame {
+            zaf: None,
+            tiles: [Gr4FrontierTile::ZERO; 9],
+            timestamp_q2: 0,
+            cdaf_hi: 12_345,
+            cdaf_lo: 8_000,
+            cdaf_sd: 400,
+            cdaf_subj_hi: 99_999,
+            cdaf_subj_sd: 100,
+            frame_age_q2: 20,
+            cdaf_luma_q14: 8_192,
+            commanded_pulse: 100,
+            ev_q4: 64,
+            gyro_q8: 4,
+            blur_q2: 0,
+            subj_tile_mask: 0x0010,
+            shooting_ap_q4: 45,
+            n_tiles: 0,
+            motor_near: true,
+            sensor_mode: Gr4SensorMode::Sm9Lv60,
+            svr: 0,
+            pdaf_enabled: true,
+            is_pre_s1_cached: false,
+            subj_conf_q8: 230,
+            subj_height_q8: 0,
+            subj_is_head: true,
+        };
+        let _ = ctl.start_sw(&base_fr, true);
+        assert_eq!(ctl.sweep_hi[0], 12_345);
+
+        let mut f6 = Gr4FrontierController::new_cave(Gr4FrontierCaveConfig {
+            rung: Gr4FrontierRung::F7PreS1Mode0,
+            ..cfg7
+        });
+        f6.pre_s1_prev_tgt = 150;
+        f6.pre_s1_agree = 5;
+        let pan_fr = Gr4FrontierFrame {
+            gyro_q8: 40,
+            ..base_fr
+        };
+        let _ = f6.observe_pre_s1_cave(&pan_fr);
+        assert_eq!((f6.pre_s1_agree, f6.pre_s1_prev_tgt), (0, CAVE_NO_VIA));
+
+        let mk_base = |stack_n: u8| -> Gr4ZafRawStrips {
+            let mut r = Gr4ZafRawStrips::EMPTY;
+            r.strip_w = 124;
+            r.roi_w = 76;
+            r.half_lag_pad = 24;
+            r.max_lag = 24;
+            r.rpt_full = 3;
+            r.rpt_active = 3;
+            r.stack_n = stack_n;
+            r.stacked_slots = stack_n;
+            r.valid_ring_slots = stack_n;
+            r.in_box_mask = 0x01ff;
+            r.k_pd_q6 = 1_588;
+            r.clip_u16 = GR4_ZAF_U16_CLIP;
+            r
+        };
+        let hash_noise = |s: u32| -> i32 {
+            let mut x = s.wrapping_mul(0x9e37_79b1).wrapping_add(0x85eb_ca6b);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0xc2b2_ae35);
+            x ^= x >> 16;
+            ((x & 0x7ff) as i32) - 1_024
+        };
+
+        // AC2(b): multi-scale box-LP + coherent K=4 recovers true +7 px shift under heavy shot/read
+        // noise where unpooled B=1 fails or carries far larger uncertainty.
+        let mut dark = mk_base(4);
+        let ped = GR4_ZAF_U16_PEDESTAL * 4;
+        for row in 0..9usize {
+            for x in 0..124usize {
+                let sig = |u: i32| -> i32 {
+                    let a = if (u - 42).abs() <= 10 {
+                        360 * (11 - (u - 42).abs())
+                    } else {
+                        0
+                    };
+                    let b = if (u - 82).abs() <= 8 {
+                        -320 * (9 - (u - 82).abs())
+                    } else {
+                        0
+                    };
+                    (a + b) >> 2
+                };
+                let nl = hash_noise((row * 1_009 + x) as u32) * 3 / 2;
+                let nr = hash_noise((row * 1_009 + x + 99_991) as u32) * 3 / 2;
+                let idx = row * 124 + x;
+                dark.left_sum[idx] = (ped + 6_000 + sig(x as i32) + nl).max(0) as u32;
+                dark.right_sum[idx] = (ped + 6_000 + sig(x as i32 - 7) + nr).max(0) as u32;
+            }
+        }
+        let est_ms = gr4_correlate_raw_strips(&dark, 0x01ff, RAW_PYR_MULTISCALE);
+        let est_b1 = gr4_correlate_raw_strips(&dark, 0x01ff, 0);
+        assert!(est_ms.valid() && est_ms.selected_b >= 2);
+        assert!(
+            (i32::from(est_ms.defocus_q2) - 7 * 99).abs() <= 140,
+            "multi-scale defocus_q2={} (expected ~695)",
+            est_ms.defocus_q2
+        );
+        assert!(
+            !est_b1.valid()
+                || est_ms.z_peak_q5 > est_b1.z_peak_q5
+                || est_ms.sigma_q2 < est_b1.sigma_q2
+        );
+
+        // AC2(c)-1: bimodal 3x3 near-cluster selects foreground center column (+10 px) over strong
+        // background left/right columns (-8 px) and sets `RAW_PYR_FLAG_NEAR` + `alt_defocus_q2`.
+        let mut bim = mk_base(1);
+        let fpat =
+            |u: i32| -> i32 { (hash_noise((u + 1_000) as u32) + hash_noise((u + 999) as u32)) * 2 };
+        for row in 0..9usize {
+            for x in 0..124usize {
+                let xi = x as i32;
+                let lv = if (48..76).contains(&xi) {
+                    fpat(xi + 500)
+                } else {
+                    2 * fpat(xi)
+                };
+                let rv = if (58..86).contains(&xi) {
+                    fpat(xi - 10 + 500)
+                } else {
+                    2 * fpat(xi + 8)
+                };
+                let idx = row * 124 + x;
+                bim.left_sum[idx] = (GR4_ZAF_U16_PEDESTAL + 12_000 + lv).max(0) as u32;
+                bim.right_sum[idx] = (GR4_ZAF_U16_PEDESTAL + 12_000 + rv).max(0) as u32;
+            }
+        }
+        let eb = gr4_correlate_raw_strips(&bim, 0x01ff, RAW_PYR_FULL);
+        assert!(eb.valid() && eb.near_used(), "eb={eb:?}");
+        assert!(
+            eb.defocus_q2 > 600 && eb.roi_defocus_q2 < 0,
+            "near-cluster must pick +10 px FG over -8 px BG: {eb:?}"
+        );
+
+        // AC2(c)-2: periodic high-contrast stripes set `is_periodic()` without `u8` overflow.
+        let mut per = mk_base(1);
+        for row in 0..9usize {
+            for x in 0..124usize {
+                let sq = |u: i32| if u.rem_euclid(12) < 6 { 9_000 } else { -9_000 };
+                let idx = row * 124 + x;
+                per.left_sum[idx] = (GR4_ZAF_U16_PEDESTAL + 14_000 + sq(x as i32)) as u32;
+                per.right_sum[idx] = (GR4_ZAF_U16_PEDESTAL + 14_000 + sq(x as i32 - 3)) as u32;
+            }
+        }
+        let ep = gr4_correlate_raw_strips(&per, 0x01ff, RAW_PYR_FULL);
+        assert!(ep.periodic_alias() && ep.sec_q8 >= 200, "ep={ep:?}");
+
+        // AC2(c)-3: specular-clipped tile (>= GR4_ZAF_U16_CLIP = 48,497) excluded while clean tiles
+        // lock; 100%-clipped ROI returns `EMPTY` (`!is_valid()`).
+        let mut spec = mk_base(1);
+        for row in 0..9usize {
+            for x in 0..124usize {
+                let idx = row * 124 + x;
+                if row < 3 && (24..50).contains(&x) {
+                    spec.left_sum[idx] = 60_000;
+                    spec.right_sum[idx] = 60_000;
+                    spec.set_left_clip(row, x);
+                    spec.set_right_clip(row, x);
+                } else {
+                    spec.left_sum[idx] =
+                        (GR4_ZAF_U16_PEDESTAL + 12_000 + fpat(x as i32)).max(0) as u32;
+                    spec.right_sum[idx] =
+                        (GR4_ZAF_U16_PEDESTAL + 12_000 + fpat(x as i32 - 5)).max(0) as u32;
+                }
+            }
+        }
+        let es = gr4_correlate_raw_strips(&spec, 0x01ff, RAW_PYR_FULL);
+        assert!(
+            es.valid() && (i32::from(es.defocus_q2) - 5 * 99).abs() <= 80,
+            "es={es:?}"
+        );
+        let mut all_clip = mk_base(1);
+        for row in 0..9usize {
+            for x in 0..124usize {
+                let idx = row * 124 + x;
+                all_clip.left_sum[idx] = u32::from(GR4_ZAF_U16_CLIP) + 500;
+                all_clip.right_sum[idx] = u32::from(GR4_ZAF_U16_CLIP) + 500;
+                all_clip.set_left_clip(row, x);
+                all_clip.set_right_clip(row, x);
+            }
+        }
+        assert!(!gr4_correlate_raw_strips(&all_clip, 0x01ff, RAW_PYR_FULL).valid());
     }
 }

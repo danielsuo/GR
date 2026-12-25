@@ -1143,6 +1143,45 @@ impl LayeredScenePatch {
         }
     }
 
+    /// Renders noiseless sparse 1D split-pupil L/R PDAF strips with physical microlens pupil
+    /// baseline scale `phase_gain_scale` (`1.0` nominal; domain-randomized `[0.88, 1.12]` scales
+    /// every depth layer's split-pupil disparity directly in forward optics with zero truth leak).
+    pub fn render_pdaf_strips_with_gain(
+        &self,
+        z_lens_um: f64,
+        aperture_f: f64,
+        phase_gain_scale: f64,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let g = &self.geom;
+        let gain = phase_gain_scale.clamp(0.25, 4.0);
+        let psfs: Vec<(PsfKernel, bool)> = self
+            .layers
+            .iter()
+            .map(|ly| {
+                let dz = (ly.z_ext_um - z_lens_um) * gain;
+                let r = g.blur_radius_px(&self.optics, aperture_f, dz);
+                (PsfKernel::for_radius(r), dz >= 0.0)
+            })
+            .collect();
+        let taps = gaussian_taps_7(g.system_sigma_px(&self.optics, aperture_f));
+        let pw = g.pdaf_w();
+        let in_pw = pw + 2 * GAUSS_PAD;
+        let pcx0 = g.pad_x() - g.pdaf_half_lag() - GAUSS_PAD;
+        let n_rows = self.pdaf_rows.len();
+        let mut pdaf_left = vec![0.0f32; n_rows * pw];
+        let mut pdaf_right = vec![0.0f32; n_rows * pw];
+        let mut raw_l = vec![0.0f32; in_pw];
+        let mut raw_r = vec![0.0f32; in_pw];
+        let mut scratch = SplitScratch::new(in_pw);
+        for (ri, &ry) in self.pdaf_rows.iter().enumerate() {
+            let cy = g.pad_y() + ry;
+            self.composite_split_row(&psfs, (pcx0, cy), &mut raw_l, &mut raw_r, &mut scratch);
+            apply_gauss_1d_row(&raw_l, &taps, &mut pdaf_left[ri * pw..(ri + 1) * pw]);
+            apply_gauss_1d_row(&raw_r, &taps, &mut pdaf_right[ri * pw..(ri + 1) * pw]);
+        }
+        (pdaf_left, pdaf_right)
+    }
+
     /// Renders full 2D `(full, left, right)` linear-radiance images over `roi_w * roi_h`
     /// (for PSF centroid verification, bokeh inspection, and diagnostic visualization).
     pub fn render_full_and_pupils(&self, z_lens_um: f64, aperture_f: f64) -> RenderedPupils2d {
@@ -1275,5 +1314,22 @@ impl CachedPatchRenderer {
         ));
         let mut guard = self.cache.lock().expect("render cache mutex poisoned");
         Arc::clone(guard.entry(optical_pulse).or_insert(rendered))
+    }
+
+    /// Renders noiseless 1D L/R PDAF strips at `optical_pulse` with physical split-pupil baseline
+    /// scale `phase_gain_scale` (`None` outside the sensor's PDAF coverage rectangle).
+    pub fn pdaf_strips_at_pulse_with_gain(
+        &self,
+        optical_pulse: i32,
+        phase_gain_scale: f64,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        if !self.need_pdaf {
+            return None;
+        }
+        let z_lens_um = f64::from(optical_pulse) * self.um_per_pulse;
+        Some(
+            self.patch
+                .render_pdaf_strips_with_gain(z_lens_um, self.aperture_f, phase_gain_scale),
+        )
     }
 }
