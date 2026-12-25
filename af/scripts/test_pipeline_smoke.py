@@ -47,6 +47,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parent.parent
@@ -55,6 +56,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import af_common as ac  # noqa: E402
 import bench  # noqa: E402
+import motivate_training as mt  # noqa: E402
 import train  # noqa: E402
 
 EXPECTED_SKILLS = (
@@ -843,6 +845,441 @@ class TestParetoAndBench(unittest.TestCase):
             self.assertEqual(rc, 2)
             self.assertIn("overrides", err)
             self.assertEqual(_run_cmd([bench_sh, "--smoke"]).returncode, 2)  # missing --out-dir
+
+
+class TestMotivateTraining(unittest.TestCase):
+    """Offline tests for af/scripts/motivate_training.py (sensitivity, scaling, 6-gate)."""
+
+    def test_laplace_ece_and_vd_slip_billing(self) -> None:
+        self.assertEqual(mt.ece_to_laplace_scale(0.0, "over"), 1.0)
+        for target in (0.05, 0.15, 0.30):
+            s_over = mt.ece_to_laplace_scale(target, "over")
+            s_under = mt.ece_to_laplace_scale(target, "under")
+            self.assertLess(s_over, 1.0)
+            self.assertGreater(s_under, 1.0)
+            self.assertAlmostEqual(mt.laplace_scale_to_ece(s_over), target, places=6)
+            self.assertAlmostEqual(mt.laplace_scale_to_ece(s_under), target, places=6)
+        with self.assertRaises(ValueError):
+            mt.ece_to_laplace_scale(0.1, "sideways")
+
+        # Exact ceil() VD-slip billing matching sim/eval/src/pareto.rs.
+        t_vd = 16.667
+        self.assertEqual(
+            mt.compute_ml_billing_ms(0.5, already_billed_ms=0.5, frame_period_ms=t_vd, is_finish=False),
+            (0.0, 0.0, 0.0),
+        )
+        extra, slip, e_mj = mt.compute_ml_billing_ms(
+            12.0, already_billed_ms=0.5, frame_period_ms=t_vd, is_finish=False, active_power_mw=400.0
+        )
+        self.assertAlmostEqual(extra, 11.5)
+        self.assertEqual(slip, 0.0)
+        self.assertAlmostEqual(e_mj, 4.8)
+        extra, slip, _ = mt.compute_ml_billing_ms(
+            30.0, already_billed_ms=0.5, frame_period_ms=t_vd, is_finish=False
+        )
+        self.assertAlmostEqual(extra, 29.5)
+        self.assertAlmostEqual(slip, 2.0 * t_vd - 30.0, places=6)
+        # Finish tick pays inline extra latency but no next-VD slip.
+        extra_f, slip_f, _ = mt.compute_ml_billing_ms(
+            30.0, already_billed_ms=0.5, frame_period_ms=t_vd, is_finish=True
+        )
+        self.assertAlmostEqual(extra_f, 29.5)
+        self.assertEqual(slip_f, 0.0)
+        # Boundary: just above 2*t_vd slips to 3*t_vd.
+        _, slip_2, _ = mt.compute_ml_billing_ms(
+            2.0 * t_vd + 0.01, already_billed_ms=0.5, frame_period_ms=t_vd, is_finish=False
+        )
+        self.assertAlmostEqual(slip_2, t_vd - 0.01, places=6)
+
+    def test_holdout_unconditionally_blocked(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="af_mt_guard_") as td:
+            root = Path(td)
+            for bad_args in (
+                ["--camera", "ricoh_gr4", "--mode", "sensitivity", "--split", "holdout", "--out-json", str(root / "o.json")],
+                ["--camera", "ricoh_gr4", "--mode", "sensitivity", "--split", "locked_holdout", "--out-json", str(root / "o.json")],
+                ["--camera", "ricoh_gr4", "--mode", "sensitivity", "--smoke", "--out-json", str(root / "holdout_out.json")],
+                ["--camera", "ricoh_gr4", "--mode", "scaling", "--data-dir", str(root / "holdout"), "--out-json", str(root / "o.json")],
+            ):
+                rc, _, err = _call_main(mt.main, bad_args)
+                self.assertEqual(rc, 2, f"expected exit 2 for {bad_args}, got {rc}")
+                self.assertIn("holdout", err.lower())
+            # Also reject a precomputed grid JSON that claims holdout_accessed=True.
+            bad_grid = root / "bad_grid.json"
+            bad_grid.write_text(json.dumps({"split": "val", "holdout_accessed": True}), "utf-8")
+            rc, _, err = _call_main(
+                mt.main,
+                ["--camera", "ricoh_gr4", "--mode", "sensitivity", "--grid-json", str(bad_grid), "--out-json", str(root / "o.json")],
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("holdout", err.lower())
+            # Reject symlink targeting a holdout directory.
+            ho_dir = root / "holdout"
+            ho_dir.mkdir()
+            sym = root / "innocent_alias"
+            sym.symlink_to(ho_dir)
+            rc, _, err = _call_main(
+                mt.main,
+                ["--camera", "ricoh_gr4", "--mode", "scaling", "--data-dir", str(sym), "--out-json", str(root / "o.json")],
+            )
+            self.assertEqual(rc, 2)
+            self.assertIn("holdout", err.lower())
+            # Reject holdout_accessed on secondary JSONs and cross-camera camera_id mismatches.
+            ok_runs = root / "ok_runs.json"
+            ok_runs.write_text(json.dumps({"camera_id": "ricoh_gr4", "holdout_accessed": False, "oracle_leakage_violations": 2, "runs": []}), "utf-8")
+            ok_runs2 = root / "ok_runs2.json"
+            ok_runs2.write_text(json.dumps({"camera_id": "ricoh_gr4", "holdout_accessed": False, "oracle_leakage_violations": 3, "runs": []}), "utf-8")
+            wrong_cam = root / "wrong_cam.json"
+            wrong_cam.write_text(json.dumps({"camera_id": "ref_compact_cdaf", "split": "val", "holdout_accessed": False, "runs": []}), "utf-8")
+            for bad_args, needle in (
+                (["--camera", "ricoh_gr4", "--mode", "scaling", "--runs-json", str(ok_runs), "--sensitivity-json", str(bad_grid), "--out-json", str(root / "o.json")], "holdout"),
+                (["--camera", "ricoh_gr4", "--mode", "scaling", "--runs-json", str(ok_runs), "--closed-loop-json", str(bad_grid), "--out-json", str(root / "o.json")], "holdout"),
+                (["--camera", "ricoh_gr4", "--mode", "scaling", "--runs-json", str(wrong_cam), "--out-json", str(root / "o.json")], "camera_id"),
+                (["--camera", "ricoh_gr4", "--mode", "gate", "--sensitivity-json", str(wrong_cam), "--out-json", str(root / "o.json")], "camera_id"),
+            ):
+                rc, _, err = _call_main(mt.main, bad_args)
+                self.assertEqual(rc, 2, f"expected exit 2 for {bad_args}, got {rc}")
+                self.assertIn(needle, err.lower())
+            # Preserve summed oracle_leakage_violations when merging --runs-json.
+            merged_p = root / "merged.json"
+            rc, _, err = _call_main(
+                mt.main,
+                ["--camera", "ricoh_gr4", "--mode", "scaling", "--runs-json", str(ok_runs), "--runs-json", str(ok_runs2), "--bootstrap", "0", "--out-json", str(merged_p)],
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(merged_p.read_text("utf-8"))["oracle_leakage_violations"], 5)
+            # No override flag exists on the parser.
+            parser = mt.build_parser()
+            opts = {opt for act in parser._actions for opt in act.option_strings}
+            self.assertFalse(any("holdout" in o for o in opts))
+
+    def test_shapley_exact_efficiency_and_interactions(self) -> None:
+        # Synthetic 5-head game: H1 (bit 0) and H2 (bit 1) redundant (-0.04);
+        # H2 (bit 1) and H5 (bit 4) synergistic (+0.03).
+        base = 0.50
+        w = (0.10, 0.08, 0.02, 0.05, 0.04)
+        vals: dict[int, float] = {}
+        for mask in range(32):
+            v = base + sum(w[i] for i in range(5) if (mask >> i) & 1)
+            if (mask & 0b00011) == 0b00011:
+                v -= 0.04
+            if (mask & 0b10010) == 0b10010:
+                v += 0.03
+            vals[mask] = v
+        res = mt.compute_shapley_and_loo(vals)
+        self.assertLess(res["efficiency_error"], 1e-12)
+        self.assertAlmostEqual(res["shapley"]["H1_split_pupil"], 0.10 - 0.02, places=10)
+        self.assertAlmostEqual(res["shapley"]["H2_defocus"], 0.08 - 0.02 + 0.015, places=10)
+        self.assertAlmostEqual(res["shapley"]["H5_policy"], 0.04 + 0.015, places=10)
+        self.assertAlmostEqual(res["leave_one_out"]["H1_split_pupil"], 0.06, places=10)
+        self.assertAlmostEqual(res["pairwise_interaction"]["H1_split_pupil+H2_defocus"], -0.04, places=10)
+        self.assertAlmostEqual(res["pairwise_interaction"]["H2_defocus+H5_policy"], 0.03, places=10)
+
+    def test_scaling_law_fit_and_all_five_diagnoses(self) -> None:
+        # Exact recovery on L(N, P) = 12 + 400*N^(-0.35) + 600*P^(-0.40).
+        ns = (2048, 8192, 32768, 131072)
+        ps = (8000, 32000, 128000, 512000)
+        pts = [(n, p, 12.0 + 400.0 * (n ** -0.35) + 600.0 * (p ** -0.40)) for n in ns for p in ps]
+        fit = mt.fit_scaling_law(pts, n_bootstrap=40, seed=7)
+        self.assertGreater(fit["r2"], 0.9999)
+        self.assertAlmostEqual(fit["e_inf"], 12.0, delta=0.5)
+        self.assertAlmostEqual(fit["alpha"], 0.35, delta=0.03)
+        self.assertAlmostEqual(fit["beta"], 0.40, delta=0.03)
+        self.assertTrue(fit["data_term_active"])
+        self.assertTrue(fit["capacity_term_active"])
+        self.assertLessEqual(fit["ci95"]["alpha"][0], fit["ci95"]["alpha"][1])
+        self.assertLess(fit["proj_10x_n"], fit["l_hat_at_max"])
+
+        # Flat curve -> alpha=0, beta=0, inactive terms, SATURATED.
+        flat_pts = [(n, p, 50.0) for n in ns for p in ps]
+        flat = mt.fit_scaling_law(flat_pts, n_bootstrap=20, seed=7)
+        self.assertFalse(flat["data_term_active"])
+        self.assertFalse(flat["capacity_term_active"])
+        self.assertEqual(flat["alpha"], 0.0)
+        self.assertEqual(flat["beta"], 0.0)
+
+        hs = {
+            "ceiling_1_5ms": {"delta_hv50": 0.08, "delta_hv95": 0.12},
+            "breakeven": {
+                "mae_um": {"joint": {"value": 25.0}},
+                "outlier_rate": {"hv50_fl5": {"value": 0.05}},
+                "ece": {"hv50_fl5": {"value": 0.10}},
+                "latency_ms_at_ref_mae": {"joint": {"value": 6.0}},
+                "latency_ms_at_ceiling": {"joint": {"value": 10.0}},
+            },
+            "grid": [],
+        }
+        best_ok = {"val_mae_um": 20.0, "val_ece": 0.03, "val_ece_cal": 0.02, "val_outlier_rate": 0.01, "latency_int8_ms": 1.5}
+        small_ok = {"val_mae_um": 45.0, "closed_loop": {"delta_hv50": 0.005}}
+        # 1. DATA-BOUND
+        d, _ = mt.diagnose_bottleneck(
+            mae_fit=fit, best_run=best_ok, smallest_n_run=small_ok, head_sens=hs,
+            proj_10x_cl={"delta_hv50": 0.040, "delta_hv50_fl5": 0.040, "delta_hv95": 0.050},
+            proj_4x_cl={"delta_hv50": 0.030, "delta_hv50_fl5": 0.030, "delta_hv95": 0.040},
+            best_cl={"delta_hv50": 0.025, "delta_hv50_fl5": 0.025, "delta_hv95": 0.030},
+            best_cal_cl={"delta_hv50": 0.026, "delta_hv50_fl5": 0.026, "delta_hv95": 0.031},
+            smallest_cl={"delta_hv50": 0.005, "delta_hv50_fl5": 0.005, "delta_hv95": 0.005},
+        )
+        self.assertEqual(d, "DATA-BOUND")
+        # 2. CAPACITY-BOUND (capacity term dominates and 4x P stays positive)
+        cap_pts = [(n, p, 10.0 + 10.0 * (n ** -0.50) + 5000.0 * (p ** -0.35)) for n in ns for p in ps]
+        cap_fit = mt.fit_scaling_law(cap_pts, n_bootstrap=0, seed=7)
+        d, _ = mt.diagnose_bottleneck(
+            mae_fit=cap_fit, best_run=best_ok, smallest_n_run=small_ok, head_sens=hs,
+            proj_10x_cl={"delta_hv50": 0.026, "delta_hv50_fl5": 0.026, "delta_hv95": 0.030},
+            proj_4x_cl={"delta_hv50": 0.045, "delta_hv50_fl5": 0.045, "delta_hv95": 0.055},
+            best_cl={"delta_hv50": 0.025, "delta_hv50_fl5": 0.025, "delta_hv95": 0.030},
+            best_cal_cl={"delta_hv50": 0.025, "delta_hv50_fl5": 0.025, "delta_hv95": 0.030},
+            smallest_cl={"delta_hv50": 0.005, "delta_hv50_fl5": 0.005, "delta_hv95": 0.005},
+        )
+        self.assertEqual(d, "CAPACITY-BOUND")
+        # 3. SATURATED
+        zcl = {"delta_hv50": 0.0, "delta_hv50_fl5": 0.0, "delta_hv95": 0.0}
+        d, _ = mt.diagnose_bottleneck(
+            mae_fit=flat, best_run={**best_ok, "val_mae_um": 50.0}, smallest_n_run={**small_ok, "val_mae_um": 50.0},
+            head_sens=hs, proj_10x_cl=zcl, proj_4x_cl=zcl,
+            best_cl=zcl, best_cal_cl=zcl, smallest_cl=zcl,
+        )
+        self.assertEqual(d, "SATURATED")
+        # 4. OBJECTIVE/CALIBRATION-BOUND (MAE drops >15% while HV stalls & ECE > ECE*)
+        d, _ = mt.diagnose_bottleneck(
+            mae_fit=fit, best_run={**best_ok, "val_ece": 0.25}, smallest_n_run=small_ok, head_sens=hs,
+            proj_10x_cl={"delta_hv50": 0.005, "delta_hv50_fl5": 0.005, "delta_hv95": 0.005},
+            proj_4x_cl={"delta_hv50": 0.005, "delta_hv50_fl5": 0.005, "delta_hv95": 0.005},
+            best_cl={"delta_hv50": 0.004, "delta_hv50_fl5": -0.020, "delta_hv95": 0.004},
+            best_cal_cl={"delta_hv50": 0.020, "delta_hv50_fl5": 0.020, "delta_hv95": 0.025},
+            smallest_cl={"delta_hv50": 0.005, "delta_hv50_fl5": 0.005, "delta_hv95": 0.005},
+        )
+        self.assertEqual(d, "OBJECTIVE/CALIBRATION-BOUND")
+        # 5. LATENCY-BOUND (latency exceeds latency_max*)
+        d, _ = mt.diagnose_bottleneck(
+            mae_fit=fit, best_run={**best_ok, "latency_int8_ms": 18.0}, smallest_n_run=small_ok, head_sens=hs,
+            proj_10x_cl={"delta_hv50": -0.02, "delta_hv50_fl5": -0.02, "delta_hv95": -0.02},
+            proj_4x_cl={"delta_hv50": -0.05, "delta_hv50_fl5": -0.05, "delta_hv95": -0.05},
+            best_cl={"delta_hv50": -0.02, "delta_hv50_fl5": -0.02, "delta_hv95": -0.02},
+            best_cal_cl={"delta_hv50": -0.02, "delta_hv50_fl5": -0.02, "delta_hv95": -0.02},
+            smallest_cl={"delta_hv50": 0.005, "delta_hv50_fl5": 0.005, "delta_hv95": 0.005},
+        )
+        self.assertEqual(d, "LATENCY-BOUND")
+
+    def test_mirage_and_six_gate_fail_closed(self) -> None:
+        prof = ac.load_camera_profile("ricoh_gr4")
+        # Synthetic sensitivity grid exercising calibration & latency mirages + GO/NO-GO gates.
+        base = {"hv50": 0.50, "hv50_fl5": 0.45, "hv95": 0.40, "hv3d": 0.30, "canonical": {"false_lock_pct": 2.0, "p50_ms": 120.0}}
+        recs = [
+            {"head_mode": "H1_split_pupil", "mae_um": 0.0, "outlier_rate": 0.0, "ece": 0.0, "ece_dir": "over", "latency_ms": 1.5,
+             "hv50": 0.60, "hv50_fl5": 0.58, "hv95": 0.55, "hv3d": 0.40, "canonical": {"false_lock_pct": 0.5, "p50_ms": 80.0}},
+            {"head_mode": "H1_split_pupil", "mae_um": 20.0, "outlier_rate": 0.02, "ece": 0.05, "ece_dir": "over", "latency_ms": 1.5,
+             "hv50": 0.56, "hv50_fl5": 0.52, "hv95": 0.48, "hv3d": 0.36, "canonical": {"false_lock_pct": 1.5, "p50_ms": 95.0}},
+            {"head_mode": "H1_split_pupil", "mae_um": 40.0, "outlier_rate": 0.02, "ece": 0.05, "ece_dir": "over", "latency_ms": 1.5,
+             "hv50": 0.53, "hv50_fl5": 0.49, "hv95": 0.44, "hv3d": 0.33, "canonical": {"false_lock_pct": 2.0, "p50_ms": 105.0}},
+            {"head_mode": "H1_split_pupil", "mae_um": 80.0, "outlier_rate": 0.02, "ece": 0.05, "ece_dir": "over", "latency_ms": 1.5,
+             "hv50": 0.49, "hv50_fl5": 0.44, "hv95": 0.39, "hv3d": 0.29, "canonical": {"false_lock_pct": 3.0, "p50_ms": 125.0}},
+            # 2x better MAE (20->10) with bad ECE/outliers -> calibration mirage!
+            {"head_mode": "H1_split_pupil", "mae_um": 10.0, "outlier_rate": 0.20, "ece": 0.30, "ece_dir": "over", "latency_ms": 1.5,
+             "hv50": 0.51, "hv50_fl5": 0.30, "hv95": 0.41, "hv3d": 0.31, "canonical": {"false_lock_pct": 12.0, "p50_ms": 92.0}},
+            # 2x better MAE (20->10) at 30 ms -> latency mirage!
+            {"head_mode": "H1_split_pupil", "mae_um": 10.0, "outlier_rate": 0.02, "ece": 0.05, "ece_dir": "over", "latency_ms": 30.0,
+             "hv50": 0.42, "hv50_fl5": 0.38, "hv95": 0.32, "hv3d": 0.24, "canonical": {"false_lock_pct": 1.5, "p50_ms": 180.0}},
+            # Reference latency slice point at MAE=20, 30 ms so latency_max* is finite.
+            {"head_mode": "H1_split_pupil", "mae_um": 20.0, "outlier_rate": 0.02, "ece": 0.05, "ece_dir": "over", "latency_ms": 30.0,
+             "hv50": 0.40, "hv50_fl5": 0.36, "hv95": 0.30, "hv3d": 0.22, "canonical": {"false_lock_pct": 1.5, "p50_ms": 185.0}},
+        ]
+        coals = []
+        for mask in range(32):
+            v = 0.50 + (0.08 if (mask & 1) else 0.0)
+            coals.append({"suite": "ceiling_s1", "mask": mask, "hv50": v, "hv50_fl5": v, "hv95": v, "hv3d": v})
+        sens = mt.analyze_sensitivity_records(
+            profile=prof, benchmark_id="synth", backend="synth", split="val",
+            baseline_s1=base, baseline_pre_s1=base, records=recs, coalitions=coals,
+            coc_crit_um=11.0, coc_fl_um=30.0,
+            baseline_meta={"label": "synth", "saturated": True, "marginal_delta_hv": 0.001},
+        )
+        mtypes = sens["heads"]["H1_split_pupil"]["mirages"]
+        self.assertTrue(mtypes["calibration_outlier_2x_mae"]["mirage_triggered"])
+        self.assertTrue(mtypes["latency_30ms_2x_mae"]["mirage_triggered"])
+
+        # Synthetic scaling runs + QAT pair for H1.
+        runs = []
+        for n in (2048, 8192, 32768, 131072):
+            for p in (8000, 32000, 128000):
+                mae = 15.0 + 1000.0 * (n ** -0.32) + 200.0 * (p ** -0.40)
+                runs.append({
+                    "run_id": f"sp_{n}_{p}_fp32", "kind": "split_pupil", "arch": "mlp", "features": "rich",
+                    "n_train": n, "target_active_params": p, "active_params": p, "total_params": p,
+                    "active_macs": p, "num_experts": 1, "top_k": 1, "quant": "fp32", "seed": 1,
+                    "val_mae_um": mae, "val_nll": math.log(mae), "val_ece": 0.04, "val_ece_cal": 0.03,
+                    "val_outlier_rate": 0.25, "val_confident_outlier_rate": 0.02,
+                    "val_confident_outlier_rate_cal": 0.02,
+                    "latency_ms": 1.5, "latency_int8_ms": 1.5, "undertrained_flag": False,
+                })
+        best_fp = runs[-1]
+        runs.append({**best_fp, "run_id": "sp_qat", "quant": "int8", "val_mae_um": best_fp["val_mae_um"] * 1.02})
+        scal = mt.analyze_scaling_runs(
+            profile=prof, runs=runs, sensitivity=sens, closed_loop_overrides=None,
+            n_bootstrap=30, seed=1, target_n=2_000_000, target_p=128_000,
+        )
+        self.assertEqual(scal["outlier_metric"], "confident")
+        # Without pre-registration -> NO-GO (G6 fails).
+        g_no = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal)
+        self.assertEqual(g_no["verdicts"]["H1_split_pupil"]["verdict"], "NO-GO")
+        self.assertEqual(g_no["verdicts"]["H1_split_pupil"]["gates"]["G6_hygiene_and_prereg"]["status"], "FAIL")
+        # With complete pre-registration -> GO.
+        prereg = {
+            "H1_split_pupil": {
+                "failure_regime": "ev_minus3_low_light",
+                "target_mae_um": 26.0, "target_ece": 0.03, "target_latency_ms": 1.5,
+                "falsification_run": "N=524K single-seed 15 min",
+                "compute_budget": "1 accelerator-hour",
+                "target_n": 2_000_000, "num_experts": 1, "top_k": 1,
+            }
+        }
+        g_go = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal, prereg=prereg)
+        self.assertEqual(g_go["verdicts"]["H1_split_pupil"]["verdict"], "GO", g_go["verdicts"]["H1_split_pupil"]["gates"])
+        # Unsaturated classical baseline -> G1 PENDING -> NO-GO.
+        sens_pend = json.loads(json.dumps(sens))
+        sens_pend["baseline_meta"]["saturated"] = False
+        g_pend = mt.evaluate_six_gates(profile=prof, sensitivity=sens_pend, scaling=scal, prereg=prereg)
+        self.assertEqual(g_pend["verdicts"]["H1_split_pupil"]["verdict"], "NO-GO")
+        self.assertEqual(g_pend["verdicts"]["H1_split_pupil"]["gates"]["G1_ceiling_and_saturation"]["status"], "PENDING_CLASSICAL_SATURATION")
+        # MoE below 10K/expert -> G6 FAIL -> NO-GO.
+        pr_moe = json.loads(json.dumps(prereg))
+        pr_moe["H1_split_pupil"].update({"target_n": 32_000, "num_experts": 8})
+        g_moe = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal, prereg=pr_moe)
+        self.assertEqual(g_moe["verdicts"]["H1_split_pupil"]["verdict"], "NO-GO")
+        # QAT gap > 10% -> G3 FAIL -> NO-GO.
+        scal_bad_q = json.loads(json.dumps(scal))
+        scal_bad_q["qat_gaps"][0]["rel_mae_gap"] = 0.18
+        g_q = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal_bad_q, prereg=prereg)
+        self.assertEqual(g_q["verdicts"]["H1_split_pupil"]["verdict"], "NO-GO")
+        self.assertEqual(g_q["verdicts"]["H1_split_pupil"]["gates"]["G3_latency_and_qat"]["status"], "FAIL")
+        # Missing holdout_accessed on scaling fails closed -> G6 FAIL -> NO-GO.
+        scal_no_ho = json.loads(json.dumps(scal))
+        del scal_no_ho["holdout_accessed"]
+        g_no_ho = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal_no_ho, prereg=prereg)
+        self.assertEqual(g_no_ho["verdicts"]["H1_split_pupil"]["verdict"], "NO-GO")
+        self.assertEqual(g_no_ho["verdicts"]["H1_split_pupil"]["gates"]["G6_hygiene_and_prereg"]["status"], "FAIL")
+        # Oversized target_p bills scaled latency/RAM -> G3 FAIL -> NO-GO.
+        scal_big_p = mt.analyze_scaling_runs(
+            profile=prof, runs=runs, sensitivity=sens, closed_loop_overrides=None,
+            n_bootstrap=0, seed=1, target_n=2_000_000, target_p=100_000_000,
+        )
+        self.assertGreater(
+            scal_big_p["fits"]["split_pupil:mlp:rich"]["target_latency_int8_ms"],
+            scal_big_p["fits"]["split_pupil:mlp:rich"]["best_latency_int8_ms"],
+        )
+        g_big_p = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal_big_p, prereg=prereg)
+        self.assertEqual(g_big_p["verdicts"]["H1_split_pupil"]["gates"]["G3_latency_and_qat"]["status"], "FAIL")
+        # Undertrained run -> G4 FAIL -> NO-GO; e_inf_at_pmax CI present.
+        fk = "split_pupil:mlp:rich"
+        self.assertIn("e_inf_at_pmax", scal["fits"][fk]["mae_fit"]["ci95"])
+        scal_ut = json.loads(json.dumps(scal))
+        scal_ut["fits"][fk]["undertrained_runs"] = ["sp_131072_128000_fp32"]
+        g_ut = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal_ut, prereg=prereg)
+        self.assertEqual(g_ut["verdicts"]["H1_split_pupil"]["verdict"], "NO-GO")
+        self.assertEqual(g_ut["verdicts"]["H1_split_pupil"]["gates"]["G4_scaling_slope"]["status"], "FAIL")
+
+    def test_cli_smoke_gr4_and_cdaf_and_skill_gate(self) -> None:
+        skill = (REPO_ROOT / "af" / "skills" / "train-models" / "SKILL.md").read_text("utf-8")
+        self.assertIn("## Pre-Scale Saturation & Motivation Gate", skill)
+        self.assertIn("motivate_training.py", skill)
+        self.assertLessEqual(len(skill.splitlines()), 200)
+
+        with tempfile.TemporaryDirectory(prefix="af_mt_cli_") as td:
+            root = Path(td)
+            s_gr4 = root / "gr4_sens.json"
+            s_md = root / "gr4_sens.md"
+            rc, _, err = _call_main(mt.main, [
+                "--camera", "ricoh_gr4", "--mode", "sensitivity", "--smoke",
+                "--trials-per-regime", "2", "--seed", "11",
+                "--out-json", str(s_gr4), "--out-md", str(s_md),
+            ])
+            self.assertEqual(rc, 0, err)
+            d = json.loads(s_gr4.read_text("utf-8"))
+            self.assertFalse(d["holdout_accessed"])
+            self.assertEqual(d["safety_violations"], 0)
+            self.assertEqual(d["slew_undercuts"], 0)
+            self.assertEqual(d["heads"]["H3_scene_pre_s1"]["frontier_partition"], "pre_s1")
+            self.assertEqual(d["heads"]["H1_split_pupil"]["frontier_partition"], "s1_only")
+            self.assertLess(d["heads"]["H1_split_pupil"]["derivatives"]["hv50"]["d_hv_d_latency_ms"], 0.0)
+            self.assertIn("Shapley", s_md.read_text("utf-8"))
+
+            # Gate CLI without scaling -> every head NO-GO (UNMEASURED).
+            g_out = root / "gate.json"
+            rc, _, err = _call_main(mt.main, [
+                "--camera", "ricoh_gr4", "--mode", "gate",
+                "--sensitivity-json", str(s_gr4), "--out-json", str(g_out),
+            ])
+            self.assertEqual(rc, 0, err)
+            gd = json.loads(g_out.read_text("utf-8"))
+            self.assertTrue(all(v["verdict"] == "NO-GO (UNMEASURED)" for v in gd["verdicts"].values()))
+
+            # CDAF-only camera: H1_split_pupil is physically unavailable (0 gain, 0 latency).
+            s_cdaf = root / "cdaf_sens.json"
+            rc, _, err = _call_main(mt.main, [
+                "--camera", "ref_compact_cdaf", "--mode", "sensitivity", "--smoke",
+                "--trials-per-regime", "2", "--seed", "11", "--out-json", str(s_cdaf),
+            ])
+            self.assertEqual(rc, 0, err)
+            dc = json.loads(s_cdaf.read_text("utf-8"))
+            self.assertEqual(dc["heads"]["H1_split_pupil"]["ceiling_1_5ms"]["delta_hv50"], 0.0)
+            self.assertEqual(dc["safety_violations"], 0)
+
+    def test_jax_moe_equivalence_and_qat_smoke(self) -> None:
+        if not HAS_JAX:
+            if REQUIRE_JAX:
+                self.fail("JAX required but not installed")
+            self.skipTest("JAX/NumPy not installed")
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+
+        rng = np.random.default_rng(42)
+        d_in = 16
+        n_tr, n_va = 64, 32
+        x_tr = rng.normal(size=(n_tr, d_in)).astype(np.float32)
+        y_tr = (80.0 * x_tr[:, 0] - 40.0 * x_tr[:, 1] + rng.normal(scale=5.0, size=n_tr)).astype(np.float32)
+        x_va = rng.normal(size=(n_va, d_in)).astype(np.float32)
+        y_va = (80.0 * x_va[:, 0] - 40.0 * x_va[:, 1] + rng.normal(scale=5.0, size=n_va)).astype(np.float32)
+
+        # Verify one-hot einsum top-1 MoE matches exact gather and zeroes unselected expert grads.
+        b, k, h = 8, 4, 12
+        hs = jnp.asarray(rng.normal(size=(b, h)), dtype=jnp.float32)
+        ew = jnp.asarray(rng.normal(size=(k, h, h)), dtype=jnp.float32)
+        eb = jnp.asarray(rng.normal(size=(k, h)), dtype=jnp.float32)
+        top_i = jnp.asarray([0, 1, 0, 2, 1, 2, 0, 1], dtype=jnp.int32)  # expert 3 unused
+        oh = jax.nn.one_hot(top_i, k, dtype=jnp.float32)
+
+        def f_ein(w: Any) -> Any:
+            return jnp.einsum("bk,bkh->bh", oh, jnp.einsum("bi,kih->bkh", hs, w) + eb[None, :, :]).sum()
+
+        def f_gat(w: Any) -> Any:
+            return (jnp.einsum("bi,bih->bh", hs, w[top_i]) + eb[top_i]).sum()
+
+        ve, ge = jax.value_and_grad(f_ein)(ew)
+        vg, gg = jax.value_and_grad(f_gat)(ew)
+        np.testing.assert_allclose(np.asarray(ve), np.asarray(vg), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(np.asarray(ge), np.asarray(gg), rtol=1e-5, atol=1e-5)
+        self.assertEqual(float(jnp.max(jnp.abs(ge[3]))), 0.0)
+
+        prof = ac.load_camera_profile("ricoh_gr4")
+        for k_exp, quant in ((1, "fp32"), (4, "fp32"), (1, "int8")):
+            rec = mt._train_one_jax(
+                jax=jax, jnp=jnp, np=np, profile=prof,
+                kind="split_pupil", features="rich", arch="mlp",
+                x_tr=x_tr, y_tr_um=y_tr,
+                x_sel=x_va[:16], y_sel_um=y_va[:16],
+                x_ev=x_va[16:], y_ev_um=y_va[16:],
+                ev_ev=np.zeros(16, dtype=np.float32),
+                dk_ev=np.zeros(16, dtype=np.int32),
+                img_tr=None, img_sel=None, img_ev=None,
+                target_active=1024, num_experts=k_exp, quant=quant,
+                seed=7, batch_size=16, total_steps=16,
+                defocus_scale_um=100.0, fl_def_um=84.0,
+            )
+            self.assertTrue(math.isfinite(rec["val_mae_um"]))
+            self.assertTrue(math.isfinite(rec["val_nll"]))
+            self.assertEqual(rec["quant"], quant)
+            self.assertEqual(rec["num_experts"], k_exp)
 
 
 def main(argv: list[str] | None = None) -> int:

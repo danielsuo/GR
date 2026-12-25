@@ -137,6 +137,44 @@ python3 -B af/scripts/train.py --camera ricoh_gr4 --verify-export /tmp/run_gr4/m
   under `--allow-empty`). Keep `DFD_PAIR` (`1<<9`) and `CONFIDENCE` (`1<<8`)
   active so flat/low-contrast frames predict wide `sigma` instead of guessing.
 
+## Pre-Scale Saturation & Motivation Gate
+
+Before committing compute to any large training sweep, run
+[`af/scripts/motivate_training.py`](../../scripts/motivate_training.py) on
+`train`/`val` only (`holdout` is unconditionally blocked, with no override).
+Never motivate a run from open-loop MAE/MSE alone — a head must pass **all 6
+gates** (fail-closed `GO` / `NO-GO`):
+
+- [ ] **G1 — Classical saturation & ceiling:** Best zero-ML classical frontier
+  is saturated (marginal lever gain `< +0.002 HV`), and the head's `0`-error
+  ceiling at `1.5 ms` clears `ΔHV50_max >= +0.010` and `ΔHV95_max >= +0.015`
+  (keep S1-only and duty-capped pre-S1 frontiers strictly separate).
+- [ ] **G2 — Non-redundant marginal value:** Exact `2^5` coalition analysis
+  shows `Shapley(HV50) >= +0.005`, `LOO(HV50) >= +0.005`, or
+  `LOO(HV95) >= +0.010` (not subsumed by cheaper/other heads).
+- [ ] **G3 — Latency & QAT feasibility:** Target INT8 `P_active` fits
+  `latency_ms <= latency_max*` (with `ceil()` VD-slip billing) and
+  `ram_budget_bytes`; matched INT8 STE-QAT vs. FP32 has `rel_mae_gap <= 10%`
+  and `ΔHV50` drop `<= 0.005`.
+- [ ] **G4 — Non-saturated scaling slope:** Matched-schedule converged
+  `L(N, P) = E_inf + A·N^(-α) + B·P^(-β)` fit has `R² >= 0.80`, diagnosis in
+  `{DATA-BOUND, CAPACITY-BOUND}`, remaining reducible share `>= 5%` (95% CI
+  `> 0`), `E_inf < MAE*`, and projected target `<= MAE*`.
+- [ ] **G5 — Closed-loop translation (no mirage):** Projected `ΔHV50 >= +0.010`
+  (95% CI `> 0`, `>= +0.005` over best cheap local run), `ΔHV95 >= +0.015`,
+  `ΔHV50(FL<=5%) >= 0`, and calibrated `ECE <= ECE*` (reject
+  `OBJECTIVE/CALIBRATION-BOUND` heads where MAE drops but HV stalls).
+- [ ] **G6 — Hygiene & pre-registration:** `holdout_accessed = false`, zero
+  oracle/safety/slew violations, MoE `N * top_k / K >= 10,000`, and a
+  pre-registered failure regime, target `(MAE, ECE, latency_ms)`, predicted
+  `+ΔHV` [95% CI], cheapest falsification run, and compute budget.
+
+```bash
+python3 -B af/scripts/motivate_training.py --camera ricoh_gr4 --mode sensitivity --seed 20261225 --out-json /tmp/sens.json --out-md /tmp/sens.md
+python3 -B af/scripts/motivate_training.py --camera ricoh_gr4 --mode scaling --runs-json /tmp/runs.json --sensitivity-json /tmp/sens.json --out-json /tmp/scal.json
+python3 -B af/scripts/motivate_training.py --camera ricoh_gr4 --mode gate --sensitivity-json /tmp/sens.json --scaling-json /tmp/scal.json --out-json /tmp/gate.json
+```
+
 ## Verification Checklist
 
 - [ ] Zero oracle/GT keys in `obs`; zero `holdout` records in `train` or `val` shards.
