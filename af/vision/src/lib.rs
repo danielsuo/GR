@@ -14,6 +14,7 @@
 extern crate alloc;
 
 pub mod decode;
+pub mod gr4_neon;
 pub mod kernels;
 pub mod person_head;
 pub mod preprocess;

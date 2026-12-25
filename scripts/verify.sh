@@ -155,6 +155,8 @@ PY
 
 GR_VERIFY_DATA_DIR="${DATA_DIR}" QEMU_ARM="${QEMU_ARM}" OBJDUMP="${OBJDUMP}" \
   "${ROOT_DIR}/scripts/verify_vision_arm.sh"
+QEMU_ARM="${QEMU_ARM}" OBJDUMP="${OBJDUMP}" \
+  "${ROOT_DIR}/scripts/verify_gr4_neon_arm.sh" --json-out "${TMP_DIR}/gr4_neon_arm.json"
 
 echo "=== [6/8] 14-regime AF benchmark via gr-sim (14,000 holdout/camera, <5s, byte-identical) ==="
 cargo build --release -p gr-sim-eval --bin gr-sim

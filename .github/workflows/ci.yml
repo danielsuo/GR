@@ -22,7 +22,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown, armv7-unknown-linux-musleabihf
+          targets: wasm32-unknown-unknown, armv7-unknown-linux-musleabihf, armv7-unknown-linux-gnueabihf
           components: rustfmt, clippy
 
       - name: Format check
@@ -73,6 +73,9 @@ jobs:
 
       - name: ARMv7 Cortex-A7 GR4 v1.21 AP=6 RO-cave size, 0-VFP, parity & <=150 us gate
         run: ./scripts/verify_gr4_cave_arm.sh
+
+      - name: ARMv7 Cortex-A7 NEON GR4 Wave-3 gr4_neon/GR4N parity, ISA, AAPCS & cycle gate
+        run: ./scripts/verify_gr4_neon_arm.sh
 
       - name: Offline 2D forward-optics & vision-AF CLI smoke tests
         run: |

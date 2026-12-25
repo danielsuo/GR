@@ -17,5 +17,9 @@ neon = []
 [dependencies]
 thiserror = { version = "2.0", default-features = false }
 
+[[example]]
+name = "gr4_neon_verify"
+required-features = ["std"]
+
 [lints]
 workspace = true
