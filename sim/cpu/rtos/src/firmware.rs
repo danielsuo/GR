@@ -200,18 +200,25 @@ impl FirmwareModel {
                     data_vma_va: 0x5500_0000,
                     data_size: 0x0005_8500,
                     bss_range: Some(AddrRange::new(0x5505_8500, 0x5583_9014)),
-                    allowed_text_patch: AddrRange::new(0x5300_2200, 0x53b7_5000),
+                    allowed_text_patch: AddrRange::new(0x5300_0d50, 0x53b7_5000),
                     forbidden_zones: vec![
                         (
                             "boot_vectors_and_header",
-                            AddrRange::new(0x5300_0000, 0x5300_2200),
+                            AddrRange::new(0x5300_0000, 0x5300_0d50),
+                        ),
+                        (
+                            "firmware_id_header",
+                            AddrRange::new(0x5300_2000, 0x5300_2200),
                         ),
                         (
                             "l1_mmu_translation_table",
                             AddrRange::new(0x5300_4000, 0x5300_8000),
                         ),
                     ],
-                    cave_windows: vec![AddrRange::new(0x5300_2200, 0x5300_4000)],
+                    cave_windows: vec![
+                        AddrRange::new(0x5300_0d50, 0x5300_2000), // CAVE_B (4,784 B)
+                        AddrRange::new(0x5300_2200, 0x5300_4000), // CAVE_A (7,680 B)
+                    ],
                     cpu_mhz: 800,
                 },
             },

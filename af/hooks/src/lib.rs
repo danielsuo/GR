@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub mod gr4_v121;
+
 /// Default GR III `v2.21` / GR IIIx `v1.71` cave address for `SwFocusLimiter`.
 pub const GR3_SW_FOCUS_LIMITER_CAVE_VA: u32 = 0x5300_2200;
 /// Maximum byte capacity reserved for `SwFocusLimiter` cave (`1,024 B`).
@@ -55,6 +57,17 @@ pub enum CaveIsa {
     Thumb2,
 }
 
+/// Compiler ABI/FPU/optimization profile for freestanding C++17 `A7RTOS` caves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaveProfile {
+    /// Existing Cortex-A7 hard-float VFPv4/NEON `-O2` profile (e.g. `PhaseConf-MLP`).
+    HardFloatNeonO2,
+    /// Strict soft-float, zero-VFP/NEON (`-mfpu=none -mfloat-abi=soft`) `-Oz`
+    /// profile for GR IV `v1.21` `AP=6` RO hook trampolines & telemetry.
+    SoftFloatNoFpuOz,
+}
+
 /// Errors produced when compiling or linking a freestanding C++ code cave.
 #[derive(Debug, Error)]
 pub enum CaveBuildError {
@@ -87,6 +100,8 @@ pub enum CaveBuildError {
     },
     #[error("entry symbol `{entry}` missing from linked cave ELF")]
     MissingEntrySymbol { entry: String },
+    #[error("soft-float AP=6 RO ELF audit failed for `{artifact}`: {reason}")]
+    AuditFailed { artifact: String, reason: String },
 }
 
 /// Discovered host LLVM cross-compilation toolchain for `armv7a-none-eabi`.
@@ -246,6 +261,25 @@ impl CompiledCave {
     /// writable `.data`/`.bss`, zero `.init_array` static constructors, and
     /// zero exception unwinding tables.
     pub fn build(toolchain: &CaveToolchain, spec: &CaveBuildSpec) -> Result<Self, CaveBuildError> {
+        Self::build_with_profile(toolchain, spec, CaveProfile::HardFloatNeonO2)
+    }
+
+    /// Compiles and links `spec` under an explicit [`CaveProfile`].
+    pub fn build_with_profile(
+        toolchain: &CaveToolchain,
+        spec: &CaveBuildSpec,
+        profile: CaveProfile,
+    ) -> Result<Self, CaveBuildError> {
+        let (cave, _) = Self::build_inner(toolchain, spec, profile, false)?;
+        Ok(cave)
+    }
+
+    pub(crate) fn build_inner(
+        toolchain: &CaveToolchain,
+        spec: &CaveBuildSpec,
+        profile: CaveProfile,
+        audit_soft_float: bool,
+    ) -> Result<(Self, Option<gr4_v121::SoftFloatElfAudit>), CaveBuildError> {
         if spec.sources.is_empty() {
             return Err(CaveBuildError::InvalidLayout {
                 reason: "at least one C++ source file is required".into(),
@@ -294,15 +328,32 @@ impl CompiledCave {
         for (idx, src) in spec.sources.iter().enumerate() {
             let obj = work.path().join(format!("unit_{idx}.o"));
             let mut cmd = Command::new(&toolchain.clangxx);
+            match profile {
+                CaveProfile::HardFloatNeonO2 => {
+                    cmd.args([
+                        "-target",
+                        "armv7a-none-eabi",
+                        "-mcpu=cortex-a7",
+                        "-mfpu=neon-vfpv4",
+                        "-mfloat-abi=hard",
+                        isa_flag,
+                        "-std=c++17",
+                        "-O2",
+                    ]);
+                }
+                CaveProfile::SoftFloatNoFpuOz => {
+                    cmd.args([
+                        "--target=armv7-none-eabi",
+                        "-mcpu=cortex-a7",
+                        isa_flag,
+                        "-mfloat-abi=soft",
+                        "-mfpu=none",
+                        "-std=c++17",
+                        "-Oz",
+                    ]);
+                }
+            }
             cmd.args([
-                "-target",
-                "armv7a-none-eabi",
-                "-mcpu=cortex-a7",
-                "-mfpu=neon-vfpv4",
-                "-mfloat-abi=hard",
-                isa_flag,
-                "-std=c++17",
-                "-O2",
                 "-ffreestanding",
                 "-fno-builtin",
                 "-fno-exceptions",
@@ -331,6 +382,9 @@ impl CompiledCave {
             }
             cmd.arg(src).arg("-o").arg(&obj);
             run_checked(&mut cmd, "clang++")?;
+            if audit_soft_float {
+                gr4_v121::check_object_no_aeabi(toolchain, &obj, &spec.entry_symbol)?;
+            }
             objects.push(obj);
         }
 
@@ -358,10 +412,21 @@ impl CompiledCave {
                 source,
             })?;
             let mut cmd = Command::new(&toolchain.clangxx);
-            cmd.args(["-target", "armv7a-none-eabi", "-mcpu=cortex-a7", "-c"])
-                .arg(&asm_path)
-                .arg("-o")
-                .arg(&asm_obj);
+            match profile {
+                CaveProfile::HardFloatNeonO2 => {
+                    cmd.args(["-target", "armv7a-none-eabi", "-mcpu=cortex-a7", "-c"]);
+                }
+                CaveProfile::SoftFloatNoFpuOz => {
+                    cmd.args([
+                        "--target=armv7-none-eabi",
+                        "-mcpu=cortex-a7",
+                        "-mfloat-abi=soft",
+                        "-mfpu=none",
+                        "-c",
+                    ]);
+                }
+            }
+            cmd.arg(&asm_path).arg("-o").arg(&asm_obj);
             run_checked(&mut cmd, "clang++")?;
             objects.push(asm_obj);
         }
@@ -384,6 +449,9 @@ impl CompiledCave {
             "--orphan-handling=error",
             "-nostdlib",
         ]);
+        if matches!(profile, CaveProfile::SoftFloatNoFpuOz) {
+            link.arg("--no-undefined");
+        }
         for sym_ld in &spec.symbol_scripts {
             link.arg("-T").arg(sym_ld);
         }
@@ -440,16 +508,29 @@ impl CompiledCave {
             });
         }
 
+        let audit = if audit_soft_float {
+            Some(gr4_v121::audit_soft_float_elf(
+                toolchain,
+                &elf_path,
+                &spec.entry_symbol,
+            )?)
+        } else {
+            None
+        };
+
         let sha256 = hex_sha256(&bytes);
-        Ok(Self {
-            entry_symbol: spec.entry_symbol.clone(),
-            cave_va: spec.cave_va,
-            entry_va,
-            isa: spec.isa,
-            bytes,
-            sha256,
-            symbols,
-        })
+        Ok((
+            Self {
+                entry_symbol: spec.entry_symbol.clone(),
+                cave_va: spec.cave_va,
+                entry_va,
+                isa: spec.isa,
+                bytes,
+                sha256,
+                symbols,
+            },
+            audit,
+        ))
     }
 }
 

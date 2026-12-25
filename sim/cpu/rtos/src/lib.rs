@@ -6,6 +6,7 @@
 pub mod af_functions;
 pub mod error;
 pub mod firmware;
+pub mod gr4_trace;
 pub mod harness;
 pub mod patch;
 pub mod rgbd_bench;
@@ -15,6 +16,10 @@ pub use error::{EmuError, FirmwareError, MemoryFaultKind, PatchError, RedzoneZon
 pub use firmware::{
     firmware_dir_from_env, sha256_hex, A7RtosImage, A7RtosLayout, AddrRange, FirmwareModel,
     FirmwareSpec, Gr3ParityReport, ProjectId, GR_FW_DIR_ENV, PAGE_SIZE,
+};
+pub use gr4_trace::{
+    crc32_ieee, decode_trace_ring, decode_trace_stream, Gr4AfTraceRingHeader, Gr4AfTraceV1,
+    TraceDecodeError, TraceRingReport, TraceStreamReport,
 };
 pub use gr_af_hooks as hooks;
 pub use harness::{

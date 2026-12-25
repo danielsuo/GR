@@ -44,6 +44,10 @@ pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000;
 /// stale predication from leaking across a faulted Thumb-2 call on harness reuse.
 const CPSR_ENTRY_CLEAR_MASK: u32 = 0xff0f_fc20;
 
+/// Thumb-2 `IT[7:0]` bits inside `CPSR` (`IT[1:0]` at `[26:25]`, `IT[7:2]` at
+/// `[15:10]`).
+const CPSR_IT_MASK: u32 = 0x0600_fc00;
+
 /// CPSR bits that must remain invariant across a normal AAPCS function return:
 /// processor mode `[4:0]`, Thumb state `T` `[5]` (cleared on ARM return sentinel),
 /// interrupt masks `I/F/A` `[8:6]`, endianness `E` `[9]`, Thumb-2 `IT[7:0]`
@@ -126,6 +130,8 @@ pub enum StubAction {
     BumpAlloc,
     /// Pure deterministic callback receiving `[r0, r1, r2, r3]` and returning `r0`.
     Callback(Rc<dyn Fn([u32; 4]) -> u32>),
+    /// Pure deterministic callback receiving `([r0, r1, r2, r3], [sp + 0])` and returning `r0`.
+    CallbackWithStack(Rc<dyn Fn([u32; 4], u32) -> u32>),
 }
 
 #[derive(Clone)]
@@ -201,6 +207,11 @@ impl CallOutcome {
         self.r0 as i32
     }
 
+    /// Reconstructs an AAPCS 64-bit integer return value from `r0:r1` (little-endian).
+    pub fn r0_r1_u64(&self) -> u64 {
+        u64::from(self.r0) | (u64::from(self.r1) << 32)
+    }
+
     pub fn s0_f32(&self) -> f32 {
         f32::from_bits(self.s0_bits)
     }
@@ -244,6 +255,7 @@ pub struct RtosHarness {
     scratch_cursor: u32,
     cpacr_enabled: u32,
     fpexc_enabled: u32,
+    last_uc_err: Option<String>,
 }
 
 impl RtosHarness {
@@ -252,6 +264,17 @@ impl RtosHarness {
     /// `.text` and `R` on `.rodata`, initializes `.data`/`.bss` and isolated
     /// stack/scratch/heap/hook/trampoline arenas, and attaches fail-closed traps.
     pub fn new(image: A7RtosImage) -> Result<Self, EmuError> {
+        Self::new_with_fpu(image, true)
+    }
+
+    /// Maps `image` into a fresh Cortex-A7 Unicorn instance with `CPACR`
+    /// `CP10`/`CP11` VFP/NEON strictly disabled (`0b00`) and `FPEXC.EN = 0`,
+    /// so any stray guest VFP or NEON instruction immediately faults.
+    pub fn new_fpu_disabled(image: A7RtosImage) -> Result<Self, EmuError> {
+        Self::new_with_fpu(image, false)
+    }
+
+    fn new_with_fpu(image: A7RtosImage, enable_fpu: bool) -> Result<Self, EmuError> {
         let state = Rc::new(RefCell::new(HookState {
             heap_cursor: HEAP_BASE_VA,
             ..HookState::default()
@@ -273,7 +296,11 @@ impl RtosHarness {
 
         map_rtos_segments(&mut uc, &image)?;
         map_isolated_arenas(&mut uc)?;
-        let (cpacr_enabled, fpexc_enabled) = enable_vfpv4_and_neon(&mut uc)?;
+        let (cpacr_enabled, fpexc_enabled) = if enable_fpu {
+            enable_vfpv4_and_neon(&mut uc)?
+        } else {
+            disable_vfpv4_and_neon(&mut uc)?
+        };
         install_hooks(&mut uc)?;
 
         Ok(Self {
@@ -283,6 +310,7 @@ impl RtosHarness {
             scratch_cursor: SCRATCH_BASE_VA,
             cpacr_enabled,
             fpexc_enabled,
+            last_uc_err: None,
         })
     }
 
@@ -293,6 +321,80 @@ impl RtosHarness {
     /// Verified post-init `(CPACR, FPEXC)` coprocessor register values.
     pub fn vfp_neon_control_regs(&self) -> (u32, u32) {
         (self.cpacr_enabled, self.fpexc_enabled)
+    }
+
+    /// Raw Unicorn `uc_error` variant name returned by the most recent
+    /// `emu_start` call (e.g. `Some("WRITE_PROT")` for `UC_ERR_WRITE_PROT`).
+    pub fn last_raw_uc_error(&self) -> Option<&str> {
+        self.last_uc_err.as_deref()
+    }
+
+    /// Returns `(read, write, exec)` Unicorn page permissions covering `va`,
+    /// or `None` if `va` is unmapped.
+    pub fn region_prot(&self, va: u32) -> Result<Option<(bool, bool, bool)>, EmuError> {
+        let regions = self.uc.mem_regions().map_err(|e| EmuError::Engine {
+            op: "mem_regions",
+            detail: format!("{e:?}"),
+        })?;
+        let target = u64::from(va);
+        Ok(regions
+            .into_iter()
+            .find(|r| r.begin <= target && target <= r.end)
+            .map(|r| {
+                (
+                    (r.perms & Prot::READ.0) != 0,
+                    (r.perms & Prot::WRITE.0) != 0,
+                    (r.perms & Prot::EXEC.0) != 0,
+                )
+            }))
+    }
+
+    /// Maps a page-aligned guest region strictly `PROT_READ | PROT_EXEC`
+    /// (`AP=6` RO, zero `PROT_WRITE`) and loads `init` bytes at `base_va`.
+    pub fn map_rx_region(&mut self, base_va: u32, size: u32, init: &[u8]) -> Result<(), EmuError> {
+        if !base_va.is_multiple_of(PAGE_SIZE) || size == 0 || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(EmuError::Setup {
+                detail: format!("RX region [{base_va:#010x}, +{size:#x}) must be 4 KiB aligned"),
+            });
+        }
+        if init.len() > size as usize {
+            return Err(EmuError::Setup {
+                detail: format!(
+                    "RX region init ({} B) exceeds mapped size ({size} B)",
+                    init.len()
+                ),
+            });
+        }
+        self.uc
+            .mem_map(u64::from(base_va), u64::from(size), Prot::READ | Prot::EXEC)
+            .map_err(|e| EmuError::Engine {
+                op: "mem_map(rx)",
+                detail: format!("{base_va:#010x}+{size:#x}: {e:?}"),
+            })?;
+        if !init.is_empty() {
+            self.write_bytes(base_va, init)?;
+        }
+        Ok(())
+    }
+
+    /// Maps a page-aligned zeroed guest DRAM region strictly `PROT_READ | PROT_WRITE`
+    /// (zero `PROT_EXEC`).
+    pub fn map_rw_region(&mut self, base_va: u32, size: u32) -> Result<(), EmuError> {
+        if !base_va.is_multiple_of(PAGE_SIZE) || size == 0 || !size.is_multiple_of(PAGE_SIZE) {
+            return Err(EmuError::Setup {
+                detail: format!("RW region [{base_va:#010x}, +{size:#x}) must be 4 KiB aligned"),
+            });
+        }
+        self.uc
+            .mem_map(
+                u64::from(base_va),
+                u64::from(size),
+                Prot::READ | Prot::WRITE,
+            )
+            .map_err(|e| EmuError::Engine {
+                op: "mem_map(rw)",
+                detail: format!("{base_va:#010x}+{size:#x}: {e:?}"),
+            })
     }
 
     /// Registers or replaces an explicit RTOS boundary stub at `func_va`
@@ -600,6 +702,7 @@ impl RtosHarness {
             0,
             0,
         );
+        self.last_uc_err = run_res.as_ref().err().map(|e| format!("{e:?}"));
 
         let (
             instructions_executed,
@@ -909,6 +1012,66 @@ fn enable_vfpv4_and_neon<D>(uc: &mut Unicorn<'_, D>) -> Result<(u32, u32), EmuEr
     Ok((cpacr_verify, fpexc_verify))
 }
 
+/// Leaves ARMv7-A Cortex-A7 `NSACR.{CP11,CP10}` and `CPACR.{CP11,CP10}` strictly
+/// cleared (`0b00`) and `FPEXC.EN = 0` in Supervisor mode (`0x1d3`), verifying
+/// via a live `MRC`/`MCR`/`ISB` sequence that VFPv4 and NEON remain disabled so
+/// any stray guest floating-point or SIMD instruction traps immediately.
+fn disable_vfpv4_and_neon<D>(uc: &mut Unicorn<'_, D>) -> Result<(u32, u32), EmuError> {
+    for sec in [0u32, 1u32] {
+        let nsacr = RegisterARMCP {
+            cp: 15,
+            is64: 0,
+            sec,
+            crn: 1,
+            crm: 1,
+            opc1: 0,
+            opc2: 2,
+            val: 0,
+        };
+        let _ = uc.reg_write_arm_coproc(&nsacr);
+    }
+
+    let boot_va = u64::from(RETURN_TRAMPOLINE_VA + 0x100);
+    let stub_insns: [u32; 5] = [
+        0xee11_0f50, // mrc p15, 0, r0, c1, c0, 2 ; read active CPACR
+        0xe3c0_060f, // bic r0, r0, #0x00f00000   ; cp10=0b00, cp11=0b00
+        0xee01_0f50, // mcr p15, 0, r0, c1, c0, 2 ; write active CPACR
+        0xf57f_f06f, // isb sy                    ; synchronize coprocessor gate
+        0xee11_0f50, // mrc p15, 0, r0, c1, c0, 2 ; verify CPACR -> r0
+    ];
+    let mut stub_bytes = [0u8; 20];
+    for (i, insn) in stub_insns.iter().enumerate() {
+        stub_bytes[i * 4..(i + 1) * 4].copy_from_slice(&insn.to_le_bytes());
+    }
+    uc.mem_write(boot_va, &stub_bytes)
+        .map_err(|e| EmuError::Setup {
+            detail: format!("write FPU-off init stub: {e:?}"),
+        })?;
+    uc.reg_write(RegisterARM::CPSR, 0x0000_01d3)
+        .map_err(|e| EmuError::Setup {
+            detail: format!("set SVC CPSR: {e:?}"),
+        })?;
+    let boot_end = boot_va + stub_bytes.len() as u64;
+    uc.emu_start(boot_va, boot_end, 0, stub_insns.len())
+        .map_err(|e| EmuError::Setup {
+            detail: format!("execute FPU-off init stub: {e:?}"),
+        })?;
+    let _ = uc.mem_write(boot_va, &[0u8; 20]);
+
+    let cpacr_verify = uc.reg_read(RegisterARM::R0).map_err(|e| EmuError::Setup {
+        detail: format!("read verified CPACR: {e:?}"),
+    })? as u32;
+    let fpexc_verify = uc.reg_read(RegisterARM::FPEXC).unwrap_or(0) as u32;
+    if (cpacr_verify & 0x00f0_0000) != 0 || (fpexc_verify & (1 << 30)) != 0 {
+        return Err(EmuError::Setup {
+            detail: format!(
+                "VFPv4/NEON disable verification failed: CPACR={cpacr_verify:#010x}, FPEXC={fpexc_verify:#010x}"
+            ),
+        });
+    }
+    Ok((cpacr_verify, fpexc_verify))
+}
+
 fn map_rtos_segments<D>(uc: &mut Unicorn<'_, D>, image: &A7RtosImage) -> Result<(), EmuError> {
     let layout = &image.layout;
     if !layout.base_va.is_multiple_of(PAGE_SIZE) || !layout.text_end_va.is_multiple_of(PAGE_SIZE) {
@@ -1122,6 +1285,21 @@ fn install_hooks(uc: &mut Unicorn<'static, Rc<RefCell<HookState>>>) -> Result<()
                     let _ = uc.reg_write(RegisterARM::R0, u64::from(val));
                     val
                 }
+                StubAction::CallbackWithStack(cb) => {
+                    let sp = uc.reg_read(RegisterARM::SP).unwrap_or(0);
+                    let mut buf = [0u8; 4];
+                    match uc.mem_read(sp, &mut buf) {
+                        Ok(()) => {
+                            let val = cb([r0, r1, r2, r3], u32::from_le_bytes(buf));
+                            let _ = uc.reg_write(RegisterARM::R0, u64::from(val));
+                            val
+                        }
+                        Err(e) => {
+                            fault = Some(format!("stub stack arg read at sp={sp:#010x}: {e:?}"));
+                            0
+                        }
+                    }
+                }
             };
 
             {
@@ -1158,10 +1336,25 @@ fn install_hooks(uc: &mut Unicorn<'static, Rc<RefCell<HookState>>>) -> Result<()
         1,
         0,
         |uc, _mtype, addr, size, value| {
-            let mut st = uc.get_data().borrow_mut();
-            if !st.active {
+            if !uc.get_data().borrow().active {
                 return true;
             }
+            // Work around Unicorn 2.1.5 `cputlb.c:2205` + `translate.c:775,11373,11825`:
+            // before invoking a `UC_HOOK_MEM_WRITE` callback on a predicated Thumb-2
+            // store inside an `IT` block, Unicorn calls `cpu_restore_state()` mid-TB,
+            // writing `env->condexec_bits = data[1]` without aborting the TB. QEMU's
+            // `arm_tr_tb_start` assumes `env->condexec_bits == 0` throughout a TB and
+            // `gen_set_condexec` only writes it back when `s->condexec_mask != 0`, so
+            // stale `IT` bits would otherwise leak into the next TB. Clearing `IT[7:0]`
+            // here restores QEMU's exact mid-TB invariant (a TB ending mid-`IT` still
+            // emits `gen_set_condexec`, and any later fault re-runs `cpu_restore_state`).
+            if let Ok(cpsr) = uc.reg_read(RegisterARM::CPSR) {
+                let cpsr32 = cpsr as u32;
+                if (cpsr32 & CPSR_IT_MASK) != 0 {
+                    let _ = uc.reg_write(RegisterARM::CPSR, u64::from(cpsr32 & !CPSR_IT_MASK));
+                }
+            }
+            let mut st = uc.get_data().borrow_mut();
             let addr32 = addr as u32;
             let size32 = size as u32;
             let active_stack_lo = STACK_BASE_VA + REDZONE_BYTES;

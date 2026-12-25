@@ -3,17 +3,46 @@
  * Clean-room symbolic addresses only — zero proprietary firmware bytes.
  */
 
-/* Verified free executable code-cave window (7,680 zero bytes: 0x53002200..0x53004000). */
+/* Verified free executable AP=6 RO code-cave windows in A7RTOS .text:
+ *   CAVE_B (secondary): 0x53000d50..0x53002000 (4,784 zero bytes)
+ *   CAVE_A (primary)  : 0x53002200..0x53004000 (7,680 zero bytes)
+ * Post-image AP=6 RO (XN=0) L1 MMU tail extension (outside the 0x0140ce00
+ * stock image payload, inside 0x53000000..0x55000000 AP=6 section):
+ *   HOOKS_RO_EXT      : 0x54410000..0x54412000 (8,192 bytes)
+ */
 PROVIDE(GR_CAVE_ZAF_CONF_NEON_BASE = 0x53002600);
+PROVIDE(GR4_CAVE_B_BASE            = 0x53000d50);
+PROVIDE(GR4_CAVE_A_BASE            = 0x53002200);
+PROVIDE(GR4_HOOKS_RO_EXT_BASE      = 0x54410000);
 
-/* Stock ZAF (on-sensor PDAF) & math routines. */
+/* Stock ZAF (on-sensor PDAF) & math routines (ARM32, bit 0 == 0). */
 PROVIDE(__aeabi_uidiv                        = 0x53154aa4); /* @func */
 PROVIDE(ZafContrastBase_CalcFirstDiff        = 0x5360b584); /* @func */
 PROVIDE(ZafCorrelationBase_CalcSadAndSsd     = 0x5360b750); /* @func */
 PROVIDE(ZafContrast_EvaluateContrastGate     = 0x53634228); /* @func */
 PROVIDE(ZafCorrelation_SelectBetterCandidate = 0x53634c3c); /* @func */
+PROVIDE(ZafCorrelation_Run                   = 0x53634e04); /* @func */
 PROVIDE(ZafDefocus_PhaseToDefocusUm          = 0x53636690); /* @func */
+PROVIDE(ZafWaveData_SelectStackCount         = 0x536402c4); /* @func */
 
-/* Isolated runtime config & telemetry block in emulator/hook RAM arena. */
-PROVIDE(g_zaf_conf_cfg = 0x5f13f040);
-PROVIDE(g_zaf_conf_tel = 0x5f13f060);
+/* Stock GR IV v1.21 H2/H6/H7/H8/H9/H11 A7RTOS routines (ARM32, bit 0 == 0). */
+PROVIDE(AfLensControl_MoveFocus              = 0x5360e2e8); /* @func */
+PROVIDE(AfLensControl_StopFocus              = 0x5360e468); /* @func */
+PROVIDE(AfLensControl_SetNoOvershoot         = 0x5360e4e4); /* @func */
+PROVIDE(AfLensControl_SetFocusCtrlMode       = 0x5360e6c4); /* @func */
+PROVIDE(AfLensControl_GetMaxFocusPps         = 0x5360e8a8); /* @func */
+PROVIDE(AfLensControl_GetDirDiff             = 0x5360e9b8); /* @func */
+PROVIDE(CafProcess_OnModeChangeDone          = 0x53617168); /* @func */
+PROVIDE(LiveViewControl_SwitchLiveView       = 0x53652dc8); /* @func */
+PROVIDE(LiveViewControl_CompletionAck        = 0x53653910); /* @func */
+PROVIDE(LiveViewControl_RequestModeSwitch    = 0x536539d0); /* @func */
+PROVIDE(LiveViewProcess_SmallYccDispatch     = 0x5365ee94); /* @func */
+PROVIDE(Cvcs_IsContrastAfSensorMode          = 0x53882d00); /* @func */
+PROVIDE(Cvcs_ConvertDefectReadoutMode        = 0x538852c4); /* @func */
+PROVIDE(LensFocusControl_IsBusy              = 0x539526d4); /* @func */
+PROVIDE(LensFocusControl_Replan              = 0x53954ffc); /* @func */
+
+/* Isolated runtime config & telemetry block in emulator/hook RW DRAM arena. */
+PROVIDE(g_zaf_conf_cfg   = 0x5f13f040);
+PROVIDE(g_zaf_conf_tel   = 0x5f13f060);
+PROVIDE(g_gr4_hook_state = 0x5f13f100);
