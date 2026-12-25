@@ -682,10 +682,13 @@ pub const ZAF49_FLAG_RAW_VALID: u8 = 0x20;
 pub const ZAF49_FLAG_RAW_NEAR: u8 = 0x40;
 pub const ZAF49_FLAG_RAW_COARSE: u8 = 0x80;
 
-/// Bitflags controlling [`gr4_correlate_raw_strips`] (`RAW_PYR_FULL` = canonical `+F7`).
+/// Bitflags controlling [`gr4_correlate_raw_strips`] (`0` = single-scale `B = 1`;
+/// `RAW_PYR_FULL` = canonical `+F7`).
 pub const RAW_PYR_MULTISCALE: u8 = 1;
 pub const RAW_PYR_NEAR_CLUSTER: u8 = 2;
 pub const RAW_PYR_FULL: u8 = RAW_PYR_MULTISCALE | RAW_PYR_NEAR_CLUSTER;
+/// Internal `sat/asym` bypass bit for [`gr4_upgrade_zaf_into`] (keeps `mode_flags == 0` as `B = 1`).
+const RAW_PYR_BYPASS: u8 = 0x80;
 
 /// Pure-integer `#![no_std]` output of [`gr4_correlate_raw_strips`] (`0` float/FPU/alloc).
 #[repr(C)]
@@ -2174,8 +2177,8 @@ fn raw_near_cluster(
 /// Stack & scalar cycle note (`[BENCH-VERIFY]`): uses `~39 KB` of transient stack scratch
 /// (`RawPre` `~12.7 KB` + `BandBuf` `~23.8 KB` + `prep_raw_strips` `~2.3 KB`; move `RawPre` /
 /// `BandBuf` into caller-owned RW DRAM scratch if the live GR IV A7RTOS AF task stack has less
-/// headroom) and executes in `~1.24–1.26M` scalar Cortex-A7 Thumb-2 instructions (`1.55–1.58 ms`
-/// @ 800 MHz `CPI = 1.0`, `2.33–2.37 ms` @ `CPI = 1.5`, gated `<= 3.0 ms` in
+/// headroom) and executes in `~1.38–1.39M` scalar Cortex-A7 Thumb-2 instructions (`1.73–1.74 ms`
+/// @ 800 MHz `CPI = 1.0`, `2.60–2.61 ms` @ `CPI = 1.5`, gated `<= 3.0 ms` in
 /// `scripts/verify_gr4_cave_arm.sh`).
 #[inline(never)]
 pub fn gr4_correlate_raw_strips(
@@ -2190,7 +2193,7 @@ pub fn gr4_correlate_raw_strips(
         || raw.stack_n == 0
         || raw.rpt_active == 0
         || raw.strip_w < 24
-        || mode_flags == 0
+        || (mode_flags & RAW_PYR_BYPASS) != 0
     {
         out.stack_n = raw.stack_n.min(8);
         return out;
@@ -4443,7 +4446,11 @@ fn gr4_upgrade_zaf_into<'a>(
     out: &'a mut core::mem::MaybeUninit<Gr4FrontierZaf49>,
 ) -> &'a mut Gr4FrontierZaf49 {
     let bypass = matches!(base, Some(zp) if zp.sat_q8 >= 136 || zp.asym_q8 >= 116);
-    let est = gr4_correlate_raw_strips(raw, subj_mask, if bypass { 0 } else { mode_flags });
+    let est = gr4_correlate_raw_strips(
+        raw,
+        subj_mask,
+        if bypass { RAW_PYR_BYPASS } else { mode_flags },
+    );
     to_zaf49_into(&est, base, !bypass, out)
 }
 
@@ -5211,26 +5218,56 @@ mod tests {
             }
         }
 
-        // P2-5: Stalled `cst == 1` at `sv = 0` on `F7` bails to sweep within `mst <= 8` steps.
+        // P2-5: Stalled `cst == 1` at `sv = 0` on `F7` exits `sv = 0` wait within `mst <= 8`
+        // frames (after `sv0_waits == 4` plain `op == 0` waits + SVR escalation `op == 32`) and
+        // leaves `WaitFrames` (`(op & 7) != 0`) well before the 36-step watchdog.
         let mut c_stall = Gr4FrontierController::new(params);
         c_stall.reset_with_ctx(ctx);
         let _ = c_stall.on_s1_cave(None);
         let mut sub_z = clean_base;
         sub_z.pooled_c_q6 = 220;
         sub_z.stacked_slots = 1 | ZAF49_FLAG_RAW_PYR;
-        let mut waited = 0u32;
-        for s in 1..=12i32 {
+        let (mut sv0_waits, mut total_waits, mut cur_svr, mut final_op) = (0u32, 0u32, 0u8, 0u8);
+        for s in 1..=20i32 {
             let mut fs = mk_empty_fr(s * 64);
             fs.ev_q4 = 0;
+            fs.svr = cur_svr;
             fs.tiles[4].flags = 1; // in-PDAF ROI with stalled `cst == 1`
             fs.zaf = Some(&sub_z);
             let cmd = c_stall.step_cave(&fs);
-            if cmd.op() == 3 {
-                waited += 1;
+            final_op = cmd.op();
+            if (final_op & 7) == 0 {
+                total_waits += 1;
+                if cur_svr == 0 && final_op == 0 {
+                    sv0_waits += 1;
+                }
+                if (final_op & 32) != 0 {
+                    cur_svr = cmd.arg() & 0x0f;
+                }
             } else {
                 break;
             }
         }
-        assert!(waited <= 8, "stalled cst=1 waited {waited} > 8");
+        assert!(
+            (1..=8).contains(&sv0_waits) && (1..=16).contains(&total_waits) && (final_op & 7) != 0,
+            "stalled cst=1 sv0_waits={sv0_waits} total_waits={total_waits} final_op={final_op}"
+        );
+
+        // R2 P1-2: `mode_flags == 0` runs single-scale `B = 1` (not the internal `sat/asym` bypass).
+        let sp_clean = mk_sparse(3, false);
+        let est_b1_only = gr4_correlate_raw_strips(&sp_clean, 0x01ff, 0);
+        let est_bypass = gr4_correlate_raw_strips(&sp_clean, 0x01ff, RAW_PYR_BYPASS);
+        assert!(
+            est_b1_only.valid() && est_b1_only.selected_b == 1 && !est_bypass.valid(),
+            "B=1 valid={} b={} bypass_valid={}",
+            est_b1_only.valid(),
+            est_b1_only.selected_b,
+            est_bypass.valid()
+        );
+        let z_b1 = gr4_upgrade_zaf_with_raw(&sp_clean, Some(&clean_base), 0x01ff, 0);
+        assert_eq!(
+            z_b1.stacked_slots & (ZAF49_FLAG_RAW_PYR | ZAF49_FLAG_RAW_VALID),
+            ZAF49_FLAG_RAW_PYR | ZAF49_FLAG_RAW_VALID
+        );
     }
 }

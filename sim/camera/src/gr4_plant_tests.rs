@@ -2470,8 +2470,8 @@ fn m2d_r2_single_photon_realization_no_double_dr_and_crn_rng_parity() {
         fd.corr_curve.expect("cc").zncc_bins[7],
         zpd.taps.iter().copied().fold(f32::NEG_INFINITY, f32::max)
     );
-    // And under noisy estimation error (`scene_contrast = 0.08, EV -2`), `pdaf_zones[4]` error
-    // and `gr4_correlate_raw_strips` error share positive photon-noise correlation across seeds.
+    // And under noisy estimation error (`scene_contrast = 0.25, EV -2`), `zaf_profile.pooled_defocus_um`
+    // and `gr4_correlate_raw_strips` share positive photon-noise correlation across seeds.
     let mut reg_e = jump_67p_scene(0.0, 0.25);
     reg_e.hv_ratio = 0.9;
     let plant_e = mk_plant(0.0);
