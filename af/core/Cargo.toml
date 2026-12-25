@@ -8,14 +8,17 @@ description = "no_std (+ alloc) Ricoh GR autofocus interface, stock baseline, an
 
 [features]
 default = ["std"]
-std = ["gr-fw/std", "serde/std"]
-# Pure `core`-only bare-metal GR IV A7RTOS RO-cave profile (`0` heap / no `extern crate alloc`).
-cave = []
+# `#![no_std]` + `alloc` profile (enables heap-backed host/sim types; omitting `alloc` builds the
+# pure `core`-only, zero-heap, zero-FPU GR IV A7RTOS RO-cave profile).
+alloc = ["serde/alloc"]
+std = ["alloc", "gr-fw/std", "serde/std"]
+# Additive C-ABI export profile exposing `gr4_cave_{init,pre_s1,on_s1,step,seqlock,state_bytes}`.
+cave-abi = []
 
 [dependencies]
 gr-fw = { path = "../../fw", default-features = false }
 libm.workspace = true
-serde = { workspace = true, features = ["alloc"] }
+serde = { workspace = true }
 
 [lints]
 workspace = true

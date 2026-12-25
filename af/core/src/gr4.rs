@@ -6,9 +6,9 @@
 //! telemetry and open-loop motor state — never hidden true focal plane, unit tolerances, scene
 //! depth, or dataset split.
 
-#[cfg(any(not(feature = "std"), feature = "cave"))]
+#[cfg(not(feature = "std"))]
 use crate::math::FloatExt;
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 use crate::types::AfObservation;
 use crate::types::{AfStatus, ControllerContext, SubjectHint};
 use gr_fw::{CameraModel, CameraSpec};
@@ -119,6 +119,7 @@ impl Gr4PdspClass {
 }
 
 /// Stock-configured GR IV `v1.21` IMX571 live-view & AF readout modes.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Gr4SensorMode {
@@ -596,16 +597,17 @@ pub const GR4_CORE3_SEQLOCK_MAX_AGE_FRAMES: u32 = 6;
 /// Maximum seqlock read retries on torn write (`never spin`).
 pub const GR4_CORE3_SEQLOCK_MAX_RETRIES: u8 = 2;
 
-/// Expected `BreakColorProcess` VSYNC/PRO frame-done wait (`ms`, `0.5 * T_VD` avg) when exiting
-/// `ending_mode` into still capture (`0.0 ms` in `SM=9`; `+1.25/+2.50/+5.00/+10.00 ms` in `26/23/21/20`).
+/// Expected `BreakColorProcess` VSYNC/PRO frame-done wait (`ms`, `0.5 * T_VD(ending_mode, svr)` avg)
+/// when exiting `ending_mode` into still capture (`0.0 ms` in `SM=9`; `+1.25/+2.50/+5.00/+10.00 ms`
+/// in `SM=26/23/21/20` at `SVR=0`, `+19.99 ms` in `SM=20` at `SVR=1`).
 #[inline]
-pub const fn gr4_s2_break_color_avg_ms(ending_mode: Gr4SensorMode) -> f64 {
+pub const fn gr4_s2_break_color_avg_ms(ending_mode: Gr4SensorMode, ending_svr: u8) -> f64 {
     match ending_mode {
         Gr4SensorMode::Sm9Lv60 => 0.0,
         Gr4SensorMode::Sm26Caf400
         | Gr4SensorMode::Sm23Caf200
         | Gr4SensorMode::Sm21Caf100
-        | Gr4SensorMode::Sm20Caf50 => 0.5 * ending_mode.period_ms(0),
+        | Gr4SensorMode::Sm20Caf50 => 0.5 * ending_mode.period_ms(ending_svr),
     }
 }
 
@@ -658,7 +660,7 @@ pub fn gr4_s2_shutter_open_breakdown(
     direct_s2_handoff: bool,
     wait_unmasked_ae: bool,
 ) -> Gr4S2LatencyBreakdown {
-    let break_color_ms = gr4_s2_break_color_avg_ms(ending_mode);
+    let break_color_ms = gr4_s2_break_color_avg_ms(ending_mode, ending_svr);
     let sm9_t_vd = Gr4SensorMode::Sm9Lv60.period_ms(0);
     let sm9_revert_ms = if ending_mode == Gr4SensorMode::Sm9Lv60 || direct_s2_handoff {
         0.0
@@ -704,7 +706,8 @@ pub fn gr4_mode0_pre_s1_move_energy(pulses: u32, max_pps: u16) -> (f64, f64) {
     (t_on_ms, energy_mwh)
 }
 
-/// Wire-compatible `16 B` Core 3 `PersonHead-Nano` detection entry inside `0x50ac0100`.
+/// Wire-compatible `16 B` C-ABI Core 3 `PersonHead-Nano` detection entry inside `0x50ac0100`.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Core3SeqlockBox {
     pub x0_q16: u16,
@@ -712,13 +715,15 @@ pub struct Core3SeqlockBox {
     pub x1_q16: u16,
     pub y1_q16: u16,
     pub score_q15: u16,
-    /// `0` = head/eye-plane anchor, `1` = person/upper-torso anchor.
+    /// `0` = head/eye-plane anchor, `1` = person/upper-torso anchor (values `> 1` rejected).
     pub cls: u8,
     pub track_id: u8,
     /// Per-frame normalized box velocity (`Q15` signed fraction per 60p frame) for lead projection.
     pub vx_q15: i16,
     pub vy_q15: i16,
 }
+
+const _: [(); 16] = [(); core::mem::size_of::<Core3SeqlockBox>()];
 
 impl Core3SeqlockBox {
     pub const ZERO: Self = Self {
@@ -734,7 +739,8 @@ impl Core3SeqlockBox {
     };
 }
 
-/// Snapshot of a non-blocking `<= 2`-retry A7RTOS read of the `0x50ac0100` Core 3 seqlock block.
+/// Wire-compatible `92 B` C-ABI snapshot of a non-blocking `<= 2`-retry A7RTOS read of `0x50ac0100`.
+#[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Core3SeqlockRead {
     pub seq_before: u32,
@@ -747,36 +753,39 @@ pub struct Core3SeqlockRead {
     pub boxes: [Core3SeqlockBox; GR4_CORE3_SEQLOCK_MAX_BOXES],
 }
 
+const _: [(); 92] = [(); core::mem::size_of::<Core3SeqlockRead>()];
+
 /// Closed 5-mode zero-wait fallback reason when rejecting a `0x50ac0100` Core 3 seqlock snapshot.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Core3SeqlockFallback {
     /// Mode 1: `seq` odd or `seq_before != seq_after` after at most 2 non-spinning attempts.
-    TornSequence,
+    TornSequence = 0,
     /// Mode 2: `magic`/`version` mismatch (Core 3 booting, sleeping in `WFI`, or daemon inactive).
-    BadMagicOrVersion,
+    BadMagicOrVersion = 1,
     /// Mode 3: `(cur_frame_id - src_frame_id) > 6` (`> 100 ms` stale at `60 fps`).
-    StaleFrameAge,
-    /// Mode 4: `n_boxes == 0 || n_boxes > 4`, degenerate geometry, or all scores below threshold.
-    InvalidOrLowConfidence,
+    StaleFrameAge = 2,
+    /// Mode 4: `n_boxes == 0 || n_boxes > 4`, invalid class/geometry, or scores below threshold.
+    InvalidOrLowConfidence = 3,
     /// Mode 5: `AfPanDetect` flagged fast camera pan since `src_frame_id`.
-    FastPanInvalidated,
+    FastPanInvalidated = 4,
 }
 
-/// Validates up to [`GR4_CORE3_SEQLOCK_MAX_RETRIES`] non-blocking seqlock reads against all 5
-/// zero-wait failure modes and projects the highest-confidence valid box with `Δframe` velocity lead.
 /// Compact fixed-point (`Q0.16` / `Q0.15`, zero-float) decoded Core 3 subject anchor for the
-/// `7,680 B` bare-metal A7RTOS RO cave entrypoint (including precomputed `3×3` ROI tile mask).
+/// bare-metal A7RTOS RO cave entrypoint (`bbox` carries velocity-lead-projected coordinates
+/// consistent with the precomputed `3×3` ROI `tile_mask`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Core3PriorQ16 {
     pub bbox: Core3SeqlockBox,
     pub tile_mask: u16,
     pub age_frames: u8,
+    pub _pad: u8,
 }
 
-/// Pure-integer fixed-point `0x50ac0100` Core 3 seqlock decoder enforcing all 5 M2B `H11`
-/// fallback modes with bounded `<= 2` retries (`~180 B` Thumb-2, zero `f64`).
+/// Pure-integer fixed-point `0x50ac0100` Core 3 seqlock decoder enforcing all 5 zero-wait
+/// fallback modes with bounded `<= 2` retries (zero FPU/soft-float instructions).
 pub fn decode_core3_seqlock_q16(
     attempts: &[Core3SeqlockRead],
     cur_frame_id: u32,
@@ -819,7 +828,8 @@ pub fn decode_core3_seqlock_q16(
     let mut best: Option<Core3SeqlockBox> = None;
     let mut best_rank = 0u32;
     for &b in pkt.boxes.iter().take(n) {
-        if b.x0_q16 < b.x1_q16 && b.y0_q16 < b.y1_q16 && b.score_q15 >= min_score_q15 {
+        if b.cls <= 1 && b.x0_q16 < b.x1_q16 && b.y0_q16 < b.y1_q16 && b.score_q15 >= min_score_q15
+        {
             let rank = u32::from(b.score_q15) + if b.cls == 0 { 4_096 } else { 0 };
             if rank > best_rank {
                 best_rank = rank;
@@ -852,32 +862,60 @@ pub fn decode_core3_seqlock_q16(
     if bx1 <= bx0 + 6 || by1 <= by0 + 6 {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
     }
-    // 3x3 ROI tile overlap bitmask in pure u32 Q0.16 arithmetic (velocity-lead projected).
+    // 3x3 ROI tile bitmask in pure u32/u64 Q0.16 arithmetic aligned with
+    // `SubjectHint::tile_mask_3x3`: selects tiles with `>= 50%` area coverage (falling back to the
+    // anchor tile when a small box lies inside the ROI below 50% of any tile, else `0x01ff`).
     let [rx0, ry0, rx1, ry1] = roi_q16.map(u32::from);
     let rw = rx1.saturating_sub(rx0);
     let rh = ry1.saturating_sub(ry0);
     let mut mask = 0u16;
     if rw > 0 && rh > 0 {
+        let sh = if rw.max(rh) >= 10_922 { 2u32 } else { 0u32 };
+        let half_tile = (((rw >> sh) * (rh >> sh)) + 1) >> 1;
+        let (bx0_3, by0_3, bx1_3, by1_3) = (bx0 * 3, by0 * 3, bx1 * 3, by1 * 3);
         let mut cy = 0u32;
         while cy < 3 {
-            let mut cx = 0u32;
-            while cx < 3 {
-                if bx1 * 3 > rx0 * 3 + rw * cx
-                    && bx0 * 3 < rx0 * 3 + rw * (cx + 1)
-                    && by1 * 3 > ry0 * 3 + rh * cy
-                    && by0 * 3 < ry0 * 3 + rh * (cy + 1)
-                {
-                    mask |= 1u16 << (cy * 3 + cx);
+            let ty0 = ry0 * 3 + rh * cy;
+            let ty1 = ty0 + rh;
+            let oy = by1_3.min(ty1).saturating_sub(by0_3.max(ty0));
+            if oy > 0 {
+                let mut cx = 0u32;
+                while cx < 3 {
+                    let tx0 = rx0 * 3 + rw * cx;
+                    let tx1 = tx0 + rw;
+                    let ox = bx1_3.min(tx1).saturating_sub(bx0_3.max(tx0));
+                    if (ox >> sh) * (oy >> sh) >= half_tile.max(1) {
+                        mask |= 1u16 << (cy * 3 + cx);
+                    }
+                    cx += 1;
                 }
-                cx += 1;
             }
             cy += 1;
         }
+        if mask == 0 {
+            let ax = (bx0 + bx1) >> 1;
+            let ay = by0 + (((by1 - by0) * if b.cls == 0 { 108 } else { 61 }) >> 8);
+            if ax >= rx0 && ax <= rx1 && ay >= ry0 && ay <= ry1 {
+                let d_cx = (ax - rx0) * 3;
+                let cx = u32::from(d_cx >= rw) + u32::from(d_cx >= rw * 2);
+                let d_cy = (ay - ry0) * 3;
+                let cy = u32::from(d_cy >= rh) + u32::from(d_cy >= rh * 2);
+                mask = 1u16 << (cy * 3 + cx);
+            }
+        }
     }
+    let proj_bbox = Core3SeqlockBox {
+        x0_q16: bx0 as u16,
+        y0_q16: by0 as u16,
+        x1_q16: bx1 as u16,
+        y1_q16: by1 as u16,
+        ..b
+    };
     Ok(Core3PriorQ16 {
-        bbox: b,
+        bbox: proj_bbox,
         tile_mask: if mask == 0 { 0x01ff } else { mask },
         age_frames: age_frames as u8,
+        _pad: 0,
     })
 }
 
@@ -897,16 +935,14 @@ pub fn decode_core3_seqlock_prior(
         fast_pan_since_src,
         roi_bbox_norm.map(to_q16),
     )?;
+    // `q.bbox` is already velocity-lead-projected over `q.age_frames`.
     let b = q.bbox;
-    let age_frames = q.age_frames;
     let inv_q16 = 1.0 / 65_535.0;
     let inv_q15 = 1.0 / 32_767.0;
-    let dx = f64::from(b.vx_q15) * inv_q15 * f64::from(age_frames);
-    let dy = f64::from(b.vy_q15) * inv_q15 * f64::from(age_frames);
-    let x0 = (f64::from(b.x0_q16) * inv_q16 + dx).clamp(0.0, 1.0);
-    let y0 = (f64::from(b.y0_q16) * inv_q16 + dy).clamp(0.0, 1.0);
-    let x1 = (f64::from(b.x1_q16) * inv_q16 + dx).clamp(0.0, 1.0);
-    let y1 = (f64::from(b.y1_q16) * inv_q16 + dy).clamp(0.0, 1.0);
+    let x0 = (f64::from(b.x0_q16) * inv_q16).clamp(0.0, 1.0);
+    let y0 = (f64::from(b.y0_q16) * inv_q16).clamp(0.0, 1.0);
+    let x1 = (f64::from(b.x1_q16) * inv_q16).clamp(0.0, 1.0);
+    let y1 = (f64::from(b.y1_q16) * inv_q16).clamp(0.0, 1.0);
     if x1 <= x0 + 1e-4 || y1 <= y0 + 1e-4 {
         return Err(Core3SeqlockFallback::InvalidOrLowConfidence);
     }
@@ -1035,7 +1071,7 @@ pub struct PdafCorrCurve {
 ///
 /// Contains strictly camera-observable data (zero true focal plane, unit tolerance, depth, or
 /// split metadata) and exposes every slot required by both Day-0 and M2C controllers.
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AfFrameObs {
     /// Core zone-PDAF + H/V & 3x3 CDAF + gyro + AE + open-loop motor observation.
@@ -1070,7 +1106,7 @@ pub struct AfFrameObs {
     pub subject_prior: Option<SubjectPrior>,
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 impl AfFrameObs {
     /// Gyro angular speed `hypot(yaw, pitch)` in rad/s during this frame's exposure.
     pub fn gyro_omega_rad_s(&self) -> f64 {
@@ -1188,7 +1224,7 @@ impl Gr4ControllerContext {
 }
 
 /// Pluggable `#![no_std]` Ricoh GR IV (`KB636`, `v1.21`) multi-rate AF controller seam.
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 pub trait Gr4AfController {
     /// Stable controller identifier.
     fn name(&self) -> &str;
@@ -1207,6 +1243,12 @@ pub trait Gr4AfController {
     /// Whether this controller enables the S2-held direct `SM=26/23/21/20 -> still` handoff with
     /// synthetic `LiveViewControl` ACK (skipping stock's mandatory `SwitchLiveView(SM=9)` revert).
     fn supports_direct_s2_handoff(&self) -> bool {
+        false
+    }
+
+    /// Whether this controller consumes async Core 3 `0x50ac0100` seqlock `SubjectPrior` records
+    /// (`false` on stock GR IV `v1.21`, Day-0 `L0..L4`, and `F1..F4` so baselines stay unmutated).
+    fn uses_core3_subject_prior(&self) -> bool {
         false
     }
 

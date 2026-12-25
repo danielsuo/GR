@@ -229,7 +229,7 @@ impl Default for ParetoConfig {
             threads: DEFAULT_RGBD_THREADS,
             custom_alpha_grid: None,
             tune_selection: false,
-            tune_iters: 28,
+            tune_iters: 24,
             frontier_tune: Gr4FrontierTune::DEFAULT,
             vision_weights_path: PathBuf::from(DEFAULT_VISION_WEIGHTS_PATH),
             frozen_preset_names: None,
@@ -855,7 +855,6 @@ struct TrialSummaryMeta<'a> {
     uses_pre_s1_cache: bool,
     uses_pre_s1_motor: bool,
     uses_l1_fast_pdaf: bool,
-    t_s2_ms: f64,
 }
 
 fn summarize_trials(meta: TrialSummaryMeta<'_>, trials: &[RawTrial]) -> ParetoPoint {
@@ -869,9 +868,7 @@ fn summarize_trials(meta: TrialSummaryMeta<'_>, trials: &[RawTrial]) -> ParetoPo
         uses_pre_s1_cache,
         uses_pre_s1_motor,
         uses_l1_fast_pdaf,
-        t_s2_ms,
     } = meta;
-    let _ = t_s2_ms;
     let n = trials.len();
     let nf = n.max(1) as f64;
     let mut lats: Vec<f64> = trials.iter().map(|t| t.latency_ms).collect();
@@ -1327,7 +1324,6 @@ fn build_slice_row(
     slice_id: &str,
     realism: PlantRealism,
     by_fam: &[(&str, &[RawTrial]); 8],
-    t_s2_ms: f64,
 ) -> SliceGapRow {
     let sp = |idx: usize| -> ParetoPoint {
         summarize_trials(
@@ -1340,8 +1336,7 @@ fn build_slice_row(
                 is_oracle: idx >= 6,
                 uses_pre_s1_cache: matches!(idx, 2..=5 | 7),
                 uses_pre_s1_motor: idx == 5,
-                uses_l1_fast_pdaf: matches!(idx, 3..=5),
-                t_s2_ms,
+                uses_l1_fast_pdaf: matches!(idx, 2..=6),
             },
             by_fam[idx].1,
         )
@@ -1713,7 +1708,6 @@ fn synthesize_fallible_core3_regime_prior(
         ScenarioKind::ForegroundBusyBackground | ScenarioKind::ApproachingWalker => 0.78,
         ScenarioKind::OffCenterRoi => 0.55,
         ScenarioKind::BrightDaylight | ScenarioKind::PanAndGyroShake => 0.42,
-        ScenarioKind::HorizontalBlinds => 0.35,
         ScenarioKind::DimIndoor => 0.30,
         _ => 0.0,
     };
@@ -1744,15 +1738,18 @@ fn synthesize_fallible_core3_regime_prior(
     let w = (h * if is_head { 0.78 } else { 0.42 }).clamp(0.025, 0.65);
     let rw = (bbox[2] - bbox[0]).max(0.04);
     let rh = (bbox[3] - bbox[1]).max(0.04);
+    // In `sample_gr4_frame_regime`, corner tiles `[0, 2, 6, 8]` carry background distractors while
+    // center/cardinal tiles `[1, 3, 4, 5, 7]` carry the true foreground subject: place the 10% FP
+    // distractor box on bottom-right corner tile `8` and the true foreground box on center tile `4`.
     let (cx, cy) = if fp_distractor {
         (
-            (bbox[0] + 0.78 * rw + 0.02 * r.standard_normal()).clamp(0.04, 0.96),
-            (bbox[1] + 0.78 * rh + 0.02 * r.standard_normal()).clamp(0.04, 0.96),
+            (bbox[0] + 0.84 * rw + 0.02 * r.standard_normal()).clamp(0.04, 0.96),
+            (bbox[1] + 0.84 * rh + 0.02 * r.standard_normal()).clamp(0.04, 0.96),
         )
     } else if matches!(kind, ScenarioKind::ForegroundBusyBackground) {
         (
-            (bbox[0] + 0.24 * rw + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
-            (bbox[1] + 0.24 * rh + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
+            (bbox[0] + 0.50 * rw + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
+            (bbox[1] + 0.50 * rh + 0.025 * r.standard_normal()).clamp(0.04, 0.96),
         )
     } else {
         (
@@ -2086,7 +2083,6 @@ fn run_regimes_pareto(
                         uses_pre_s1_cache: rung.has_l2(),
                         uses_pre_s1_motor: false,
                         uses_l1_fast_pdaf: rung.has_l1(),
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
                     },
                     &trials,
                 );
@@ -2126,8 +2122,7 @@ fn run_regimes_pareto(
                         is_oracle: false,
                         uses_pre_s1_cache: true,
                         uses_pre_s1_motor: frung.has_f6(),
-                        uses_l1_fast_pdaf: frung.has_f2(),
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                        uses_l1_fast_pdaf: true,
                     },
                     &trials,
                 );
@@ -2172,7 +2167,6 @@ fn run_regimes_pareto(
                         uses_pre_s1_cache: mode == OraclePreS1Mode::WithPreS1,
                         uses_pre_s1_motor: false,
                         uses_l1_fast_pdaf: false,
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
                     },
                     &trials,
                 );
@@ -2206,12 +2200,7 @@ fn run_regimes_pareto(
                 let v = &canonical_trials[&(realism, ids[fi])][s..e];
                 (ids[fi], v)
             });
-            rows.push(build_slice_row(
-                kind.label(),
-                realism,
-                &slices,
-                cfg.t_s2_capture_overhead_ms,
-            ));
+            rows.push(build_slice_row(kind.label(), realism, &slices));
         }
         // Sort descending by remaining latency gap so highest-ROI M2C headroom regimes lead.
         rows.sort_by(|a, b| b.remaining_p50_gap_ms.total_cmp(&a.remaining_p50_gap_ms));
@@ -2451,14 +2440,21 @@ fn eval_rgbd_2d_trial(
 
     // Non-blocking `0x50ac0100` Core 3 seqlock read (`0.0 ms` post-S1 wait, 5-mode fallback:
     // fast camera pan prior to S1 invalidates any stale Core 3 detection; zero ground truth).
+    // Strictly gated to `uses_core3_subject_prior()` (`F5`/`F6`) so `Stock`, `Day-0`, and `F1..F4`
+    // baselines remain completely unmutated (`subject_hint: None`).
+    let uses_vision = controller.uses_core3_subject_prior();
     let pre_pan_fast =
         setup.pre_s1_gyro[0].hypot(setup.pre_s1_gyro[1]) > ZAF_RING_PAN_INVALIDATE_RAD_S;
-    let scene_prior_pre = if pre_pan_fast {
+    let scene_prior_pre = if !uses_vision || pre_pan_fast {
         None
     } else {
         scene.subject_hint
     };
-    let scene_prior_post = scene.subject_hint;
+    let scene_prior_post = if uses_vision {
+        scene.subject_hint
+    } else {
+        None
+    };
 
     struct RgbdFrameReq {
         mode: gr_af_core::SensorModeRequest,
@@ -2536,15 +2532,20 @@ fn eval_rgbd_2d_trial(
 
     let on_s1_cache = if stack_cap > 1 && uses_pre_motor {
         let lead_ms = plant.s1_phase_u_ms() + (6.0 * t_lv).min(120.0);
+        // Feed consecutive steady-framing idle `SM=9` deliveries spanning
+        // `>= GR4_PRE_S1_MIN_STABLE_MS` (`100 ms`) with strictly causal integration-to-delivery
+        // `frame_age_ms = 0.5 * idle_exp_ms` (`is_pre = false`, zero future time-to-S1 leak).
+        let svr_slots = u32::from(idle.svr.saturating_add(1).min(8)).max(1);
+        let n_stable = 6u32.div_ceil(svr_slots).max(1);
         let mut pre_cmd_opt = None;
-        for back in [1u32, 0u32] {
+        for back in (0..n_stable).rev() {
             let deliv = lead_ms + f64::from(back) * t_lv;
             let mut lead_obs = sample_at(
                 &plant,
                 RgbdFrameReq {
                     mode: idle,
                     coadd: 1,
-                    is_pre: true,
+                    is_pre: false,
                     t_mid_ms: -(deliv + 0.5 * idle_exp_ms),
                     delivery_ms: -deliv,
                     true_blur_um: 0.0,
@@ -2556,7 +2557,7 @@ fn eval_rgbd_2d_trial(
                 &mut rng,
             );
             lead_obs.obs.timestamp_ms = -deliv;
-            lead_obs.frame_age_ms = deliv + 0.5 * idle_exp_ms;
+            lead_obs.frame_age_ms = 0.5 * idle_exp_ms;
             pre_cmd_opt = controller.observe_pre_s1(&lead_obs);
             if pre_cmd_opt.is_some() {
                 break;
@@ -2566,6 +2567,7 @@ fn eval_rgbd_2d_trial(
             let mut rem_lead = lead_ms;
             let mut total_moved = 0u32;
             let mut total_elapsed = 0.0f64;
+            let mut n_legs = 1u32;
             if let Some(via) = pre_cmd.via_pulse {
                 let r1 = plant.apply_pre_s1_move_at(
                     rem_lead,
@@ -2575,6 +2577,7 @@ fn eval_rgbd_2d_trial(
                 );
                 total_moved += r1.motor_pulses_moved;
                 total_elapsed += r1.elapsed_ms;
+                n_legs = 2;
                 rem_lead = (rem_lead - (GR4_MIN_COMPUTE_MS + r1.elapsed_ms)).max(0.0);
             }
             let r2 = plant.apply_pre_s1_move_at(
@@ -2587,10 +2590,12 @@ fn eval_rgbd_2d_trial(
             total_elapsed += r2.elapsed_ms;
             if total_moved > 0 {
                 zaf_ring.clear();
-                let rem_before_s1 = lead_ms - (GR4_MIN_COMPUTE_MS + total_elapsed);
+                let rem_before_s1 =
+                    lead_ms - (f64::from(n_legs) * GR4_MIN_COMPUTE_MS + total_elapsed);
                 if rem_before_s1 >= t_lv {
-                    let completed_after = ((rem_before_s1 / t_lv).floor() as u32).clamp(1, 3);
-                    let last_u = (rem_before_s1 - f64::from(completed_after) * t_lv).max(0.0);
+                    let raw_completed = (rem_before_s1 / t_lv).floor() as u32;
+                    let last_u = (rem_before_s1 - f64::from(raw_completed) * t_lv).max(0.0);
+                    let completed_after = raw_completed.clamp(1, 3);
                     let mut latest = None;
                     for back in (0..completed_after).rev() {
                         let slot_u = last_u + f64::from(back) * t_lv;
@@ -2618,7 +2623,7 @@ fn eval_rgbd_2d_trial(
                     None
                 }
             } else {
-                Some(sample_at(
+                let mut f = sample_at(
                     &plant,
                     RgbdFrameReq {
                         mode: idle,
@@ -2633,10 +2638,12 @@ fn eval_rgbd_2d_trial(
                     Some(&mut zaf_ring),
                     scratch,
                     &mut rng,
-                ))
+                );
+                f.frame_age_ms = plant.pre_s1_frame_age_ms();
+                Some(f)
             }
         } else {
-            Some(sample_at(
+            let mut f = sample_at(
                 &plant,
                 RgbdFrameReq {
                     mode: idle,
@@ -2651,7 +2658,9 @@ fn eval_rgbd_2d_trial(
                 Some(&mut zaf_ring),
                 scratch,
                 &mut rng,
-            ))
+            );
+            f.frame_age_ms = plant.pre_s1_frame_age_ms();
+            Some(f)
         }
     } else {
         let n_pre = gr4_pre_s1_stationary_ring_slots(
@@ -2664,12 +2673,12 @@ fn eval_rgbd_2d_trial(
             let mut pre_rng = SimRng::from_seed(rng.next_u64() ^ 0x5A41_4632_4452_4E47);
             for back in (1..n_pre).rev() {
                 let slot_u = plant.s1_phase_u_ms() + f64::from(back) * t_lv;
-                let _ = sample_at(
+                let mut slot_obs = sample_at(
                     &plant,
                     RgbdFrameReq {
                         mode: idle,
                         coadd: 1,
-                        is_pre: true,
+                        is_pre: false,
                         t_mid_ms: -(slot_u + 0.5 * idle_exp_ms),
                         delivery_ms: -slot_u,
                         true_blur_um: 0.0,
@@ -2680,6 +2689,8 @@ fn eval_rgbd_2d_trial(
                     scratch,
                     &mut pre_rng,
                 );
+                slot_obs.frame_age_ms = 0.5 * idle_exp_ms;
+                let _ = controller.observe_pre_s1(&slot_obs);
             }
         }
         let mut pre_obs = sample_at(
@@ -2703,14 +2714,17 @@ fn eval_rgbd_2d_trial(
             &mut rng,
         );
         pre_obs.frame_age_ms = plant.pre_s1_frame_age_ms();
-        if let Some(pre_cmd) = controller.observe_pre_s1(&pre_obs) {
+        let mut obs_pre_live = pre_obs.clone();
+        obs_pre_live.is_pre_s1_cached = false;
+        obs_pre_live.frame_age_ms = 0.5 * idle_exp_ms;
+        if let Some(pre_cmd) = controller.observe_pre_s1(&obs_pre_live) {
             let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
             if rec.motor_pulses_moved > 0 {
                 zaf_ring.clear();
                 let rem_before_s1 = plant.s1_phase_u_ms() - (GR4_MIN_COMPUTE_MS + rec.elapsed_ms);
                 if rem_before_s1 >= t_lv {
                     let post_u = (rem_before_s1 - t_lv).max(0.0);
-                    Some(sample_at(
+                    let mut f = sample_at(
                         &plant,
                         RgbdFrameReq {
                             mode: idle,
@@ -2725,7 +2739,9 @@ fn eval_rgbd_2d_trial(
                         None,
                         scratch,
                         &mut rng,
-                    ))
+                    );
+                    f.frame_age_ms = post_u + 0.5 * idle_exp_ms;
+                    Some(f)
                 } else {
                     None
                 }
@@ -2740,7 +2756,11 @@ fn eval_rgbd_2d_trial(
     let mut cmd = controller.on_s1(on_s1_cache.as_ref());
     let mut final_status = AfStatus::Failed;
     for _ in 0..MAX_EPISODE_STEPS {
+        let pulses_before = plant.total_pulses;
         let tr = plant.execute(cmd);
+        if plant.total_pulses != pulses_before {
+            zaf_ring.clear();
+        }
         if let Some(st) = tr.finished {
             final_status = st;
             break;
@@ -2881,54 +2901,70 @@ fn attach_real_core3_vision_priors(
     manifest: &DataManifest,
     scenes: &mut [PreparedRgbdScene],
 ) -> Result<(Option<String>, usize), ParetoError> {
-    if !cfg.vision_weights_path.exists() {
-        return Ok((None, 0));
-    }
     let detector = PersonHeadDetector::load_q7(&cfg.vision_weights_path)?;
     let sha = detector.weights_sha256().to_string();
     let entries: Vec<_> = manifest.rgbd_in_split(cfg.split.dataset_split()).collect();
-    debug_assert_eq!(entries.len(), scenes.len());
+    assert_eq!(
+        entries.len(),
+        scenes.len(),
+        "RGB-D split entry count ({}) must match prepared scene count ({})",
+        entries.len(),
+        scenes.len()
+    );
     let rois: Vec<[f64; 4]> = scenes.iter().map(|s| s.roi_bbox_norm).collect();
-    let priors = par_map_indexed(&entries, cfg.threads, |idx, entry| {
-        let img_path = cfg.data_dir.join(&entry.image_path);
-        let rgb = load_png_rgb8(&entry.id, &img_path, entry.width, entry.height).ok()?;
-        let dec = detector
-            .detect_rgb8(&entry.id, &rgb, entry.width as usize, entry.height as usize)
-            .ok()?;
-        let dets = dec.detections();
-        let n = dets.len().min(GR4_CORE3_SEQLOCK_MAX_BOXES);
-        if n == 0 {
-            return None;
-        }
-        let mut boxes = [Core3SeqlockBox::ZERO; GR4_CORE3_SEQLOCK_MAX_BOXES];
-        for (bi, d) in dets.iter().take(n).enumerate() {
-            boxes[bi] = Core3SeqlockBox {
-                x0_q16: d.x0_q16,
-                y0_q16: d.y0_q16,
-                x1_q16: d.x1_q16,
-                y1_q16: d.y1_q16,
-                score_q15: d.score_q16 >> 1,
-                cls: u8::from(d.class != SubjectClass::Head),
-                track_id: (bi + 1) as u8,
-                vx_q15: 0,
-                vy_q15: 0,
+    let priors: Vec<Result<Option<SubjectPrior>, ParetoError>> =
+        par_map_indexed(&entries, cfg.threads, |idx, entry| {
+            let img_path = cfg.data_dir.join(&entry.image_path);
+            let rgb = load_png_rgb8(&entry.id, &img_path, entry.width, entry.height)
+                .map_err(RgbdEvalError::from)?;
+            let dec = detector.detect_rgb8(
+                &entry.id,
+                &rgb,
+                entry.width as usize,
+                entry.height as usize,
+            )?;
+            let dets = dec.detections();
+            let n = dets.len().min(GR4_CORE3_SEQLOCK_MAX_BOXES);
+            if n == 0 {
+                return Ok(None);
+            }
+            let mut boxes = [Core3SeqlockBox::ZERO; GR4_CORE3_SEQLOCK_MAX_BOXES];
+            for (bi, d) in dets.iter().take(n).enumerate() {
+                boxes[bi] = Core3SeqlockBox {
+                    x0_q16: d.x0_q16,
+                    y0_q16: d.y0_q16,
+                    x1_q16: d.x1_q16,
+                    y1_q16: d.y1_q16,
+                    score_q15: d.score_q16 >> 1,
+                    cls: u8::from(d.class != SubjectClass::Head),
+                    track_id: (bi + 1) as u8,
+                    vx_q15: 0,
+                    vy_q15: 0,
+                };
+            }
+            // Async Core 3 publishes at ~32 Hz (`Δframe = 2` frames @ 60p, `0.0 ms` post-S1 wait).
+            let pkt = Core3SeqlockRead {
+                seq_before: 2,
+                seq_after: 2,
+                magic: GR4_CORE3_SEQLOCK_MAGIC,
+                version: GR4_CORE3_SEQLOCK_VERSION,
+                src_frame_id: 100,
+                n_boxes: n as u32,
+                flags: 0,
+                boxes,
             };
-        }
-        // Async Core 3 publishes at ~32 Hz (`Δframe = 2` frames @ 60p, `0.0 ms` post-S1 blocking).
-        let pkt = Core3SeqlockRead {
-            seq_before: 2,
-            seq_after: 2,
-            magic: GR4_CORE3_SEQLOCK_MAGIC,
-            version: GR4_CORE3_SEQLOCK_VERSION,
-            src_frame_id: 100,
-            n_boxes: n as u32,
-            flags: 0,
-            boxes,
-        };
-        decode_core3_seqlock_prior(&[pkt], 102, CORE3_SEQLOCK_MIN_SCORE_Q15, false, rois[idx]).ok()
-    });
+            Ok(decode_core3_seqlock_prior(
+                &[pkt],
+                102,
+                CORE3_SEQLOCK_MIN_SCORE_Q15,
+                false,
+                rois[idx],
+            )
+            .ok())
+        });
     let mut detected = 0usize;
-    for (sc, pr) in scenes.iter_mut().zip(priors) {
+    for (sc, pr_res) in scenes.iter_mut().zip(priors) {
+        let pr = pr_res?;
         if pr.is_some() {
             detected += 1;
         }
@@ -3020,7 +3056,6 @@ fn run_rgbd_2d_pareto(
                         uses_pre_s1_cache: rung.has_l2(),
                         uses_pre_s1_motor: false,
                         uses_l1_fast_pdaf: rung.has_l1(),
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
                     },
                     &trials,
                 );
@@ -3064,8 +3099,7 @@ fn run_rgbd_2d_pareto(
                         is_oracle: false,
                         uses_pre_s1_cache: true,
                         uses_pre_s1_motor: frung.has_f6(),
-                        uses_l1_fast_pdaf: frung.has_f2(),
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                        uses_l1_fast_pdaf: true,
                     },
                     &trials,
                 );
@@ -3110,7 +3144,6 @@ fn run_rgbd_2d_pareto(
                         uses_pre_s1_cache: mode == OraclePreS1Mode::WithPreS1,
                         uses_pre_s1_motor: false,
                         uses_l1_fast_pdaf: false,
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
                     },
                     &trials,
                 );
@@ -3155,12 +3188,7 @@ fn run_rgbd_2d_pareto(
             });
             let slices: [(&str, &[RawTrial]); 8] =
                 std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
-            tag_rows.push(build_slice_row(
-                tag,
-                realism,
-                &slices,
-                cfg.t_s2_capture_overhead_ms,
-            ));
+            tag_rows.push(build_slice_row(tag, realism, &slices));
         }
         // Also add explicit outer_37_no_pdaf vs central_63_pdaf geometric split rows.
         for (label, want_pdaf) in [("outer_37_no_pdaf", false), ("central_63_pdaf", true)] {
@@ -3177,12 +3205,7 @@ fn run_rgbd_2d_pareto(
                 });
                 let slices: [(&str, &[RawTrial]); 8] =
                     std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
-                tag_rows.push(build_slice_row(
-                    label,
-                    realism,
-                    &slices,
-                    cfg.t_s2_capture_overhead_ms,
-                ));
+                tag_rows.push(build_slice_row(label, realism, &slices));
             }
         }
         tag_rows.sort_by(|a, b| b.remaining_p50_gap_ms.total_cmp(&a.remaining_p50_gap_ms));
@@ -3204,12 +3227,7 @@ fn run_rgbd_2d_pareto(
             });
             let slices: [(&str, &[RawTrial]); 8] =
                 std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
-            ev_leaderboard.push(build_slice_row(
-                &format!("EV{ev:+.0}"),
-                realism,
-                &slices,
-                cfg.t_s2_capture_overhead_ms,
-            ));
+            ev_leaderboard.push(build_slice_row(&format!("EV{ev:+.0}"), realism, &slices));
         }
     }
 
@@ -3550,7 +3568,6 @@ fn optimize_frontier_tune_on_train(
                         uses_pre_s1_cache: true,
                         uses_pre_s1_motor: false,
                         uses_l1_fast_pdaf: true,
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
                     },
                     &trials,
                 ));
@@ -3598,7 +3615,6 @@ fn optimize_frontier_tune_on_train(
                         uses_pre_s1_cache: true,
                         uses_pre_s1_motor: false,
                         uses_l1_fast_pdaf: true,
-                        t_s2_ms: cfg.t_s2_capture_overhead_ms,
                     },
                     &trials,
                 ));

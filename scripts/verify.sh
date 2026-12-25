@@ -58,7 +58,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo clippy -p gr-af-vision -p gr-core3-qemu --target "${ARM_TARGET}" --all-targets -- -D warnings
 cargo clippy -p gr-fw --no-default-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features -- -D warnings
+cargo clippy -p gr-af-core --no-default-features --features cave-abi -- -D warnings
+cargo clippy -p gr-af-core --all-features -- -D warnings
 cargo clippy -p gr-af-core --no-default-features --target "${ARM_TARGET}" -- -D warnings
+cargo clippy -p gr-af-core --no-default-features --features cave-abi --target "${ARM_TARGET}" -- -D warnings
 cargo clippy -p gr-af-vision --no-default-features -- -D warnings
 cargo clippy -p gr-af-vision --no-default-features --features neon --target "${ARM_TARGET}" -- -D warnings
 cargo clippy -p gr-af-vision --no-default-features --features alloc,neon --target "${ARM_TARGET}" -- -D warnings
@@ -102,6 +105,7 @@ ARM_BIN="${TARGET_DIR}/${ARM_TARGET}/release/gr-core3-parity"
 file "${ARM_BIN}"
 "${HOST_BIN}" > "${TMP_DIR}/parity_x86.json"
 "${QEMU_ARM}" -cpu cortex-a7 "${ARM_BIN}" > "${TMP_DIR}/parity_arm.json"
+"${ROOT_DIR}/scripts/verify_gr4_cave_arm.sh" --json-out "${TMP_DIR}/gr4_cave_arm.json"
 
 "${OBJDUMP}" -d --mcpu=cortex-a7 --mattr=+neon,+vfp4 --demangle "${ARM_BIN}" > "${TMP_DIR}/arm.dis"
 

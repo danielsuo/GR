@@ -13,8 +13,8 @@ use crate::optics2d::{
 };
 use crate::rng::SimRng;
 use crate::stats2d::{
-    compute_cdaf_2d, correlate_1d_rows, roi_tile_centers_norm, CorrelationMode, PdafZoneInput,
-    ReadoutScratch, PDAF_HALF_PUPIL_THROUGHPUT, TILE_WEIGHTS,
+    compute_cdaf_2d, correlate_1d_rows, parabola_offset, roi_tile_centers_norm, CorrelationMode,
+    PdafZoneInput, ReadoutScratch, PDAF_HALF_PUPIL_THROUGHPUT, TILE_WEIGHTS,
 };
 use gr_af_core::{
     gr4_caf_gain_q13, gr4_exposure_time_s, gr4_idle_lv_mode, gr4_mode0_pre_s1_move_energy,
@@ -44,11 +44,6 @@ pub const GR4_COC_FALSE_LOCK_UM: f64 = 30.0;
 pub const BU24038GW_DRIVE_MW: f64 = 1_000.0;
 /// BU24038GW focus-stepper `5.0 ms` active settle coil power (`mW`, `1.0 W` at `4.5 V` DAC 88).
 pub const BU24038GW_SETTLE_MW: f64 = 1_000.0;
-/// Default steady pre-S1 idle LiveView framing window (`ms`) for `SetFocusCtrlMode(0)` tracking
-/// (`<= 2.5%` duty cap = `<= 50.0 ms` max energized coil time per shot, `<= 1.0 Hz`).
-pub const GR4_DEFAULT_PRE_S1_WINDOW_MS: f64 = 2_000.0;
-/// Lead time before S1 (`ms`) at which a `<= 1.0 Hz` steady pre-S1 `AfCyclic` tracking tick fires.
-pub const GR4_DEFAULT_PRE_S1_TRACK_LEAD_MS: f64 = 260.0;
 /// Maximum stationary pre-S1 freshness horizon (`ms`) for idle `SM=9` `ZafWaveData` ring slots.
 const ZAF_PRE_S1_RING_FRESH_MS: f64 = 135.0;
 /// Fast-pan angular-rate threshold (`rad/s`) at which `AfPanDetect` flushes `ZafWaveData` stacking.
@@ -794,6 +789,11 @@ impl Gr4MultiRatePlant {
             } => {
                 self.charge_zaf_compute();
                 let rec = self.drive_motor(target_pulse, max_pps, flyby, false);
+                // Record continuous fly-by telemetry when overlapping integration with cruise
+                // (`in_motion_read`) or slewing above the `1,500 pps` synchronous CAF scan rate
+                // (preserving exact byte-verified stock `v1.21` `flyby: true, max_pps: 1,500`
+                // step-read CAF cadence while recording `flyby_reads` on all high-rate/in-motion
+                // fly-by commands).
                 if flyby
                     && rec.motor_pulses_moved > 0
                     && (in_motion_read || rec.applied_pps > GR4_CAF_SCAN_PPS)
@@ -811,7 +811,9 @@ impl Gr4MultiRatePlant {
                 let t_vd = self.active_mode.period_ms();
                 let exp_s = gr4_exposure_time_s(self.ev, self.af_aperture_f, self.active_mode);
                 let exp_ms = exp_s * 1e3;
-                // 1-VD mode-switch mask overlaps motor slew when issued at slew start.
+                // 1-VD mode-switch mask (including any initial S1 `T_LV - u` VD sync) overlaps
+                // motor slew when issued at slew start; post-mask integration cannot begin before
+                // `switch_ready_ms` has elapsed.
                 let pre_ms = rec.elapsed_ms.max(switch_ready_ms);
                 self.motor_ms += rec.elapsed_ms;
 
@@ -822,9 +824,9 @@ impl Gr4MultiRatePlant {
                 let (extra_sensor_ms, true_blur_um, obs_blur_um, vel_pps) = if in_motion_read
                     && flyby
                     && rec.motor_pulses_moved > 0
-                    && rec.drive_ms > mask_ms
+                    && rec.drive_ms > switch_ready_ms
                 {
-                    let overlap = (rec.drive_ms - mask_ms).min(t_vd);
+                    let overlap = (rec.drive_ms - switch_ready_ms).min(t_vd);
                     let tail_ms = (t_vd - overlap).max(0.0);
                     let raw_slew_p = f64::from(rec.applied_pps) * exp_s;
                     let true_slew_p =
@@ -832,7 +834,7 @@ impl Gr4MultiRatePlant {
                     // Open-loop blur reported in `AfFrameObs` uses commanded motor pulses only
                     // so hidden per-unit `true_backlash_pulses` is never leaked on reversal.
                     let obs_slew_p = raw_slew_p.min(f64::from(rec.motor_pulses_moved));
-                    if tail_ms > 0.0 {
+                    if tail_ms > 0.0 || pre_ms > rec.elapsed_ms {
                         self.cruise_pps = 0;
                     }
                     (
@@ -1064,6 +1066,7 @@ pub struct ZafWave2dRing {
 #[derive(Debug, Clone)]
 struct ZafWaveSlotMeta {
     commanded_pulse: i32,
+    motor_dir: MotorDir,
     mode: SensorModeRequest,
     av_x10: u16,
     exposure_us: u32,
@@ -1074,6 +1077,7 @@ struct ZafWaveSlotMeta {
 impl ZafWaveSlotMeta {
     fn compatible_with(&self, newer: &Self) -> bool {
         if self.commanded_pulse != newer.commanded_pulse
+            || self.motor_dir != newer.motor_dir
             || self.mode != newer.mode
             || self.av_x10 != newer.av_x10
         {
@@ -1133,9 +1137,18 @@ impl ZafWave2dRing {
         });
         let valid = self.slots.len().min(GR4_ZAF_WAVE_RING_SLOTS);
         let cap = (stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8)) as usize;
-        // Non-stalling `lr = min(target, valid_count)`.
-        let used = cap.min(valid).max(1);
-        let start = self.slots.len() - used;
+        // Non-stalling `lr = min(target, valid_count)` with `<= 8` raw-frame physical ring cap.
+        let max_slots = cap.min(valid).max(1);
+        let mut start = self.slots.len();
+        let mut budget = 0usize;
+        while start > self.slots.len() - max_slots {
+            let next_k = usize::from(self.slots[start - 1].meta.coadd.max(1));
+            if start < self.slots.len() && budget + next_k > GR4_ZAF_WAVE_RING_SLOTS {
+                break;
+            }
+            start -= 1;
+            budget += next_k;
+        }
         let len = left.len();
         self.coadd_left.assign_len_zero(len);
         self.coadd_right.assign_len_zero(len);
@@ -1150,6 +1163,7 @@ impl ZafWave2dRing {
                 self.coadd_right[i] += w * sl.right[i];
             }
         }
+        let used = self.slots.len() - start;
         let inv = 1.0 / (total_k.max(1) as f32);
         for i in 0..len {
             self.coadd_left[i] *= inv;
@@ -1203,12 +1217,11 @@ fn summarize_49tap_profile(
     }
     let at_edge = best_i <= first_valid || best_i >= last_valid;
     let sub = if !at_edge {
-        let l = taps[best_i - 1];
-        let c = taps[best_i];
-        let r = taps[best_i + 1];
-        let den = l - 2.0 * c + r;
-        if den < -1e-6 {
-            (0.5 * (l - r) / (-den)).clamp(-0.5, 0.5)
+        let l = f64::from(taps[best_i - 1]);
+        let c = f64::from(taps[best_i]);
+        let r = f64::from(taps[best_i + 1]);
+        if l - 2.0 * c + r < -1e-6 {
+            parabola_offset(l, c, r) as f32
         } else {
             0.0
         }
@@ -1371,6 +1384,7 @@ pub fn sample_gr4_frame_2d_with_ring(
         .clamp(10.0, 320.0) as u16;
     let slot_meta = ZafWaveSlotMeta {
         commanded_pulse: plant.motor_pulse(),
+        motor_dir: plant.dir(),
         mode,
         av_x10,
         exposure_us: params.nominal_exposure.exposure_us,
@@ -1419,6 +1433,8 @@ pub fn sample_gr4_frame_2d_with_ring(
         let mut pooled_l: Vec<&[f32]> = Vec::with_capacity(3 * rpt_active);
         let mut pooled_r: Vec<&[f32]> = Vec::with_capacity(3 * rpt_active);
         let mut pooled_rows_added = [false; 3];
+        let mut pooled_x_min = usize::MAX;
+        let mut pooled_x_max = 0usize;
 
         for (ty, row_added) in pooled_rows_added.iter_mut().enumerate() {
             for tx in 0..3 {
@@ -1445,6 +1461,8 @@ pub fn sample_gr4_frame_2d_with_ring(
 
                 let x0 = half_lag + (tx * g.roi_w) / 3;
                 let x1 = half_lag + ((tx + 1) * g.roi_w) / 3;
+                pooled_x_min = pooled_x_min.min(x0);
+                pooled_x_max = pooled_x_max.max(x1);
                 l_ptrs.clear();
                 r_ptrs.clear();
                 let mut sum_u = 0.0f64;
@@ -1612,7 +1630,9 @@ pub fn sample_gr4_frame_2d_with_ring(
             // Build full fixed-grid 49-tap `ZafCorrProfile49` from pooled raw-strip coadded L/R
             // waveforms (zero hidden `tol` or ground-truth leak: fixed nominal `m * k_pd` grid and
             // fixed geometry `valid_mask`).
-            let (raw_curve, pooled_sigma_base, pooled_ac_snr) = if !pooled_l.is_empty() {
+            let (raw_curve, pooled_sigma_base, pooled_ac_snr) = if !pooled_l.is_empty()
+                && pooled_x_max > pooled_x_min
+            {
                 let mu_all = ((sum_mean_l + sum_mean_r) / (cnt_all.max(1) as f64)).max(0.0);
                 let unclip_all = 1.0 - (cnt_sat as f64) / (cnt_all.max(1) as f64);
                 let var_all = (unclip_all * params.nominal_exposure.pixel_var_norm(mu_all, k_eff))
@@ -1620,8 +1640,8 @@ pub fn sample_gr4_frame_2d_with_ring(
                 let pooled = correlate_1d_rows(&PdafZoneInput {
                     left_rows: &pooled_l,
                     right_rows: &pooled_r,
-                    x_start: half_lag,
-                    x_end: half_lag + g.roi_w,
+                    x_start: pooled_x_min,
+                    x_end: pooled_x_max,
                     max_lag: g.pdaf_max_lag,
                     pixel_var_est: var_all,
                     k_pd_um_per_px: k_pd,
@@ -1894,9 +1914,20 @@ impl ZafWaveRegimeRing {
         });
         let valid = self.slots.len().min(GR4_ZAF_WAVE_RING_SLOTS);
         let cap = (stack_cap.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8)) as usize;
-        // Byte-true non-stalling `lr = min(target, valid_count)` (`0x536402fc`).
-        let used = cap.min(valid).max(1);
-        let start = self.slots.len() - used;
+        // Byte-true non-stalling `lr = min(target, valid_count)` (`0x536402fc`) with `<= 8`
+        // raw-frame physical ring cap.
+        let max_slots = cap.min(valid).max(1);
+        let mut start = self.slots.len();
+        let mut budget = 0usize;
+        while start > self.slots.len() - max_slots {
+            let next_k = usize::from(self.slots[start - 1].meta.coadd.max(1));
+            if start < self.slots.len() && budget + next_k > GR4_ZAF_WAVE_RING_SLOTS {
+                break;
+            }
+            start -= 1;
+            budget += next_k;
+        }
+        let used = self.slots.len() - start;
         let mut out = [0.0f32; GR4_ZAF_CORR_TAPS];
         let mut total_k = 0u32;
         let mut sum_t = 0.0_f64;
@@ -2186,9 +2217,11 @@ pub fn sample_gr4_frame_regime_with_ring(
                 + pan_bias
                 + if is_spec { 135.0 } else { 0.0 };
             let lw = roi_weight * cm.max(0.1);
-            curve_lobes[n_lobes] = (biased_dz, lw);
-            n_lobes += 1;
-            lobe_w_sum += lw;
+            if !(is_spec && scene.specular_clip_frac >= 0.35) {
+                curve_lobes[n_lobes] = (biased_dz, lw);
+                n_lobes += 1;
+                lobe_w_sum += lw;
+            }
 
             let n_eff_tile = 48.0 * row_frac * kf;
             // GR IV PDSP H_log2=6 zones maintain correlation across ±1,400 µm (~±190p) ZAF range.
@@ -2313,8 +2346,7 @@ pub fn sample_gr4_frame_regime_with_ring(
                         sig += ml * (-0.5 * ((lag - (ldz - p_um)) / w_um).powi(2)).exp();
                     }
                 }
-                let vf = (sig + n_sd * rng.standard_normal()).clamp(-1.8, 1.8) as f32;
-                *gslot = vf.clamp(-1.0, 1.0);
+                *gslot = (sig + n_sd * rng.standard_normal()).clamp(-1.0, 1.0) as f32;
                 if *gslot > best_v {
                     best_v = *gslot;
                     best_j = gj;
@@ -2352,6 +2384,7 @@ pub fn sample_gr4_frame_regime_with_ring(
             let av_x10 = (scene.af_aperture_f * 10.0).round().clamp(10.0, 320.0) as u16;
             let meta = ZafWaveSlotMeta {
                 commanded_pulse: plant.motor_pulse(),
+                motor_dir: plant.dir(),
                 mode: m,
                 av_x10,
                 exposure_us,
@@ -2529,6 +2562,15 @@ pub fn run_gr4_regime_episode(
     ctx.base.macro_mode = scene.macro_mode;
     ctx.l1_fast_pdaf_unlocked = l1;
     controller.reset(&ctx);
+    let mut scene_buf: Option<Gr4RegimeScene> = None;
+    let scene: &Gr4RegimeScene =
+        if scene.subject_hint.is_some() && !controller.uses_core3_subject_prior() {
+            let mut s = scene.clone();
+            s.subject_hint = None;
+            scene_buf.insert(s)
+        } else {
+            scene
+        };
     let stack_cap = controller
         .zaf_wave_stack_cap()
         .clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u8);
@@ -2557,12 +2599,17 @@ pub fn run_gr4_regime_episode(
     };
     let on_s1_cache = if stack_cap > 1 && controller.supports_pre_s1_mode0() {
         let lead_ms = plant.s1_phase_u_ms() + (6.0 * t_lv).min(120.0);
-        // Feed two consecutive steady-framing idle LV frames (`-(lead_ms + T_LV)` and `-lead_ms`)
-        // so `observe_pre_s1` verifies real 2-frame stability with zero look-ahead into `(-lead_ms, 0]`.
+        // Feed consecutive steady-framing idle `SM=9` deliveries ending at `-lead_ms` spanning
+        // `>= GR4_PRE_S1_MIN_STABLE_MS` (`100 ms`, e.g. `6` frames at `SVR=0`, `3` at `SVR=1`,
+        // `2` at `SVR=3`, `1` at `SVR=7`) with strictly causal integration-to-delivery
+        // `frame_age_ms = 0.5 * exp_ms` (`is_pre_s1_cached = false`, zero future time-to-S1 leak).
+        let svr_slots = u32::from(idle_mode.svr.saturating_add(1).min(8)).max(1);
+        let n_stable = 6u32.div_ceil(svr_slots).max(1);
         let mut pre_cmd_opt = None;
-        for back in [1u32, 0u32] {
+        for back in (0..n_stable).rev() {
             let deliv = lead_ms + f64::from(back) * t_lv;
             let lead_req = Gr4RegimeReadReq {
+                is_pre_s1_cached: false,
                 t_mid_ms: -(deliv + 0.5 * idle_exp_ms),
                 ..pre_req
             };
@@ -2575,7 +2622,7 @@ pub fn run_gr4_regime_episode(
                 rng,
             );
             lead_frame.obs.timestamp_ms = -deliv;
-            lead_frame.frame_age_ms = deliv + 0.5 * idle_exp_ms;
+            lead_frame.frame_age_ms = 0.5 * idle_exp_ms;
             pre_cmd_opt = controller.observe_pre_s1(&lead_frame);
             if pre_cmd_opt.is_some() {
                 break;
@@ -2585,6 +2632,7 @@ pub fn run_gr4_regime_episode(
             let mut rem_lead = lead_ms;
             let mut total_moved = 0u32;
             let mut total_elapsed = 0.0f64;
+            let mut n_legs = 1u32;
             if let Some(via) = pre_cmd.via_pulse {
                 let r1 = plant.apply_pre_s1_move_at(
                     rem_lead,
@@ -2594,6 +2642,7 @@ pub fn run_gr4_regime_episode(
                 );
                 total_moved += r1.motor_pulses_moved;
                 total_elapsed += r1.elapsed_ms;
+                n_legs = 2;
                 rem_lead = (rem_lead - (GR4_MIN_COMPUTE_MS + r1.elapsed_ms)).max(0.0);
             }
             let r2 = plant.apply_pre_s1_move_at(
@@ -2606,10 +2655,12 @@ pub fn run_gr4_regime_episode(
             total_elapsed += r2.elapsed_ms;
             if total_moved > 0 {
                 zaf_ring.clear();
-                let rem_before_s1 = lead_ms - (GR4_MIN_COMPUTE_MS + total_elapsed);
+                let rem_before_s1 =
+                    lead_ms - (f64::from(n_legs) * GR4_MIN_COMPUTE_MS + total_elapsed);
                 if rem_before_s1 >= t_lv {
-                    let completed_after = ((rem_before_s1 / t_lv).floor() as u32).clamp(1, 3);
-                    let last_u = (rem_before_s1 - f64::from(completed_after) * t_lv).max(0.0);
+                    let raw_completed = (rem_before_s1 / t_lv).floor() as u32;
+                    let last_u = (rem_before_s1 - f64::from(raw_completed) * t_lv).max(0.0);
+                    let completed_after = raw_completed.clamp(1, 3);
                     let mut latest = None;
                     for back in (0..completed_after).rev() {
                         let slot_u = last_u + f64::from(back) * t_lv;
@@ -2675,6 +2726,7 @@ pub fn run_gr4_regime_episode(
             for back in (1..n_pre_slots).rev() {
                 let slot_u = plant.s1_phase_u_ms() + f64::from(back) * t_lv;
                 let slot_req = Gr4RegimeReadReq {
+                    is_pre_s1_cached: false,
                     t_mid_ms: -(slot_u + 0.5 * idle_exp_ms),
                     ..pre_req
                 };
@@ -2687,7 +2739,8 @@ pub fn run_gr4_regime_episode(
                     &mut pre_rng,
                 );
                 slot_f.obs.timestamp_ms = -slot_u;
-                slot_f.frame_age_ms = slot_u + 0.5 * idle_exp_ms;
+                // Strictly causal integration-to-delivery age (`0.5 * exp_ms`; no future `u` leak).
+                slot_f.frame_age_ms = 0.5 * idle_exp_ms;
                 // Strictly passive ring observation (any motor command is ignored unless
                 // `supports_pre_s1_mode0()` was opted into above -> guaranteed `0.0 mWh`).
                 let _ = controller.observe_pre_s1(&slot_f);
@@ -2705,7 +2758,10 @@ pub fn run_gr4_regime_episode(
         } else {
             sample_gr4_frame_regime(scene, &plant, pre_req, rng)
         };
-        if let Some(pre_cmd) = controller.observe_pre_s1(&pre_frame) {
+        let mut obs_pre = pre_frame.clone();
+        obs_pre.is_pre_s1_cached = false;
+        obs_pre.frame_age_ms = 0.5 * idle_exp_ms;
+        if let Some(pre_cmd) = controller.observe_pre_s1(&obs_pre) {
             let rec = plant.apply_pre_s1_move(pre_cmd.target_pulse, pre_cmd.max_pps);
             if rec.motor_pulses_moved > 0 {
                 zaf_ring.clear();
@@ -2729,7 +2785,11 @@ pub fn run_gr4_regime_episode(
 
     let mut cmd = controller.on_s1(on_s1_cache.as_ref());
     for _ in 0..opts.max_steps {
+        let pulses_before = plant.total_pulses;
         let tr = plant.execute(cmd);
+        if plant.total_pulses != pulses_before {
+            zaf_ring.clear();
+        }
         if let Some(status) = tr.finished {
             return (plant, status);
         }
@@ -4439,7 +4499,7 @@ mod tests {
                 ev: 8.0,
                 af_aperture_f: 2.8,
                 shooting_aperture_f: 2.8,
-                s1_phase_u_ms: 2.5,
+                s1_phase_u_ms: 8.338,
                 tol,
                 l1_unlocked: true,
             })
@@ -4787,6 +4847,225 @@ mod tests {
             p80.time_ms,
             coc80,
             p28.time_ms
+        );
+    }
+
+    #[test]
+    fn m2c_r2_regression_parabola_s1_flyby_switch_ring_dir_and_baseline_isolation() {
+        use gr_af_core::{
+            decode_core3_seqlock_prior, decode_core3_seqlock_q16, gr4_s2_break_color_avg_ms,
+            Core3SeqlockBox, Core3SeqlockFallback, Core3SeqlockRead, Gr4FrontierFrame,
+            GR4_CORE3_SEQLOCK_MAGIC, GR4_CORE3_SEQLOCK_VERSION,
+        };
+
+        // P1-1: signed parabolic sub-tap interpolation on 49-tap ZAF curve.
+        let mask_all = (1u64 << GR4_ZAF_CORR_TAPS) - 1;
+        let mut asym = [0.0f32; GR4_ZAF_CORR_TAPS];
+        asym[23] = 0.0;
+        asym[24] = 1.0;
+        asym[25] = 0.8;
+        let (dz_asym, edge_asym, _, _) = summarize_49tap_profile(&asym, mask_all, 30.0);
+        assert!(!edge_asym);
+        assert!(
+            (dz_asym - 10.0).abs() < 0.05,
+            "expected +1/3 * 30 = +10.0 um, got {dz_asym:.4}"
+        );
+        for &true_shift in &[0.40_f64, -0.40_f64, 0.25_f64, -0.25_f64] {
+            let mut gauss = [0.0f32; GR4_ZAF_CORR_TAPS];
+            for (i, slot) in gauss.iter_mut().enumerate() {
+                let d = (i as f64 - 24.0) - true_shift;
+                *slot = (-0.5 * (d / 1.35).powi(2)).exp() as f32;
+            }
+            let (dz_g, _, _, _) = summarize_49tap_profile(&gauss, mask_all, 37.21);
+            let est_shift = f64::from(dz_g) / 37.21;
+            assert!(
+                (est_shift - true_shift).abs() < 0.03,
+                "shift={true_shift:+.2} -> est={est_shift:+.4}"
+            );
+        }
+
+        // P1-2 + P1-5: non-[0, 1] ROI 3x3 tile mask parity (no double normalization), `cls <= 1`,
+        // velocity-projected `Core3PriorQ16.bbox`, and `SM=20 SVR=1` break-color delay.
+        let roi = [0.47, 0.47, 0.53, 0.53];
+        let q16 = |v: f64| (v * 65_535.0 + 0.5) as u16;
+        let roi_q = roi.map(q16);
+        let mk_pkt = |b: [f64; 4], cls: u8, vx_q15: i16| Core3SeqlockRead {
+            seq_before: 4,
+            seq_after: 4,
+            magic: GR4_CORE3_SEQLOCK_MAGIC,
+            version: GR4_CORE3_SEQLOCK_VERSION,
+            src_frame_id: 100,
+            n_boxes: 1,
+            flags: 0,
+            boxes: [
+                Core3SeqlockBox {
+                    x0_q16: q16(b[0]),
+                    y0_q16: q16(b[1]),
+                    x1_q16: q16(b[2]),
+                    y1_q16: q16(b[3]),
+                    score_q15: 26_000,
+                    cls,
+                    track_id: 1,
+                    vx_q15,
+                    vy_q15: 0,
+                },
+                Core3SeqlockBox::ZERO,
+                Core3SeqlockBox::ZERO,
+                Core3SeqlockBox::ZERO,
+            ],
+        };
+        let sc = jump_67p_scene(8.0, 0.55);
+        let pl = Gr4MultiRatePlant::new_engaged(Gr4PlantInit {
+            start_optical_pulse: GR4_INF_PULSE,
+            start_dir: MotorDir::Near,
+            ev: 8.0,
+            af_aperture_f: 2.8,
+            shooting_aperture_f: 2.8,
+            s1_phase_u_ms: 8.338,
+            tol: Gr4PlantTolerance::nominal(),
+            l1_unlocked: true,
+        });
+        let base_obs = sample_gr4_frame_regime(
+            &sc,
+            &pl,
+            Gr4RegimeReadReq {
+                mode: pl.active_mode(),
+                coadd_frames: 1,
+                is_pre_s1_cached: false,
+                t_mid_ms: 0.0,
+                in_motion_blur_um: 0.0,
+                obs_in_motion_blur_um: 0.0,
+                lens_velocity_pps: 0.0,
+            },
+            &mut SimRng::from_seed(123),
+        );
+        for (bbox, expected_mask) in [
+            ([0.49, 0.49, 0.51, 0.51], 0x010_u16),
+            ([0.47, 0.47, 0.49, 0.49], 0x001_u16),
+            ([0.51, 0.51, 0.53, 0.53], 0x100_u16),
+        ] {
+            let pkt = mk_pkt(bbox, 0, 0);
+            let q = decode_core3_seqlock_q16(&[pkt], 101, 12_452, false, roi_q).unwrap();
+            assert_eq!(q.tile_mask, expected_mask, "q16 mask for {bbox:?}");
+            let sp = decode_core3_seqlock_prior(&[pkt], 101, 12_452, false, roi).unwrap();
+            let mut o = base_obs.clone();
+            o.subject_prior = Some(sp);
+            let fr = Gr4FrontierFrame::from_obs(&o, None);
+            assert_eq!(
+                fr.subj_tile_mask, expected_mask,
+                "from_obs mask for {bbox:?}"
+            );
+        }
+        assert_eq!(
+            decode_core3_seqlock_q16(
+                &[mk_pkt([0.49, 0.49, 0.51, 0.51], 2, 0)],
+                101,
+                12_452,
+                false,
+                roi_q
+            ),
+            Err(Core3SeqlockFallback::InvalidOrLowConfidence)
+        );
+        let q_lead = decode_core3_seqlock_q16(
+            &[mk_pkt([0.47, 0.49, 0.49, 0.51], 0, 328)],
+            102,
+            12_452,
+            false,
+            roi_q,
+        )
+        .unwrap();
+        assert_eq!(q_lead.tile_mask, 0x010);
+        assert!(
+            q_lead.bbox.x0_q16 > q16(0.485),
+            "projected bbox x0={}",
+            q_lead.bbox.x0_q16
+        );
+        assert!(
+            (gr4_s2_break_color_avg_ms(Gr4SensorMode::Sm20Caf50, 1)
+                - 2.0 * gr4_s2_break_color_avg_ms(Gr4SensorMode::Sm20Caf50, 0))
+            .abs()
+                < 1e-6
+        );
+
+        // P1-3: S1 in-motion fly-by mode switch uses `switch_ready_ms = (T_LV - u) + mask_ms` and
+        // clears `cruise_pps` when the motor finishes before post-mask `T_VD` completes.
+        let mut p_s1 = pl.clone();
+        p_s1.execute(Gr4AfCommand::MoveTo {
+            target_pulse: GR4_INF_PULSE + 16,
+            max_pps: GR4_ZAF_SLEW_PPS,
+            flyby: true,
+            in_motion_read: true,
+            mode_req: Some(SensorModeRequest::new(Gr4SensorMode::Sm23Caf200, 0)),
+        });
+        let expected_s1_ms = GR4_ZAF_COMPUTE_MS
+            + (Gr4SensorMode::Sm9Lv60.period_ms(0) - 8.338)
+            + 2.0 * Gr4SensorMode::Sm23Caf200.period_ms(0);
+        assert!(
+            (p_s1.time_ms - expected_s1_ms).abs() < 0.02 && p_s1.cruise_pps == 0,
+            "t={:.3} vs expected {:.3} ms, cruise_pps={}",
+            p_s1.time_ms,
+            expected_s1_ms,
+            p_s1.cruise_pps
+        );
+
+        // P2-4a: `ZafWaveRegimeRing` flushes on `motor_dir` reversal at identical `commanded_pulse`
+        // and caps total stacked raw frames at `GR4_ZAF_WAVE_RING_SLOTS` (8).
+        let mut ring = ZafWaveRegimeRing::new();
+        let taps = [0.5f32; GR4_ZAF_CORR_TAPS];
+        let base_meta = ZafWaveSlotMeta {
+            commanded_pulse: 100,
+            motor_dir: MotorDir::Near,
+            mode: SensorModeRequest::new(Gr4SensorMode::Sm9Lv60, 0),
+            av_x10: 28,
+            exposure_us: 16_000,
+            coadd: 4,
+            t_mid_ms: 0.0,
+        };
+        for k in 0..4 {
+            let mut m = base_meta.clone();
+            m.t_mid_ms = f64::from(k) * 66.7;
+            let (_, _, used, _) = ring.push_and_coadd(&m, &taps, true, 8);
+            assert!(
+                used <= 2,
+                "4-frame coadds must cap at 2 slots (8 raw frames), got {used}"
+            );
+        }
+        let mut opp = base_meta;
+        opp.motor_dir = MotorDir::Far;
+        opp.t_mid_ms = 220.0;
+        let (_, valid_opp, used_opp, _) = ring.push_and_coadd(&opp, &taps, true, 8);
+        assert_eq!((valid_opp, used_opp), (1, 1));
+
+        // P2-1b: Day-0 baseline output is bit-identical whether `scene.subject_hint` is Some or None.
+        let mut sc_with = sc.clone();
+        sc_with.subject_hint = Some(
+            decode_core3_seqlock_prior(
+                &[mk_pkt([0.47, 0.47, 0.49, 0.49], 0, 0)],
+                101,
+                12_452,
+                false,
+                roi,
+            )
+            .unwrap(),
+        );
+        let opts = Gr4EpisodeOpts {
+            start_optical_pulse: GR4_INF_PULSE + 55,
+            start_dir: MotorDir::Far,
+            s1_phase_u_ms: 8.338,
+            tol: Gr4PlantTolerance::nominal(),
+            t_s2_capture_overhead_ms: 17.0,
+            max_steps: 32,
+        };
+        let mut d_a =
+            Gr4Day0Controller::new(Gr4Day0Params::canonical(Gr4Day0Rung::L4L2L1FastVerify));
+        let mut d_b =
+            Gr4Day0Controller::new(Gr4Day0Params::canonical(Gr4Day0Rung::L4L2L1FastVerify));
+        let (pa, sa) = run_gr4_regime_episode(&mut d_a, &sc, opts, &mut SimRng::from_seed(999));
+        let (pb, sb) =
+            run_gr4_regime_episode(&mut d_b, &sc_with, opts, &mut SimRng::from_seed(999));
+        assert_eq!(
+            (sa, pa.optical_pulse, pa.time_ms.to_bits()),
+            (sb, pb.optical_pulse, pb.time_ms.to_bits())
         );
     }
 }

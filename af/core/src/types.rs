@@ -1,6 +1,6 @@
-#[cfg(all(not(feature = "std"), not(feature = "cave")))]
+#[cfg(all(feature = "alloc", not(feature = "std")))]
 use crate::math::FloatExt;
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 use gr_fw::{CameraSpec, LensSpec};
 use serde::{Deserialize, Serialize};
@@ -337,7 +337,7 @@ impl SubjectHint {
 ///
 /// Deliberately excludes true optical plane position, true backlash, true subject/background
 /// depth, and scenario labels so controllers cannot leak or game the oracle.
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AfObservation {
     pub timestamp_ms: f64,
@@ -365,7 +365,7 @@ pub struct AfObservation {
     pub subject_hint: Option<SubjectHint>,
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 impl AfObservation {
     /// Estimated rotational image-plane smear in pixels during `exposure_us`.
     pub fn gyro_smear_px(&self, px_per_rad: f64) -> f64 {
@@ -450,7 +450,7 @@ pub fn plan_canonical_near_via(
 }
 
 /// Pluggable AF controller seam shared by Rust controllers and the Unicorn ARM32 RTOS harness.
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 pub trait AfController {
     fn name(&self) -> &str;
 

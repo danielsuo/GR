@@ -71,7 +71,7 @@ pub struct PhaseCorrelationResult {
 }
 
 #[inline]
-fn parabola_offset(ym: f64, y0: f64, yp: f64) -> f64 {
+pub(crate) fn parabola_offset(ym: f64, y0: f64, yp: f64) -> f64 {
     let denom = ym - 2.0 * y0 + yp;
     if denom.abs() <= 1e-12 {
         0.0

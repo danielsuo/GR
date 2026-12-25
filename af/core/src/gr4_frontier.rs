@@ -19,7 +19,8 @@
 //!   `SM=23/21/9(+SVR)` + gyro-gated progressive `1..=8`-slot `ZafWaveData` raw-strip stacking
 //!   (`H1 0x536402fc`, non-stalling `min(target, valid_count)`) + `H9` direct `SM->still` handoff.
 //! - **`F3` (`F3FlybyCdaf`)**: EV-adaptive `400/200/100/60/30/15 Hz` continuous fly-by CDAF sweep
-//!   with motion-blur-deconvolved `1/FV` Lorentzian sub-sample peak fit and wing-noise SPRT gate.
+//!   with 3-point exact `1/FV` Lorentzian sub-sample peak fit, wing-noise SPRT gate, and
+//!   slew-blur-inflated PDAF likelihood variance.
 //! - **`F4` (`F4KalmanFlyby`)**: Innovation-gated alpha-beta Kalman axial velocity lead (to lock /
 //!   S2 shutter open) + same-direction `SM=23` (`200 Hz`) mid-slew fly-by PDAF self-calibration
 //!   with stop-before-retarget on reversal (`H8`).
@@ -36,12 +37,12 @@ use crate::gr4::{
     GR4_PRE_S1_DUTY_WINDOW_MS, GR4_PRE_S1_MAX_DUTY, GR4_PRE_S1_MIN_PERIOD_MS, GR4_SETTLE_MS,
     GR4_SOFT_MAX_PULSE, GR4_SOFT_MIN_PULSE, GR4_ZAF_CORR_TAPS, GR4_ZAF_SLEW_PPS,
 };
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 use crate::gr4::{Gr4ControllerContext, GR4_ZAF_WAVE_RING_SLOTS};
-#[cfg(all(not(feature = "std"), not(feature = "cave")))]
+#[cfg(all(feature = "alloc", not(feature = "std")))]
 use crate::math::FloatExt;
 use crate::types::{AfStatus, SubjectHint};
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 use crate::types::{MotorDir, SubjectKind};
 use serde::{Deserialize, Serialize};
 
@@ -51,11 +52,15 @@ const POST_STEP_P: i32 = 12;
 const MAX_SWEEP_SAMPLES: usize = 32;
 const NOM_LASH_P: i32 = GR4_NOMINAL_BACKLASH_PULSES as i32;
 const SEAT_P: i32 = NOM_LASH_P + 5;
+const PRE_S1_DUTY_WIN_Q2: i32 = (GR4_PRE_S1_DUTY_WINDOW_MS * 4.0) as i32;
 const PRE_S1_MAX_DUTY_Q2: i32 = ((GR4_PRE_S1_MAX_DUTY * GR4_PRE_S1_DUTY_WINDOW_MS) * 4.0) as i32;
 const PRE_S1_PERIOD_Q2: i32 = (GR4_PRE_S1_MIN_PERIOD_MS * 4.0) as i32;
+/// Minimum continuous stationary `SM=9` 60p slots before firing an `F6` pre-S1 move
+/// (`6 * 16.675 ms = 100.05 ms >= GR4_PRE_S1_MIN_STABLE_MS = 100.0 ms`; `SVR+1` slots per read).
+const PRE_S1_STABLE_SLOTS: u8 = 6;
 const SETTLE_RAMP_Q2: i32 = ((10.0 + GR4_SETTLE_MS) * 4.0) as i32;
 const CAVE_NO_VIA: i16 = i16::MIN;
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 const CDAF_FV_SCALE: f64 = 1.0e9;
 
 // =============================================================================
@@ -173,7 +178,12 @@ fn luma_rescale(fv: u32, from_q14: u16, to_q14: u16) -> u32 {
     if sh <= 8 {
         p >> (8 - sh)
     } else {
-        p.wrapping_shl(sh - 8)
+        let k = sh - 8;
+        if k >= 32 || p > (u32::MAX >> k) {
+            u32::MAX
+        } else {
+            p << k
+        }
     }
 }
 
@@ -183,7 +193,7 @@ fn mask_bit(lo: u32, hi: u32, i: usize) -> bool {
 }
 
 // =============================================================================
-// Public ablation ladder, 10-byte cave command, tunable parameters & cave ABI
+// Public ablation ladder, 8-byte cave command, tunable parameters & cave ABI
 // =============================================================================
 
 /// Register-returned 8-byte FFI-safe cave command (`r0:r1` on ARMv7 AAPCS §5.4; zero `sret`).
@@ -483,7 +493,7 @@ impl Gr4FrontierTune {
                 e as i8
             },
             kalman_gate_q6: qu8(self.kalman_innov_gate, 64.0, 64, 250),
-            kalman_lead_q8: qu8(self.kalman_lead_gain, 256.0, 0, 255),
+            kalman_lead_q7: qu8(self.kalman_lead_gain, 128.0, 0, 255),
         }
     }
 }
@@ -503,7 +513,7 @@ pub struct Gr4FrontierTuneQ {
     pub flyby_step_p: u8,
     pub sm23_ev_q4: i8,
     pub kalman_gate_q6: u8,
-    pub kalman_lead_q8: u8,
+    pub kalman_lead_q7: u8,
 }
 
 impl Gr4FrontierTuneQ {
@@ -565,7 +575,7 @@ impl Gr4FrontierParams {
     }
 
     pub fn canonical(rung: Gr4FrontierRung) -> Self {
-        Self::from_alpha(rung, 0.50)
+        Self::from_alpha(rung, 0.55)
     }
 }
 
@@ -629,7 +639,6 @@ pub struct Gr4FrontierFrame<'a> {
     pub cdaf_lo: u32,
     pub cdaf_sd: u32,
     pub cdaf_subj_hi: u32,
-    pub cdaf_subj_lo: u32,
     pub cdaf_subj_sd: u32,
     pub frame_age_q2: u16,
     pub cdaf_luma_q14: u16,
@@ -672,7 +681,7 @@ impl Gr4FrontierCtx {
         l1_unlocked: true,
     };
 
-    #[cfg(not(feature = "cave"))]
+    #[cfg(feature = "alloc")]
     pub fn from_controller_ctx(ctx: &Gr4ControllerContext) -> Self {
         let inf_p = ctx.inf_pulse.clamp(GR4_SOFT_MIN_PULSE, GR4_SOFT_MAX_PULSE);
         let span = if ctx.base.macro_mode { 280 } else { 160 };
@@ -810,7 +819,7 @@ impl Gr4FrontierController {
         }
     }
 
-    #[cfg(not(feature = "cave"))]
+    #[cfg(feature = "alloc")]
     pub const fn new(params: Gr4FrontierParams) -> Self {
         Self::new_cave(params.to_cave())
     }
@@ -955,7 +964,9 @@ impl Gr4FrontierController {
         if fr.subj_tile_mask != 0 {
             self.subj_tile_mask = fr.subj_tile_mask;
         }
-        if scale && fr.subj_height_q8 >= 8 {
+        // Uncropped pinhole apparent-scale prior (skip person boxes `>= 62%` of frame height
+        // whose lower body is cropped by the sensor border).
+        if scale && fr.subj_height_q8 >= 8 && (fr.subj_is_head || fr.subj_height_q8 < 158) {
             let ext = (i32::from(fr.subj_height_q8) * if fr.subj_is_head { 178 } else { 24 }) >> 8;
             let mut i = 0usize;
             while i < FRONTIER_POST_BINS {
@@ -1099,16 +1110,20 @@ impl Gr4FrontierController {
         }
         let mut dz = sdiv_pos(i32::from(zp.pooled_dz_q2) << 10, sl);
         if ai < 49 {
-            let alt = sdiv_pos(((ai as i32 - 24) * step) << 10, sl);
+            let alt = iclamp(
+                sdiv_pos(((ai as i32 - 24) * step) << 10, sl),
+                -32_000,
+                32_000,
+            );
             self.pm_alt_q2 = alt as i16;
             self.bits |= 0x40;
             if self.is_vetoed(co + q2_to_pulses(dz)) {
                 dz = alt;
             }
         }
-        self.pm_dz_q2 = dz as i16;
-        self.pm_sig_q2 = imax(i32::from(zp.pooled_sig_q2), 14) as i16;
-        self.pm_c_q6 = zp.pooled_c_q6 as i16;
+        self.pm_dz_q2 = iclamp(dz, -32_000, 32_000) as i16;
+        self.pm_sig_q2 = iclamp(i32::from(zp.pooled_sig_q2), 14, 32_000) as i16;
+        self.pm_c_q6 = imin(i32::from(zp.pooled_c_q6), 32_000) as i16;
         self.bits |= 0x10;
     }
 
@@ -1119,15 +1134,15 @@ impl Gr4FrontierController {
             if i >= n {
                 break;
             }
-            let d = i32::from(dzs[i]);
-            if (d - c).abs() <= 136 {
+            let diff = i32::from(dzs[i]) - c;
+            if diff.abs() <= 136 {
                 sw += ws[i];
-                sd += ws[i] * d;
+                sd += ws[i] * diff;
                 k += 1;
             }
             i += 1;
         }
-        (sw, sdiv_pos(sd, sw), k)
+        (sw, c + sdiv_pos(sd, sw), k)
     }
 
     /// Fuses 49-tap curve with `3×3` foreground cluster + `F2` tile coadd + `F5` Core 3 mask.
@@ -1325,7 +1340,16 @@ impl Gr4FrontierController {
         }
         if self.rg() >= 4 && ok {
             let z = pulses_to_q2(co - i32::from(self.ctx.inf_pulse)) + i32::from(self.pm_dz_q2);
-            let t = fr.timestamp_q2 - i32::from(fr.frame_age_q2);
+            // Unified causal integration-midpoint timestamp (`0.25 ms` ticks relative to S1 `t=0`):
+            // on `on_s1` cached pre-S1 frames `frame_age_q2 = u + 0.5*exp` (measured from `t=0`);
+            // on all live deliveries (`observe_pre_s1` and post-S1 `step`) `frame_age_q2` is the
+            // integration-to-delivery age measured from `fr.timestamp_q2`.
+            let t_ref = if fr.is_pre_s1_cached {
+                0
+            } else {
+                fr.timestamp_q2
+            };
+            let t = t_ref - i32::from(fr.frame_age_q2);
             let dt = t - self.kf_t_q2;
             if (self.bits & 4) != 0 && (12..=1_280).contains(&dt) {
                 let m = (dp.abs() * if self.slope_info > 260 { 15 } else { 40 }) >> 4;
@@ -1336,6 +1360,7 @@ impl Gr4FrontierController {
                 );
                 let dz = z - self.kf_z_q2;
                 let zsc = sdiv_pos((dz - ((self.kf_v_q10 * dt) >> 10)).abs() << 6, sz);
+                let dz_sc = sdiv_pos(dz.abs() << 6, sz);
                 let (v, gt) = (
                     sdiv_pos(dz << 10, dt),
                     i32::from(self.cfg.tune.kalman_gate_q6),
@@ -1353,7 +1378,12 @@ impl Gr4FrontierController {
                         (self.kf_v_q10, self.kf_conf_q8) =
                             (iclamp((v * 115) >> 8, -1_229, 1_434), 64);
                     }
-                } else if zsc < 70 {
+                } else if zsc < 70 && dz_sc >= gt && ps <= 84 && (v ^ self.kf_v_q10) >= 0 {
+                    // Constant-velocity motion confirmed on-prediction: refine velocity & reinforce.
+                    self.kf_v_q10 = iclamp((self.kf_v_q10 * 179 + v * 77) >> 8, -1_843, 2_048);
+                    self.kf_conf_q8 = imin(i32::from(self.kf_conf_q8) + 40, 255) as u8;
+                } else if dz_sc < 70 {
+                    // Stationary target (`|dz| < 1.1σ`): gently decay residual velocity toward 0.
                     self.kf_v_q10 = (self.kf_v_q10 * 90) >> 8;
                     self.kf_conf_q8 = ((i32::from(self.kf_conf_q8) * 102) >> 8) as u8;
                 }
@@ -1380,13 +1410,16 @@ impl Gr4FrontierController {
             0,
             720,
         );
-        let g = (i32::from(self.cfg.tune.kalman_lead_q8) * i32::from(self.kf_conf_q8)) >> 8;
+        let g = (i32::from(self.cfg.tune.kalman_lead_q7) * i32::from(self.kf_conf_q8)) >> 7;
         iclamp((((self.kf_v_q10 * h) >> 10) * g) >> 8, -660, 740)
     }
 
     #[inline(never)]
     fn cdaf(&self, fr: &Gr4FrontierFrame<'_>) -> (u32, u32) {
-        if self.subj_tile_mask != SubjectHint::ALL_TILES_MASK && fr.cdaf_subj_sd > 0 {
+        if self.stage != ST_SWEEP
+            && self.subj_tile_mask != SubjectHint::ALL_TILES_MASK
+            && fr.cdaf_subj_sd > 0
+        {
             (fr.cdaf_subj_hi, fr.cdaf_subj_sd)
         } else {
             (fr.cdaf_hi, fr.cdaf_sd)
@@ -1613,7 +1646,8 @@ impl Gr4FrontierController {
         }
         if idx < MAX_SWEEP_SAMPLES {
             (self.sweep_hi[idx], self.sweep_p[idx]) = (hi, Self::cur_opt(fr) as i16);
-            self.sweep_near = (self.sweep_near & !(1 << idx)) | (u32::from(fr.motor_near) << idx);
+            self.sweep_near =
+                (self.sweep_near & !(1u32 << idx)) | (u32::from(fr.motor_near) << idx);
             self.sweep_len = (idx + 1) as u8;
         }
         (hi, sd)
@@ -1644,7 +1678,7 @@ impl Gr4FrontierController {
         } else {
             pack_mode(1, u8::from(evq < -8))
         };
-        if !fr.is_pre_s1_cached {
+        if fr.gyro_q8 <= 26 && (!fr.is_pre_s1_cached || (f3 && fr.cdaf_luma_q14 >= 256)) {
             let _ = self.push_sw(fr);
             self.sweep_seed_luma_q14 = fr.cdaf_luma_q14;
         }
@@ -1659,7 +1693,13 @@ impl Gr4FrontierController {
         } else {
             -1
         };
-        if self.subj_conf_q8 >= 90 && fr.subj_height_q8 >= 8 && co - inf > 12 && mx - co > 12 {
+        if !nopdaf
+            && self.subj_conf_q8 >= 154
+            && fr.subj_height_q8 >= 8
+            && (fr.subj_is_head || fr.subj_height_q8 < 158)
+            && co - inf > 12
+            && mx - co > 12
+        {
             let g = inf
                 + ((i32::from(fr.subj_height_q8) * if fr.subj_is_head { 178 } else { 24 }) >> 8);
             if (g - co).abs() >= 10 {
@@ -1867,14 +1907,28 @@ impl Gr4FrontierController {
             }
             return cmd_status(4);
         }
-        if !sm9 || fr.gyro_q8 > 14 || fr.timestamp_q2 - self.pre_s1_last_q2 < PRE_S1_PERIOD_Q2 {
-            if fr.gyro_q8 > 14 {
-                self.pre_s1_agree = 0;
-            }
+        if !sm9 || fr.gyro_q8 > 14 {
+            self.pre_s1_agree = 0;
+            return cmd_status(4);
+        }
+        // Enforce `GR4_PRE_S1_MIN_STABLE_MS` (`100 ms` = 6 × `16.675 ms` stationary `SM=9` slots)
+        // and release the `10 s` rolling duty bucket once a full silent `10 s` window has elapsed
+        // since the last move (guaranteeing `<= 250 ms` active coil inside every sliding `10 s`).
+        let prev_stable = self.pre_s1_agree;
+        let stable = prev_stable.saturating_add(fr.svr.saturating_add(1).min(8));
+        self.pre_s1_agree = stable;
+        let since_last = fr.timestamp_q2.saturating_sub(self.pre_s1_last_q2);
+        if self.pre_s1_duty_q2 > 0 && since_last >= PRE_S1_DUTY_WIN_Q2 {
+            self.pre_s1_duty_q2 = 0;
+        }
+        if since_last < PRE_S1_PERIOD_Q2 {
             return cmd_status(4);
         }
         self.sync_subj(fr, false);
         let (ok, co) = (self.fuse_pdaf(fr), Self::cur_opt(fr));
+        if ok && (self.bits & 0x20) == 0 && self.pm_sec_q8 < 180 && self.pm_sig_q2 <= 128 {
+            self.track(fr);
+        }
         let tgt = self.dz_opt(
             co,
             i32::from(self.pm_dz_q2) + self.lead(fr.frame_age_q2, 112),
@@ -1885,15 +1939,15 @@ impl Gr4FrontierController {
             || self.pm_sec_q8 >= 200
             || (tgt - co).abs() < GR4_PRE_S1_DEADBAND_PULSES
         {
-            self.pre_s1_agree = 0;
+            self.pre_s1_prev_tgt = CAVE_NO_VIA;
             return cmd_status(4);
         }
-        let ok2 = (self.pre_s1_agree > 0 && (tgt - i32::from(self.pre_s1_prev_tgt)).abs() <= 6)
+        let ok2 = (self.pre_s1_prev_tgt != CAVE_NO_VIA
+            && (tgt - i32::from(self.pre_s1_prev_tgt)).abs() <= 8)
             || (self.pm_sig_q2 <= 68 && self.pm_sec_q8 < 176)
             || (matches!(fr.zaf, Some(z) if z.stacked_slots >= 2) && self.pm_sig_q2 <= 92);
         self.pre_s1_prev_tgt = tgt as i16;
-        if !ok2 {
-            self.pre_s1_agree = 1;
+        if stable < PRE_S1_STABLE_SLOTS || !ok2 {
             return cmd_status(4);
         }
         let cmd = self.mcmd(fr, tgt, 1, true, true, PM_NONE_U8);
@@ -1914,8 +1968,8 @@ impl Gr4FrontierController {
             return cmd_status(4);
         }
         self.pre_s1_duty_q2 += tq as i16;
-        (self.pre_s1_last_q2, self.pre_s1_agree) = (fr.timestamp_q2, 0);
-        self.track(fr);
+        (self.pre_s1_last_q2, self.pre_s1_agree, self.pre_s1_prev_tgt) =
+            (fr.timestamp_q2, 0, CAVE_NO_VIA);
         let mut i = 0usize;
         while i < FRONTIER_POST_BINS {
             self.log_post[i] = ((i32::from(self.log_post[i]) * 3) >> 3) as i16;
@@ -2212,10 +2266,10 @@ impl Gr4FrontierController {
 }
 
 // =============================================================================
-// Host/simulator adapter (`#[cfg(not(feature = "cave"))]` — excluded from cave)
+// Host/simulator adapter (`#[cfg(feature = "alloc")]` — excluded from cave)
 // =============================================================================
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 #[inline]
 fn to_fv_u32(v: f64) -> u32 {
     if v.is_finite() && v > 0.0 {
@@ -2225,7 +2279,7 @@ fn to_fv_u32(v: f64) -> u32 {
     }
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 #[inline]
 fn to_q2_i16(um: f64) -> i16 {
     if um.is_finite() {
@@ -2235,7 +2289,7 @@ fn to_q2_i16(um: f64) -> i16 {
     }
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 #[inline]
 fn to_q2_u16(um: f64) -> u16 {
     if um.is_finite() && um > 0.0 {
@@ -2245,7 +2299,7 @@ fn to_q2_u16(um: f64) -> u16 {
     }
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 #[inline]
 fn to_q6_u16(x: f64) -> u16 {
     if x.is_finite() && x > 0.0 {
@@ -2255,7 +2309,7 @@ fn to_q6_u16(x: f64) -> u16 {
     }
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 #[inline]
 fn to_q8_u8(x: f64) -> u8 {
     if x.is_finite() && x > 0.0 {
@@ -2265,7 +2319,7 @@ fn to_q8_u8(x: f64) -> u8 {
     }
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 impl Gr4FrontierZaf49 {
     /// Quantizes an observable [`crate::gr4::ZafCorrProfile49`] into pure-integer cave format.
     pub fn from_profile(zp: &crate::gr4::ZafCorrProfile49) -> Self {
@@ -2301,7 +2355,7 @@ impl Gr4FrontierZaf49 {
     }
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 impl<'a> Gr4FrontierFrame<'a> {
     /// Converts a host [`crate::gr4::AfFrameObs`] into a pure-integer [`Gr4FrontierFrame`] using
     /// strictly observable ISP statistics (zero ground-truth or hidden tolerance access).
@@ -2328,23 +2382,13 @@ impl<'a> Gr4FrontierFrame<'a> {
         {
             let c_q8 = (sp.confidence.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
             let h_q8 = ((sp.bbox_norm[3] - sp.bbox_norm[1]).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-            let rw = (sp.roi_bbox_norm[2] - sp.roi_bbox_norm[0]).max(1e-4);
-            let rh = (sp.roi_bbox_norm[3] - sp.roi_bbox_norm[1]).max(1e-4);
-            let mut sp_roi = *sp;
-            sp_roi.bbox_norm = [
-                ((sp.bbox_norm[0] - sp.roi_bbox_norm[0]) / rw).clamp(0.0, 1.0),
-                ((sp.bbox_norm[1] - sp.roi_bbox_norm[1]) / rh).clamp(0.0, 1.0),
-                ((sp.bbox_norm[2] - sp.roi_bbox_norm[0]) / rw).clamp(0.0, 1.0),
-                ((sp.bbox_norm[3] - sp.roi_bbox_norm[1]) / rh).clamp(0.0, 1.0),
-            ];
-            sp_roi.anchor_norm = [
-                ((sp.anchor_norm[0] - sp.roi_bbox_norm[0]) / rw).clamp(0.0, 1.0),
-                ((sp.anchor_norm[1] - sp.roi_bbox_norm[1]) / rh).clamp(0.0, 1.0),
-            ];
-            if sp_roi.confidence >= 0.38 && sp_roi.confidence < SubjectHint::MIN_CONFIDENCE {
-                sp_roi.confidence = SubjectHint::MIN_CONFIDENCE;
+            // `SubjectHint::tile_mask_3x3()` already intersects full-frame `bbox_norm` and
+            // `anchor_norm` directly against `sp.roi_bbox_norm` (never double-normalize).
+            let mut sp_gate = *sp;
+            if sp_gate.confidence >= 0.38 && sp_gate.confidence < SubjectHint::MIN_CONFIDENCE {
+                sp_gate.confidence = SubjectHint::MIN_CONFIDENCE;
             }
-            let m = sp_roi.tile_mask_3x3();
+            let m = sp_gate.tile_mask_3x3();
             (
                 if m == 0 {
                     SubjectHint::ALL_TILES_MASK
@@ -2363,21 +2407,19 @@ impl<'a> Gr4FrontierFrame<'a> {
         let (hi64, sd64) =
             crate::gr4_controllers::extract_cdaf_fv(&frame.obs, true, SubjectHint::ALL_TILES_MASK);
         let lo64 = (c.fv_lo - 0.5 * c.noise_floor_est.max(0.0)).max(0.0);
-        let (cdaf_subj_hi, cdaf_subj_lo, cdaf_subj_sd) =
-            if subj_tile_mask != SubjectHint::ALL_TILES_MASK {
-                let (sh, ssd) =
-                    crate::gr4_controllers::extract_cdaf_fv(&frame.obs, true, subj_tile_mask);
-                (to_fv_u32(sh), to_fv_u32(lo64), to_fv_u32(ssd).max(1))
-            } else {
-                (0, 0, 0)
-            };
+        let (cdaf_subj_hi, cdaf_subj_sd) = if subj_tile_mask != SubjectHint::ALL_TILES_MASK {
+            let (sh, ssd) =
+                crate::gr4_controllers::extract_cdaf_fv(&frame.obs, true, subj_tile_mask);
+            (to_fv_u32(sh), to_fv_u32(ssd).max(1))
+        } else {
+            (0, 0)
+        };
         Self {
             timestamp_q2: (frame.obs.timestamp_ms.clamp(-1e6, 1e6) * 4.0).round() as i32,
             cdaf_hi: to_fv_u32(hi64),
             cdaf_lo: to_fv_u32(lo64),
             cdaf_sd: to_fv_u32(sd64).max(1),
             cdaf_subj_hi,
-            cdaf_subj_lo,
             cdaf_subj_sd,
             frame_age_q2: to_q2_u16(frame.frame_age_ms),
             cdaf_luma_q14: (c.luma.clamp(0.0, 3.9) * 16_384.0 + 0.5) as u16,
@@ -2402,7 +2444,7 @@ impl<'a> Gr4FrontierFrame<'a> {
     }
 }
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 impl crate::gr4::Gr4AfController for Gr4FrontierController {
     fn name(&self) -> &str {
         self.cfg.rung.id()
@@ -2422,6 +2464,10 @@ impl crate::gr4::Gr4AfController for Gr4FrontierController {
 
     fn supports_direct_s2_handoff(&self) -> bool {
         self.cfg.rung.has_f2()
+    }
+
+    fn uses_core3_subject_prior(&self) -> bool {
+        self.cfg.rung.has_f5()
     }
 
     fn supports_pre_s1_mode0(&self) -> bool {
@@ -2451,6 +2497,92 @@ impl crate::gr4::Gr4AfController for Gr4FrontierController {
     }
 }
 
+// =============================================================================
+// Additive `cave-abi` C-ABI exports (100% safe `#![no_std]` Rust, `0` unsafe,
+// `0` FPU/soft-float/div, `0` RW globals, `0` heap; verified in CI by
+// `scripts/verify_gr4_cave_arm.sh` against the GR IV `v1.21` AP=6 RO cave budget)
+// =============================================================================
+
+#[cfg(feature = "cave-abi")]
+mod cave_abi {
+    #![deny(improper_ctypes_definitions)]
+
+    use super::{
+        gr4_frontier_state_bytes, Gr4CaveCmd, Gr4FrontierCaveConfig, Gr4FrontierController,
+        Gr4FrontierCtx, Gr4FrontierFrame,
+    };
+    use crate::gr4::{decode_core3_seqlock_q16, Core3PriorQ16, Core3SeqlockRead};
+
+    /// Initializes a caller-owned `380 B` [`Gr4FrontierController`] RW DRAM instance.
+    #[no_mangle]
+    pub extern "C" fn gr4_cave_init(
+        st: &mut Gr4FrontierController,
+        cfg: &Gr4FrontierCaveConfig,
+        ctx: &Gr4FrontierCtx,
+    ) {
+        *st = Gr4FrontierController::new_cave(*cfg);
+        st.reset_with_ctx(*ctx);
+    }
+
+    /// Runs one opt-in gyro-gated Mode-0 pre-S1 (`F6`) tick and returns an `8 B` `r0:r1` command.
+    #[no_mangle]
+    pub extern "C" fn gr4_cave_pre_s1(
+        st: &mut Gr4FrontierController,
+        fr: &Gr4FrontierFrame<'_>,
+    ) -> Gr4CaveCmd {
+        st.observe_pre_s1_cave(fr)
+    }
+
+    /// Handles S1 half-press with an optional cached pre-S1 LV frame (`NULL` -> `None`).
+    #[no_mangle]
+    pub extern "C" fn gr4_cave_on_s1(
+        st: &mut Gr4FrontierController,
+        cached_lv: Option<&Gr4FrontierFrame<'_>>,
+    ) -> Gr4CaveCmd {
+        st.on_s1_cave(cached_lv)
+    }
+
+    /// Runs one post-S1 VD control step and returns an `8 B` `r0:r1` [`Gr4CaveCmd`].
+    #[no_mangle]
+    pub extern "C" fn gr4_cave_step(
+        st: &mut Gr4FrontierController,
+        fr: &Gr4FrontierFrame<'_>,
+    ) -> Gr4CaveCmd {
+        st.step_cave(fr)
+    }
+
+    /// Non-blocking `<= 2`-retry `0x50ac0100` Core 3 seqlock decoder (`0` = ok, `1..=5` = fallback).
+    #[no_mangle]
+    pub extern "C" fn gr4_cave_seqlock(
+        attempts: &[Core3SeqlockRead; 2],
+        n_attempts: u8,
+        cur_frame_id: u32,
+        min_score_q15: u16,
+        fast_pan: bool,
+        roi_q16: &[u16; 4],
+        out: &mut Core3PriorQ16,
+    ) -> u8 {
+        let slice = match n_attempts {
+            0 => &attempts[..0],
+            1 => &attempts[..1],
+            _ => &attempts[..2],
+        };
+        match decode_core3_seqlock_q16(slice, cur_frame_id, min_score_q15, fast_pan, *roi_q16) {
+            Ok(p) => {
+                *out = p;
+                0
+            }
+            Err(fb) => (fb as u8) + 1,
+        }
+    }
+
+    /// Returns `sizeof(Gr4FrontierController)` (`380 B`, `align 4`).
+    #[no_mangle]
+    pub extern "C" fn gr4_cave_state_bytes() -> u32 {
+        gr4_frontier_state_bytes() as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2471,5 +2603,128 @@ mod tests {
             Gr4FrontierRung::F5VisionPrior,
         ));
         assert_eq!(c.cave_config().rung, Gr4FrontierRung::F5VisionPrior);
+    }
+
+    #[test]
+    fn frontier_r2_kalman_constant_vel_pre_s1_stable_duty_and_overflow_guards() {
+        // P2-3: `luma_rescale` saturates to `u32::MAX` (never wraps), and `cluster` avoids `i32`
+        // overflow on worst-case large weights and defocus offsets.
+        assert_eq!(luma_rescale(1_000_000_000, 5_000, 15_000), u32::MAX);
+        let dzs = [12_000i16; 9];
+        let ws = [1_000_000i32; 9];
+        let (sw, mean, k) = Gr4FrontierController::cluster(&dzs, &ws, 9, 11_950);
+        assert_eq!((sw, mean, k), (9_000_000, 12_000, 9));
+
+        // P1-4: constant-velocity subject (+2.0 um/ms = +2048 q10/q2 -> +0.8 um/ms = +819 q10/q2)
+        // across live pre-S1 (`is_pre_s1_cached=false`), cached S1 (`is_pre_s1_cached=true`), and
+        // post-S1 frames yields exact `dt` and reinforces (never decays) `kf_v_q10` / `kf_conf_q8`.
+        let mk_frame = |ts_q2: i32, age_q2: u16, cached: bool, dz_q2: i16, gyro_q8: u16| {
+            let mut tile = Gr4FrontierTile::ZERO;
+            tile.defocus_q2 = dz_q2;
+            tile.sigma_q2 = 24;
+            tile.contrast_q6 = 1_600;
+            tile.pkr_q8 = 230;
+            tile.conf_q8 = 230;
+            tile.hv_q8 = 180;
+            tile.roi_w_q6 = 64;
+            tile.flags = 0x3;
+            Gr4FrontierFrame {
+                timestamp_q2: ts_q2,
+                cdaf_hi: 120_000,
+                cdaf_lo: 80_000,
+                cdaf_sd: 400,
+                cdaf_subj_hi: 0,
+                cdaf_subj_sd: 0,
+                frame_age_q2: age_q2,
+                cdaf_luma_q14: 8_192,
+                commanded_pulse: 0,
+                ev_q4: 128,
+                gyro_q8,
+                blur_q2: 0,
+                subj_tile_mask: 0x01ff,
+                shooting_ap_q4: 45,
+                n_tiles: 9,
+                motor_near: true,
+                sensor_mode: Gr4SensorMode::Sm9Lv60,
+                svr: 0,
+                pdaf_enabled: true,
+                is_pre_s1_cached: cached,
+                subj_conf_q8: 0,
+                subj_height_q8: 0,
+                subj_is_head: false,
+                tiles: [tile; 9],
+                zaf: None,
+            }
+        };
+        let mut kf = Gr4FrontierController::new_cave(
+            Gr4FrontierParams::canonical(Gr4FrontierRung::F4KalmanFlyby).to_cave(),
+        );
+        // True `v = +1.0 um/ms` (`+1024` in `q2/q2 * 1024`): at t_mid = -168, -100, -32 (q2),
+        // defocus grows by `+68 q2` (`17.0 um`) per `16.75 ms` 60p frame.
+        let _ = kf.observe_pre_s1_cave(&mk_frame(-160, 8, false, 100, 2));
+        assert_eq!(kf.kf_t_q2, -168);
+        let _ = kf.observe_pre_s1_cave(&mk_frame(-92, 8, false, 168, 2));
+        assert_eq!(kf.kf_t_q2, -100);
+        // Cached S1 frame: `timestamp_q2 = -24`, `frame_age_q2 = 32` (`u=24 + 0.5*exp=8`), so
+        // `t_mid = -32` (`dt = +68`, not doubled to `136`).
+        let _ = kf.on_s1_cave(Some(&mk_frame(-24, 32, true, 236, 2)));
+        assert_eq!(kf.kf_t_q2, -32);
+        let (v_after_s1, c_after_s1) = (kf.kf_v_q10, kf.kf_conf_q8);
+        assert!(
+            (700..=1_150).contains(&v_after_s1) && c_after_s1 >= 120,
+            "v={v_after_s1}, conf={c_after_s1}"
+        );
+        // Two more on-prediction constant-velocity post-S1 frames must reinforce, not decay.
+        for &(ts, dz) in &[(44, 304i16), (112, 372i16)] {
+            let fr = mk_frame(ts, 8, false, dz, 2);
+            assert!(kf.fuse_pdaf(&fr));
+            kf.track(&fr);
+        }
+        assert!(
+            (850..=1_100).contains(&kf.kf_v_q10) && kf.kf_conf_q8 >= c_after_s1,
+            "on-prediction constant-v decayed: v={} conf={} (was {v_after_s1}, {c_after_s1})",
+            kf.kf_v_q10,
+            kf.kf_conf_q8
+        );
+
+        // P2-6a: `F6` enforces `>= 100 ms` (6 x 60p slots) continuous low-gyro stability, resets
+        // on pan, and releases its `10 s` (`40,000 q2`) rolling duty bucket after `10 s` silence.
+        let mut f6 = Gr4FrontierController::new_cave(
+            Gr4FrontierParams::canonical(Gr4FrontierRung::F6PreS1Mode0).to_cave(),
+        );
+        for k in 0..5 {
+            let c = f6.observe_pre_s1_cave(&mk_frame(k * 67, 8, false, 600, 2));
+            assert_eq!(c.op() & 7, 4, "fired early at slot {k} (< 100 ms)");
+        }
+        // Pan frame resets stability window.
+        let _ = f6.observe_pre_s1_cave(&mk_frame(5 * 67, 8, false, 600, 40));
+        assert_eq!(f6.pre_s1_agree, 0);
+        for k in 6..11 {
+            let c = f6.observe_pre_s1_cave(&mk_frame(k * 67, 8, false, 600, 2));
+            assert_eq!(c.op() & 7, 4, "fired early after pan at slot {k}");
+        }
+        let fired = f6.observe_pre_s1_cave(&mk_frame(11 * 67, 8, false, 600, 2));
+        assert_eq!(
+            fired.op() & 7,
+            1,
+            "must fire at 6th continuous stable slot (>= 100 ms)"
+        );
+        assert!(f6.pre_s1_duty_q2 > 0);
+        // Saturate duty bucket, then confirm `>= 10.0 s` (`40_000 q2`) silence releases it cleanly.
+        f6.pre_s1_duty_q2 = PRE_S1_MAX_DUTY_Q2 as i16;
+        let base_t = f6.pre_s1_last_q2 + PRE_S1_DUTY_WIN_Q2;
+        for k in 0..5 {
+            let _ = f6.observe_pre_s1_cave(&mk_frame(base_t + k * 67, 8, false, 600, 2));
+        }
+        assert_eq!(
+            f6.pre_s1_duty_q2, 0,
+            "duty bucket must release after 10 s silent window"
+        );
+        let refired = f6.observe_pre_s1_cave(&mk_frame(base_t + 5 * 67, 8, false, 600, 2));
+        assert_eq!(
+            refired.op() & 7,
+            1,
+            "continuous LV must resume after 10 s window"
+        );
     }
 }

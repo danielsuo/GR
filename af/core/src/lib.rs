@@ -8,24 +8,24 @@
 //! observe only [`AfObservation`] and [`ControllerContext`] and never hidden
 //! ground-truth scene or plant state.
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(all(feature = "std", not(feature = "cave")))]
+#[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 mod cdaf2d;
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 mod controller;
 pub mod gr4;
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 mod gr4_controllers;
 pub mod gr4_frontier;
-#[cfg(any(not(feature = "std"), feature = "cave"))]
+#[cfg(not(feature = "std"))]
 mod math;
 mod types;
 
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 pub use controller::{CandidateController, CandidateParams, StockController};
 pub use gr4::{
     decode_core3_seqlock_prior, decode_core3_seqlock_q16, gr4_aperture_stopdown_ms,
@@ -51,9 +51,9 @@ pub use gr4::{
     GR4_SOFT_MIN_PULSE, GR4_UM_PER_PULSE, GR4_USABLE_STROKE_PULSES, GR4_ZAF_COMPUTE_MS,
     GR4_ZAF_CORR_TAPS, GR4_ZAF_SLEW_PPS, GR4_ZAF_WAVE_RING_SLOTS, PDAF_CORR_CURVE_BINS,
 };
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 pub use gr4::{AfFrameObs, Gr4AfController};
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 pub use gr4_controllers::{
     extract_cdaf_fv, Gr4Day0Controller, Gr4Day0Params, Gr4Day0Rung, Gr4LadderController,
     StockGr4Params, StockGr4V121,
@@ -67,5 +67,5 @@ pub use types::{
     ControllerContext, FocusLimiter, MotorDir, PdafZoneSample, SubjectHint, SubjectKind,
     NOMINAL_CDAF_SIGMA_HI_UM, NOMINAL_CDAF_SIGMA_LO_UM,
 };
-#[cfg(not(feature = "cave"))]
+#[cfg(feature = "alloc")]
 pub use types::{AfController, AfObservation};
