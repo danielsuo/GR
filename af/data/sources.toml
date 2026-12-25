@@ -23,9 +23,9 @@ adapter = "tartan_air_v2"
 spdx = "CC-BY-4.0"
 license_url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/blob/main/README.md"
 enabled = true
-grouping = "env_trajectory"
+grouping = "scene_id"
 frame_stride = 2
-notes = "30 diverse indoor/outdoor/street/night/neon/forest/industrial environments with exact float32 metric depth (BGRA-packed PNG, sky sentinel >= 1000 m masked). Grouped by <env>/<difficulty>/<trajectory>."
+notes = "30 diverse indoor/outdoor/street/night/neon/forest/industrial environments with exact float32 metric depth (BGRA-packed PNG, sky sentinel >= 1000 m masked). Grouped by top-level <env> so sibling trajectories never straddle train and val."
 artifacts = [
   { name = "AmericanDiner_image_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/AmericanDiner/Data_easy/image_lcam_front.zip" },
   { name = "AmericanDiner_depth_lcam_front.zip", url = "https://huggingface.co/datasets/theairlabcmu/tartanair2/resolve/main/AmericanDiner/Data_easy/depth_lcam_front.zip" },

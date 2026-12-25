@@ -122,7 +122,15 @@ class AfDatasetTest(unittest.TestCase):
                             ValidMask.IMAGE | ValidMask.METRIC_DEPTH,
                         ],
                         dtype="<u4",
-                    )
+                    ),
+                    "sample_hash": np.array(
+                        [
+                            0x0001_FFFF_DEAD_BEEF,
+                            0x8000_0000_0000_0001,
+                            0x1234_5678_9ABC_DEF0,
+                        ],
+                        dtype="<u8",
+                    ),
                 },
             )
             # s2 omits optional `opt_phase` tensor -> must be zero-filled with static shape.
@@ -134,7 +142,11 @@ class AfDatasetTest(unittest.TestCase):
                     "valid_mask": np.array(
                         [ValidMask.IMAGE | ValidMask.METRIC_DEPTH, ValidMask.IMAGE],
                         dtype="<u4",
-                    )
+                    ),
+                    "sample_hash": np.array(
+                        [0x0001_0000_0000_0002, 0x0000_0003_0000_0004],
+                        dtype="<u8",
+                    ),
                 },
             )
             _write_shard(
@@ -219,15 +231,26 @@ class AfDatasetTest(unittest.TestCase):
                     return jnp.sum(batch["gt"]["depth"] * mf) / jnp.maximum(jnp.sum(mf), 1.0)
 
                 dev = jax.devices()[0]
-                outs = [
-                    float(masked_mean(b))
-                    for b in ds.iter_batches(
+                jbatches = list(
+                    ds.iter_batches(
                         batch_size=4, shuffle=False, prefetch=2, to_jax=True, device=dev
                     )
-                ]
+                )
+                outs = [float(masked_mean(b)) for b in jbatches]
                 self.assertEqual(traces, 1, "jax.jit must compile exactly once across batches")
                 self.assertAlmostEqual(outs[0], (1.0 + 3.0 + 4.0) / 3.0, places=5)
                 self.assertAlmostEqual(outs[1], 0.0, places=5)
+                sh0 = np.asarray(jbatches[0]["meta"]["sample_hash"])
+                if not bool(jax.config.read("jax_enable_x64")):
+                    self.assertEqual(sh0.shape, (4, 2))
+                    self.assertEqual(sh0.dtype, np.uint32)
+                    self.assertEqual(int(sh0[0, 0]), 0xDEAD_BEEF)
+                    self.assertEqual(int(sh0[0, 1]), 0x0001_FFFF)
+                    self.assertEqual(int(sh0[1, 1]), 0x8000_0000)
+                else:
+                    self.assertEqual(sh0.shape, (4,))
+                    self.assertEqual(sh0.dtype, np.uint64)
+                    self.assertEqual(int(sh0[0]), 0x0001_FFFF_DEAD_BEEF)
 
     def test_oracle_token_and_teacher_spdx_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

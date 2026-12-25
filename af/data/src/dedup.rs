@@ -805,11 +805,11 @@ fn ingest_tartanair_v2(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<(
                 None => DepthPayload::None,
             };
             // `<env>/<Data_easy>/<P000>/image_lcam_front/000096_lcam_front.png`
-            let parts: Vec<&str> = name.split('/').collect();
-            let group_id = if parts.len() >= 3 {
-                format!("{}/{}/{}", parts[0], parts[1], parts[2])
-            } else {
-                name.clone()
+            // Group by top-level 3D environment (`<env>`) so sibling trajectories
+            // `P000..P015` inside the same scene never straddle train and val.
+            let group_id = match name.split_once('/') {
+                Some((env, _)) if !env.is_empty() => env.to_string(),
+                _ => name.clone(),
             };
             sink.push(RawCandidate {
                 image_id: name.trim_end_matches(".png").to_string(),

@@ -413,13 +413,13 @@ fn run_cli(cli: Cli) -> DataResult<()> {
                     }
                 }
             }
-            if all {
-                for f in [
-                    "dedup_index.jsonl",
-                    "corpus_manifest.json",
-                    "pipeline_report.json",
-                    "verify_report.json",
-                ] {
+            for (flag, f) in [
+                (all || canonical, "dedup_index.jsonl"),
+                (all || shards, "corpus_manifest.json"),
+                (all || canonical || shards, "verify_report.json"),
+                (all, "pipeline_report.json"),
+            ] {
+                if flag {
                     let p = work_dir.join(f);
                     if p.is_file() {
                         freed += fs::metadata(&p).map_or(0, |m| m.len());

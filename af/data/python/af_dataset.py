@@ -519,6 +519,10 @@ class AfShardDataset:
 
         When `to_jax=True` (or `device is not None`), converts each batch tree
         via `jax.device_put(batch, device)` (or `jax.tree.map(jnp.asarray, ...)`).
+        When JAX runs in default 32-bit mode (`jax_enable_x64=False`), any
+        `uint64` leaf (e.g. `meta.sample_hash`, `meta.group_hash`) is split
+        losslessly into `[..., 2] uint32` (`[lo, hi]`) instead of being silently
+        truncated to 32 bits.
         When `prefetch > 0`, produces (and optionally transfers) up to
         `prefetch` batches ahead on a daemon worker thread.
         """
@@ -529,9 +533,18 @@ class AfShardDataset:
 
             jax_mod = jax
 
+        def _split_u64_for_x32(leaf: Any) -> Any:
+            if isinstance(leaf, np.ndarray) and leaf.dtype == np.uint64:
+                lo = (leaf & np.uint64(0xFFFF_FFFF)).astype(np.uint32)
+                hi = (leaf >> np.uint64(32)).astype(np.uint32)
+                return np.stack((lo, hi), axis=-1)
+            return leaf
+
         def _convert(batch: dict[str, Any]) -> dict[str, Any]:
             if jax_mod is None:
                 return batch
+            if not bool(jax_mod.config.read("jax_enable_x64")):
+                batch = jax_mod.tree.map(_split_u64_for_x32, batch)
             if device is not None:
                 return jax_mod.device_put(batch, device)
             return jax_mod.tree.map(jax_mod.numpy.asarray, batch)

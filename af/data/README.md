@@ -82,7 +82,9 @@ CDAF-only cameras, `split_pupil` shards are omitted and
   SHA-256, and perceptual near-duplicates (`dHash64 >= 11`, `pHash64 >= 12`
   across `orig + hflip + multi-crop`, 9 views).
 - **Deterministic `95/5` split**: `corpus_train` / `corpus_val` assigned by
-  SHA-256 of `(source_id, group_id)` (room, trajectory, scene, or author),
+  SHA-256 of `(source_id, group_id)` (room, 3D environment, scene, or author;
+  TartanAir V2 groups by top-level environment so sibling trajectories stay in
+  the same split),
   independent of ingestion order or missing files. Deduplicates by both
   `raw_sha256` and `flickr_photo_id` (catching re-encoded Flickr photos shared
   across COCO and Open Images); pass `--exclude-index <peer/dedup_index.jsonl>`
@@ -114,7 +116,15 @@ CDAF-only cameras, `split_pupil` shards are omitted and
   initial focus pulse mixes 50% independent pre-S1 lens parking distances with
   50% `subject ± 120` pulses (so macro frames stay informative; drop
   `cmd_rel_pulse` from `obs.scalar` when training a strictly lens-position-free
-  monocular depth head).
+  monocular depth head). Multi-step `split_pupil` moves (`si >= 1`) are driven
+  strictly by the prior step's observable phase estimate (randomized gain
+  `U(0.5, 1.35) + N(0, 6)` when `conf > 0.15`, 70%) mixed with target-independent
+  symmetric open-loop probes (never ground-truth `subject_rel_pulse`); `verify`
+  audits low-confidence `delta_cmd_pulse` correlation against hidden GT.
+  `obs.zaf_valid_mask` is stored as `[N, 2] u32` (`bits_0_31`, `bits_32_48`),
+  and `af_dataset.py` losslessly splits any `uint64` leaf (such as
+  `meta.sample_hash` / `meta.group_hash`) into `[..., 2] uint32` when
+  `to_jax=True` under JAX default 32-bit mode (`jax_enable_x64=False`).
 - `--work-dir` also accepts `--out-dir` (and `--sources path/to/sources.toml` /
   bare `--local-dir <path>` -> `local_custom`) for compatibility with
   `af/scripts/fetch_data.sh`.

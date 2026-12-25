@@ -768,6 +768,8 @@ pub fn validate_depth(mut depth: Vec<f32>, min_m: f32, max_m: f32) -> Result<Vec
     let total = depth.len();
     let mut non_finite = 0usize;
     let mut valid = 0usize;
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
     for v in &mut depth {
         if !v.is_finite() {
             non_finite += 1;
@@ -776,12 +778,17 @@ pub fn validate_depth(mut depth: Vec<f32>, min_m: f32, max_m: f32) -> Result<Vec
             *v = f32::NAN;
         } else {
             valid += 1;
+            min_v = min_v.min(*v);
+            max_v = max_v.max(*v);
         }
     }
     if (valid as f64) < (total as f64) * MIN_VALID_DEPTH_FRAC {
         if non_finite > total / 2 {
             return Err(SkipReason::DepthNanOrInf);
         }
+        return Err(SkipReason::DepthDegenerate);
+    }
+    if max_v - min_v <= 1e-6 {
         return Err(SkipReason::DepthDegenerate);
     }
     Ok(depth)

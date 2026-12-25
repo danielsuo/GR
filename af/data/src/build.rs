@@ -24,7 +24,8 @@ use crate::canonical::{
 };
 use crate::decode::{resize_f32_nearest, resize_rgb8_area, resize_u8_area};
 use crate::disk::{
-    check_disk_headroom, dir_size_bytes, query_disk_stats, remove_stale_parts, write_json_atomic,
+    check_disk_headroom, dir_size_bytes, query_disk_stats, remove_stale_parts, sha256_file,
+    write_json_atomic,
 };
 use crate::error::{DataError, DataResult};
 use crate::leakage::LeakageFence;
@@ -56,6 +57,8 @@ use gr_sim_world::{
 };
 use half::f16;
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -1393,17 +1396,133 @@ fn sample_roi_norm(cam: &CameraProfile, allow_outer: bool, rng: &mut SimRng) -> 
         return [rng.uniform(0.12, 0.88), rng.uniform(0.12, 0.88)];
     }
     let [x0, y0, x1, y1] = cam.pdaf_box_norm;
-    if allow_outer && x0 > 0.08 && rng.bernoulli(0.28) {
-        let nx = if rng.bernoulli(0.5) {
-            rng.uniform(0.05, x0)
-        } else {
-            rng.uniform(x1, 0.95)
-        };
-        return [nx, rng.uniform(0.10, 0.90)];
-    }
     let mx = ((x1 - x0) * 0.06).min(0.04);
     let my = ((y1 - y0) * 0.06).min(0.04);
+    let has_outer_x = x0 > 0.08 && x1 < 0.92;
+    let has_outer_y = y0 > 0.08 && y1 < 0.92;
+    if allow_outer && (has_outer_x || has_outer_y) && rng.bernoulli(0.28) {
+        let pick_x = has_outer_x && (!has_outer_y || rng.bernoulli(0.5));
+        if pick_x {
+            let nx = if rng.bernoulli(0.5) {
+                rng.uniform(0.05, x0)
+            } else {
+                rng.uniform(x1, 0.95)
+            };
+            return [nx, rng.uniform(0.10, 0.90)];
+        }
+        let ny = if rng.bernoulli(0.5) {
+            rng.uniform(0.05, y0)
+        } else {
+            rng.uniform(y1, 0.95)
+        };
+        return [rng.uniform(0.10, 0.90), ny];
+    }
+    // Sample 10% of remaining ROIs straddling a PDAF boundary so partial-PDAF
+    // 3x3 zone masks (0 < mask < 0x01ff) are represented alongside full-9-zone ROIs.
+    if (has_outer_x || has_outer_y) && rng.bernoulli(0.10) {
+        let pick_x = has_outer_x && (!has_outer_y || rng.bernoulli(0.5));
+        if pick_x {
+            let edge = if rng.bernoulli(0.5) { x0 } else { x1 };
+            let nx = (edge + rng.uniform(-0.015, 0.015)).clamp(0.05, 0.95);
+            return [nx, rng.uniform(y0 + my, y1 - my)];
+        }
+        let edge = if rng.bernoulli(0.5) { y0 } else { y1 };
+        let ny = (edge + rng.uniform(-0.015, 0.015)).clamp(0.05, 0.95);
+        return [rng.uniform(x0 + mx, x1 - mx), ny];
+    }
     [rng.uniform(x0 + mx, x1 - mx), rng.uniform(y0 + my, y1 - my)]
+}
+
+/// Strictly observable prior-step phase summary passed to
+/// [`sample_causal_step_delta`]. Intentionally omits `subject_rel_pulse`,
+/// `true_opt_rel_pulse`, and `Gr4PlantTolerance` so the `si >= 1` move law
+/// cannot leak ground truth into `obs.prev_scalar`.
+#[derive(Debug, Clone, Copy)]
+pub struct CausalMoveObs {
+    pub has_phase: bool,
+    pub best_conf: f32,
+    pub best_defocus_um: f32,
+}
+
+impl StepObs {
+    fn causal_move_obs(&self) -> CausalMoveObs {
+        CausalMoveObs {
+            has_phase: self.has_phase,
+            best_conf: self.best_conf,
+            best_defocus_um: self.best_defocus_um,
+        }
+    }
+}
+
+/// Maximum open-loop probe/slew step magnitude (pulses) when low-confidence or
+/// exploring; also bounds the interior soft-stop margin checked by `verify`.
+pub const MAX_OPEN_LOOP_STEP_PULSES: i32 = 56;
+/// Minimum prior-step phase confidence to permit a causal phase-guided move.
+pub const CAUSAL_MOVE_MIN_CONF: f32 = 0.15;
+
+fn sample_open_loop_probe(rng: &mut SimRng) -> i32 {
+    let mag = if rng.bernoulli(0.80) {
+        rng.int_inclusive(4, 28)
+    } else {
+        rng.int_inclusive(29, MAX_OPEN_LOOP_STEP_PULSES)
+    };
+    if rng.bernoulli(0.5) {
+        mag
+    } else {
+        -mag
+    }
+}
+
+/// Samples a strictly causal, non-zero commanded pulse delta for trajectory
+/// step `si >= 1` from the prior step's observable phase estimate alone.
+///
+/// - For DfD (`for_dfd = true`): symmetric open-loop probe in `±[4, 28]` pulses.
+/// - For `split_pupil`: when `prev` has `has_phase && best_conf > 0.15`, with
+///   70% probability applies a randomized-gain phase step
+///   `(best_defocus_um / um_per_pulse) * U(0.5, 1.35) + N(0, 6)` (clamped to
+///   `±180` pulses) so undershoot, overshoot, and bimodal-background/alias
+///   mis-steps all occur causally; otherwise takes a target-independent
+///   symmetric open-loop probe/slew (`80% ±[4, 28]`, `20% ±[29, 56]`).
+pub fn sample_causal_step_delta(
+    prev: Option<CausalMoveObs>,
+    um_per_pulse: f64,
+    for_dfd: bool,
+    rng: &mut SimRng,
+) -> i32 {
+    let raw = if for_dfd {
+        let mag = rng.int_inclusive(4, 28);
+        if rng.bernoulli(0.5) {
+            mag
+        } else {
+            -mag
+        }
+    } else if let Some(p) = prev.filter(|p| {
+        p.has_phase
+            && p.best_conf.is_finite()
+            && p.best_conf > CAUSAL_MOVE_MIN_CONF
+            && p.best_defocus_um.is_finite()
+    }) {
+        if rng.bernoulli(0.70) {
+            let est_p = f64::from(p.best_defocus_um) / um_per_pulse.max(1e-6);
+            let gain = rng.uniform(0.5, 1.35);
+            (est_p * gain + rng.normal(0.0, 6.0))
+                .round()
+                .clamp(-180.0, 180.0) as i32
+        } else {
+            sample_open_loop_probe(rng)
+        }
+    } else {
+        sample_open_loop_probe(rng)
+    };
+    if raw == 0 {
+        if rng.bernoulli(0.5) {
+            6
+        } else {
+            -6
+        }
+    } else {
+        raw
+    }
 }
 
 fn sample_gr4_mode_for_step(
@@ -1471,12 +1590,16 @@ fn run_trajectory(
     let roi_bbox = gr4_regime_roi_bbox_norm(tc.roi_norm);
     let max_rel = tc.cam.max_rel_pulse();
     let min_rel = tc.cam.soft_min_pulse - tc.cam.inf_pulse;
-    let init_err = if rng.bernoulli(0.65) {
-        rng.uniform(-45.0, 45.0)
+    let start_rel = if rng.bernoulli(0.15) {
+        rng.int_inclusive(min_rel, max_rel)
     } else {
-        rng.uniform(-140.0, 140.0)
+        let init_err = if rng.bernoulli(0.65) {
+            rng.uniform(-45.0, 45.0)
+        } else {
+            rng.uniform(-140.0, 140.0)
+        };
+        ((tc.crop.subject_rel_pulse - init_err).round() as i32).clamp(min_rel, max_rel)
     };
-    let start_rel = ((tc.crop.subject_rel_pulse - init_err).round() as i32).clamp(min_rel, max_rel);
     let start_dir = if rng.bernoulli(0.5) {
         MotorDir::Near
     } else {
@@ -1559,20 +1682,13 @@ fn run_trajectory(
 
         for si in 1..tc.n_steps {
             let cur_cmd = plant.motor_pulse();
-            let delta = if tc.for_dfd {
-                let mag = rng.int_inclusive(4, 28);
-                if rng.bernoulli(0.5) {
-                    mag
-                } else {
-                    -mag
-                }
-            } else {
-                let rem = (tc.crop.subject_rel_pulse - f64::from(cur_cmd - GR4_INF_PULSE)) * 0.6;
-                (rem + rng.normal(0.0, 14.0)).round() as i32
-            };
-            let target = tc
-                .cam
-                .clamp_soft(cur_cmd + if delta == 0 { 6 } else { delta });
+            let delta = sample_causal_step_delta(
+                steps.last().map(StepObs::causal_move_obs),
+                tc.cam.um_per_pulse,
+                tc.for_dfd,
+                rng,
+            );
+            let target = tc.cam.clamp_soft(cur_cmd + delta);
             let ms = sample_gr4_mode_for_step(tc.ev, si, tc.for_dfd, rng);
             let in_motion = tc.for_dfd && rng.bernoulli(0.25);
             let tr = plant.execute(Gr4AfCommand::MoveTo {
@@ -1644,8 +1760,12 @@ fn run_trajectory(
         let mut t_ms = 0.0f64;
         for si in 0..tc.n_steps {
             if si > 0 {
-                let mag = rng.int_inclusive(4, 28);
-                let delta = if rng.bernoulli(0.5) { mag } else { -mag };
+                let delta = sample_causal_step_delta(
+                    steps.last().map(StepObs::causal_move_obs),
+                    tc.cam.um_per_pulse,
+                    tc.for_dfd,
+                    rng,
+                );
                 let next_cmd = (cmd_rel + delta).clamp(min_rel, max_rel);
                 if next_cmd > cmd_rel {
                     dir = MotorDir::Near;
@@ -2467,7 +2587,7 @@ fn write_sp_shard(
     let mut rc = Vec::with_capacity(n * STRIP_ROWS * 4);
     let mut sm = Vec::with_capacity(n * 12);
     let mut tp = Vec::with_capacity(n * GR4_ZAF_CORR_TAPS);
-    let mut zvm = Vec::with_capacity(n);
+    let mut zvm = Vec::with_capacity(n * 2);
     let mut zn = Vec::with_capacity(n * 9 * ZONE_DIM);
     let mut cd = Vec::with_capacity(n * CDAF_DIM);
     let mut sc = Vec::with_capacity(n * SCALAR_DIM);
@@ -2485,7 +2605,8 @@ fn write_sp_shard(
         rc.extend_from_slice(&r.step.right_clip);
         sm.extend_from_slice(&r.step.strip_meta);
         tp.extend_from_slice(&r.step.taps49);
-        zvm.push(r.step.zaf_valid_mask);
+        zvm.push(r.step.zaf_valid_mask as u32);
+        zvm.push((r.step.zaf_valid_mask >> 32) as u32);
         zn.extend_from_slice(&r.step.zones);
         cd.extend_from_slice(&r.step.cdaf);
         sc.extend_from_slice(&r.step.scalar);
@@ -2519,7 +2640,7 @@ fn write_sp_shard(
             vec![n, GR4_ZAF_CORR_TAPS],
             &tp,
         ),
-        RawTensor::u64(TensorGroup::Obs, "zaf_valid_mask", vec![n], &zvm),
+        RawTensor::u32(TensorGroup::Obs, "zaf_valid_mask", vec![n, 2], &zvm),
         RawTensor::f16_bits(TensorGroup::Obs, "zones", vec![n, 9, ZONE_DIM], &zn),
         RawTensor::f32(TensorGroup::Obs, "cdaf", vec![n, CDAF_DIM], &cd),
         RawTensor::f32(TensorGroup::Obs, "scalar", vec![n, SCALAR_DIM], &sc),
@@ -2545,6 +2666,10 @@ fn write_sp_shard(
         count_src_spdx(rows.iter().map(|r| (r.source_id.as_str(), r.spdx.as_str())));
     let mut fnames = BTreeMap::new();
     fnames.insert("obs.scalar".to_string(), scalar_feature_names());
+    fnames.insert(
+        "obs.zaf_valid_mask".to_string(),
+        svec(&["bits_0_31", "bits_32_48"]),
+    );
     fnames.insert(
         "obs.zones".to_string(),
         svec(&[
@@ -2810,8 +2935,51 @@ fn count_index_images(idx_path: &Path) -> (u64, u64, u64) {
     (tot, tr, va)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BuildCheckpoint {
+    input_fp: String,
+    entries: Vec<ShardManifestEntry>,
+}
+
+fn build_config_fingerprint(opts: &BuildOptions) -> DataResult<String> {
+    let cam_json = serde_json::to_vec(&opts.camera)
+        .map_err(|e| DataError::json("camera_profile".to_string(), e))?;
+    let (cal_sha, _) = sha256_file(&opts.calibration_path)?;
+    let mut h = Sha256::new();
+    h.update(b"af_data_build_ckpt_v2\0");
+    h.update(&cam_json);
+    h.update(b"\0");
+    h.update(cal_sha.as_bytes());
+    h.update(b"\0");
+    h.update(opts.seed.to_le_bytes());
+    h.update((opts.scenenet_per_image as u64).to_le_bytes());
+    h.update((opts.split_pupil_per_image as u64).to_le_bytes());
+    h.update((opts.defocus2_per_image as u64).to_le_bytes());
+    h.update((opts.defocus3_per_image as u64).to_le_bytes());
+    h.update(opts.shard_prefix.as_bytes());
+    Ok(hex::encode(&h.finalize()[..8]))
+}
+
+fn bundle_input_fingerprint(bpath: &Path, tpath: &Path) -> DataResult<String> {
+    let (b_sha, b_len) = sha256_file(bpath)?;
+    let mut h = Sha256::new();
+    h.update(b"af_data_bundle_fp_v1\0");
+    h.update(b_sha.as_bytes());
+    h.update(b_len.to_le_bytes());
+    if tpath.is_file() {
+        let (t_sha, t_len) = sha256_file(tpath)?;
+        h.update(b"\x01");
+        h.update(t_sha.as_bytes());
+        h.update(t_len.to_le_bytes());
+    } else {
+        h.update(b"\x00");
+    }
+    Ok(hex::encode(&h.finalize()[..16]))
+}
+
 /// Runs the `build` stage over all `canonical/*.afdc` bundles, resuming from
-/// already-finalized per-bundle shard checkpoints and cleaning stale `.part`s.
+/// already-finalized per-bundle shard checkpoints (keyed by config, bundle, and
+/// optional teacher overlay fingerprints) and cleaning stale `.part`s.
 pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult<CorpusManifest> {
     let t0 = Instant::now();
     opts.camera.validate()?;
@@ -2861,6 +3029,8 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
     }
     bundles.sort();
 
+    let cfg_fp = build_config_fingerprint(opts)?;
+    let ckpt_pfx = format!("{}_{}_{}_", opts.camera.camera_id, opts.seed, cfg_fp);
     let teacher_dir = opts.work_dir.join("teachers");
     let mut all_entries: Vec<ShardManifestEntry> = Vec::new();
     let mut seen_stems: BTreeMap<String, bool> = BTreeMap::new();
@@ -2872,18 +3042,19 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
             .unwrap_or("bundle")
             .to_string();
         seen_stems.insert(stem.clone(), true);
-        let ckpt_path = ckpt_dir.join(format!(
-            "{}_{}_{}.json",
-            opts.camera.camera_id, opts.seed, stem
-        ));
+        let tpath = teacher_dir.join(format!("{stem}.afdt"));
+        let input_fp = bundle_input_fingerprint(bpath, &tpath)?;
+        let ckpt_path = ckpt_dir.join(format!("{ckpt_pfx}{stem}.json"));
         if ckpt_path.is_file() {
             if let Ok(txt) = fs::read_to_string(&ckpt_path) {
-                if let Ok(prev) = serde_json::from_str::<Vec<ShardManifestEntry>>(&txt) {
-                    if prev
-                        .iter()
-                        .all(|e| read_shard_header(&opts.work_dir.join(&e.rel_path)).is_ok())
+                if let Ok(prev) = serde_json::from_str::<BuildCheckpoint>(&txt) {
+                    if prev.input_fp == input_fp
+                        && prev
+                            .entries
+                            .iter()
+                            .all(|e| read_shard_header(&opts.work_dir.join(&e.rel_path)).is_ok())
                     {
-                        all_entries.extend(prev);
+                        all_entries.extend(prev.entries);
                         continue;
                     }
                 }
@@ -2917,7 +3088,6 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
             }
         };
 
-        let tpath = teacher_dir.join(format!("{stem}.afdt"));
         let teacher_map: HashMap<String, TeacherEntry> = if tpath.is_file() {
             match read_teacher_overlay(&tpath)? {
                 Ok(m) => m,
@@ -3041,7 +3211,13 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
                 bundle_entries.push(write_dp_shard(opts, split, &stem, dp)?);
             }
         }
-        write_json_atomic(&ckpt_path, &bundle_entries)?;
+        write_json_atomic(
+            &ckpt_path,
+            &BuildCheckpoint {
+                input_fp,
+                entries: bundle_entries.clone(),
+            },
+        )?;
         all_entries.extend(bundle_entries);
 
         if opts.purge_canonical {
@@ -3062,8 +3238,8 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
         }
     }
 
-    // Also include previously finalized checkpoints whose canonical bundle was purged.
-    let ckpt_pfx = format!("{}_{}_", opts.camera.camera_id, opts.seed);
+    // Also include previously finalized checkpoints (matching this exact config
+    // fingerprint) whose canonical bundle was purged.
     if let Ok(rd) = fs::read_dir(&ckpt_dir) {
         for e in rd.flatten() {
             let p = e.path();
@@ -3080,12 +3256,13 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
                 continue;
             }
             if let Ok(txt) = fs::read_to_string(&p) {
-                if let Ok(prev) = serde_json::from_str::<Vec<ShardManifestEntry>>(&txt) {
+                if let Ok(prev) = serde_json::from_str::<BuildCheckpoint>(&txt) {
                     if prev
+                        .entries
                         .iter()
                         .all(|x| opts.work_dir.join(&x.rel_path).is_file())
                     {
-                        all_entries.extend(prev);
+                        all_entries.extend(prev.entries);
                     }
                 }
             }

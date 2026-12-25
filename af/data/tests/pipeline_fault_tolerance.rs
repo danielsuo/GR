@@ -19,10 +19,16 @@
 //! - All 8 built-in camera profiles (incl. `fuji_x100vi`, `fuji_xt30iii`,
 //!   `fuji_xt30iii_xf23`, `ref_ff_dualpixel`, `ref_compact_cdaf`) + custom TOML
 
-use gr_af_data::build::{run_build, BuildOptions};
+use gr_af_data::build::{
+    run_build, sample_causal_step_delta, BuildOptions, CausalMoveObs, MAX_OPEN_LOOP_STEP_PULSES,
+};
 use gr_af_data::camera::{CameraProfile, CfaPattern, LensMount, PhaseSensorKind};
-use gr_af_data::canonical::{read_teacher_overlay, MASK_H, MASK_W, TEACHER_MAGIC};
+use gr_af_data::canonical::{
+    read_teacher_overlay, write_canonical_bundle, CanonicalHeader, CanonicalRecord, IndexEntry,
+    MASK_H, MASK_W, TEACHER_MAGIC,
+};
 use gr_af_data::config::SourceRegistry;
+use gr_af_data::decode::{validate_depth, ExifMeta};
 use gr_af_data::dedup::{run_dedup, DedupOptions};
 use gr_af_data::disk::sha256_hex;
 use gr_af_data::error::DataError;
@@ -30,9 +36,15 @@ use gr_af_data::fetch::{run_fetch, FetchOptions};
 use gr_af_data::leakage::{assign_group_split, CandidateMeta, LeakageFence};
 use gr_af_data::phash::{compute_hashes_rgb8, compute_multicrop_hashes_rgb8, MULTI_CROP_VIEWS};
 use gr_af_data::report::PipelineReport;
-use gr_af_data::shard::{write_shard, RawTensor, ShardWriteSpec, TensorGroup};
-use gr_af_data::types::{CorpusSplit, ShardKind, SkipReason, SpdxLicense, ValidMask};
+use gr_af_data::shard::{
+    read_shard_header, read_tensor_bytes, write_shard, CorpusManifest, DType, RawTensor,
+    ShardWriteSpec, TensorGroup,
+};
+use gr_af_data::types::{
+    CorpusSplit, DepthKind, Modality, ShardKind, SkipReason, SpdxLicense, ValidMask,
+};
 use gr_af_data::verify::{run_verify, VerifyOptions};
+use gr_sim_camera::SimRng;
 use image::{ImageBuffer, Luma, Rgb};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -1272,4 +1284,503 @@ fn exclude_index_and_flickr_id_dedup_across_runs() {
         err.to_string().contains("duplicate flickr_photo_id"),
         "unexpected error: {err}"
     );
+}
+
+fn pearson_r(xs: &[f64], ys: &[f64]) -> f64 {
+    let n = xs.len() as f64;
+    let mx = xs.iter().sum::<f64>() / n;
+    let my = ys.iter().sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut dx = 0.0;
+    let mut dy = 0.0;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        num += (x - mx) * (y - my);
+        dx += (x - mx) * (x - mx);
+        dy += (y - my) * (y - my);
+    }
+    let den = (dx * dy).sqrt();
+    if den > 1e-12 {
+        num / den
+    } else {
+        0.0
+    }
+}
+
+#[test]
+fn split_pupil_prev_scalar_has_no_oracle_shortcut_on_flat_scenes() {
+    let cam = CameraProfile::ricoh_gr4();
+
+    // 1. Direct unit checks on `sample_causal_step_delta`:
+    //    low-conf / no-phase ignores `best_defocus_um` bit-for-bit; high-conf
+    //    produces undershoot, overshoot, and opposite-sign exploration.
+    for (has_phase, conf) in [(true, 0.10f32), (true, 0.15f32), (false, 0.99f32)] {
+        let mut r_pos = SimRng::from_seed(777);
+        let mut r_neg = SimRng::from_seed(777);
+        for _ in 0..200 {
+            let dp = sample_causal_step_delta(
+                Some(CausalMoveObs {
+                    has_phase,
+                    best_conf: conf,
+                    best_defocus_um: 500.0,
+                }),
+                cam.um_per_pulse,
+                false,
+                &mut r_pos,
+            );
+            let dn = sample_causal_step_delta(
+                Some(CausalMoveObs {
+                    has_phase,
+                    best_conf: conf,
+                    best_defocus_um: -500.0,
+                }),
+                cam.um_per_pulse,
+                false,
+                &mut r_neg,
+            );
+            assert_eq!(dp, dn, "low-conf/no-phase move must ignore defocus");
+            assert!(dp != 0 && dp.abs() <= MAX_OPEN_LOOP_STEP_PULSES);
+        }
+    }
+    let mut r_hi = SimRng::from_seed(888);
+    let (mut under, mut over, mut opp) = (0usize, 0usize, 0usize);
+    for _ in 0..400 {
+        let d = sample_causal_step_delta(
+            Some(CausalMoveObs {
+                has_phase: true,
+                best_conf: 0.85,
+                best_defocus_um: (50.0 * cam.um_per_pulse) as f32,
+            }),
+            cam.um_per_pulse,
+            false,
+            &mut r_hi,
+        );
+        assert_ne!(d, 0);
+        if (1..50).contains(&d) {
+            under += 1;
+        } else if d > 50 {
+            over += 1;
+        } else if d < 0 {
+            opp += 1;
+        }
+    }
+    assert!(under > 50 && over > 50 && opp > 20, "{under}/{over}/{opp}");
+
+    // 2. End-to-end `run_build` on flat, zero-contrast (no-signal) scenes with
+    //    diverse interior depths: `obs.prev_scalar[:, 0, 0]` (`delta_cmd_pulse`)
+    //    must carry zero oracle shortcut to hidden pre-move or post-move GT.
+    let td = TempDir::new().expect("tmp");
+    let work = td.path().join("work");
+    let (w, h) = (96usize, 64usize);
+    let depths = [0.22f32, 0.28, 0.35, 0.45, 0.60, 0.80, 1.10, 1.50];
+    let mut recs = Vec::with_capacity(depths.len());
+    for (idx, &d0) in depths.iter().enumerate() {
+        let dep: Vec<f32> = (0..w * h).map(|i| d0 + ((i % w) as f32) * 1e-4).collect();
+        recs.push(CanonicalRecord {
+            header: CanonicalHeader {
+                sample_id: format!("flat_{idx}"),
+                source_id: "flat_synth".to_string(),
+                modality: Modality::M1MetricRgbd,
+                spdx: SpdxLicense::Cc0_1,
+                group_id: format!("g_{idx}"),
+                split: CorpusSplit::CorpusTrain,
+                raw_sha256: sha256_hex(format!("flat_{idx}").as_bytes()),
+                w: w as u32,
+                h: h as u32,
+                is_native_raw: false,
+                hdr_scale: 1.0,
+                dynamic_range: 1.0,
+                transparent_glass: false,
+                depth_kind: DepthKind::MetricNative,
+                has_linear_f16: false,
+                has_depth_f16: true,
+                has_fg_mask: false,
+                has_face_mask: false,
+                has_eye_mask: false,
+                has_dual_pixel: false,
+                has_dp_conf: false,
+                exif: ExifMeta::default(),
+                valid_mask: ValidMask::empty()
+                    .with(ValidMask::IMAGE, true)
+                    .with(ValidMask::METRIC_DEPTH, true),
+            },
+            srgb8: vec![128u8; w * h * 3],
+            linear_rgb: None,
+            depth_m: Some(dep),
+            fg_mask: None,
+            face_mask: None,
+            eye_mask: None,
+            dp_left: None,
+            dp_right: None,
+            dp_conf: None,
+        });
+    }
+    write_canonical_bundle(&work.join("canonical/flat_0000.afdc"), &recs).expect("write afdc");
+
+    let mut bo = BuildOptions::new(
+        work.clone(),
+        fence_path(),
+        manifest_path(),
+        calibration_path(),
+        cam.clone(),
+    );
+    bo.seed = 42;
+    bo.scenenet_per_image = 0;
+    bo.split_pupil_per_image = 120;
+    bo.defocus2_per_image = 0;
+    bo.defocus3_per_image = 0;
+    bo.min_free_pct = 0.5;
+    let mut rep = PipelineReport::new("ricoh_gr4", 0);
+    let cm = run_build(&bo, &mut rep).expect("build flat");
+    assert_eq!(cm.shards.len(), 1);
+    let sp_path = work.join(&cm.shards[0].rel_path);
+    let (hdr, _) = read_shard_header(&sp_path).expect("hdr");
+
+    // `obs.zaf_valid_mask` is stored as `[N, 2] u32` (never truncated by JAX x32).
+    let zvd = hdr
+        .obs_tensors
+        .get("zaf_valid_mask")
+        .expect("zaf_valid_mask");
+    assert_eq!(zvd.dtype, DType::U32);
+    assert_eq!(zvd.shape, vec![hdr.num_samples, 2]);
+    let zvb = read_tensor_bytes(&sp_path, &hdr, zvd).expect("zvb");
+    let mut saw_hi_bit = false;
+    for c in zvb.as_chunks::<8>().0 {
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        assert_eq!(hi >> 17, 0, "bits above 48 must be zero");
+        saw_hi_bit |= hi != 0;
+    }
+    assert!(
+        saw_hi_bit,
+        "expected valid lag bits 32..48 populated in hi word"
+    );
+
+    let sb = read_tensor_bytes(&sp_path, &hdr, &hdr.obs_tensors["scalar"]).expect("sb");
+    let pb = read_tensor_bytes(&sp_path, &hdr, &hdr.obs_tensors["prev_scalar"]).expect("pb");
+    let tb = read_tensor_bytes(&sp_path, &hdr, &hdr.gt_tensors["target"]).expect("tb");
+    let vb = read_tensor_bytes(&sp_path, &hdr, &hdr.meta_tensors["valid_mask"]).expect("vb");
+    let min_int = f64::from(cam.soft_min_pulse - cam.inf_pulse + MAX_OPEN_LOOP_STEP_PULSES);
+    let max_int = f64::from(cam.soft_max_pulse - cam.inf_pulse - MAX_OPEN_LOOP_STEP_PULSES);
+
+    let (mut ds, mut pre, mut post) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut ds2, mut pre2, mut post2) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut big_n, mut big_same) = (0usize, 0usize);
+    for i in 0..hdr.num_samples {
+        let vm = u32::from_le_bytes(vb[i * 4..i * 4 + 4].try_into().unwrap());
+        if (vm & ValidMask::HAS_STEP_PREV1) == 0 {
+            continue;
+        }
+        let cur_cmd = f64::from(f32::from_le_bytes(
+            sb[i * 104 + 32..i * 104 + 36].try_into().unwrap(),
+        ));
+        let delta = f64::from(f32::from_le_bytes(
+            pb[i * 80..i * 80 + 4].try_into().unwrap(),
+        ));
+        let gt_def = f64::from(f32::from_le_bytes(
+            tb[i * 32..i * 32 + 4].try_into().unwrap(),
+        ));
+        let subj = f64::from(f32::from_le_bytes(
+            tb[i * 32 + 8..i * 32 + 12].try_into().unwrap(),
+        ));
+        let prev_cmd = cur_cmd - delta;
+        if prev_cmd < min_int || prev_cmd > max_int {
+            continue;
+        }
+        ds.push(delta);
+        pre.push(subj - prev_cmd);
+        post.push(gt_def);
+        if (vm & ValidMask::HAS_STEP_PREV2) == 0 {
+            ds2.push(delta);
+            pre2.push(subj - prev_cmd);
+            post2.push(gt_def);
+        }
+        if delta.abs() >= 20.0 {
+            big_n += 1;
+            if (delta > 0.0) == (gt_def > 0.0) {
+                big_same += 1;
+            }
+        }
+    }
+    assert!(
+        ds.len() >= 300,
+        "expected >=300 interior rows, got {}",
+        ds.len()
+    );
+    let r_pre = pearson_r(&ds, &pre);
+    let r_post = pearson_r(&ds, &post);
+    let r_pre2 = pearson_r(&ds2, &pre2);
+    let r_post2 = pearson_r(&ds2, &post2);
+    let p_same = big_same as f64 / big_n.max(1) as f64;
+    assert!(
+        r_pre.abs() < 0.15 && r_post < 0.10,
+        "oracle shortcut on flat scene: r_pre={r_pre:+.4} r_post={r_post:+.4} (n={})",
+        ds.len()
+    );
+    assert!(
+        r_pre2.abs() < 0.20 && r_post2 < 0.10,
+        "oracle shortcut on n_steps=2: r_pre2={r_pre2:+.4} r_post2={r_post2:+.4} (n={})",
+        ds2.len()
+    );
+    assert!(
+        p_same < 0.55,
+        "unexpected positive sign agreement p_same={p_same:.3} ({big_same}/{big_n})"
+    );
+}
+
+#[test]
+fn tartanair_v2_groups_sibling_trajectories_by_environment() {
+    let td = TempDir::new().expect("tmp");
+    let reg_path = td.path().join("sources.toml");
+    fs::write(
+        &reg_path,
+        r#"schema_version = 1
+[[sources]]
+id = "tartanair_v2"
+modality = "m1_metric_rgbd"
+adapter = "tartan_air_v2"
+spdx = "CC-BY-4.0"
+license_url = "https://creativecommons.org/licenses/by/4.0/"
+enabled = true
+grouping = "scene_id"
+frame_stride = 1
+"#,
+    )
+    .expect("reg");
+    let work = td.path().join("work");
+    let raw_dir = work.join("raw/tartanair_v2");
+    fs::create_dir_all(&raw_dir).expect("mkdir");
+    let p0 = td.path().join("f0.png");
+    let p1 = td.path().join("f1.png");
+    write_png_rgb(&p0, 96, 64, &make_synth_rgb(96, 64, 3101));
+    write_png_rgb(&p1, 96, 64, &make_synth_rgb(96, 64, 3102));
+    let zf = fs::File::create(raw_dir.join("EnvA_image_lcam_front.zip")).expect("zip");
+    let mut zw = zip::ZipWriter::new(zf);
+    let zopts = zip::write::SimpleFileOptions::default();
+    for (entry, src) in [
+        (
+            "EnvA/Data_easy/P000/image_lcam_front/000000_lcam_front.png",
+            &p0,
+        ),
+        (
+            "EnvA/Data_hard/P007/image_lcam_front/000001_lcam_front.png",
+            &p1,
+        ),
+    ] {
+        zw.start_file(entry, zopts).expect("start");
+        zw.write_all(&fs::read(src).expect("read")).expect("write");
+    }
+    zw.finish().expect("finish");
+
+    let reg = SourceRegistry::load(&reg_path).expect("load");
+    let mut rep = PipelineReport::new("ricoh_gr4", 0);
+    let mut dopts = DedupOptions::new(work.clone(), fence_path(), manifest_path());
+    dopts.min_free_pct = 0.5;
+    run_dedup(&reg, &reg_path, &dopts, &mut rep).expect("dedup");
+    let rows: Vec<IndexEntry> = fs::read_to_string(work.join("dedup_index.jsonl"))
+        .expect("idx")
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("row"))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].group_id, "EnvA");
+    assert_eq!(rows[1].group_id, "EnvA");
+    assert_eq!(rows[0].split, rows[1].split);
+    assert_eq!(rows[0].split, assign_group_split("tartanair_v2", "EnvA"));
+}
+
+#[test]
+fn build_checkpoint_invalidates_and_clean_removes_stale_metadata() {
+    let td = TempDir::new().expect("tmp");
+    let reg_path = td.path().join("sources.toml");
+    write_local_registry(&reg_path, false);
+    let fix = td.path().join("fix/scene_x");
+    fs::create_dir_all(&fix).expect("mkdir");
+    write_png_rgb(&fix.join("img.png"), 96, 64, &make_synth_rgb(96, 64, 4201));
+
+    let work = td.path().join("work");
+    let reg = SourceRegistry::load(&reg_path).expect("load");
+    let mut rep = PipelineReport::new("ricoh_gr4", 0);
+    let mut dopts = DedupOptions::new(work.clone(), fence_path(), manifest_path());
+    dopts
+        .local_dirs
+        .insert("fixture_local".to_string(), td.path().join("fix"));
+    dopts.min_free_pct = 0.5;
+    run_dedup(&reg, &reg_path, &dopts, &mut rep).expect("dedup");
+    let row: IndexEntry = serde_json::from_str(
+        fs::read_to_string(work.join("dedup_index.jsonl"))
+            .expect("idx")
+            .lines()
+            .next()
+            .expect("line"),
+    )
+    .expect("row");
+
+    let mut bo = BuildOptions::new(
+        work.clone(),
+        fence_path(),
+        manifest_path(),
+        calibration_path(),
+        CameraProfile::ricoh_gr4(),
+    );
+    bo.split_pupil_per_image = 1;
+    bo.defocus2_per_image = 0;
+    bo.defocus3_per_image = 0;
+    bo.min_free_pct = 0.5;
+    let cm1 = run_build(&bo, &mut rep).expect("build 1");
+    assert_eq!(cm1.tuples_by_kind.get("split_pupil"), Some(&1));
+
+    let vo = VerifyOptions {
+        work_dir: work.clone(),
+        fence_path: fence_path(),
+        manifest_path: manifest_path(),
+        min_free_pct: 0.5,
+        allow_empty: false,
+        allow_missing_shards: false,
+    };
+    let vr1 = run_verify(&vo).expect("verify 1");
+    assert_eq!(vr1.physics.valid_mask_bit_counts.get("face_mask"), None);
+
+    // Adding an optional teacher overlay must invalidate the bundle checkpoint.
+    let stem = Path::new(&row.bundle)
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    write_teacher_file(
+        &work.join(format!("teachers/{stem}.afdt")),
+        "Apache-2.0",
+        &row.sample_id,
+    );
+    run_build(&bo, &mut rep).expect("build 2 with teacher");
+    let vr2 = run_verify(&vo).expect("verify 2");
+    assert!(
+        vr2.physics
+            .valid_mask_bit_counts
+            .get("face_mask")
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "teacher overlay must invalidate stale build checkpoint"
+    );
+
+    // Changing `--split-pupil-per-image` must invalidate the config checkpoint.
+    bo.split_pupil_per_image = 3;
+    let cm3 = run_build(&bo, &mut rep).expect("build 3");
+    assert_eq!(cm3.tuples_by_kind.get("split_pupil"), Some(&3));
+    run_verify(&vo).expect("verify 3");
+
+    // `clean --shards` drops shard manifests/verify report but keeps canonical + index.
+    let bin = env!("CARGO_BIN_EXE_gr-af-data");
+    fs::write(work.join("pipeline_report.json"), "{}").expect("rep");
+    assert!(Command::new(bin)
+        .args(["clean", "--work-dir", work.to_str().unwrap(), "--shards"])
+        .status()
+        .expect("clean shards")
+        .success());
+    assert!(!work.join("shards").exists());
+    assert!(!work.join("corpus_manifest.json").exists());
+    assert!(!work.join("verify_report.json").exists());
+    assert!(work.join("canonical").exists());
+    assert!(work.join("dedup_index.jsonl").is_file());
+
+    // `clean --canonical` drops dedup_index.jsonl so subsequent dedup is not skipped.
+    assert!(Command::new(bin)
+        .args(["clean", "--work-dir", work.to_str().unwrap(), "--canonical"])
+        .status()
+        .expect("clean canonical")
+        .success());
+    assert!(!work.join("canonical").exists());
+    assert!(!work.join("dedup_index.jsonl").exists());
+    assert!(work.join("pipeline_report.json").is_file());
+}
+
+#[test]
+fn verify_guards_truncated_schema_and_validate_depth_rejects_constant() {
+    assert_eq!(
+        validate_depth(vec![5.0; 100], 0.05, 100.0),
+        Err(SkipReason::DepthDegenerate)
+    );
+    assert_eq!(
+        validate_depth(vec![0.0; 100], 0.05, 100.0),
+        Err(SkipReason::DepthDegenerate)
+    );
+    let mut varied = vec![5.0; 100];
+    varied[0] = 5.01;
+    assert!(validate_depth(varied, 0.05, 100.0).is_ok());
+
+    let td = TempDir::new().expect("tmp");
+    let work = td.path().join("work");
+    let cam = CameraProfile::ricoh_gr4();
+    let fence = LeakageFence::load(&fence_path(), &manifest_path()).expect("fence");
+    let rel = "shards/trunc.afds";
+    let entry = write_shard(
+        &work.join(rel),
+        ShardWriteSpec {
+            shard_id: "trunc".to_string(),
+            rel_path: rel.to_string(),
+            kind: ShardKind::SplitPupil,
+            split: CorpusSplit::CorpusTrain,
+            camera: &cam,
+            seed: 1,
+            num_samples: 1,
+            valid_masks: &[ValidMask::IMAGE],
+            source_counts: BTreeMap::from([("fixture".to_string(), 1)]),
+            spdx_counts: BTreeMap::from([("CC0-1.0".to_string(), 1)]),
+            feature_names: BTreeMap::new(),
+            tensors: vec![
+                RawTensor::f32(TensorGroup::Obs, "scalar", vec![1, 4], &[0.0; 4]),
+                RawTensor::u32(
+                    TensorGroup::Obs,
+                    "zaf_valid_mask",
+                    vec![1, 2],
+                    &[0xffff_ffff, 1 << 17],
+                ),
+                RawTensor::u32(
+                    TensorGroup::Meta,
+                    "valid_mask",
+                    vec![1],
+                    &[ValidMask::IMAGE],
+                ),
+            ],
+        },
+    )
+    .expect("write trunc");
+    let cm = CorpusManifest {
+        schema: gr_af_data::shard::MANIFEST_SCHEMA.to_string(),
+        camera_id: cam.camera_id.clone(),
+        lens_id: cam.lens_mount.lens_id().to_string(),
+        cfa_pattern: cam.cfa_pattern,
+        camera_profile: cam,
+        seed: 1,
+        fence_manifest_sha256: fence.manifest_sha256.clone(),
+        fence_entry_count: fence.entry_count,
+        valid_mask_legend: ValidMask::legend(),
+        unique_images_total: 0,
+        unique_images_train: 0,
+        unique_images_val: 0,
+        total_tuples: 1,
+        total_bytes: entry.bytes,
+        tuples_by_kind: BTreeMap::from([("split_pupil".to_string(), 1)]),
+        tuples_by_split: BTreeMap::from([("corpus_train".to_string(), 1)]),
+        tuples_by_source: BTreeMap::from([("fixture".to_string(), 1)]),
+        tuples_by_spdx: BTreeMap::from([("CC0-1.0".to_string(), 1)]),
+        shards: vec![entry],
+    };
+    fs::write(
+        work.join("corpus_manifest.json"),
+        serde_json::to_vec(&cm).expect("json"),
+    )
+    .expect("write cm");
+    let err = run_verify(&VerifyOptions {
+        work_dir: work,
+        fence_path: fence_path(),
+        manifest_path: manifest_path(),
+        min_free_pct: 0.5,
+        allow_empty: true,
+        allow_missing_shards: false,
+    })
+    .expect_err("truncated shard must fail verify cleanly without panicking");
+    let msg = err.to_string();
+    assert!(msg.contains("byte length"), "unexpected err: {msg}");
+    assert!(msg.contains("bits above 48"), "unexpected err: {msg}");
 }
