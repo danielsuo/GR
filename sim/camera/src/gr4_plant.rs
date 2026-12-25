@@ -1320,11 +1320,9 @@ impl ZafWaveRawU16Ring {
         out.stack_n = sum_k.clamp(1, GR4_ZAF_WAVE_RING_SLOTS as u32) as u8;
         out.stacked_slots = used.len().clamp(1, GR4_ZAF_WAVE_RING_SLOTS) as u8;
         out.valid_ring_slots = if allow_stack { valid as u8 } else { 1 };
-        out.sat_q8 = if tot_cnt > 0 {
-            ((clip_cnt * 256 + (tot_cnt >> 1)) / tot_cnt).min(255) as u8
-        } else {
-            0
-        };
+        out.sat_q8 = (clip_cnt * 256 + (tot_cnt >> 1))
+            .checked_div(tot_cnt)
+            .map_or(0, |q| q.min(255) as u8);
         out
     }
 }
