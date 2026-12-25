@@ -657,6 +657,9 @@ pub fn build_gr4_frontier_cave_elf(
     let cave_target_dir = work.path().join("cave_target");
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
 
+    let obj_file = work.path().join("gr_af_core.o");
+    let mut emit_arg = std::ffi::OsString::from("--emit=obj=");
+    emit_arg.push(&obj_file);
     let mut rustc_cmd = Command::new(cargo);
     rustc_cmd
         .current_dir(workspace_root)
@@ -676,37 +679,14 @@ pub fn build_gr4_frontier_cave_elf(
             GR4_CAVE_ARM_TARGET,
             "--quiet",
             "--",
-            "--emit=obj",
-        ]);
+        ])
+        .arg(&emit_arg);
     run_checked(&mut rustc_cmd, "cargo rustc (gr-af-core cave-abi)")?;
-
-    let deps_dir = cave_target_dir
-        .join(GR4_CAVE_ARM_TARGET)
-        .join("release")
-        .join("deps");
-    let mut obj_candidates = Vec::new();
-    let entries = fs::read_dir(&deps_dir).map_err(|source| CaveBuildError::Io {
-        program: format!("read_dir {}", deps_dir.display()),
-        source,
-    })?;
-    for entry in entries {
-        let entry = entry.map_err(|source| CaveBuildError::Io {
-            program: "read_dir entry".into(),
-            source,
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with("gr_af_core-") && name.ends_with(".o") {
-            obj_candidates.push(entry.path());
-        }
+    if !obj_file.is_file() {
+        return Err(CaveBuildError::InvalidLayout {
+            reason: format!("missing emitted {}", obj_file.display()),
+        });
     }
-    obj_candidates.sort();
-    let obj_file =
-        obj_candidates
-            .into_iter()
-            .next()
-            .ok_or_else(|| CaveBuildError::InvalidLayout {
-                reason: format!("missing gr_af_core-*.o under {}", deps_dir.display()),
-            })?;
 
     let rt_asm = work.path().join("rt_mem.s");
     let rt_obj = work.path().join("rt_mem.o");

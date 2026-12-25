@@ -103,15 +103,15 @@ echo "=== [2/4] Bare-metal Cortex-A7 Thumb-2 AP=6 RO-cave links (CAVE_A+B <= 12,
 CAVE_TARGET_DIR="${TMP_DIR}/cave_target"
 CAVE_RUSTFLAGS="-C opt-level=z -C panic=abort -C force-unwind-tables=no -C codegen-units=1 -C debuginfo=0 -C strip=none -C target-cpu=cortex-a7 -C target-feature=+thumb-mode,-neon,-vfp2,-vfp3,-vfp4 -C relocation-model=static"
 
+OBJ_FILE="${TMP_DIR}/gr_af_core.o"
 CARGO_TARGET_DIR="${CAVE_TARGET_DIR}" \
 RUSTFLAGS="${CAVE_RUSTFLAGS}" \
   cargo rustc --release -p gr-af-core --lib \
     --no-default-features --features cave-abi \
-    --target "${ARM_TARGET}" --quiet -- --emit=obj
+    --target "${ARM_TARGET}" --quiet -- --emit="obj=${OBJ_FILE}"
 
-OBJ_FILE="$(find "${CAVE_TARGET_DIR}/${ARM_TARGET}/release/deps" -maxdepth 1 -name 'gr_af_core-*.o' | head -n 1)"
-if [[ -z "${OBJ_FILE}" || ! -f "${OBJ_FILE}" ]]; then
-  echo "ERROR: missing emitted gr_af_core object under ${CAVE_TARGET_DIR}" >&2
+if [[ ! -f "${OBJ_FILE}" ]]; then
+  echo "ERROR: missing emitted gr_af_core object at ${OBJ_FILE}" >&2
   exit 1
 fi
 
