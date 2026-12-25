@@ -2106,13 +2106,21 @@ pub(crate) fn validate_shift_offsets<F: Fn(usize) -> i32>(
     let max_y = check_mul(check_mul(s.h - 1, s.stride, "u4a y")?, in_rs, "u4a y")?;
     let max_x = check_mul(check_mul(s.w - 1, s.stride, "u4a x")?, s.c, "u4a x")?;
     let max_base = check_add(center_offset, check_add(max_y, max_x, "u4a b")?, "u4a b")?;
+    let min_i64 = i64::try_from(center_offset)
+        .map_err(|_| Gr4NeonError::InvalidShape("u4a center overflow"))?;
+    let max_i64 =
+        i64::try_from(max_base).map_err(|_| Gr4NeonError::InvalidShape("u4a base overflow"))?;
+    let len_i64 =
+        i64::try_from(in_len).map_err(|_| Gr4NeonError::InvalidShape("u4a len overflow"))?;
     let groups = s.c.div_ceil(8);
     for g in 0..groups {
         let lanes = (s.c - g * 8).min(8) as i64;
         let off = get_off(g);
-        if (center_offset as i64) + i64::from(off) < 0
-            || (max_base as i64) + i64::from(off) + lanes > (in_len as i64)
-        {
+        let lo = min_i64.checked_add(i64::from(off));
+        let hi = max_i64
+            .checked_add(i64::from(off))
+            .and_then(|v| v.checked_add(lanes));
+        if lo.is_none_or(|v| v < 0) || hi.is_none_or(|v| v > len_i64) {
             return Err(Gr4NeonError::InvalidShiftOffset { offset: off });
         }
     }
@@ -3010,9 +3018,17 @@ pub fn compute_shift_offsets(
     check_len("out", out.len(), groups)?;
     let in_rs = i64::try_from(check_mul(in_w, c, "shift rs")?)
         .map_err(|_| Gr4NeonError::InvalidShape("shift rs"))?;
-    let c64 = c as i64;
+    let c64 = i64::try_from(c).map_err(|_| Gr4NeonError::InvalidShape("shift c"))?;
     for (g, &(dy, dx)) in deltas[..groups].iter().enumerate() {
-        let v = i64::from(dy) * in_rs + i64::from(dx) * c64 + (g * 8) as i64;
+        let g8 = i64::try_from(g)
+            .ok()
+            .and_then(|v| v.checked_mul(8))
+            .ok_or(Gr4NeonError::InvalidShape("shift off overflow"))?;
+        let v = i64::from(dy)
+            .checked_mul(in_rs)
+            .and_then(|a| a.checked_add(i64::from(dx).checked_mul(c64)?))
+            .and_then(|a| a.checked_add(g8))
+            .ok_or(Gr4NeonError::InvalidShape("shift off overflow"))?;
         out[g] = i32::try_from(v).map_err(|_| Gr4NeonError::InvalidShape("shift off overflow"))?;
     }
     Ok(())

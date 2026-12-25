@@ -35,7 +35,7 @@
 #   4. Dynamic QEMU-ARM (`-cpu cortex-a7 -d in_asm,exec,nochain -dfilter ...`)
 #      TB-trace scoring under the exact W3A/W3A+ `a7_strict_64b` pipeline model,
 #      mapping TB PCs through `llvm-objdump` so Capstone and capstone-less
-#      (`OBJD-A`) QEMU builds produce identical cycle counts, asserting 0
+#      (`OBJD-T`/`OBJD-A`) QEMU builds produce identical cycle counts, asserting 0
 #      unparsed insns, 0 dynamic FP insns, and `|delta| <= 3.0%` vs all 21
 #      pinned W3A / W3A+ v3 `comp_cyc_strict` anchors.
 set -euo pipefail
@@ -826,11 +826,16 @@ def run_one_trace(case: str) -> tuple[str, dict[int, tuple[int, ...]], Counter[i
         nonlocal cur_pcs, cur_hex_len, cur_mode
         if cur_pcs:
             pc0 = cur_pcs[0]
-            if cur_mode is not None:
-                assert cur_mode == "A" and cur_hex_len % 8 == 0, (case, cur_mode, cur_hex_len)
-                tbs[pc0] = tuple(pc0 + 4 * i for i in range(cur_hex_len // 8))
-            else:
-                tbs[pc0] = tuple(cur_pcs)
+            if pc0 in pc_to_raw:
+                if cur_mode is not None:
+                    # Capstone-less QEMU prints "OBJD-T:" for Target (vs "OBJD-H:" for
+                    # Host), not Thumb; all 22 leaf kernels are pure -marm (4 B/insn).
+                    assert cur_mode in ("T", "A") and cur_hex_len > 0 and cur_hex_len % 8 == 0, (
+                        case, hex(pc0), cur_mode, cur_hex_len
+                    )
+                    tbs[pc0] = tuple(pc0 + 4 * i for i in range(cur_hex_len // 8))
+                else:
+                    tbs[pc0] = tuple(cur_pcs)
         cur_pcs = []
         cur_hex_len = 0
         cur_mode = None
@@ -880,14 +885,41 @@ total_dyn_fp = 0
 for case, ref_id, macs, mispred, ref_insns, ref_cyc in ANCHORS:
     tbs, execs = traced[case]
     assert execs, f"no executed TBs captured for {case}"
+    # Coalesce TBs split solely at a 4 KiB guest page boundary so cycle scoring
+    # is invariant to `.text` link-address shifts across rustc versions.
+    leaf_execs = {pc: cnt for pc, cnt in execs.items() if pc in pc_to_raw}
+    leaf_tbs: dict[int, tuple[int, ...]] = {}
+    br_targets: set[int] = set()
+    for pc in leaf_execs:
+        pcs = tbs.get(pc)
+        assert pcs is not None, f"missing IN: TB for 0x{pc:x} in {case}"
+        leaf_tbs[pc] = pcs
+        last_raw = pc_to_raw.get(pcs[-1])
+        assert last_raw is not None, f"TB PC 0x{pcs[-1]:x} outside leaf kernel disassembly in {case}"
+        last_ins = classify_insn_strict(last_raw, unparsed)
+        if last_ins.br_target is not None:
+            br_targets.add(last_ins.br_target)
+    for pc in sorted(leaf_execs):
+        if pc not in leaf_execs:
+            continue
+        while True:
+            pcs = leaf_tbs[pc]
+            nxt = pcs[-1] + 4
+            if (nxt & 0xFFF) != 0 or nxt not in leaf_execs or nxt in br_targets:
+                break
+            if leaf_execs[nxt] != leaf_execs[pc]:
+                break
+            last_ins = classify_insn_strict(pc_to_raw[pcs[-1]], unparsed)
+            if last_ins.unit == "br" or "r15" in last_ins.writes:
+                break
+            leaf_tbs[pc] = pcs + leaf_tbs.pop(nxt)
+            del leaf_execs[nxt]
+
     dyn_insns = dyn_pld = dyn_fp = dyn_tbs = 0
     comp = mispred
     stall = 0.0
-    for pc, cnt in execs.items():
-        if pc not in pc_to_raw:
-            continue
-        pcs = tbs.get(pc)
-        assert pcs is not None, f"missing IN: TB for 0x{pc:x} in {case}"
+    for pc, cnt in leaf_execs.items():
+        pcs = leaf_tbs[pc]
         if pcs not in tb_cache:
             insns = []
             for p in pcs:
