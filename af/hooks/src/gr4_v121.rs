@@ -93,7 +93,9 @@ pub const GR4_VA_LVP_SMALL_YCC: u32 = 0x5365_ee94;
 pub const GR4_VA_ZAF_GATE_CALL_1: u32 = 0x5367_4ff8;
 pub const GR4_VA_CVCS_IS_CAF_SM: u32 = 0x5388_2d00;
 pub const GR4_VA_CVCS_DEFECT_MODE: u32 = 0x5388_52c4;
-pub const GR4_VA_LFC_IS_BUSY: u32 = 0x5395_26d4;
+/// Mutating `AfLensControl_MoveFocus` callee: returns `1` if `[r0+0xcc] != 0`,
+/// else writes `[r0+0xd0..0xd8]` to enqueue a command (not a read-only getter).
+pub const GR4_VA_LFC_SUBMIT_CMD: u32 = 0x5395_26d4;
 pub const GR4_VA_LFC_REPLAN: u32 = 0x5395_4ffc;
 
 /// All 6 `KEEP`-retained `gr-af-core` `cave-abi` C-ABI exports.
@@ -237,8 +239,8 @@ pub const GR4_V121_HOOK_SITES: &[Gr4HookSite] = &[
         expected_bl_target: None,
     },
     Gr4HookSite {
-        name: "H8_LFC_IS_BUSY",
-        va: GR4_VA_LFC_IS_BUSY,
+        name: "H8_LFC_SUBMIT_CMD",
+        va: GR4_VA_LFC_SUBMIT_CMD,
         word_sha256: "1113e21301d2283cbb294a220e5b95bd1c1d20963cfd186715ae2df01645bda6",
         expected_bl_target: None,
     },
@@ -470,7 +472,14 @@ fn inspect_elf32_sections(elf: &[u8], artifact: &str) -> Result<(u64, usize), Ca
     let mut rw_bytes = 0u64;
     let mut reloc_sections = 0usize;
     for i in 0..e_shnum {
-        let off = e_shoff + i * e_shentsize;
+        let off = i
+            .checked_mul(e_shentsize)
+            .and_then(|d| e_shoff.checked_add(d))
+            .filter(|&o| o.checked_add(e_shentsize).is_some_and(|e| e <= elf.len()))
+            .ok_or_else(|| CaveBuildError::AuditFailed {
+                artifact: artifact.to_owned(),
+                reason: format!("ELF32 section header {i} out of bounds"),
+            })?;
         let sh_type = read_u32_le(elf, off + 4, artifact)?;
         let sh_flags = read_u32_le(elf, off + 8, artifact)?;
         let sh_size = read_u32_le(elf, off + 20, artifact)?;

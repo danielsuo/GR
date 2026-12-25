@@ -1061,7 +1061,11 @@ fn disable_vfpv4_and_neon<D>(uc: &mut Unicorn<'_, D>) -> Result<(u32, u32), EmuE
     let cpacr_verify = uc.reg_read(RegisterARM::R0).map_err(|e| EmuError::Setup {
         detail: format!("read verified CPACR: {e:?}"),
     })? as u32;
-    let fpexc_verify = uc.reg_read(RegisterARM::FPEXC).unwrap_or(0) as u32;
+    let fpexc_verify = uc
+        .reg_read(RegisterARM::FPEXC)
+        .map_err(|e| EmuError::Setup {
+            detail: format!("read verified FPEXC: {e:?}"),
+        })? as u32;
     if (cpacr_verify & 0x00f0_0000) != 0 || (fpexc_verify & (1 << 30)) != 0 {
         return Err(EmuError::Setup {
             detail: format!(

@@ -39,7 +39,8 @@ PROVIDE(LiveViewControl_RequestModeSwitch    = 0x536539d0); /* @func */
 PROVIDE(LiveViewProcess_SmallYccDispatch     = 0x5365ee94); /* @func */
 PROVIDE(Cvcs_IsContrastAfSensorMode          = 0x53882d00); /* @func */
 PROVIDE(Cvcs_ConvertDefectReadoutMode        = 0x538852c4); /* @func */
-PROVIDE(LensFocusControl_IsBusy              = 0x539526d4); /* @func */
+/* Mutating: returns 1 if [r0+0xcc] != 0, else writes [r0+0xd0..0xd8] to enqueue. */
+PROVIDE(LensFocusControl_SubmitCmd           = 0x539526d4); /* @func */
 PROVIDE(LensFocusControl_Replan              = 0x53954ffc); /* @func */
 
 /* Isolated runtime config & telemetry block in emulator/hook RW DRAM arena. */

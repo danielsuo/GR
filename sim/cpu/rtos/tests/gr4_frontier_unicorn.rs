@@ -83,6 +83,8 @@ const HS_CORE3_STATUS: u32 = 16;
 const HS_CORE3_LAST_ATTEMPTS: u32 = 18;
 const HS_CORE3_TILE_MASK: u32 = 20;
 const HS_PRE_S1_USED_MS: u32 = 26;
+const HS_SOFT_MIN: u32 = 32;
+const HS_SOFT_MAX: u32 = 36;
 const HS_NOW_MS: u32 = 64;
 const HS_NOW_US: u32 = 68;
 const HS_S1_TS_US: u32 = 72;
@@ -1410,27 +1412,104 @@ fn h1_h2_h3_h6_h7_trampolines_and_pre_s1_duty_lockout() {
             h.read_u8(h7_out.start + 11).unwrap(),
         )
     };
+    let h7_lfc = h.alloc_scratch(0x280, 4).unwrap();
+    let h7_h8_req = h.alloc_scratch(16, 4).unwrap();
+    let h8_va = art.hooks_ext.export_va("gr4_h8_retarget_or_drive").unwrap();
+    let dispatch_idle = |h: &mut RtosHarness, cur: i32, tgt: i32, pps: u16, temp: i16| {
+        h.write_u32(h7_lfc.start + LFC_SOFT_MIN, GR4_SOFT_MIN_PULSE as u32)
+            .unwrap();
+        h.write_u32(h7_lfc.start + LFC_SOFT_MAX, GR4_SOFT_MAX_PULSE as u32)
+            .unwrap();
+        h.write_u32(h7_lfc.start + LFC_CUR_PULSE, cur as u32)
+            .unwrap();
+        h.write_u8(h7_lfc.start + LFC_BUSY, 0).unwrap();
+        h.write_u32(h7_h8_req.start, tgt as u32).unwrap();
+        h.write_u32(h7_h8_req.start + 4, 100).unwrap();
+        h.write_u16(h7_h8_req.start + 8, pps).unwrap();
+        h.write_u16(h7_h8_req.start + 10, temp as u16).unwrap();
+        h.write_u8(h7_h8_req.start + 12, 0).unwrap();
+        assert_eq!(
+            h.call(
+                &CallSpec::new(
+                    h8_va,
+                    [
+                        GR4_HOOK_STATE_VA,
+                        FAKE_ALC_VA,
+                        h7_lfc.start,
+                        h7_h8_req.start
+                    ],
+                )
+                .with_allowed_writes(vec![hook_state_range(), h7_lfc]),
+            )
+            .unwrap()
+            .r0,
+            6
+        );
+    };
     log.borrow_mut().events.clear();
+    // pps == 0 fails closed without enabling no-overshoot or flipping last_approach_dir.
+    h.write_u32(h7_req.start, 100).unwrap();
+    h.write_u32(h7_req.start + 4, 40).unwrap();
+    h.write_u16(h7_req.start + 8, 0).unwrap();
+    h.write_u16(h7_req.start + 10, 250).unwrap();
+    h.write_u8(h7_req.start + 12, 0).unwrap();
+    assert_eq!(
+        h.call(
+            &CallSpec::new(
+                h7_prep,
+                [GR4_HOOK_STATE_VA, FAKE_ALC_VA, h7_req.start, h7_out.start],
+            )
+            .with_allowed_writes(vec![hook_state_range(), h7_out]),
+        )
+        .unwrap()
+        .r0,
+        1
+    );
+    assert_eq!(
+        h.read_u8(GR4_HOOK_STATE_VA + HS_OVERSHOOT_DISABLED)
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        h.read_u8(GR4_HOOK_STATE_VA + HS_LAST_APPROACH_DIR).unwrap(),
+        0
+    );
     // Initial last_approach_dir = 0 (near): moving near 0 -> 100 is not a reversal.
     assert_eq!(
         prep(&mut h, 0, 100, 2_500, 250, 0),
         (100, 100, 2_500, 5, 0, 0)
     );
     // Reversing far 100 -> 40 with moving_readout=1 at 2500 pps: dir_diff = 5 + 2 = 7 -> 33.
+    // Retrying before H8 dispatches must preserve is_reversal=1 and dir_diff compensation.
     assert_eq!(
         prep(&mut h, 100, 40, 2_500, 250, 1),
         (33, 67, 2_500, 7, 1, 1)
+    );
+    assert_eq!(
+        h.read_u8(GR4_HOOK_STATE_VA + HS_LAST_APPROACH_DIR).unwrap(),
+        0
+    );
+    assert_eq!(
+        prep(&mut h, 100, 40, 2_500, 250, 1),
+        (33, 67, 2_500, 7, 1, 1)
+    );
+    dispatch_idle(&mut h, 100, 33, 2_500, 250);
+    assert_eq!(
+        h.read_u8(GR4_HOOK_STATE_VA + HS_LAST_APPROACH_DIR).unwrap(),
+        1
     );
     // Reversing near 33 -> 999 at cold 0.0 C: clamped to soft_max=400 and 1500 pps.
     assert_eq!(
         prep(&mut h, 33, 999, 2_500, 0, 0),
         (GR4_SOFT_MAX_PULSE, 367, GR4_MAX_COLD_PPS, 5, 0, 1)
     );
+    dispatch_idle(&mut h, 33, GR4_SOFT_MAX_PULSE, 2_500, 0);
     // Reversing far 0 -> -999: clamped to soft_min=-160.
     assert_eq!(
         prep(&mut h, 0, -999, 2_500, 250, 0),
         (GR4_SOFT_MIN_PULSE, 160, GR4_MAX_WARM_PPS, 5, 1, 1)
     );
+    dispatch_idle(&mut h, 0, GR4_SOFT_MIN_PULSE, 2_500, 250);
     assert_eq!(
         h.read_u8(GR4_HOOK_STATE_VA + HS_OVERSHOOT_DISABLED)
             .unwrap(),
@@ -1471,12 +1550,28 @@ fn h1_h2_h3_h6_h7_trampolines_and_pre_s1_duty_lockout() {
 fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
     let art = artifacts();
     let (mut h, log) = new_synth_harness(false);
-    let _ctrl = init_hook_and_ctrl(
+    let ctrl = init_hook_and_ctrl(
         &mut h,
         &default_cfg(Gr4FrontierRung::F4KalmanFlyby, false),
         &Gr4FrontierCtx::DEFAULT_GR4,
     );
-    h.write_u8(GR4_HOOK_STATE_VA + HS_S1_ACTIVE, 1).unwrap();
+    let on_s1_va = art.hooks_ext.export_va("gr4_hook_on_s1").unwrap();
+    let pre_s1_va = art.hooks_ext.export_va("gr4_hook_pre_s1").unwrap();
+    let h6_va = art
+        .hooks_ext
+        .export_va("gr4_h6_set_focus_ctrl_mode")
+        .unwrap();
+    let h7_rest_va = art.hooks_ext.export_va("gr4_h7_restore_stock").unwrap();
+    let enter_s1 = |h: &mut RtosHarness, now_us: u32| {
+        let _ = h
+            .call(
+                &CallSpec::new(on_s1_va, [GR4_HOOK_STATE_VA, ctrl.start, 0, now_us])
+                    .with_allowed_writes(vec![hook_state_range(), ctrl]),
+            )
+            .unwrap();
+        assert_eq!(h.read_u8(GR4_HOOK_STATE_VA + HS_S1_ACTIVE).unwrap(), 1);
+    };
+    enter_s1(&mut h, 1_000);
 
     let lfc = h.alloc_scratch(0x280, 4).unwrap();
     let req = h.alloc_scratch(16, 4).unwrap();
@@ -1557,11 +1652,16 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
     assert_eq!(call_h8(&mut h, 30, 10, 2_500, 250, 1), 3); // kH8ReversalStopIssued
     assert_eq!(h.read_u8(lfc.start + LFC_REPLAN_REQ).unwrap(), 0);
     assert_eq!(h.read_u32(lfc.start + LFC_CUR_DIR).unwrap(), 0);
-    // Still busy at t=13 -> refreshes settle anchor, no duplicate StopFocus, no MoveFocus.
+    // Same-dir replan must be rejected while rev_pending != 0 even before [lfc+0xe8] is set.
+    assert_eq!(call_h8(&mut h, 95, 11, 2_500, 250, 1), 2);
+    assert_eq!(h.read_u8(lfc.start + LFC_REPLAN_REQ).unwrap(), 0);
+    // Still busy at t=13 -> stays waiting for idle, no duplicate StopFocus, no MoveFocus.
     assert_eq!(call_h8(&mut h, 30, 13, 2_500, 250, 1), 4);
-    // Idle at t=17 (4 ms < 5 ms) -> still settling, NO MoveFocus.
+    // First idle poll at t=18 (even 5 ms after t=13) latches first-seen-idle anchor -> settling.
     h.write_u8(lfc.start + LFC_BUSY, 0).unwrap();
-    assert_eq!(call_h8(&mut h, 30, 17, 2_500, 250, 1), 4);
+    assert_eq!(call_h8(&mut h, 30, 18, 2_500, 250, 1), 4);
+    // Idle at t=22 (4 ms idle < 5 ms) -> still settling, NO MoveFocus.
+    assert_eq!(call_h8(&mut h, 30, 22, 2_500, 250, 1), 4);
     assert!(
         !log.borrow()
             .events
@@ -1569,8 +1669,8 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
             .any(|e| matches!(e, StockEvent::MoveFocus { .. })),
         "no direct-reverse MoveFocus before stop + 5 ms settle"
     );
-    // Idle at t=18 (5 ms >= 5 ms) -> SetFocusCtrlMode(3) then MoveFocus(dir=1, steps=50).
-    assert_eq!(call_h8(&mut h, 30, 18, 2_500, 250, 1), 5); // kH8ReversalDispatched
+    // Idle at t=23 (5 ms idle >= 5 ms) -> SetFocusCtrlMode(3) then MoveFocus(dir=1, steps=50).
+    assert_eq!(call_h8(&mut h, 30, 23, 2_500, 250, 1), 5); // kH8ReversalDispatched
     let motor_events: Vec<StockEvent> = log
         .borrow()
         .events
@@ -1599,17 +1699,174 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
         ]
     );
 
-    // Pre-S1 reversal must still use mode=0 (never mode=3).
-    h.write_u8(GR4_HOOK_STATE_VA + HS_S1_ACTIVE, 0).unwrap();
-    setup_busy_near(&mut h, 60, 20);
-    log.borrow_mut().events.clear();
-    assert_eq!(call_h8(&mut h, 40, 100, 2_500, 250, 1), 3);
+    // Regression: S1 -> exit -> pre-S1 with leftover rev_pending=1 through every
+    // public exit hook (no manual HS_S1_ACTIVE poke) must clear s1_active, keep
+    // the 5 ms first-seen-idle settle and 10 s duty ring intact, and emit mode=0
+    // (never forbidden mode=3).
+    let h6_req = h.alloc_scratch(8, 4).unwrap();
+    let mut pre_zaf = empty_zaf();
+    let pre_fr = make_frame(
+        &mut pre_zaf,
+        FrameSpec {
+            ts_q2: 400,
+            pulse: 60,
+            true_p: 40,
+            near: true,
+            ev_q4: 96,
+            pdaf_on: false,
+            cached: false,
+            mode: Gr4SensorMode::Sm9Lv60,
+            svr: 0,
+            stacked: 1,
+            subj_mask: GR4_ALL_TILES_MASK,
+            gyro_q8: 2,
+        },
+    );
+    let pre_fr_r = h
+        .alloc_scratch_init(&encode_frame_arm32(&pre_fr, 0), 4)
+        .unwrap();
+    // Seed 50 ms of pre-S1 duty at t=50 ms to verify it survives S1 -> exit.
+    h.write_u32(h6_req.start, 50).unwrap();
+    h.write_u16(h6_req.start + 4, 50).unwrap();
+    h.write_u8(h6_req.start + 6, 0).unwrap();
+    h.write_u8(h6_req.start + 7, 0).unwrap();
+    assert_eq!(
+        h.call(
+            &CallSpec::new(h6_va, [GR4_HOOK_STATE_VA, FAKE_ALC_VA, h6_req.start, 0])
+                .with_allowed_writes(vec![hook_state_range()]),
+        )
+        .unwrap()
+        .r0,
+        0
+    );
+    assert_eq!(
+        h.read_u16(GR4_HOOK_STATE_VA + HS_PRE_S1_USED_MS).unwrap(),
+        50
+    );
+
+    for (idx, exit_kind) in ["h7_restore", "hook_pre_s1", "h6_pre_s1"]
+        .into_iter()
+        .enumerate()
+    {
+        let t0 = 1_200 + (idx as u32) * 1_200;
+        enter_s1(&mut h, t0 * 1_000);
+        setup_busy_near(&mut h, 60, 20);
+        // Trigger reversal while still in S1 (leaves rev_pending = 1).
+        assert_eq!(call_h8(&mut h, 40, t0, 2_500, 250, 1), 3, "{exit_kind}");
+        match exit_kind {
+            "h7_restore" => {
+                assert_eq!(
+                    h.call(
+                        &CallSpec::new(h7_rest_va, [GR4_HOOK_STATE_VA, FAKE_ALC_VA, 0, 0])
+                            .with_allowed_writes(vec![hook_state_range()]),
+                    )
+                    .unwrap()
+                    .r0,
+                    0
+                );
+            }
+            "hook_pre_s1" => {
+                let _ = h
+                    .call(
+                        &CallSpec::new(
+                            pre_s1_va,
+                            [GR4_HOOK_STATE_VA, ctrl.start, pre_fr_r.start, 0],
+                        )
+                        .with_allowed_writes(vec![hook_state_range(), ctrl]),
+                    )
+                    .unwrap();
+            }
+            _ => {
+                h.write_u32(h6_req.start, t0 + 1).unwrap();
+                h.write_u16(h6_req.start + 4, 20).unwrap();
+                h.write_u8(h6_req.start + 6, 0).unwrap();
+                h.write_u8(h6_req.start + 7, 0).unwrap();
+                assert_eq!(
+                    h.call(
+                        &CallSpec::new(h6_va, [GR4_HOOK_STATE_VA, FAKE_ALC_VA, h6_req.start, 0])
+                            .with_allowed_writes(vec![hook_state_range()]),
+                    )
+                    .unwrap()
+                    .r0,
+                    0
+                );
+                // Prior 50 ms pre-S1 duty entry is still accounted for (50 + 20 = 70 ms).
+                assert_eq!(
+                    h.read_u16(GR4_HOOK_STATE_VA + HS_PRE_S1_USED_MS).unwrap(),
+                    70
+                );
+            }
+        }
+        assert_eq!(
+            h.read_u8(GR4_HOOK_STATE_VA + HS_S1_ACTIVE).unwrap(),
+            0,
+            "{exit_kind} must clear s1_active"
+        );
+        log.borrow_mut().events.clear();
+        h.write_u8(lfc.start + LFC_BUSY, 0).unwrap();
+        assert_eq!(call_h8(&mut h, 40, t0 + 2, 2_500, 250, 1), 4, "{exit_kind}");
+        assert_eq!(call_h8(&mut h, 40, t0 + 6, 2_500, 250, 1), 4, "{exit_kind}");
+        assert_eq!(call_h8(&mut h, 40, t0 + 7, 2_500, 250, 1), 5, "{exit_kind}");
+        let evs = log.borrow();
+        assert!(
+            evs.events.contains(&StockEvent::SetCtrlMode {
+                alc: FAKE_ALC_VA,
+                mode: 0
+            }),
+            "{exit_kind} must emit mode=0"
+        );
+        assert!(
+            !evs.events.contains(&StockEvent::SetCtrlMode {
+                alc: FAKE_ALC_VA,
+                mode: 3
+            }),
+            "{exit_kind} must never emit mode=3 in pre-S1"
+        );
+    }
+    // H6 with s1_active=1 syncs hs->s1_active back to 1.
+    h.write_u32(h6_req.start, 5_000).unwrap();
+    h.write_u16(h6_req.start + 4, 0).unwrap();
+    h.write_u8(h6_req.start + 6, 4).unwrap();
+    h.write_u8(h6_req.start + 7, 1).unwrap();
+    assert_eq!(
+        h.call(
+            &CallSpec::new(h6_va, [GR4_HOOK_STATE_VA, FAKE_ALC_VA, h6_req.start, 0])
+                .with_allowed_writes(vec![hook_state_range()]),
+        )
+        .unwrap()
+        .r0,
+        0
+    );
+    assert_eq!(h.read_u8(GR4_HOOK_STATE_VA + HS_S1_ACTIVE).unwrap(), 1);
+
+    // Soft-limit intersection: tighter caller [10, 90] wins over LFC [-160, 400];
+    // disjoint LFC [200, 300] fails closed with kH8ErrInvalid (8).
+    h.write_u32(GR4_HOOK_STATE_VA + HS_SOFT_MIN, 10).unwrap();
+    h.write_u32(GR4_HOOK_STATE_VA + HS_SOFT_MAX, 90).unwrap();
+    setup_busy_near(&mut h, 40, 0);
     h.write_u8(lfc.start + LFC_BUSY, 0).unwrap();
-    assert_eq!(call_h8(&mut h, 40, 105, 2_500, 250, 1), 5);
-    assert!(log.borrow().events.contains(&StockEvent::SetCtrlMode {
+    log.borrow_mut().events.clear();
+    assert_eq!(call_h8(&mut h, 200, 5_010, 2_500, 250, 0), 6);
+    assert!(log.borrow().events.contains(&StockEvent::MoveFocus {
         alc: FAKE_ALC_VA,
-        mode: 0
+        owner: 2,
+        steps: 50,
+        pps: 2_500,
+        dir: 0,
     }));
+    h.write_u32(lfc.start + LFC_SOFT_MIN, 200).unwrap();
+    h.write_u32(lfc.start + LFC_SOFT_MAX, 300).unwrap();
+    log.borrow_mut().events.clear();
+    assert_eq!(call_h8(&mut h, 80, 5_020, 2_500, 250, 0), 8);
+    assert!(!log
+        .borrow()
+        .events
+        .iter()
+        .any(|e| matches!(e, StockEvent::MoveFocus { .. })));
+    h.write_u32(GR4_HOOK_STATE_VA + HS_SOFT_MIN, GR4_SOFT_MIN_PULSE as u32)
+        .unwrap();
+    h.write_u32(GR4_HOOK_STATE_VA + HS_SOFT_MAX, GR4_SOFT_MAX_PULSE as u32)
+        .unwrap();
 
     // Unmasked fly-by DMA stamping while busy=1.
     setup_busy_near(&mut h, 112, 25);
@@ -1652,11 +1909,12 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
 fn h9_direct_s2_handoff_ack_once_fallbacks_and_abort() {
     let art = artifacts();
     let (mut h, log) = new_synth_harness(false);
-    let _ctrl = init_hook_and_ctrl(
+    let ctrl = init_hook_and_ctrl(
         &mut h,
         &default_cfg(Gr4FrontierRung::F5VisionPrior, false),
         &Gr4FrontierCtx::DEFAULT_GR4,
     );
+    let on_s1_va = art.hooks_ext.export_va("gr4_hook_on_s1").unwrap();
     let h9_va = art.hooks_ext.export_va("gr4_h9_on_revert_msg").unwrap();
     let h9_poll = art.hooks_ext.export_va("gr4_h9_poll_abort").unwrap();
     let h9_blx = art.hooks_ext.export_va("gr4_h9_lvc_revert_blx").unwrap();
@@ -1692,11 +1950,13 @@ fn h9_direct_s2_handoff_ack_once_fallbacks_and_abort() {
     assert_eq!(call_h9(&mut h, 51, 1, 0, 0, 23), 2); // duplicate suppressed
     assert_eq!(poll(&mut h, 1 | 4, 60), 1); // StopLV arrived -> disarmed for capture
     assert_eq!(h.read_u8(GR4_HOOK_STATE_VA + HS_H9_STATE).unwrap(), 3);
+    // Late duplicate between StopLV (kH9Captured) and next gr4_hook_on_s1 is also suppressed.
+    assert_eq!(call_h9(&mut h, 61, 1, 0, 0, 23), 2);
     assert_eq!(h.read_u32(GR4_HOOK_STATE_VA + HS_H9_ACK_COUNT).unwrap(), 1);
     assert_eq!(
         h.read_u32(GR4_HOOK_STATE_VA + HS_H9_DUP_SUPPRESSED)
             .unwrap(),
-        1
+        2
     );
     assert_eq!(
         log.borrow().events,
@@ -1707,7 +1967,16 @@ fn h9_direct_s2_handoff_ack_once_fallbacks_and_abort() {
         }]
     );
 
-    // All 5 fallback predicates must call stock 0x536539d0(lvc, 0, 1, 1) (never NACK (0,1,0)).
+    // Next shot's gr4_hook_on_s1 resets h9_state back to kH9Idle (0).
+    let _ = h
+        .call(
+            &CallSpec::new(on_s1_va, [GR4_HOOK_STATE_VA, ctrl.start, 0, 65_000])
+                .with_allowed_writes(vec![hook_state_range(), ctrl]),
+        )
+        .unwrap();
+    assert_eq!(h.read_u8(GR4_HOOK_STATE_VA + HS_H9_STATE).unwrap(), 0);
+
+    // All 6 fallback predicates must call stock 0x536539d0(lvc, 0, 1, 1) (never NACK (0,1,0)).
     for (s2, svr, prev_rev, sm, enabled) in [
         (0, 0, 0, 23, 1), // S1-only release (S2 not held)
         (1, 1, 0, 20, 1), // SVR = 1
@@ -1992,10 +2261,18 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
     assert_eq!(h.read_u32(GR4_CORE3_IPC_PAGE_VA).unwrap(), 4);
     assert_eq!(h.read_u32(GR4_CORE3_IPC_PAGE_VA + 32).unwrap(), 0);
 
-    // Live concurrent mid-read `seq1 != seq2` tear via MMIO-backed 0x50ac0000.
-    for (seq_script, want_status, want_mask) in [
-        (vec![4u32, 6, 6, 6], 0u32, host_ok.tile_mask), // tear #1, recover #2
-        (vec![4u32, 6, 6, 8], 1u32, GR4_ALL_TILES_MASK), // tear #1 & #2 -> fallback
+    // Live concurrent mid-read `seq1 != seq2` tear & odd-seq1 payload skip via MMIO 0x50ac0000.
+    for (seq_script, want_status, want_mask, want_seq_reads, want_payload_reads) in [
+        (
+            vec![4u32, 6, 6, 6],
+            0u32,
+            host_ok.tile_mask,
+            4usize,
+            44usize,
+        ), // tear #1, recover #2
+        (vec![4u32, 6, 6, 8], 1u32, GR4_ALL_TILES_MASK, 4, 44), // tear #1 & #2 -> fallback
+        (vec![5u32, 6, 6], 0u32, host_ok.tile_mask, 3, 22),     // odd #1 skipped, ok #2
+        (vec![5u32, 7], 1u32, GR4_ALL_TILES_MASK, 2, 0),        // both odd -> 0 payload
     ] {
         let (mut hm, _) = new_synth_harness(false);
         let _c = init_hook_and_ctrl(
@@ -2004,7 +2281,9 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
             &Gr4FrontierCtx::DEFAULT_GR4,
         );
         let seq_reads = Rc::new(RefCell::new(0usize));
+        let payload_reads = Rc::new(RefCell::new(0usize));
         let sr = Rc::clone(&seq_reads);
+        let pr = Rc::clone(&payload_reads);
         let payload = encode_seqlock_wire(&base, false);
         hm.register_mmio_stub(MmioStub {
             base_va: GR4_CORE3_IPC_PAGE_VA,
@@ -2021,6 +2300,7 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
                     *idx += 1;
                     u64::from(v)
                 } else if (GR4_CORE3_RX_SLOT_VA..GR4_CORE3_RX_SLOT_VA + 128).contains(&addr) {
+                    *pr.borrow_mut() += 1;
                     let off = (addr - GR4_CORE3_RX_SLOT_VA) as usize;
                     u64::from(u32::from_le_bytes([
                         payload[off],
@@ -2050,7 +2330,8 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
             .unwrap();
         assert_eq!(res.r0, want_status);
         assert_eq!(hm.read_u16(ou.start + 16).unwrap(), want_mask);
-        assert_eq!(*seq_reads.borrow(), 4, "exactly 2 attempts x 2 seq reads");
+        assert_eq!(*seq_reads.borrow(), want_seq_reads);
+        assert_eq!(*payload_reads.borrow(), want_payload_reads);
         assert_eq!(
             hm.read_u8(GR4_HOOK_STATE_VA + HS_CORE3_LAST_ATTEMPTS)
                 .unwrap(),
@@ -2275,7 +2556,7 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                     )
                     .unwrap()
                     .r0;
-                assert!(matches!(rc, 0..=3));
+                assert!(matches!(rc, 1..=3));
             }
         }
         now_ms = 200;
@@ -2463,6 +2744,8 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
             let clamped_pps = h.read_u16(h7_out.start + 6).unwrap();
             assert!(clamped_pps <= pps_limit);
 
+            // Pass raw `target` (not `h7_out.comp_target`) because `make_frame`
+            // has no physical backlash deadband model and stays aligned with host.
             let want_dir = if target > i32::from(*cur_p) {
                 0u32
             } else {
@@ -2493,6 +2776,21 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
                     3
                 );
                 h.write_u8(lfc_r.start + LFC_BUSY, 0).unwrap();
+                // First busy==0 poll latches the idle-settle anchor (kH8ReversalSettling = 4).
+                *t_ms += 1;
+                h.write_u32(h8_r.start + 4, *t_ms).unwrap();
+                assert_eq!(
+                    h.call(
+                        &CallSpec::new(
+                            h8_va,
+                            [GR4_HOOK_STATE_VA, FAKE_ALC_VA, lfc_r.start, h8_r.start],
+                        )
+                        .with_allowed_writes(vec![hook_state_range(), lfc_r]),
+                    )
+                    .unwrap()
+                    .r0,
+                    4
+                );
                 *t_ms += 5;
                 h.write_u32(h8_r.start + 4, *t_ms).unwrap();
                 assert_eq!(
@@ -2763,7 +3061,8 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
 
 #[test]
 fn closed_loop_s1_lock_s2_scenarios_bit_exact_with_host() {
-    // (a) Daylight single-move with H11 Core 3 head box + H9 direct S2 ACK.
+    // (a) Daylight fast lock (initial slew + optional confirm/finish move, 1..=3)
+    //     with H11 Core 3 head box + H9 direct S2 ACK.
     let day = run_closed_loop_episode(&EpisodeConfig {
         name: "daylight_single_move",
         rung: Gr4FrontierRung::F5VisionPrior,

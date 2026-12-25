@@ -509,7 +509,7 @@ struct Gr4HookState {
   uint8_t focus_ctrl_mode;
   uint8_t last_approach_dir;
   uint8_t overshoot_disabled;
-  uint8_t rev_pending;
+  uint8_t rev_pending;  // 0=none, 1=stop issued (busy), 2=idle-settling since rev_stop_ms
   uint8_t rev_dir;
   uint8_t h9_state;
   uint8_t h9_s2_held;

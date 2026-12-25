@@ -17,6 +17,8 @@ namespace {
 
 inline void dmb_sy() { asm volatile("dmb sy" : : : "memory"); }
 
+// [BENCH-VERIFY] Masks IRQ on the local core only (not FIQ or sibling SMP
+// cores if the LFC ISR runs cross-core; confirm core affinity on hardware).
 inline uint32_t irq_save() {
   uint32_t cpsr = 0;
   asm volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) : : "memory");
@@ -195,6 +197,11 @@ GR4_HOOK_EXPORT uint32_t gr4_hook_init(Gr4HookState* hs,
 GR4_HOOK_EXPORT Gr4CaveCmd gr4_hook_pre_s1(Gr4HookState* hs,
                                            void* ctrl_state,
                                            const Gr4FrontierFrame* fr) {
+  if (hs != nullptr) {
+    // Keep `rev_pending` intact so any leftover reversal still settles >= 5 ms,
+    // but force pre-S1 `mode=0` (never `mode=3` 1,000 ms 4.5 V coil hold).
+    hs->s1_active = 0u;
+  }
   const Gr4CaveCmd cmd = gr4_cave_pre_s1(ctrl_state, fr);
   record_cave_cmd(hs, cmd, 0u, false);
   return cmd;
@@ -492,6 +499,7 @@ GR4_HOOK_EXPORT uint32_t gr4_h6_set_focus_ctrl_mode(Gr4HookState* hs,
   if (hs == nullptr || alc == nullptr || req == nullptr) {
     return kH6ErrInvalid;
   }
+  hs->s1_active = (req->s1_active != 0u) ? 1u : 0u;
   if (req->s1_active != 0u) {
     const uint8_t mode = (req->req_mode <= 4u) ? req->req_mode : 0u;
     (void)AfLensControl_SetFocusCtrlMode(alc, mode);
@@ -588,6 +596,10 @@ GR4_HOOK_EXPORT uint32_t gr4_h7_prepare_move(Gr4HookState* hs,
     return 0u;
   }
 
+  if (pps == 0u) {
+    return 1u;
+  }
+
   const uint8_t dir = (tgt > req->cur_pulse) ? 0u : 1u;
   (void)AfLensControl_SetNoOvershoot(alc, 1u);
   hs->overshoot_disabled = 1u;
@@ -614,7 +626,9 @@ GR4_HOOK_EXPORT uint32_t gr4_h7_prepare_move(Gr4HookState* hs,
   out->dir_diff = dir_diff;
   out->dir = dir;
   out->is_reversal = is_rev;
-  hs->last_approach_dir = dir;
+  // Defer committing `hs->last_approach_dir` until `gr4_h8_retarget_or_drive`
+  // actually dispatches `MoveFocus`, so retrying after `kH8BusyGateRejected` or
+  // `kH8ReversalStopIssued` preserves `is_reversal` and `dir_diff` compensation.
   return 0u;
 }
 
@@ -623,6 +637,7 @@ GR4_HOOK_EXPORT uint32_t gr4_h7_restore_stock(Gr4HookState* hs, void* alc) {
   (void)AfLensControl_SetNoOvershoot(alc, 0u);
   hs->overshoot_disabled = 0u;
   hs->last_approach_dir = 0u;
+  hs->s1_active = 0u;
   return 0u;
 }
 
@@ -648,12 +663,16 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
   const int32_t lfc_lo = rd_i32(lfc, kLfcSoftMinOff);
   const int32_t lfc_hi = rd_i32(lfc, kLfcSoftMaxOff);
   if (lfc_lo < lfc_hi) {
-    lo = clamp_i32(lfc_lo, kSoftMinPulse, kSoftMaxPulse);
-    hi = clamp_i32(lfc_hi, kSoftMinPulse, kSoftMaxPulse);
-    if (lo >= hi) {
-      lo = kSoftMinPulse;
-      hi = kSoftMaxPulse;
+    // Intersect live LFC limits with caller-configured fenced `[lo, hi]`;
+    // fail closed if the two windows are disjoint or degenerate.
+    const int32_t ilo = (lfc_lo > lo) ? lfc_lo : lo;
+    const int32_t ihi = (lfc_hi < hi) ? lfc_hi : hi;
+    if (ilo >= ihi) {
+      irq_restore(saved_cpsr);
+      return kH8ErrInvalid;
     }
+    lo = ilo;
+    hi = ihi;
   }
   const int32_t tgt = clamp_i32(req->target_pulse, lo, hi);
   const int32_t cur_pulse = rd_i32(lfc, kLfcCurPulseOff);
@@ -670,7 +689,7 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
     const uint8_t want_dir = (tgt > cur_pulse) ? 0u : 1u;
     if (want_dir == cur_dir) {
       const bool gate_ok =
-          (req->flyby_replan_enabled != 0u) &&
+          (req->flyby_replan_enabled != 0u) && (hs->rev_pending == 0u) &&
           (rd_u8(lfc, kLfcDriveModeOff) == 3u) &&
           (rd_u8(lfc, kLfcGate1d3Off) == 0u) &&
           (rd_u8(lfc, kLfcSkipClampOff) == 0u) &&
@@ -703,13 +722,14 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
     }
 
     // Opposite direction while busy: NEVER touch [+0xe9] or [+0x1dc] and NEVER
-    // call MoveFocus directly. Enforce StopFocus (cmd 0x8010) + >= 5 ms settle.
+    // call MoveFocus directly. Enforce StopFocus (cmd 0x8010) + >= 5 ms settle
+    // anchored on the first observed `busy == 0` poll (`rev_pending`: 1 -> 2).
     irq_restore(saved_cpsr);
     hs->rev_target = tgt;
     hs->rev_pps = pps;
     hs->rev_dir = want_dir;
     hs->rev_stop_ms = req->now_ms;
-    if (hs->rev_pending != 0u) {
+    if (hs->rev_pending == 1u) {
       return kH8ReversalSettling;
     }
     hs->rev_pending = 1u;
@@ -731,6 +751,13 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
   const uint16_t steps = clamp_steps(tgt, cur_pulse, kMaxSegmentSteps);
 
   if (hs->rev_pending != 0u) {
+    if (hs->rev_pending == 1u) {
+      // Latch first-seen-idle timestamp so the full >= 5 ms settle runs after
+      // the motor is actually observed idle (not from the last busy poll).
+      hs->rev_pending = 2u;
+      hs->rev_stop_ms = req->now_ms;
+      return kH8ReversalSettling;
+    }
     if ((req->now_ms - hs->rev_stop_ms) < kReversalSettleMs) {
       return kH8ReversalSettling;
     }
@@ -803,8 +830,9 @@ GR4_HOOK_EXPORT uint32_t gr4_h9_on_revert_msg(Gr4HookState* hs,
   if (hs == nullptr || lvc == nullptr || req == nullptr) {
     return kH9ErrInvalid;
   }
-  if (hs->h9_state == kH9AckedArmed) {
-    // Never double-fire the 0x53653910(lvc, 1, 0) completion ACK.
+  if (hs->h9_state == kH9AckedArmed || hs->h9_state == kH9Captured) {
+    // Never double-fire the 0x53653910(lvc, 1, 0) completion ACK (including a
+    // late duplicate between StopLV and the next `gr4_hook_on_s1` reset).
     ++hs->h9_dup_suppressed;
     return kH9AlreadyAcked;
   }
@@ -813,13 +841,15 @@ GR4_HOOK_EXPORT uint32_t gr4_h9_on_revert_msg(Gr4HookState* hs,
                           (req->require_preview_revert == 0u) &&
                           is_caf_sm(req->active_sm);
   if (can_bypass) {
-    (void)LiveViewControl_CompletionAck(lvc, 1u, 0u);
+    // Transition state before invoking the ACK so synchronous re-entry cannot
+    // double-fire `0x53653910(lvc, 1, 0)`.
     hs->h9_state = kH9AckedArmed;
     hs->h9_armed_ms = req->now_ms;
     hs->s2_ts_us = req->now_us;
     hs->ts_flags =
         static_cast<uint8_t>(hs->ts_flags | kTraceHasS2 | kTraceH9Bypassed);
     ++hs->h9_ack_count;
+    (void)LiveViewControl_CompletionAck(lvc, 1u, 0u);
     return kH9BypassedAcked;
   }
 
@@ -902,6 +932,13 @@ GR4_HOOK_EXPORT uint32_t gr4_h11_read_seqlock(Gr4HookState* hs,
   bool crc_failed = false;
   for (uint32_t t = 0; t < kCore3MaxRetries; ++t) {
     const uint32_t seq1 = slot[0];
+    n_attempts = static_cast<uint8_t>(t + 1u);
+    if ((seq1 & 1u) != 0u) {
+      // Writer in flight: skip the 22 uncached payload/CRC reads.
+      attempts[t].seq_before = seq1;
+      attempts[t].seq_after = seq1;
+      continue;
+    }
     dmb_sy();
     // 21 aligned u32 words (84 B): magic, version, src_frame_id, n_boxes,
     // flags, and boxes[0..3] (4 x 16 B).
@@ -912,9 +949,10 @@ GR4_HOOK_EXPORT uint32_t gr4_h11_read_seqlock(Gr4HookState* hs,
 
     attempts[t].seq_before = seq1;
     attempts[t].seq_after = seq2;
-    n_attempts = static_cast<uint8_t>(t + 1u);
 
-    if ((seq1 & 1u) == 0u && seq1 == seq2) {
+    if (seq1 == seq2) {
+      // [BENCH-VERIFY] Sender-opt-in until Core 3 makes CRC32 mandatory (a bit
+      // flip clearing `flags` bit 0 bypasses the check until then).
       if ((attempts[t].flags & kCore3FlagHasCrc32) != 0u) {
         if (crc32_ieee(&attempts[t].magic, 84u) != wire_crc) {
           crc_failed = true;

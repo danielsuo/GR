@@ -490,16 +490,18 @@ mod tests {
         assert_eq!(decoded.seq, 7);
         assert_eq!(decoded.sad_taps, rec.sad_taps);
 
-        // Flip one bit in every single byte of the 288-byte frame.
+        // Flip every single bit (288 * 8 = 2,304 bits) of the 288-byte frame.
         for byte_idx in 0..GR4_TRACE_V1_RECORD_LEN {
-            let mut bad = encoded;
-            bad[byte_idx] ^= 1 << (byte_idx % 8);
-            let err = Gr4AfTraceV1::decode(&bad).expect_err("must reject bit flip");
-            if byte_idx >= 8 {
-                assert!(
-                    matches!(err, TraceDecodeError::CrcMismatch { .. }),
-                    "byte {byte_idx}: {err:?}"
-                );
+            for bit in 0..8u8 {
+                let mut bad = encoded;
+                bad[byte_idx] ^= 1 << bit;
+                let err = Gr4AfTraceV1::decode(&bad).expect_err("must reject bit flip");
+                if byte_idx >= 8 {
+                    assert!(
+                        matches!(err, TraceDecodeError::CrcMismatch { .. }),
+                        "byte {byte_idx} bit {bit}: {err:?}"
+                    );
+                }
             }
         }
 
