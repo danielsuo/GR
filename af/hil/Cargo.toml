@@ -1,0 +1,27 @@
+[package]
+name = "gr-af-hil"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+default-run = "af-hil"
+description = "Camera-agnostic tethered hardware-in-the-loop autofocus protocol, safety interlocks, self-labeled bracket oracle, per-body system ID, and live A/B Pareto hill-climber"
+
+[dependencies]
+clap.workspace = true
+crc32fast.workspace = true
+hex.workspace = true
+serde = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[[bin]]
+name = "af-hil"
+path = "src/bin/af-hil.rs"
+
+[lints]
+workspace = true

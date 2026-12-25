@@ -29,6 +29,9 @@ thiserror.workspace = true
 unicorn-engine.workspace = true
 
 [dev-dependencies]
+crc32fast.workspace = true
+gr-af-hil = { path = "../../../af/hil" }
+gr-fw-hil-ricoh-gr4 = { path = "../../../fw/hil/ricoh_gr4" }
 tempfile.workspace = true
 
 [lints]
