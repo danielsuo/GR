@@ -373,9 +373,9 @@ pub struct TraceStreamReport {
 pub fn decode_trace_stream(bytes: &[u8]) -> TraceStreamReport {
     let mut records = Vec::new();
     let mut rejected = Vec::new();
-    let chunks = bytes.chunks_exact(GR4_TRACE_V1_RECORD_LEN);
-    let truncated_tail_bytes = chunks.remainder().len();
-    for (idx, chunk) in chunks.enumerate() {
+    let (chunks, rem) = bytes.as_chunks::<GR4_TRACE_V1_RECORD_LEN>();
+    let truncated_tail_bytes = rem.len();
+    for (idx, chunk) in chunks.iter().enumerate() {
         match Gr4AfTraceV1::decode(chunk) {
             Ok(rec) => records.push(rec),
             Err(err) => rejected.push((idx * GR4_TRACE_V1_RECORD_LEN, err)),

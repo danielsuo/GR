@@ -433,8 +433,8 @@ fn new_synth_harness(map_ipc_rw: bool) -> (RtosHarness, Rc<RefCell<StubLog>>) {
 
     // Map minimal 4 KiB RX stub pages for the stock GR IV v1.21 ARM32 targets.
     let mut bx_page = vec![0u8; PAGE_SIZE as usize];
-    for chunk in bx_page.chunks_exact_mut(4) {
-        chunk.copy_from_slice(&ARM_BX_LR.to_le_bytes());
+    for chunk in bx_page.as_chunks_mut::<4>().0 {
+        *chunk = ARM_BX_LR.to_le_bytes();
     }
     let pages: BTreeSet<u32> = [
         GR4_VA_ALC_MOVE_FOCUS,
