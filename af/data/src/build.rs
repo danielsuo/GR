@@ -1121,6 +1121,9 @@ fn shift_rows_1d_clamped(src: &[f32], dst: &mut [f32], w: usize, delta_px: f64) 
     }
 }
 
+const PHASE_STACK_MAX_DT_S: f64 = 0.25;
+const PHASE_STACK_MAX_CAM_DX_PX: f64 = 48.0;
+
 struct PhaseStackReq<'a> {
     cur: &'a StepObs,
     base_l: &'a [f32],
@@ -1134,13 +1137,61 @@ struct PhaseStackReq<'a> {
     true_exp: &'a CalibratedExposure,
     ev: f64,
     frame_dt_ms: f64,
+    f_over_pitch_px: f64,
+    sr_residual_gain: f64,
+}
+
+/// Computes per-chronological-frame horizontal camera-motion drift (`px`)
+/// matching `gr_sim_camera::gr4_plant::ZafWaveRawU16Ring::prepare_and_cam_dx`.
+///
+/// Resets to `0.0` at `last_flush` so a pan-flush frame's own gyro is never
+/// integrated. When `reuse_slot0` is true, anchors the origin at the newest
+/// frame `k_req - 1` (`0.0`) to stay continuous with `cur`'s reused photon draw
+/// while preserving every signed inter-slot delta `dx[t] - dx[t - 1]`.
+fn compute_phase_stack_cam_dx(
+    gyros: &[[f64; 2]; PHASE_STACK_MAX_K],
+    k_req: usize,
+    last_flush: usize,
+    frame_dt_ms: f64,
+    px_per_rad: f64,
+    reuse_slot0: bool,
+) -> [f64; PHASE_STACK_MAX_K] {
+    let mut cum = [0.0f64; PHASE_STACK_MAX_K];
+    let k = k_req.min(PHASE_STACK_MAX_K);
+    if k == 0 || last_flush >= k {
+        return cum;
+    }
+    let dt_s = (frame_dt_ms.max(0.0) * 1e-3).min(PHASE_STACK_MAX_DT_S);
+    let gain = if dt_s.is_finite() && px_per_rad.is_finite() {
+        dt_s * px_per_rad.max(0.0)
+    } else {
+        0.0
+    };
+    for t in (last_flush + 1)..k {
+        let gx = if gyros[t][0].is_finite() {
+            gyros[t][0]
+        } else {
+            0.0
+        };
+        cum[t] =
+            (cum[t - 1] + gx * gain).clamp(-PHASE_STACK_MAX_CAM_DX_PX, PHASE_STACK_MAX_CAM_DX_PX);
+    }
+    if reuse_slot0 {
+        let ref_dx = cum[k - 1];
+        for d in cum.iter_mut().take(k).skip(last_flush) {
+            *d = (*d - ref_dx).clamp(-PHASE_STACK_MAX_CAM_DX_PX, PHASE_STACK_MAX_CAM_DX_PX);
+        }
+    }
+    cum
 }
 
 /// Samples a causal, newest-first `K <= 8` multi-row L/R phase stack at `cur`
 /// using an isolated `v2_rng` (never touching the `AFDSHD01` RNG stream).
 /// When `EV <= 0`, simulates 8 sequential exposures obeying
 /// `ZAF_RING_PAN_INVALIDATE_RAD_S` gyro-pan flush (flushed older slots are
-/// zeroed); when `cur.stack_n == 1`, slot 0 reuses `cur`'s exact photon draw.
+/// zeroed) and applies per-slot sub-threshold horizontal `cam_dx` gyro drift
+/// prior to each slot's independent shot/read noise draw; when
+/// `cur.stack_n == 1`, slot 0 reuses `cur`'s exact photon draw.
 fn sample_phase_stack_v2(req: &PhaseStackReq<'_>, v2_rng: &mut SimRng) -> PhaseStackV2 {
     let mut out = PhaseStackV2::empty(req.nom_exp, req.frame_dt_ms);
     if !req.cur.has_phase || req.base_l.is_empty() || req.base_l.len() != req.base_r.len() {
@@ -1183,19 +1234,24 @@ fn sample_phase_stack_v2(req: &PhaseStackReq<'_>, v2_rng: &mut SimRng) -> PhaseS
     let mut sh_r = Vec::new();
     let mut nl = Vec::new();
     let mut nr = Vec::new();
-    if need_draw {
+    let cam_dx_by_t = if need_draw {
         let n_samp = req.base_l.len();
         sh_l.resize(n_samp, 0.0);
         sh_r.resize(n_samp, 0.0);
         nl.resize(n_samp, 0.0);
         nr.resize(n_samp, 0.0);
-        // Note: sub-threshold per-slot `cam_dx` drift is omitted (all valid slots
-        // share the same shifted baseline before independent noise draws), which
-        // is strictly optimistic for K > 1 stacking; apply per-slot `cam_dx` if
-        // K > 1 dark stacking is revisited for training.
-        shift_rows_1d_clamped(req.base_l, &mut sh_l, req.pw, 0.5 * req.shift_px);
-        shift_rows_1d_clamped(req.base_r, &mut sh_r, req.pw, -0.5 * req.shift_px);
-    }
+        let px_per_rad = req.f_over_pitch_px.max(0.0) * req.sr_residual_gain.max(0.0);
+        compute_phase_stack_cam_dx(
+            &gyros,
+            k_req,
+            last_flush,
+            req.frame_dt_ms,
+            px_per_rad,
+            reuse_slot0,
+        )
+    } else {
+        [0.0f64; PHASE_STACK_MAX_K]
+    };
 
     for slot in 0..k_req {
         let t = k_req - 1 - slot; // slot 0 = newest
@@ -1228,6 +1284,9 @@ fn sample_phase_stack_v2(req: &PhaseStackReq<'_>, v2_rng: &mut SimRng) -> PhaseS
                 }
             }
         } else {
+            let cam_dx = cam_dx_by_t[t];
+            shift_rows_1d_clamped(req.base_l, &mut sh_l, req.pw, cam_dx + 0.5 * req.shift_px);
+            shift_rows_1d_clamped(req.base_r, &mut sh_r, req.pw, cam_dx - 0.5 * req.shift_px);
             req.true_exp
                 .sample_noisy_into(&sh_l, &mut nl, req.throughput, 1, v2_rng);
             req.true_exp
@@ -2336,6 +2395,8 @@ fn run_trajectory(
                 };
                 let k_pd = split_pupil_k_pd_um_per_px(&plant.spec().optics, last_nom.aperture_f);
                 let shift_px = (tc.tol.cal_offset_pulses * tc.cam.um_per_pulse) / k_pd.max(1e-6);
+                let f_over_pitch_px = (plant.spec().optics.focal_length_mm * 1e3)
+                    / plant.spec().optics.pixel_pitch_um.max(0.5);
                 sp_stack = Some(sample_phase_stack_v2(
                     &PhaseStackReq {
                         cur,
@@ -2350,6 +2411,8 @@ fn run_trajectory(
                         true_exp: &last_true,
                         ev: tc.ev,
                         frame_dt_ms: last_mode.period_ms(),
+                        f_over_pitch_px,
+                        sr_residual_gain: tc.cam.sr_residual_gain,
                     },
                     &mut v2_rng,
                 ));
@@ -2528,6 +2591,7 @@ fn run_trajectory(
                     (_, Some(l), Some(r)) => (l, r),
                     _ => (&[][..], &[][..]),
                 };
+                let f_over_pitch_px = (tc.fl_mm * 1e3) / tc.cam.pixel_pitch_um.max(0.5);
                 sp_stack = Some(sample_phase_stack_v2(
                     &PhaseStackReq {
                         cur,
@@ -2542,6 +2606,8 @@ fn run_trajectory(
                         true_exp: ltrue,
                         ev: tc.ev,
                         frame_dt_ms: 1_000.0 / lrate.max(1.0),
+                        f_over_pitch_px,
+                        sr_residual_gain: tc.cam.sr_residual_gain,
                     },
                     &mut v2_rng,
                 ));
@@ -4522,4 +4588,359 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
         return Err(DataError::EmptyOutput { stage: "build" });
     }
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_exposure() -> CalibratedExposure {
+        let cal_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/sensor_noise_calibration.json");
+        let cal = SensorNoiseCalibration::load(&cal_path).expect("load sensor noise calibration");
+        let cam = CameraProfile::ricoh_gr4();
+        let spec = cam.noise_ref_spec();
+        cal.exposure_for_max_exp_s(&spec, -2.0, 2.8, ReadNoiseMode::OpticalBlack, 1.0 / 50.0)
+    }
+
+    fn dummy_step(stack_n: u16, gyro_x: f32, gyro_y: f32, sentinel: u16) -> StepObs {
+        let mut scalar = [0.0f32; SCALAR_DIM];
+        scalar[12] = gyro_x;
+        scalar[13] = gyro_y;
+        StepObs {
+            left_sum: [u32::from(sentinel); STRIP_ROWS * STRIP_W],
+            right_sum: [u32::from(sentinel.saturating_add(7)); STRIP_ROWS * STRIP_W],
+            left_clip: [0u32; STRIP_ROWS * 4],
+            right_clip: [0u32; STRIP_ROWS * 4],
+            strip_meta: [0u16; 12],
+            taps49: [0u16; PHASE_CORR_TAPS],
+            zaf_valid_mask: 0,
+            zones: [0u16; 9 * ZONE_DIM],
+            cdaf: [0.0f32; CDAF_DIM],
+            scalar,
+            has_phase: true,
+            best_defocus_um: 0.0,
+            best_conf: 0.0,
+            cmd_rel_pulse: 0.0,
+            motor_dir_f: 1.0,
+            timestamp_ms: 0.0,
+            mode_id: 20.0,
+            stack_n,
+            true_opt_rel_pulse: 0.0,
+            roi_luma: None,
+            native_dfd: None,
+            periodic_hint: false,
+        }
+    }
+
+    #[test]
+    fn phase_stack_cam_dx_matches_ring_reset_clamp_and_reuse_anchor() {
+        let cam = CameraProfile::ricoh_gr4();
+        assert!((cam.sr_residual_gain - 0.08).abs() < 1e-12);
+        let f_over_pitch = (cam.focal_length_mm * 1e3) / cam.pixel_pitch_um.max(0.5);
+        let px_per_rad = f_over_pitch * cam.sr_residual_gain;
+
+        // Pan flush at t=3: gyros[0..=3] must not contribute to retained drift.
+        let gyros = [
+            [0.05, 0.0],
+            [-0.04, 0.0],
+            [0.03, 0.0],
+            [0.35, 0.20], // flush frame
+            [0.02, 0.09], // y-axis ignored for horizontal strip shift
+            [-0.01, 0.0],
+            [0.04, -0.02],
+            [0.03, 0.01],
+        ];
+        let dt_ms = 20.0;
+        let step_gain = 0.02 * px_per_rad;
+        let fresh = compute_phase_stack_cam_dx(&gyros, 8, 3, dt_ms, px_per_rad, false);
+        assert_eq!(fresh[0..=3], [0.0, 0.0, 0.0, 0.0]);
+        assert!((fresh[4] - 0.02 * step_gain).abs() < 1e-12);
+        assert!((fresh[5] - 0.01 * step_gain).abs() < 1e-12);
+        assert!((fresh[6] - 0.05 * step_gain).abs() < 1e-12);
+        assert!((fresh[7] - 0.08 * step_gain).abs() < 1e-12);
+
+        // When slot 0 is reused, t=7 anchors at 0.0 and preserves every inter-slot delta.
+        let reused = compute_phase_stack_cam_dx(&gyros, 8, 3, dt_ms, px_per_rad, true);
+        assert_eq!(reused[0..3], [0.0, 0.0, 0.0]);
+        assert_eq!(reused[7], 0.0);
+        for t in 4..8 {
+            let d_fresh = fresh[t] - fresh[t - 1];
+            let d_reuse = reused[t] - reused[t - 1];
+            assert!((d_fresh - d_reuse).abs() < 1e-12);
+        }
+
+        // dt_s caps at 0.25 s and cumulative drift clamps symmetrically to [-48, 48] px.
+        let big_dt = [[0.01, 0.0]; PHASE_STACK_MAX_K];
+        let d250 = compute_phase_stack_cam_dx(&big_dt, 4, 0, 250.0, 1000.0, false);
+        let d900 = compute_phase_stack_cam_dx(&big_dt, 4, 0, 900.0, 1000.0, false);
+        assert_eq!(d250, d900);
+        assert!((d250[3] - 7.5).abs() < 1e-12);
+
+        let sat_pos = [[0.10, 0.0]; PHASE_STACK_MAX_K];
+        let sat_neg = [[-0.10, 0.0]; PHASE_STACK_MAX_K];
+        let cp = compute_phase_stack_cam_dx(&sat_pos, 8, 0, 250.0, 5000.0, false);
+        let cn = compute_phase_stack_cam_dx(&sat_neg, 8, 0, 250.0, 5000.0, false);
+        assert_eq!(cp[7], 48.0);
+        assert_eq!(cn[7], -48.0);
+    }
+
+    #[test]
+    fn sample_phase_stack_v2_applies_per_slot_cam_dx_before_noise() {
+        let cam = CameraProfile::ricoh_gr4();
+        let f_over_pitch = (cam.focal_length_mm * 1e3) / cam.pixel_pitch_um.max(0.5);
+        let pw = STRIP_W;
+        let n_rows = 2usize;
+        let slope = 0.006f32;
+        let mut base = vec![0.0f32; n_rows * pw];
+        for r in 0..n_rows {
+            for x in 0..pw {
+                base[r * pw + x] = 0.1 + slope * (x as f32);
+            }
+        }
+        let nom = test_exposure();
+        let mut noiseless = nom;
+        noiseless.shot_a_norm = 0.0;
+        noiseless.read_var_norm = 0.0;
+        noiseless.white_headroom = 1.0;
+        noiseless.underexposure = 1.0;
+
+        let shift_px = 1.5;
+        let frame_dt_ms = 20.0;
+        let plane = STRIP_ROWS * STRIP_W;
+
+        // 1) reuse_slot0=true: pick deterministic seed with k_valid == 8 and verify
+        //    slot 0 is untouched while slots 1..8 shift by exact cam_dx (preserving L-R disparity).
+        let cur_reuse = dummy_step(1, 0.06, -0.01, 22_222);
+        let mut found_full = false;
+        let mut found_flush = false;
+        for seed in 1u64..128 {
+            let mut rng_d = SimRng::from_seed(seed);
+            let drifted = sample_phase_stack_v2(
+                &PhaseStackReq {
+                    cur: &cur_reuse,
+                    base_l: &base,
+                    base_r: &base,
+                    pw,
+                    n_rows,
+                    shift_px,
+                    throughput: 1.0,
+                    clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
+                    nom_exp: &nom,
+                    true_exp: &noiseless,
+                    ev: -2.0,
+                    frame_dt_ms,
+                    f_over_pitch_px: f_over_pitch,
+                    sr_residual_gain: cam.sr_residual_gain,
+                },
+                &mut rng_d,
+            );
+            let mut rng_0 = SimRng::from_seed(seed);
+            let tripod = sample_phase_stack_v2(
+                &PhaseStackReq {
+                    cur: &cur_reuse,
+                    base_l: &base,
+                    base_r: &base,
+                    pw,
+                    n_rows,
+                    shift_px,
+                    throughput: 1.0,
+                    clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
+                    nom_exp: &nom,
+                    true_exp: &noiseless,
+                    ev: -2.0,
+                    frame_dt_ms,
+                    f_over_pitch_px: f_over_pitch,
+                    sr_residual_gain: 0.0,
+                },
+                &mut rng_0,
+            );
+            // Zero extra RNG draws; identical frame_meta gyros and summary.
+            assert_eq!(
+                rng_d.standard_normal().to_bits(),
+                rng_0.standard_normal().to_bits()
+            );
+            assert_eq!(drifted.summary, tripod.summary);
+            assert_eq!(drifted.frame_meta, tripod.frame_meta);
+
+            let k_valid = drifted.summary[1] as usize;
+            if k_valid == PHASE_STACK_MAX_K && !found_full {
+                found_full = true;
+                // Slot 0 keeps cur's exact sentinel photon draw.
+                for x in 0..pw {
+                    assert_eq!(drifted.left[x], 22_222);
+                    assert_eq!(drifted.right[x], 22_229);
+                }
+                let mut gyros = [[0.0f64; 2]; PHASE_STACK_MAX_K];
+                for slot in 0..PHASE_STACK_MAX_K {
+                    let t = PHASE_STACK_MAX_K - 1 - slot;
+                    let mo = slot * STACK_FRAME_META_DIM;
+                    gyros[t] = [
+                        f64::from(drifted.frame_meta[mo + 2]),
+                        f64::from(drifted.frame_meta[mo + 3]),
+                    ];
+                }
+                let exp_dx = compute_phase_stack_cam_dx(
+                    &gyros,
+                    PHASE_STACK_MAX_K,
+                    0,
+                    frame_dt_ms,
+                    f_over_pitch * cam.sr_residual_gain,
+                    true,
+                );
+                let mut any_shifted = false;
+                let mut exp_l = vec![0.0f32; n_rows * pw];
+                let mut exp_r = vec![0.0f32; n_rows * pw];
+                for slot in 1..PHASE_STACK_MAX_K {
+                    let t = PHASE_STACK_MAX_K - 1 - slot;
+                    let dx = exp_dx[t];
+                    shift_rows_1d_clamped(&base, &mut exp_l, pw, dx + 0.5 * shift_px);
+                    shift_rows_1d_clamped(&base, &mut exp_r, pw, dx - 0.5 * shift_px);
+                    let po = slot * plane;
+                    for x in 20..90 {
+                        let ql = drifted.left[po + x];
+                        let qr = drifted.right[po + x];
+                        let el = quantize_zaf_u16(exp_l[x]);
+                        let er = quantize_zaf_u16(exp_r[x]);
+                        // <= 1 LSB tolerance only for f32-rounded gyro stored in frame_meta.
+                        assert!(ql.abs_diff(el) <= 1, "slot={slot} x={x} ql={ql} el={el}");
+                        assert!(qr.abs_diff(er) <= 1, "slot={slot} x={x} qr={qr} er={er}");
+                        // L-R disparity on linear ramp is unchanged by common-mode cam_dx.
+                        let disp_d = i32::from(ql) - i32::from(qr);
+                        let disp_0 =
+                            i32::from(tripod.left[po + x]) - i32::from(tripod.right[po + x]);
+                        assert!((disp_d - disp_0).abs() <= 1);
+                        if ql != tripod.left[po + x] {
+                            any_shifted = true;
+                        }
+                    }
+                    // Tripod control keeps all drawn slots identical.
+                    assert_eq!(&tripod.left[po..po + pw], &tripod.left[plane..plane + pw]);
+                }
+                assert!(any_shifted, "expected nonzero sub-threshold cam_dx shift");
+
+                // 2) With real shot+read noise, same seed differs between drifted and tripod,
+                //    and valid slots receive independent noise draws.
+                let mut rn_d = SimRng::from_seed(seed);
+                let noisy_d = sample_phase_stack_v2(
+                    &PhaseStackReq {
+                        cur: &cur_reuse,
+                        base_l: &base,
+                        base_r: &base,
+                        pw,
+                        n_rows,
+                        shift_px,
+                        throughput: PDAF_HALF_PUPIL_THROUGHPUT,
+                        clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
+                        nom_exp: &nom,
+                        true_exp: &nom,
+                        ev: -2.0,
+                        frame_dt_ms,
+                        f_over_pitch_px: f_over_pitch,
+                        sr_residual_gain: cam.sr_residual_gain,
+                    },
+                    &mut rn_d,
+                );
+                let mut rn_0 = SimRng::from_seed(seed);
+                let noisy_0 = sample_phase_stack_v2(
+                    &PhaseStackReq {
+                        cur: &cur_reuse,
+                        base_l: &base,
+                        base_r: &base,
+                        pw,
+                        n_rows,
+                        shift_px,
+                        throughput: PDAF_HALF_PUPIL_THROUGHPUT,
+                        clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
+                        nom_exp: &nom,
+                        true_exp: &nom,
+                        ev: -2.0,
+                        frame_dt_ms,
+                        f_over_pitch_px: f_over_pitch,
+                        sr_residual_gain: 0.0,
+                    },
+                    &mut rn_0,
+                );
+                assert_ne!(
+                    &noisy_d.left[plane..plane + pw],
+                    &noisy_0.left[plane..plane + pw]
+                );
+                assert_ne!(
+                    &noisy_d.left[plane..plane + pw],
+                    &noisy_d.left[2 * plane..2 * plane + pw]
+                );
+            } else if (2..PHASE_STACK_MAX_K).contains(&k_valid) && !found_flush {
+                found_flush = true;
+                for slot in k_valid..PHASE_STACK_MAX_K {
+                    let po = slot * plane;
+                    assert!(drifted.left[po..po + plane].iter().all(|&v| v == 0));
+                    assert!(drifted.right[po..po + plane].iter().all(|&v| v == 0));
+                    assert_eq!(drifted.frame_meta[slot * STACK_FRAME_META_DIM], 0.0);
+                }
+            }
+            if found_full && found_flush {
+                break;
+            }
+        }
+        assert!(
+            found_full && found_flush,
+            "expected both full and flushed seeds"
+        );
+
+        // 3) reuse_slot0=false (stack_n > 1): oldest retained slot has cam_dx == 0,
+        //    matching tripod, while newest slot 0 accumulates drift.
+        let cur_fresh = dummy_step(4, 0.0, 0.0, 11_111);
+        let mut checked_fresh = false;
+        for seed in 1u64..64 {
+            let mut r1 = SimRng::from_seed(seed);
+            let d = sample_phase_stack_v2(
+                &PhaseStackReq {
+                    cur: &cur_fresh,
+                    base_l: &base,
+                    base_r: &base,
+                    pw,
+                    n_rows,
+                    shift_px,
+                    throughput: 1.0,
+                    clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
+                    nom_exp: &nom,
+                    true_exp: &noiseless,
+                    ev: -2.0,
+                    frame_dt_ms,
+                    f_over_pitch_px: f_over_pitch,
+                    sr_residual_gain: 1.0,
+                },
+                &mut r1,
+            );
+            let mut r0 = SimRng::from_seed(seed);
+            let t0 = sample_phase_stack_v2(
+                &PhaseStackReq {
+                    cur: &cur_fresh,
+                    base_l: &base,
+                    base_r: &base,
+                    pw,
+                    n_rows,
+                    shift_px,
+                    throughput: 1.0,
+                    clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
+                    nom_exp: &nom,
+                    true_exp: &noiseless,
+                    ev: -2.0,
+                    frame_dt_ms,
+                    f_over_pitch_px: f_over_pitch,
+                    sr_residual_gain: 0.0,
+                },
+                &mut r0,
+            );
+            let kv = d.summary[1] as usize;
+            if kv == PHASE_STACK_MAX_K {
+                let oldest = (kv - 1) * plane;
+                assert_eq!(&d.left[oldest..oldest + pw], &t0.left[oldest..oldest + pw]);
+                assert_ne!(&d.left[20..90], &t0.left[20..90]);
+                checked_fresh = true;
+                break;
+            }
+        }
+        assert!(checked_fresh);
+    }
 }
