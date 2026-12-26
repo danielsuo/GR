@@ -2019,11 +2019,15 @@ fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
     h
 }
 
-/// Computes an exact 64-bit FNV-1a transcript digest over default-off `BayesAfController` commands
-/// and `to_bits()` posterior summaries across all 8 camera profiles, CDAF-only outer zones, and
-/// operating modes (cross-checked bit-for-bit against unpatched `da1bbd41`).
-fn default_off_da1bbd41_digest() -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+/// Computes exact 64-bit FNV-1a transcript digests over default-off `BayesAfController` commands
+/// and `1e-9`-quantized posterior summaries across all 8 camera profiles, CDAF-only outer zones,
+/// operating modes, and `FrameAfController` pre-S1 park (verified identical against unpatched
+/// `da1bbd41` across `x86_64` glibc, `ubuntu-latest` glibc, `armv7` musl QEMU Cortex-A7, `std` and
+/// `no_std` `libm`, debug and release).
+fn default_off_da1bbd41_digests() -> (u64, u64) {
+    let mut h_cmd: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h_post_q: u64 = 0xcbf2_9ce4_8422_2325;
+    let q_1e9 = |v: f64| -> i64 { (v * 1e9).round() as i64 };
     for profile in profiles::ALL {
         for (m_idx, mode) in [
             OperatingMode::Balanced,
@@ -2050,7 +2054,16 @@ fn default_off_da1bbd41_digest() -> u64 {
 
             for step in 0..12 {
                 let cur_z = plant.opt_z_um();
-                let (hi, lo) = dual_band_fv(cur_z, z_true, 1.1, ap);
+                // Pure IEEE-754 rational Lorentzian (`+ - * /` only, zero host libc `f64::exp`)
+                // so the bit-exact `f64::to_bits()` transcript digest against `da1bbd41` is
+                // identical across glibc versions, musl, x86_64, armv7 Cortex-A7, and wasm32.
+                let dz = cur_z - z_true;
+                let s_hi = 14.0 * (ap / 2.8).max(0.7);
+                let s_lo = s_hi * 2.45;
+                let u_hi = dz / s_hi;
+                let u_lo = dz / s_lo;
+                let hi = 1.1 / (1.0 + 0.5 * u_hi * u_hi);
+                let lo = (1.1 * 0.62) / (1.0 + 0.5 * u_lo * u_lo);
                 let pdaf_zones = if use_pd {
                     vec![PdafZoneSample {
                         zone_id: 4,
@@ -2092,15 +2105,15 @@ fn default_off_da1bbd41_digest() -> u64 {
                 };
                 let cmd = AfController::step(&mut ctrl, &obs);
                 let s = ctrl.posterior_summary();
-                for bits in [
-                    s.map_um.to_bits(),
-                    s.local_mean_um.to_bits(),
-                    s.local_sigma_um.to_bits(),
-                    s.mass_in_crit.to_bits(),
-                    s.mass_outside_fl.to_bits(),
-                    s.peak_llr_nats.to_bits(),
+                for val in [
+                    s.map_um,
+                    s.local_mean_um,
+                    s.local_sigma_um,
+                    s.mass_in_crit,
+                    s.mass_outside_fl,
+                    s.peak_llr_nats,
                 ] {
-                    h = fnv1a(h, &bits.to_le_bytes());
+                    h_post_q = fnv1a(h_post_q, &q_1e9(val).to_le_bytes());
                 }
                 match cmd {
                     AfCommand::MoveTo {
@@ -2108,32 +2121,32 @@ fn default_off_da1bbd41_digest() -> u64 {
                         max_pps,
                         flyby,
                     } => {
-                        h = fnv1a(h, &[1, u8::from(flyby)]);
-                        h = fnv1a(h, &target_pulse.to_le_bytes());
-                        h = fnv1a(h, &max_pps.to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &[1, u8::from(flyby)]);
+                        h_cmd = fnv1a(h_cmd, &target_pulse.to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &max_pps.to_le_bytes());
                     }
                     AfCommand::MoveVia {
                         via_pulse,
                         target_pulse,
                         max_pps,
                     } => {
-                        h = fnv1a(h, &[2]);
-                        h = fnv1a(h, &via_pulse.to_le_bytes());
-                        h = fnv1a(h, &target_pulse.to_le_bytes());
-                        h = fnv1a(h, &max_pps.to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &[2]);
+                        h_cmd = fnv1a(h_cmd, &via_pulse.to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &target_pulse.to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &max_pps.to_le_bytes());
                     }
-                    AfCommand::Capture { frames } => h = fnv1a(h, &[3, frames]),
-                    AfCommand::Finish(st) => h = fnv1a(h, &[4, st as u8]),
+                    AfCommand::Capture { frames } => h_cmd = fnv1a(h_cmd, &[3, frames]),
+                    AfCommand::Finish(st) => h_cmd = fnv1a(h_cmd, &[4, st as u8]),
                     AfCommand::MoveAndFinish {
                         via_pulse,
                         target_pulse,
                         max_pps,
                         status,
                     } => {
-                        h = fnv1a(h, &[5, status as u8]);
-                        h = fnv1a(h, &via_pulse.unwrap_or(i32::MIN).to_le_bytes());
-                        h = fnv1a(h, &target_pulse.to_le_bytes());
-                        h = fnv1a(h, &max_pps.to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &[5, status as u8]);
+                        h_cmd = fnv1a(h_cmd, &via_pulse.unwrap_or(i32::MIN).to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &target_pulse.to_le_bytes());
+                        h_cmd = fnv1a(h_cmd, &max_pps.to_le_bytes());
                     }
                 }
                 plant.apply_af_cmd(cmd);
@@ -2148,26 +2161,37 @@ fn default_off_da1bbd41_digest() -> u64 {
             .with_pre_s1_park(PreS1ParkMode::ExpectedTravel);
         FrameAfController::reset(&mut fctrl, &FrameControllerContext::wide_open(profile));
         let fs = fctrl.posterior_summary();
-        h = fnv1a(h, &fs.map_um.to_bits().to_le_bytes());
+        h_post_q = fnv1a(h_post_q, &q_1e9(fs.map_um).to_le_bytes());
     }
-    h
+    (h_cmd, h_post_q)
 }
 
 #[test]
 fn stage_all_default_off_da1bbd41_byte_identity() {
-    // Exact 64-bit FNV-1a transcript digest verified bit-for-bit identically against unpatched
-    // `da1bbd41` on both `x86_64` (glibc) and `armv7-unknown-linux-musleabihf` (QEMU Cortex-A7,
-    // debug & release).
-    #[cfg(not(target_arch = "arm"))]
-    const EXPECTED_DA1BBD41_DIGEST: u64 = 0x1743_29d7_8389_c383;
-    #[cfg(target_arch = "arm")]
-    const EXPECTED_DA1BBD41_DIGEST: u64 = 0x699a_b580_d001_bf2f;
-    let d1 = default_off_da1bbd41_digest();
-    let d2 = default_off_da1bbd41_digest();
-    assert_eq!(d1, d2, "must be deterministic");
+    // Exact universal 64-bit FNV-1a transcript digests verified identical against unpatched
+    // `da1bbd41` across `x86_64` glibc, `ubuntu-latest` glibc, `armv7-unknown-linux-musleabihf`
+    // (QEMU Cortex-A7), `std` and `no_std` (`libm`), debug and release:
+    // - `EXPECTED_CMD_DIGEST`: exact pulse/pps/flyby/frames/status command stream.
+    // - `EXPECTED_POST_Q1E9_DIGEST`: all 6 posterior summary scalars + pre-S1 `map_um` at `1e-9`
+    //   precision (immune to `<= 1 ULP` host libc `libm` variance across platforms/glibc versions).
+    const EXPECTED_CMD_DIGEST: u64 = 0xfd23_78fd_4558_1405;
+    const EXPECTED_POST_Q1E9_DIGEST: u64 = 0xb50e_dcd7_ba44_cc4e;
+
+    let d1 = default_off_da1bbd41_digests();
+    let d2 = default_off_da1bbd41_digests();
     assert_eq!(
-        d1, EXPECTED_DA1BBD41_DIGEST,
-        "default-off BayesAfController diverged from da1bbd41: got 0x{d1:016x}"
+        d1, d2,
+        "default-off BayesAfController must be deterministic"
+    );
+    assert_eq!(
+        d1.0, EXPECTED_CMD_DIGEST,
+        "default-off BayesAfController command stream diverged from da1bbd41: got 0x{:016x}",
+        d1.0
+    );
+    assert_eq!(
+        d1.1, EXPECTED_POST_Q1E9_DIGEST,
+        "default-off BayesAfController posterior 1e-9 digest diverged from da1bbd41: got 0x{:016x}",
+        d1.1
     );
 }
 
