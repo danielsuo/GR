@@ -29,7 +29,7 @@ pub mod controller;
 pub mod frontier;
 #[cfg(feature = "alloc")]
 pub mod ladder;
-mod math;
+pub mod math;
 pub mod profile;
 pub mod profiles;
 pub mod readout;
@@ -38,8 +38,10 @@ pub mod types;
 #[cfg(feature = "alloc")]
 pub use bayes::BayesAfController;
 pub use bayes::{
-    gauss_band_prob, gauss_central_prob, BayesAfConfig, BayesLevers, BayesPosterior1D,
-    PhaseTapUpdate, PosteriorSummary,
+    expected_laplace_dist_gain_um, gauss_band_prob, gauss_central_prob, AfqwFusionConfig,
+    AfqwFusionDecision, AfqwFusionStats, AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation,
+    AfqwSceneSignature, BayesAfConfig, BayesLevers, BayesPosterior1D, HeteroscedasticUpdate,
+    PhaseTapUpdate, PosteriorSummary, AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS,
 };
 #[cfg(feature = "alloc")]
 pub use controller::*;

@@ -1772,7 +1772,12 @@ impl FrameAfController for BayesAfController {
     }
 
     fn supports_pre_s1_mode0(&self) -> bool {
-        self.cfg.pre_s1_enabled() && self.profile.phase_detect().is_present()
+        self.cfg.pre_s1_enabled()
+            && (self.profile.phase_detect().is_present()
+                || self
+                    .afqw
+                    .as_ref()
+                    .is_some_and(|s| s.cfg.enable_pre_s1_scene))
     }
 
     fn reset(&mut self, ctx: &FrameControllerContext) {
@@ -1805,6 +1810,137 @@ impl FrameAfController for BayesAfController {
     }
 
     fn observe_pre_s1(&mut self, fobs: &AfFrameObs) -> Option<PreTriggerMotorCmd> {
+        if self.afqw.is_some() {
+            let omega = if self.profile.imu().present {
+                fobs.gyro_omega_rad_s()
+            } else {
+                0.0
+            };
+            if self
+                .check_afqw_scene_continuity(omega, fobs.obs.ev, fobs.obs.cdaf.luma, None)
+                .is_some()
+            {
+                if omega > GYRO_PAN_GATE_RAD_S && self.profile.phase_detect().is_present() {
+                    let _ = self.observe_pre_s1_classical(fobs);
+                } else {
+                    self.pre_s1.last_frame_t_ms = Some(fobs.obs.timestamp_ms);
+                    self.pre_s1.stable_ms = 0.0;
+                }
+                return None;
+            }
+            if !self.supports_pre_s1_mode0() || self.pre_s1.moved_this_cycle {
+                self.discard_staged_pre_s1(if self.pre_s1.moved_this_cycle {
+                    AfqwFusionDecision::AlreadyMoved
+                } else {
+                    AfqwFusionDecision::PreS1Disabled
+                });
+                return None;
+            }
+            let has_pd_hw = self.profile.phase_detect().is_present();
+            if has_pd_hw {
+                if let Some(cmd) = self.observe_pre_s1_classical(fobs) {
+                    self.discard_staged_pre_s1(AfqwFusionDecision::ClassicalPhasePreferred);
+                    return Some(cmd);
+                }
+            }
+            return self.try_pre_s1_scene_after_classical(fobs, has_pd_hw);
+        }
+        self.observe_pre_s1_classical(fobs)
+    }
+
+    fn on_s1(&mut self, cached_lv: Option<&AfFrameObs>) -> FrameAfCommand {
+        if self.afqw.is_some() {
+            if let Some(fobs) = cached_lv {
+                let omega = if self.profile.imu().present {
+                    fobs.gyro_omega_rad_s()
+                } else {
+                    0.0
+                };
+                let _ =
+                    self.check_afqw_scene_continuity(omega, fobs.obs.ev, fobs.obs.cdaf.luma, None);
+            }
+        }
+        // When pre-S1 tracking observed idle LiveView without moving (e.g. outer-37% CDAF-only,
+        // dim stacking, or periodic/ambiguous hold), clear duplicate idle CDAF, window-miss, and
+        // noisy low-SNR velocity/slope state so post-S1 starts from a clean uncorrupted prior
+        // (retaining only genuinely moving `|v| >= 0.04 µm/ms` target tracks)!
+        if self.cfg.pre_s1_enabled() && !self.pre_s1.moved_this_cycle {
+            let (z0, z1) = (self.posterior.z_min_um(), self.posterior.z_max_um());
+            self.posterior.reset(z0, z1);
+            self.cdaf_len = 0;
+            self.phase_hits = 0;
+            self.phase_misses = 0;
+            self.prev_phase = None;
+            if self.vel.confident_vel().abs() < 0.04 {
+                self.vel = VelocityTracker::NEW;
+            }
+            self.periodic_seen = false;
+            self.fg_bg_unresolved = false;
+            self.layer_conflict = 0.0;
+            self.alt_harmonic_z_um = None;
+        }
+        let Some(fobs) = cached_lv else {
+            // No cached pre-S1 frame (e.g. long pre-S1 move just finished): await first post-S1 VD.
+            return FrameAfCommand::WaitFrames {
+                mode_req: None,
+                coadd_frames: 1,
+                discard_inflight: false,
+            };
+        };
+        let (pex, cur_z, pan_invalid) = self.assimilate_frame(fobs, true);
+        if pan_invalid {
+            if self.afqw.is_some() {
+                self.invalidate_afqw_pre_s1(AfqwFusionDecision::GyroPan);
+            }
+            // Fast camera pan right before S1: discard the blurred/biased in-flight exposure and
+            // integrate a clean post-S1 frame (`SM=23` 5.0 ms in bright light!).
+            let want_pdaf = self.profile.phase_detect().is_present()
+                && fobs.obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
+            let mreq = self.select_readout_mode(fobs.obs.ev, want_pdaf, 0.0);
+            let switching = mreq != fobs.active_mode();
+            return FrameAfCommand::WaitFrames {
+                mode_req: if switching { Some(mreq) } else { None },
+                coadd_frames: 1,
+                discard_inflight: true,
+            };
+        }
+        // Baseline B0 without pre-S1 fast scheduling acts directly on cached frame or fresh VD.
+        let classical_pre_move = self.pre_s1.moved_this_cycle
+            && self
+                .afqw
+                .as_ref()
+                .is_none_or(|s| !s.pre_s1_moved_by_afqw && !s.pre_s1_flushed);
+        if pex.valid && classical_pre_move {
+            // Post-pre-S1-move cached LV frame confirmed sub-CoC alignment -> immediate `Finish(Locked)`!
+            self.phase_hits = self.phase_hits.saturating_add(1);
+            self.slew_count = self.slew_count.max(1);
+        }
+        if self.afqw.is_some() {
+            self.drain_afqw_on_s1(cur_z, true);
+        }
+        self.decide_frame_command(fobs, pex, cur_z, true)
+    }
+
+    fn step(&mut self, fobs: &AfFrameObs) -> FrameAfCommand {
+        self.step_idx = self.step_idx.saturating_add(1);
+        if self.afqw.is_some() {
+            let omega = if self.profile.imu().present {
+                fobs.gyro_omega_rad_s()
+            } else {
+                0.0
+            };
+            self.check_afqw_post_s1_guide(omega);
+        }
+        let (pex, cur_z, _) = self.assimilate_frame(fobs, true);
+        if self.afqw.is_some() {
+            self.drain_afqw_on_s1(cur_z, false);
+        }
+        self.decide_frame_command(fobs, pex, cur_z, false)
+    }
+}
+
+impl BayesAfController {
+    fn observe_pre_s1_classical(&mut self, fobs: &AfFrameObs) -> Option<PreTriggerMotorCmd> {
         // Hard safety gate: S1-only and LowPower modes NEVER actuate before S1.
         if !self.supports_pre_s1_mode0() || self.pre_s1.moved_this_cycle {
             return None;
@@ -1942,62 +2078,5 @@ impl FrameAfController for BayesAfController {
             target_pulse: tgt,
             max_pps,
         })
-    }
-
-    fn on_s1(&mut self, cached_lv: Option<&AfFrameObs>) -> FrameAfCommand {
-        // When pre-S1 tracking observed idle LiveView without moving (e.g. outer-37% CDAF-only,
-        // dim stacking, or periodic/ambiguous hold), clear duplicate idle CDAF, window-miss, and
-        // noisy low-SNR velocity/slope state so post-S1 starts from a clean uncorrupted prior
-        // (retaining only genuinely moving `|v| >= 0.04 µm/ms` target tracks)!
-        if self.cfg.pre_s1_enabled() && !self.pre_s1.moved_this_cycle {
-            let (z0, z1) = (self.posterior.z_min_um(), self.posterior.z_max_um());
-            self.posterior.reset(z0, z1);
-            self.cdaf_len = 0;
-            self.phase_hits = 0;
-            self.phase_misses = 0;
-            self.prev_phase = None;
-            if self.vel.confident_vel().abs() < 0.04 {
-                self.vel = VelocityTracker::NEW;
-            }
-            self.periodic_seen = false;
-            self.fg_bg_unresolved = false;
-            self.layer_conflict = 0.0;
-            self.alt_harmonic_z_um = None;
-        }
-        let Some(fobs) = cached_lv else {
-            // No cached pre-S1 frame (e.g. long pre-S1 move just finished): await first post-S1 VD.
-            return FrameAfCommand::WaitFrames {
-                mode_req: None,
-                coadd_frames: 1,
-                discard_inflight: false,
-            };
-        };
-        let (pex, cur_z, pan_invalid) = self.assimilate_frame(fobs, true);
-        if pan_invalid {
-            // Fast camera pan right before S1: discard the blurred/biased in-flight exposure and
-            // integrate a clean post-S1 frame (`SM=23` 5.0 ms in bright light!).
-            let want_pdaf = self.profile.phase_detect().is_present()
-                && fobs.obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
-            let mreq = self.select_readout_mode(fobs.obs.ev, want_pdaf, 0.0);
-            let switching = mreq != fobs.active_mode();
-            return FrameAfCommand::WaitFrames {
-                mode_req: if switching { Some(mreq) } else { None },
-                coadd_frames: 1,
-                discard_inflight: true,
-            };
-        }
-        // Baseline B0 without pre-S1 fast scheduling acts directly on cached frame or fresh VD.
-        if pex.valid && self.pre_s1.moved_this_cycle {
-            // Post-pre-S1-move cached LV frame confirmed sub-CoC alignment -> immediate `Finish(Locked)`!
-            self.phase_hits = self.phase_hits.saturating_add(1);
-            self.slew_count = self.slew_count.max(1);
-        }
-        self.decide_frame_command(fobs, pex, cur_z, true)
-    }
-
-    fn step(&mut self, fobs: &AfFrameObs) -> FrameAfCommand {
-        self.step_idx = self.step_idx.saturating_add(1);
-        let (pex, cur_z, _) = self.assimilate_frame(fobs, true);
-        self.decide_frame_command(fobs, pex, cur_z, false)
     }
 }

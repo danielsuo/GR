@@ -270,6 +270,18 @@ enum Command {
         #[arg(long)]
         ablate: bool,
 
+        /// Optional `AFQW v1` `H3_scene` (`scenenet`) checkpoint for live pixel-to-pulse eval (`train`/`val` only).
+        #[arg(long)]
+        afqw_scene: Option<PathBuf>,
+
+        /// Optional `AFQW v1` `H2_defocus` (`defocus2`/`defocus3`) checkpoint for live pixel-to-pulse eval (`train`/`val` only).
+        #[arg(long)]
+        afqw_defocus: Option<PathBuf>,
+
+        /// Optional `AFQW v1` `H1_split_pupil` checkpoint for live pixel-to-pulse eval (`train`/`val` only).
+        #[arg(long)]
+        afqw_split_pupil: Option<PathBuf>,
+
         /// Optional path to write deterministic JSON Pareto report.
         #[arg(long)]
         out_json: Option<PathBuf>,
@@ -324,6 +336,30 @@ enum Command {
         /// Evaluate the zero-ML classical Pareto frontier (`Baseline`, `Hybrid`, `BayesAfController`) + `O_obs` & `O_kin` oracles.
         #[arg(long)]
         pareto: bool,
+
+        /// Optional `AFQW v1` `H3_scene` (`scenenet`) checkpoint for live pixel-to-pulse `--pareto` eval (`train`/`val` only).
+        #[arg(long)]
+        afqw_scene: Option<PathBuf>,
+
+        /// Optional `AFQW v1` `H2_defocus` (`defocus2`/`defocus3`) checkpoint for live pixel-to-pulse `--pareto` eval (`train`/`val` only).
+        #[arg(long)]
+        afqw_defocus: Option<PathBuf>,
+
+        /// Optional `AFQW v1` `H1_split_pupil` checkpoint for live pixel-to-pulse `--pareto` eval (`train`/`val` only; auto-disabled on zero-PDAF cameras).
+        #[arg(long)]
+        afqw_split_pupil: Option<PathBuf>,
+
+        /// Optional `data/` directory to also run the real-image 2D RGB-D live `AFQW` suite per profile.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+
+        /// Locked split for live `AFQW` profile evaluation (`train` or `val`; `holdout` is hard-refused).
+        #[arg(long, value_enum, default_value_t = CliParetoSplit::Val)]
+        split: CliParetoSplit,
+
+        /// Parallel worker thread count for live `AFQW` profile evaluation.
+        #[arg(long, default_value_t = DEFAULT_RGBD_THREADS)]
+        threads: usize,
 
         /// Optional path to write deterministic JSON report.
         #[arg(long)]
@@ -675,6 +711,9 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         tune_iters,
         presets,
         ablate,
+        afqw_scene,
+        afqw_defocus,
+        afqw_split_pupil,
         out_json,
         out_md,
     } = cmd
@@ -700,6 +739,11 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         tune_iters,
         frozen_preset_names: presets,
         include_classical_ablation: ablate,
+        afqw: gr_sim_eval::AfqwPaths {
+            scene: afqw_scene,
+            defocus: afqw_defocus,
+            split_pupil: afqw_split_pupil,
+        },
         ..ParetoConfig::default()
     };
 
@@ -746,6 +790,12 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         start_seed,
         all_modes,
         pareto,
+        afqw_scene,
+        afqw_defocus,
+        afqw_split_pupil,
+        data_dir,
+        split,
+        threads,
         json_out,
     } = cmd
     else {
@@ -790,6 +840,26 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         operating_mode: None,
     };
 
+    let afqw_paths = gr_sim_eval::AfqwPaths {
+        scene: afqw_scene,
+        defocus: afqw_defocus,
+        split_pupil: afqw_split_pupil,
+    };
+    let afqw_split: ParetoSplit = split.into();
+    if afqw_paths.is_any() {
+        if afqw_split == ParetoSplit::Holdout {
+            return Err(Box::new(gr_sim_eval::AfqwEvalError::HoldoutForbidden));
+        }
+        if !pareto {
+            return Err("--afqw-* on `gr-sim profile` requires --pareto".into());
+        }
+    }
+    let afqw_bundle = if afqw_paths.is_any() {
+        Some(gr_sim_eval::AfqwHeadBundle::load(&afqw_paths)?)
+    } else {
+        None
+    };
+
     if pareto {
         println!(
             "=== gr-sim profile --pareto | camera={camera} | {trials_per_scenario}/scenario x {n_scen} (seed={start_seed}) | temp={ambient_temp_c:.1}C | nd={nd} | dr={dr} ==="
@@ -809,12 +879,27 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         );
         let mut reps = Vec::with_capacity(profiles.len());
         for p in &profiles {
-            let r = gr_sim_eval::benchmark_camera_profile_pareto(
-                p,
-                trials_per_scenario,
-                start_seed,
-                &opts,
-            );
+            let r = if let Some(ref bundle) = afqw_bundle {
+                gr_sim_eval::benchmark_camera_profile_pareto_with_afqw(
+                    p,
+                    trials_per_scenario,
+                    start_seed,
+                    &opts,
+                    &gr_sim_eval::ProfileAfqwOptions {
+                        bundle,
+                        data_dir: data_dir.as_deref(),
+                        split: afqw_split,
+                        threads,
+                    },
+                )?
+            } else {
+                gr_sim_eval::benchmark_camera_profile_pareto(
+                    p,
+                    trials_per_scenario,
+                    start_seed,
+                    &opts,
+                )
+            };
             let c = &r.bayes_classical.canonical;
             println!(
                 "{:<24} {:<15} {:>7.4} {:>7.4} {:>7.4} {:>7.4} {:>7.4} {:>7.4} {:>5.1}%/{:>4.2}%/{:>4.0}ms {:>2}/{}",
@@ -927,6 +1012,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             start_seed: args.holdout_start,
             all_modes: false,
             pareto: false,
+            afqw_scene: None,
+            afqw_defocus: None,
+            afqw_split_pupil: None,
+            data_dir: None,
+            split: CliParetoSplit::Val,
+            threads: DEFAULT_RGBD_THREADS,
             json_out: args.json_out,
         });
     }

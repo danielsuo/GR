@@ -2,6 +2,8 @@
 //! CoC + MTF50 + false-lock + latency/mechanics oracle, deterministic
 //! hill-climber, and `gr-sim` CLI.
 
+pub mod afqw_eval;
+pub mod afqw_features;
 mod eval2d;
 mod metrics;
 mod optimize;
@@ -10,6 +12,12 @@ pub mod pareto;
 pub mod profile_eval;
 mod vision_af;
 
+pub use afqw_eval::{
+    AfqwAlphaPoint, AfqwEvalError, AfqwFusionPreset, AfqwGroupDiag, AfqwHeadBundle,
+    AfqwHeadDiagnostics, AfqwHeadInfo, AfqwHvSummary, AfqwParetoReport, AfqwPaths,
+    AfqwProfileLiveReport, AfqwProfileSuiteReport, AfqwSliceReport, AfqwTelemetrySummary,
+    AfqwVariantReport, AfqwWhipPanRow,
+};
 pub use eval2d::{
     default_candidate_params_2d, evaluate_rgbd_split, export_diagnostics,
     format_markdown_scoreboard, hill_climb_rgbd_body, rgbd_trial_seed, run_fixture_smoke_2d,
@@ -41,8 +49,9 @@ pub use pareto::{
     NOISY_BAYES_ORACLE_S1_ID,
 };
 pub use profile_eval::{
-    benchmark_camera_profile, benchmark_camera_profile_pareto, evaluate_profile_controller,
-    phase_detect_tag, run_profile_trial, summarize_profile_trials, ProfileBenchReport,
+    benchmark_camera_profile, benchmark_camera_profile_pareto,
+    benchmark_camera_profile_pareto_with_afqw, evaluate_profile_controller, phase_detect_tag,
+    run_profile_trial, summarize_profile_trials, ProfileAfqwOptions, ProfileBenchReport,
     ProfileEvalOptions, ProfileModeRow, ProfileParetoFamily, ProfileParetoReport,
     ProfileScenarioKind, ProfileScorecard, ProfileTrialOutcome,
 };

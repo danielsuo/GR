@@ -857,7 +857,15 @@ pub struct ProfileParetoReport {
     pub delta_hv95_vs_hybrid: f64,
     pub total_safety_violations: u32,
     pub total_kinematic_undercuts: u32,
+    /// Optional live pixel-to-pulse `AFQW v1` evaluation (omitted when no
+    /// `--afqw-*` checkpoint is loaded so zero-ML JSON stays byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub afqw_live: Option<crate::afqw_eval::AfqwProfileLiveReport>,
 }
+
+#[path = "profile_afqw.rs"]
+mod profile_afqw;
+pub use profile_afqw::{benchmark_camera_profile_pareto_with_afqw, ProfileAfqwOptions};
 
 fn summarize_profile_family(
     family_id: &str,
@@ -1289,5 +1297,6 @@ pub fn benchmark_camera_profile_pareto(
         delta_hv95_vs_hybrid,
         total_safety_violations: total_safety,
         total_kinematic_undercuts: total_undercuts,
+        afqw_live: None,
     }
 }

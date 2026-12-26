@@ -22,5 +22,9 @@ thiserror = { version = "2.0", default-features = false }
 name = "afnn_neon_verify"
 required-features = ["std"]
 
+[[example]]
+name = "afqw_verify"
+required-features = ["std"]
+
 [lints]
 workspace = true

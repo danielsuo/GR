@@ -371,6 +371,8 @@ pub struct BayesAfController {
     pub(super) sub_mean_um: f64,
     /// Continuous sub-grid conjugate Gaussian precision (`µm^-2`; `0.0` before first phase update).
     pub(super) sub_prec: f64,
+    /// Optional, fail-closed `AFQW v1` neural fusion state (`None` = exact zero-ML `d5b03e0`).
+    pub(super) afqw: Option<super::afqw::AfqwFusionState>,
 }
 
 impl BayesAfController {
@@ -429,6 +431,7 @@ impl BayesAfController {
             layer_conflict: 0.0,
             sub_mean_um: 0.0,
             sub_prec: 0.0,
+            afqw: None,
         };
         s.init_for_context(&ControllerContext::new(profile), false);
         s
@@ -580,6 +583,9 @@ impl BayesAfController {
         self.layer_conflict = 0.0;
         self.sub_mean_um = 0.0;
         self.sub_prec = 0.0;
+        if let Some(ref mut st) = self.afqw {
+            st.reset_episode();
+        }
     }
 
     /// Thin-lens normal vs macro active CDAF/window-hop scan ceiling (`µm`): `f^2 / (d_min - f)`
@@ -1960,6 +1966,13 @@ impl BayesAfController {
             }
         }
 
+        // 2b. Optional single-shot AFQW-guided EIG hop (strictly bypassed when `afqw` is `None`).
+        if self.afqw.is_some() {
+            if let Some(z_hop) = self.take_afqw_guided_hop(cur_z_um, w_hi) {
+                return z_hop;
+            }
+        }
+
         // Clean unidirectional backlash-free EIG flyby across `[z_min, z_soft_hi]` (lifting
         // `z_soft_hi -> z_max` whenever contrast rises near the soft ceiling or when the normal
         // stroke has been swept without a bracketed crest):
@@ -2048,6 +2061,8 @@ impl BayesAfController {
                     MotorDir::Near
                 } else if let Some(gd) = grad_dir {
                     gd
+                } else if let Some(nd) = self.afqw_initial_sweep_dir(cur_z_um) {
+                    nd
                 } else if room_far >= 0.42 * (z_soft - z_min) {
                     MotorDir::Far
                 } else if self.last_dir == MotorDir::Near && room_near >= 0.55 * room_far {
@@ -2686,6 +2701,13 @@ impl AfController for BayesAfController {
         self.last_post_t_ms = obs.timestamp_ms;
 
         // 1. Ingest dual-band CDAF (Gaussian/Lorentzian profile-scaled by aperture).
+        if self.afqw.is_some() {
+            if self.step_idx == 1 {
+                let _ = self.check_afqw_scene_continuity(omega, obs.ev, obs.cdaf.luma, None);
+            } else {
+                self.check_afqw_post_s1_guide(omega);
+            }
+        }
         self.ingest_cdaf(&obs.cdaf, cur_z, 0.0, smear_px, obs.coadded_frames, false);
 
         // 2. Ingest multi-zone PDAF if present (`PhaseDetectSpec::None` degrades seamlessly to CDAF).
@@ -2819,6 +2841,10 @@ impl AfController for BayesAfController {
                 self.posterior
                     .update_phase_window_miss(cur_z, pex.window_reach_um, 0.70);
             }
+        }
+
+        if self.afqw.is_some() {
+            self.drain_afqw_on_s1(cur_z, self.step_idx == 1);
         }
 
         let s = self.posterior_summary();

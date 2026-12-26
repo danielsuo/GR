@@ -563,6 +563,8 @@ pub enum ParetoError {
     SeedSplit(String),
     #[error(transparent)]
     Vision(#[from] VisionAfError),
+    #[error(transparent)]
+    Afqw(#[from] crate::afqw_eval::AfqwEvalError),
 }
 
 /// Complete configuration for a GR IV Pareto frontier run.
@@ -603,6 +605,9 @@ pub struct ParetoConfig {
     /// If `true`, evaluates cumulative zero-ML classical lever ablation rungs `B0..=B6`
     /// (`train`/`val` only — refused on sealed `holdout`).
     pub include_classical_ablation: bool,
+    /// Optional `AFQW v1` checkpoints for live pixel-to-pulse closed-loop evaluation
+    /// (`train`/`val` only — hard-refused on sealed `holdout`).
+    pub afqw: crate::afqw_eval::AfqwPaths,
 }
 
 impl Default for ParetoConfig {
@@ -628,6 +633,7 @@ impl Default for ParetoConfig {
             vision_weights_path: PathBuf::from(DEFAULT_VISION_WEIGHTS_PATH),
             frozen_preset_names: None,
             include_classical_ablation: false,
+            afqw: crate::afqw_eval::AfqwPaths::default(),
         }
     }
 }
@@ -1231,6 +1237,10 @@ pub struct Gr4ParetoReport {
     pub headline_67p_anchor: Vec<Headline67pRow>,
     pub rgbd_2d: Option<BenchmarkParetoReport>,
     pub regimes_14: Option<BenchmarkParetoReport>,
+    /// Optional live pixel-to-pulse `AFQW v1` evaluation on `rgbd_2d` (omitted
+    /// when no `--afqw-*` checkpoint is loaded so zero-ML JSON stays byte-identical).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub afqw_live: Option<crate::afqw_eval::AfqwParetoReport>,
 }
 
 /// Documented fixed reference nadir for all normalized `[0, 1]` dominated-hypervolume metrics.
@@ -1966,6 +1976,8 @@ const SAT_ZERO_ML_PRE_IDS: [&str; 3] = [
     BAYES_CLASSICAL_PRE_S1_ID,
 ];
 
+#[path = "pareto_afqw.rs"]
+mod pareto_afqw;
 #[path = "pareto_gap.rs"]
 mod pareto_gap;
 pub use pareto_gap::format_pareto_markdown;
@@ -3742,6 +3754,7 @@ fn run_regimes_pareto(
 // 150 real RGB-D 2D forward-optics GR IV multi-rate benchmark
 // =============================================================================
 
+#[derive(Clone, Copy)]
 struct Rgbd2dTrialSetup {
     scene_idx: usize,
     ev_idx: usize,
@@ -4605,13 +4618,20 @@ fn attach_real_core3_vision_priors(
     Ok((Some(sha), detected))
 }
 
+type Rgbd2dParetoOut = (
+    BenchmarkParetoReport,
+    Option<String>,
+    usize,
+    Option<crate::afqw_eval::AfqwParetoReport>,
+);
+
 fn run_rgbd_2d_pareto(
     cfg: &ParetoConfig,
     spec: &CameraSpec,
     manifest: &DataManifest,
     cal: &SensorNoiseCalibration,
     op_points: &[(String, f64)],
-) -> Result<(BenchmarkParetoReport, Option<String>, usize), ParetoError> {
+) -> Result<Rgbd2dParetoOut, ParetoError> {
     let patches = load_split_patches(
         &cfg.data_dir,
         manifest,
@@ -4658,6 +4678,11 @@ fn run_rgbd_2d_pareto(
         BTreeMap::new();
     let mut sweep_trials: BTreeMap<(PlantRealism, &'static str), Vec<Vec<RawTrial>>> =
         BTreeMap::new();
+    let want_afqw = cfg.afqw.is_any();
+    let mut pre_sweep_trials: BTreeMap<(PlantRealism, &'static str), Vec<Vec<RawTrial>>> =
+        BTreeMap::new();
+    let mut kin_s1_map: BTreeMap<PlantRealism, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut kin_pre_map: BTreeMap<PlantRealism, Vec<(f64, f64)>> = BTreeMap::new();
     let canonical_idx = op_points
         .iter()
         .position(|(n, _)| n == "canonical")
@@ -4709,8 +4734,14 @@ fn run_rgbd_2d_pareto(
                 &trials,
             ));
             if pre_s1 {
+                if want_afqw {
+                    kin_pre_map.insert(realism, bounds.clone());
+                }
                 kin_pre_bounds = bounds;
             } else {
+                if want_afqw {
+                    kin_s1_map.insert(realism, bounds.clone());
+                }
                 kin_s1_bounds = bounds;
                 sweep_trials
                     .entry((realism, oid))
@@ -4850,6 +4881,12 @@ fn run_rgbd_2d_pareto(
                                 .or_default()
                                 .push(trials.clone());
                         }
+                        if want_afqw && SAT_ZERO_ML_PRE_IDS.contains(&zfid) {
+                            pre_sweep_trials
+                                .entry((realism, zfid))
+                                .or_default()
+                                .push(trials.clone());
+                        }
                         if pi == canonical_idx {
                             canonical_trials.insert((realism, zfid), trials.clone());
                         }
@@ -4891,6 +4928,12 @@ fn run_rgbd_2d_pareto(
                         audit_non_oracle(&ztrials, frung.has_f6());
                         if should_record_s1_sweep(zfid) {
                             sweep_trials
+                                .entry((realism, zfid))
+                                .or_default()
+                                .push(ztrials.clone());
+                        }
+                        if want_afqw && SAT_ZERO_ML_PRE_IDS.contains(&zfid) {
+                            pre_sweep_trials
                                 .entry((realism, zfid))
                                 .or_default()
                                 .push(ztrials.clone());
@@ -4963,6 +5006,12 @@ fn run_rgbd_2d_pareto(
                 audit_non_oracle(&trials, pre_s1);
                 if should_record_s1_sweep(fid) {
                     sweep_trials
+                        .entry((realism, fid))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                if want_afqw && SAT_ZERO_ML_PRE_IDS.contains(&fid) {
+                    pre_sweep_trials
                         .entry((realism, fid))
                         .or_default()
                         .push(trials.clone());
@@ -5340,6 +5389,28 @@ fn run_rgbd_2d_pareto(
         )
     };
 
+    let afqw_live = if want_afqw {
+        Some(pareto_afqw::run_rgbd_2d_afqw(
+            &pareto_afqw::ParetoAfqwInput {
+                cfg,
+                spec,
+                manifest,
+                cal,
+                scenes: &scenes,
+                mtf_scenes,
+                setups: &setups,
+                op_points,
+                canonical_idx,
+                s1_sweeps: &sweep_trials,
+                pre_sweeps: &pre_sweep_trials,
+                kin_s1: &kin_s1_map,
+                kin_pre: &kin_pre_map,
+            },
+        )?)
+    } else {
+        None
+    };
+
     Ok((
         BenchmarkParetoReport {
             benchmark_id: "rgbd_2d".to_string(),
@@ -5369,6 +5440,7 @@ fn run_rgbd_2d_pareto(
         },
         vision_sha,
         vision_detected,
+        afqw_live,
     ))
 }
 
@@ -5819,6 +5891,19 @@ pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError
             "--ablate cumulative lever sweeps are forbidden on sealed holdout",
         ));
     }
+    if cfg.afqw.is_any() && cfg.split == ParetoSplit::Holdout {
+        return Err(ParetoError::Afqw(
+            crate::afqw_eval::AfqwEvalError::HoldoutForbidden,
+        ));
+    }
+    if cfg.afqw.is_any() && cfg.benchmark == ParetoBenchmark::Regimes {
+        return Err(ParetoError::InvalidConfig(
+            "--afqw-* live pixel-to-pulse evaluation requires --benchmark 2d or both",
+        ));
+    }
+    if cfg.afqw.is_any() {
+        let _ = crate::afqw_eval::AfqwHeadBundle::load(&cfg.afqw)?;
+    }
     let op_points = cfg.resolve_operating_points()?;
     let spec = CameraModel::Kb636.spec();
     let mut eff_cfg = cfg.clone();
@@ -5881,23 +5966,25 @@ pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError
 
     let headline = compute_headline_67p_anchor(&spec, eff_cfg.base_seed, eff_cfg.frontier_tune);
 
-    let (rgbd_2d, split_sha, cal_sha, vision_sha, vision_detected) = match eff_cfg.benchmark {
-        ParetoBenchmark::Rgbd2d | ParetoBenchmark::Both => {
-            let manifest = DataManifest::load(eff_cfg.data_dir.join("manifest.json"))
-                .map_err(RgbdEvalError::from)?;
-            let cal = load_verified_calibration(&eff_cfg.data_dir, &manifest)?;
-            let (rep, vsha, vdet) =
-                run_rgbd_2d_pareto(&eff_cfg, &spec, &manifest, &cal, &op_points)?;
-            (
-                Some(rep),
-                Some(manifest.split_policy.split_lock_sha256),
-                Some(manifest.sensor_noise_calibration.sha256),
-                vsha,
-                Some(vdet),
-            )
-        }
-        ParetoBenchmark::Regimes => (None, None, None, None, None),
-    };
+    let (rgbd_2d, split_sha, cal_sha, vision_sha, vision_detected, afqw_live) =
+        match eff_cfg.benchmark {
+            ParetoBenchmark::Rgbd2d | ParetoBenchmark::Both => {
+                let manifest = DataManifest::load(eff_cfg.data_dir.join("manifest.json"))
+                    .map_err(RgbdEvalError::from)?;
+                let cal = load_verified_calibration(&eff_cfg.data_dir, &manifest)?;
+                let (rep, vsha, vdet, afqw_rep) =
+                    run_rgbd_2d_pareto(&eff_cfg, &spec, &manifest, &cal, &op_points)?;
+                (
+                    Some(rep),
+                    Some(manifest.split_policy.split_lock_sha256),
+                    Some(manifest.sensor_noise_calibration.sha256),
+                    vsha,
+                    Some(vdet),
+                    afqw_rep,
+                )
+            }
+            ParetoBenchmark::Regimes => (None, None, None, None, None, None),
+        };
 
     let regimes_14 = match eff_cfg.benchmark {
         ParetoBenchmark::Regimes | ParetoBenchmark::Both => {
@@ -5936,6 +6023,7 @@ pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError
         headline_67p_anchor: headline,
         rgbd_2d,
         regimes_14,
+        afqw_live,
     })
 }
 

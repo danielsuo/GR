@@ -64,3 +64,45 @@ impl FloatExt for f64 {
         libm::pow(self, n)
     }
 }
+
+/// Deterministic `libm`-backed `exp(x)` for `f32` (identical across `std` and `no_std`).
+#[inline]
+pub fn exp_f32(x: f32) -> f32 {
+    libm::expf(x)
+}
+
+/// Deterministic `libm`-backed natural log `ln(x)` for `f32`.
+#[inline]
+pub fn ln_f32(x: f32) -> f32 {
+    libm::logf(x)
+}
+
+/// Deterministic `libm`-backed `sqrt(x)` for `f32`.
+#[inline]
+pub fn sqrt_f32(x: f32) -> f32 {
+    libm::sqrtf(x)
+}
+
+/// Deterministic `libm`-backed `tanh(x)` for `f32`.
+#[inline]
+pub fn tanh_f32(x: f32) -> f32 {
+    libm::tanhf(x)
+}
+
+/// Deterministic `libm`-backed `exp(x)` for `f64` (identical across `std` and `no_std`).
+#[inline]
+pub fn exp_f64(x: f64) -> f64 {
+    libm::exp(x)
+}
+
+/// Deterministic `libm`-backed natural log `ln(x)` for `f64`.
+#[inline]
+pub fn ln_f64(x: f64) -> f64 {
+    libm::log(x)
+}
+
+/// Deterministic `libm`-backed `ln(Gamma(x))` for `f64` (used for Student-t normalization).
+#[inline]
+pub fn lgamma_f64(x: f64) -> f64 {
+    libm::lgamma(x)
+}

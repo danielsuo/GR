@@ -1125,11 +1125,17 @@ fn interp_tap(taps: &[f32; PHASE_CORR_TAPS], valid_mask: u64, center: isize, lag
     }
 }
 
+mod afqw;
 #[cfg(feature = "alloc")]
 mod controller;
 #[cfg(feature = "alloc")]
 mod frame;
 
+pub use afqw::{
+    expected_laplace_dist_gain_um, AfqwFusionConfig, AfqwFusionDecision, AfqwFusionStats,
+    AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation, AfqwSceneSignature, HeteroscedasticUpdate,
+    AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS,
+};
 #[cfg(feature = "alloc")]
 pub use controller::BayesAfController;
 
