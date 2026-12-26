@@ -12,6 +12,7 @@ pub mod profile_loader;
 mod rng;
 mod sensor;
 mod stats2d;
+pub mod whole_system;
 
 pub use gr_af_core::{
     plan_canonical_near_via, profiles, ActuatorKind, ActuatorSpec, AfCommand, AfController,

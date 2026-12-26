@@ -12,6 +12,7 @@ pub mod oracles;
 pub mod pareto;
 pub mod profile_eval;
 mod vision_af;
+pub mod whole_system;
 
 pub use afqw_eval::{
     AfqwAlphaPoint, AfqwEvalError, AfqwFusionPreset, AfqwGroupDiag, AfqwHeadBundle,

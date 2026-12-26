@@ -389,6 +389,57 @@ enum Command {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+
+    /// Run the camera-agnostic whole-system multi-frame AF-S / AF-C / Full-Press Snap & battery benchmark.
+    WholeSystem {
+        /// Camera preset ID, `all` (all 8 built-in profiles), or path to a `.toml` profile.
+        #[arg(long, default_value = "all")]
+        camera: String,
+
+        /// Locked dataset split (`train` or `val`; `holdout` fails closed with `HoldoutForbidden`).
+        #[arg(long, value_enum, default_value_t = CliParetoSplit::Val)]
+        split: CliParetoSplit,
+
+        /// Directory containing `manifest.json` (and `cache/rgbd/` unless `--manifest-only`).
+        #[arg(long, default_value = "data")]
+        data_dir: PathBuf,
+
+        /// Offline mode: use `<data-dir>/manifest.json` metadata without reading cached PNG/depth files.
+        #[arg(long)]
+        manifest_only: bool,
+
+        /// Sequences per (camera, scenario, shooting mode, power mode).
+        #[arg(long, default_value_t = gr_sim_eval::whole_system::DEFAULT_TRIALS_PER_SCENARIO)]
+        trials_per_scenario: usize,
+
+        /// Deterministic benchmark seed.
+        #[arg(long, default_value_t = gr_sim_eval::whole_system::DEFAULT_WHOLE_SYSTEM_SEED)]
+        seed: u64,
+
+        /// Disable per-unit backlash, phase-slope, bias, slew, and readout-jitter randomization.
+        #[arg(long)]
+        no_dr: bool,
+
+        /// Ambient temperature in degrees Celsius (applies actuator cold-temperature derating).
+        #[arg(long, default_value_t = 22.0)]
+        ambient_temp_c: f64,
+
+        /// Evaluate only the primary `zero_idle_return_home` power mode (skip the other 3).
+        #[arg(long)]
+        primary_power_only: bool,
+
+        /// Parallel worker thread count (`1..=64`).
+        #[arg(long, default_value_t = gr_sim_eval::whole_system::DEFAULT_WHOLE_SYSTEM_THREADS)]
+        threads: usize,
+
+        /// Optional path to write deterministic JSON scorecard report.
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+
+        /// Optional path to write plain-English Markdown scorecard report.
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Parser)]
@@ -1045,12 +1096,114 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn run_whole_system_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+    use gr_sim_camera::whole_system::PowerMode;
+    use gr_sim_eval::whole_system::{
+        format_whole_system_markdown, run_whole_system_benchmark, SceneSource, WholeSystemConfig,
+        WholeSystemError,
+    };
+    use gr_sim_world::DatasetSplit;
+
+    let Command::WholeSystem {
+        camera,
+        split,
+        data_dir,
+        manifest_only,
+        trials_per_scenario,
+        seed,
+        no_dr,
+        ambient_temp_c,
+        primary_power_only,
+        threads,
+        out_json,
+        out_md,
+    } = cmd
+    else {
+        unreachable!("run_whole_system_cli called with non-WholeSystem command");
+    };
+
+    // Fail closed on `--split holdout` BEFORE any filesystem read (including camera TOML or manifest).
+    let ds_split = match split {
+        CliParetoSplit::Train => DatasetSplit::Train,
+        CliParetoSplit::Val => DatasetSplit::Val,
+        CliParetoSplit::Holdout => return Err(Box::new(WholeSystemError::HoldoutForbidden)),
+    };
+
+    let cameras = if camera.trim().eq_ignore_ascii_case("all") {
+        gr_af_core::profiles::ALL.iter().map(|p| **p).collect()
+    } else {
+        vec![load_camera_profile(&camera)?]
+    };
+
+    let scene_source = if manifest_only {
+        SceneSource::ManifestMetadata {
+            manifest_path: data_dir.join("manifest.json"),
+        }
+    } else {
+        SceneSource::RealRgbdCache { data_dir }
+    };
+
+    let power_modes = if primary_power_only {
+        vec![PowerMode::ZeroIdleReturnHome]
+    } else {
+        PowerMode::ALL.to_vec()
+    };
+
+    let cfg = WholeSystemConfig {
+        split: ds_split,
+        scene_source,
+        cameras,
+        trials_per_scenario,
+        seed,
+        domain_randomization: !no_dr,
+        ambient_temp_c,
+        primary_power_mode: PowerMode::ZeroIdleReturnHome,
+        power_modes,
+        threads,
+        ..WholeSystemConfig::default()
+    };
+
+    let t0 = Instant::now();
+    let report = run_whole_system_benchmark(&cfg)?;
+    let md = format_whole_system_markdown(&report);
+    print!("{md}");
+    println!(
+        "\nWhole-system benchmark (split={}, source={}, trials={}) completed in {:.3} s",
+        report.split,
+        report.scene_source,
+        report.total_trials_executed,
+        t0.elapsed().as_secs_f64()
+    );
+    if let Some(path) = &out_json {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, serde_json::to_string_pretty(&report)?)?;
+        println!(
+            "Wrote deterministic JSON whole-system report to {}",
+            path.display()
+        );
+    }
+    if let Some(path) = &out_md {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, md)?;
+        println!(
+            "Wrote plain-English Markdown scorecard to {}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if let Some(cmd) = args.command {
         return match cmd {
             Command::Pareto { .. } => run_pareto_cli(cmd),
             Command::Profile { .. } => run_profile_cli(cmd),
+            Command::WholeSystem { .. } => run_whole_system_cli(cmd),
             other => run_rgbd_cli(other),
         };
     }
