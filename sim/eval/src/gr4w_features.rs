@@ -341,12 +341,16 @@ fn rect_mean_std(y: &[f32], w: usize, x0: usize, y0: usize, x1: usize, y1: usize
 /// height to at least `0.02` to match `scenenet_u_pipeline.py`.
 #[inline]
 pub fn roi_xyxy_to_xywh(bbox_xyxy: [f64; 4]) -> [f32; 4] {
-    let [x0, y0, x1, y1] = bbox_xyxy;
+    let san = |v: f64, fb: f64| if v.is_finite() { v } else { fb };
+    let x0 = san(bbox_xyxy[0], 0.0).clamp(0.0, 0.98);
+    let y0 = san(bbox_xyxy[1], 0.0).clamp(0.0, 0.98);
+    let x1 = san(bbox_xyxy[2], 1.0).clamp(0.0, 1.0);
+    let y1 = san(bbox_xyxy[3], 1.0).clamp(0.0, 1.0);
     [
         x0 as f32,
         y0 as f32,
-        (x1 - x0).max(0.02) as f32,
-        (y1 - y0).max(0.02) as f32,
+        (x1 - x0).clamp(0.02, 1.0 - x0) as f32,
+        (y1 - y0).clamp(0.02, 1.0 - y0) as f32,
     ]
 }
 
@@ -1685,6 +1689,112 @@ pub fn build_conj_policy_state_28(inp: &ConjPolicyStateInput<'_>) -> [f32; 28] {
         sc_gap,
         inp.hist.scene_bimodal.max(inp.hist.scene_spec_or_lowt),
         ((inp.snap.gain_est - 1.0) * 5.0 + inp.snap.lash_delta_steps * 0.15).clamp(-2.5, 2.5),
+    ];
+    s.map(|v| {
+        if v.is_finite() {
+            v.clamp(-3.5, 3.5) as f32
+        } else {
+            0.0
+        }
+    })
+}
+
+/// Unified 28-D state encoding for `PolicyNetS8 v3`, covering both pre-step conjugate
+/// `SP`/`DfD` commits (`bracket_lock = None`) and post-fit `ConjBracket` Lorentzian peak
+/// commits (`bracket_lock = Some(_)`), plus observable `!has_pdaf` `DfD` ambiguity/CDAF-rise
+/// regime flags and the controller's operating knob `alpha`. Strictly runtime-observable
+/// (zero ground truth, zero camera-specific constants).
+pub fn build_conj_policy_v3_state_28(
+    inp: &ConjPolicyStateInput<'_>,
+    alpha: f64,
+    regime_flags: (bool, bool, u16),
+    bracket_lock: Option<gr_af_core::ConjBracketLockInfo>,
+) -> [f32; 28] {
+    let up = inp.snap.um_per_step.max(1e-3);
+    let rc = inp.snap.r_crit_um.max(1.0);
+    let rf = inp.snap.r_fl_um.max(2.0);
+    let cur_z = inp.snap.opt_z_um;
+    let (map_z, sens_sig, p_crit, p_fl, n_obs, mode_code, csnr, ce_rat) =
+        if let Some(blk) = bracket_lock {
+            let sig = blk.sig_um.max(1e-3);
+            let pc = gr_af_core::student_t4_central_prob(rc / sig);
+            let pf = gr_af_core::student_t4_two_sided_tail(rf / sig);
+            let mc = 2.0_f64 + if blk.is_fg_tile { 0.5 } else { 0.0 }
+                - if blk.is_lo_band { 0.6 } else { 0.0 };
+            (
+                blk.z_lock_um,
+                blk.sig_um,
+                pc,
+                pf,
+                u16::from(blk.n_pts),
+                mc,
+                blk.prom_snr.max(blk.nb_snr),
+                (blk.center_edge_ratio.clamp(0.0, 2.0) - 1.0).clamp(-1.0, 1.0),
+            )
+        } else {
+            let mc = (if inp.post.has_sp { 1.0 } else { 0.0 })
+                + (if inp.post.has_dfd { -0.75 } else { 0.0 })
+                + (if inp.post.has_cdaf_peak { 1.5 } else { 0.0 });
+            (
+                inp.post.map_z_um,
+                inp.post.sensor_sigma_um,
+                inp.post.p_in_crit,
+                inp.post.p_false_lock,
+                inp.post.n_sensor_obs,
+                mc,
+                inp.cdaf_snr,
+                (inp.occ.center_edge_ratio * 2.0 - 1.0).clamp(-1.0, 1.0),
+            )
+        };
+    let sc_gap = if inp.hist.has_scene {
+        ((inp.hist.scene_fg_rel_p - map_z / up) / (rf / up).max(2.0)).clamp(-3.0, 3.0)
+    } else {
+        0.0
+    };
+    let ambig_code = (if regime_flags.0 { -1.0 } else { 0.0 })
+        + (if regime_flags.1 { 1.0 } else { 0.0 })
+        - 0.20 * f64::from(regime_flags.2.min(4));
+    let s: [f64; 28] = [
+        ((inp.ev - 1.0) / 5.0).clamp(-2.5, 2.5),
+        (f64::from(inp.hist.step) + 1.0).ln() / 2.5,
+        (inp.elapsed_ms / 200.0).clamp(0.0, 3.5),
+        (alpha.clamp(0.0, 1.0) * 2.0 - 1.0).clamp(-1.0, 1.0),
+        (inp.occ.spread_dof / 4.0).clamp(0.0, 3.5),
+        ce_rat,
+        ((map_z - cur_z) / rc).clamp(-3.5, 3.5),
+        if sens_sig.is_finite() {
+            (sens_sig / rc).clamp(0.0, 3.5)
+        } else {
+            3.5
+        },
+        if sens_sig.is_finite() {
+            (sens_sig / rf).clamp(0.0, 3.5)
+        } else {
+            3.5
+        },
+        (p_crit * 2.0 - 1.0).clamp(-1.0, 1.0),
+        (p_fl.clamp(1e-4, 0.9999).ln() / 4.0 + 1.2).clamp(-2.5, 2.5),
+        (inp.occ.lr_asym * 4.0 - 0.8).clamp(-1.0, 3.2),
+        (f64::from(n_obs) / 3.0).min(2.5),
+        mode_code.clamp(-2.0, 3.0),
+        if inp.has_pdaf { 1.0 } else { -1.0 },
+        (f64::from(inp.hist.n_sp_obs) / 3.0).min(2.5),
+        inp.hist.last_sp_valid * 2.0 - 1.0,
+        f64::from(inp.dark_stack_k.max(inp.hist.last_sp_k.max(1))).log2() / 3.0,
+        inp.hist.last_sp_alias * 2.0 - 1.0,
+        (f64::from(inp.hist.n_dfd2_obs) / 3.0).min(2.5),
+        (f64::from(inp.hist.n_dfd3_obs) / 2.0).min(2.5),
+        inp.hist.last_dfd_valid * 2.0 - 1.0,
+        ((1.0 + csnr.max(0.0)).ln() / 2.5).clamp(0.0, 3.0),
+        (inp.hv_ratio.max(1e-3).ln() * 0.5).clamp(-2.5, 2.5),
+        if inp.hist.has_scene {
+            inp.hist.scene_conf
+        } else {
+            0.0
+        },
+        sc_gap,
+        inp.hist.scene_bimodal.max(inp.hist.scene_spec_or_lowt),
+        ambig_code.clamp(-2.5, 2.5),
     ];
     s.map(|v| {
         if v.is_finite() {

@@ -184,9 +184,25 @@ pub struct ObsCalibrator {
     pub sigma_scale_zone: [f64; OBS_CAL_ROI_ZONES],
     /// Per-EV-bucket minimum conformal `sigma` floor (`>= 0`, calibrator units).
     pub sigma_floor_ev: [f64; OBS_CAL_EV_BUCKETS],
+    /// Per-ROI-zone minimum conformal `sigma` floor (`[CentralPdaf, OuterNoPdaf]`, `>= 0`,
+    /// calibrator units; guards `!has_pdaf` DR uncertainty on `Scene` and `D2-U`/`D3-U`).
+    #[serde(default)]
+    pub sigma_floor_zone: [f64; OBS_CAL_ROI_ZONES],
     /// Magnitude-proportional conformal uncertainty slope (`[0.0, 1.5]`).
     #[serde(default)]
     pub rel_sigma_slope: f64,
+    /// Optional monotone upper-tail saturation ceiling on `y_cal` (`0.0` = disabled;
+    /// `> 0.0` clamps extreme positive upper-tail runaway to OOF-supported range).
+    #[serde(default)]
+    pub upper_cap_units: f64,
+    /// Raw-prediction threshold above which `upper_tail_sigma_slope` inflates uncertainty
+    /// (`>= 0`, calibrator units; unused when `upper_tail_sigma_slope == 0.0`).
+    #[serde(default)]
+    pub upper_tail_thresh: f64,
+    /// Heteroscedastic upper-tail conformal `sigma` slope (`[0.0, 3.0]`, applied via
+    /// `hypot(sig, slope * max(0, y_raw - upper_tail_thresh))`).
+    #[serde(default)]
+    pub upper_tail_sigma_slope: f64,
     /// Conservative global OOF quantile inflation (`[0.5, 4.0]`; `>= 1.0` guards `train -> val` shift).
     pub conformal_inflate: f64,
     /// Raw-`sigma` threshold below which `tight_sigma_floor` activates (`>= 0`, guards tight-`SP` overconfidence).
@@ -228,7 +244,11 @@ impl ObsCalibrator {
             sigma_scale_ev: [1.0; OBS_CAL_EV_BUCKETS],
             sigma_scale_zone: [1.0; OBS_CAL_ROI_ZONES],
             sigma_floor_ev: [0.0; OBS_CAL_EV_BUCKETS],
+            sigma_floor_zone: [0.0; OBS_CAL_ROI_ZONES],
             rel_sigma_slope: 0.0,
+            upper_cap_units: 0.0,
+            upper_tail_thresh: 0.0,
+            upper_tail_sigma_slope: 0.0,
             conformal_inflate: 1.0,
             tight_sigma_thresh: 0.0,
             tight_sigma_floor: 0.0,
@@ -250,6 +270,12 @@ impl ObsCalibrator {
             || self.zero_preserve_units < 0.0
             || !self.rel_sigma_slope.is_finite()
             || !(0.0..=1.5).contains(&self.rel_sigma_slope)
+            || !self.upper_cap_units.is_finite()
+            || !(0.0..=20_000.0).contains(&self.upper_cap_units)
+            || !self.upper_tail_thresh.is_finite()
+            || !(0.0..=20_000.0).contains(&self.upper_tail_thresh)
+            || !self.upper_tail_sigma_slope.is_finite()
+            || !(0.0..=3.0).contains(&self.upper_tail_sigma_slope)
             || !self.conformal_inflate.is_finite()
             || !(0.5..=4.0).contains(&self.conformal_inflate)
             || !self.tight_sigma_thresh.is_finite()
@@ -293,6 +319,13 @@ impl ObsCalibrator {
         {
             return false;
         }
+        if self
+            .sigma_floor_zone
+            .iter()
+            .any(|v| !v.is_finite() || !(0.0..=2_000.0).contains(v))
+        {
+            return false;
+        }
         if self.num_knots == 1 || self.num_knots > OBS_CAL_MAX_KNOTS {
             return false;
         }
@@ -324,9 +357,16 @@ impl ObsCalibrator {
             return self.knot_y[0] + s0 * (y - self.knot_x[0]);
         }
         if y >= self.knot_x[k - 1] {
+            // Preserve legacy `[0.05, 2.0]` upper-slope clamp unless opt-in `upper_cap_units > 0.0`
+            // explicitly enables bounded/flat upper-tail extrapolation.
+            let sl_min = if self.upper_cap_units > 0.0 {
+                0.0
+            } else {
+                0.05
+            };
             let sl = ((self.knot_y[k - 1] - self.knot_y[k - 2])
                 / (self.knot_x[k - 1] - self.knot_x[k - 2]).max(1e-9))
-            .clamp(0.05, 2.0);
+            .clamp(sl_min, 2.0);
             return self.knot_y[k - 1] + sl * (y - self.knot_x[k - 1]);
         }
         for i in 1..k {
@@ -358,13 +398,19 @@ impl ObsCalibrator {
         };
         let w = (self.shrinkage * taper).clamp(0.0, 1.0);
         let mut y_cal = (1.0 - w) * y_raw + w * y_fit;
+        if self.upper_cap_units > 0.0 && self.shrinkage > 0.0 && y_cal > self.upper_cap_units {
+            y_cal = self.upper_cap_units;
+        }
         if self.non_negative && y_cal < 0.0 {
             y_cal = 0.0;
         }
 
         let sc = self.sigma_scale_ev[eb] * self.sigma_scale_zone[zb];
         let mut sig = (sig_raw * sc).hypot(self.rel_sigma_slope * y_cal.abs());
-        let mut floor = self.sigma_floor_ev[eb];
+        if self.upper_tail_sigma_slope > 0.0 && y_raw > self.upper_tail_thresh {
+            sig = sig.hypot(self.upper_tail_sigma_slope * (y_raw - self.upper_tail_thresh));
+        }
+        let mut floor = self.sigma_floor_ev[eb].max(self.sigma_floor_zone[zb]);
         if self.tight_sigma_thresh > 0.0 && sig_raw <= self.tight_sigma_thresh {
             // Smoothly blend in the tight-sigma conformal floor without a step inversion:
             // `max(sig, tight_sigma_floor)` keeps calibrated uncertainty monotone non-decreasing.
@@ -431,9 +477,108 @@ impl ObsCalibratorSet {
     }
 }
 
+/// Optional `!has_pdaf` (`outer_37` & CDAF-only camera) Platt parameters paired with
+/// [`PolicyCalibrator`] so phase-free CDAF/DfD commit and bracket decisions receive
+/// regime-specific OOF probability calibration without disturbing `has_pdaf` Platt scaling.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PolicyZonePlatt {
+    pub hit_lock_scale: f64,
+    pub hit_lock_bias: f64,
+    pub fl_lock_scale: f64,
+    pub fl_lock_bias: f64,
+    pub hit_verify_scale: f64,
+    pub hit_verify_bias: f64,
+    pub fl_verify_scale: f64,
+    pub fl_verify_bias: f64,
+    pub dt_scale: f64,
+    pub dt_bias: f64,
+    pub dt_max_ms: f64,
+    #[serde(default = "default_one")]
+    pub bracket_scale: f64,
+    #[serde(default)]
+    pub bracket_bias: f64,
+}
+
+impl Default for PolicyZonePlatt {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl PolicyZonePlatt {
+    /// Exact identity zone Platt parameters.
+    pub const fn identity() -> Self {
+        Self {
+            hit_lock_scale: 1.0,
+            hit_lock_bias: 0.0,
+            fl_lock_scale: 1.0,
+            fl_lock_bias: 0.0,
+            hit_verify_scale: 1.0,
+            hit_verify_bias: 0.0,
+            fl_verify_scale: 1.0,
+            fl_verify_bias: 0.0,
+            dt_scale: 1.0,
+            dt_bias: 0.0,
+            dt_max_ms: 220.0,
+            bracket_scale: 1.0,
+            bracket_bias: 0.0,
+        }
+    }
+
+    /// Validates all scales/biases at configuration boundaries.
+    pub fn is_valid(&self) -> bool {
+        let pos = |s: f64| s.is_finite() && (0.05..=10.0).contains(&s);
+        let bias = |b: f64| b.is_finite() && (-10.0..=10.0).contains(&b);
+        pos(self.hit_lock_scale)
+            && bias(self.hit_lock_bias)
+            && pos(self.fl_lock_scale)
+            && bias(self.fl_lock_bias)
+            && pos(self.hit_verify_scale)
+            && bias(self.hit_verify_bias)
+            && pos(self.fl_verify_scale)
+            && bias(self.fl_verify_bias)
+            && pos(self.dt_scale)
+            && bias(self.dt_bias)
+            && self.dt_max_ms.is_finite()
+            && (10.0..=1_000.0).contains(&self.dt_max_ms)
+            && pos(self.bracket_scale)
+            && bias(self.bracket_bias)
+    }
+
+    /// Maps raw 6-D `PolicyNetS8` logits to `(NeuralPolicyHint, p_prefer_bracket)`.
+    pub fn calibrate(&self, logits: &[f32; 6]) -> Option<(NeuralPolicyHint, f64)> {
+        if logits.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let p_hit_lock =
+            sigmoid_cal(self.hit_lock_scale * f64::from(logits[0]) + self.hit_lock_bias);
+        let p_fl_lock = sigmoid_cal(self.fl_lock_scale * f64::from(logits[1]) + self.fl_lock_bias);
+        let p_hit_verify =
+            sigmoid_cal(self.hit_verify_scale * f64::from(logits[2]) + self.hit_verify_bias);
+        let p_fl_verify =
+            sigmoid_cal(self.fl_verify_scale * f64::from(logits[3]) + self.fl_verify_bias);
+        let dt_frac = sigmoid_cal(self.dt_scale * f64::from(logits[4]) + self.dt_bias);
+        if !self.dt_max_ms.is_finite() || self.dt_max_ms <= 0.0 {
+            return None;
+        }
+        let dt_lo = 4.0_f64.min(self.dt_max_ms);
+        let pred_verify_dt_ms = (dt_frac * self.dt_max_ms).clamp(dt_lo, self.dt_max_ms);
+        let p_bracket = sigmoid_cal(self.bracket_scale * f64::from(logits[5]) + self.bracket_bias);
+        let hint = NeuralPolicyHint {
+            p_hit_lock,
+            p_fl_lock,
+            p_hit_verify,
+            p_fl_verify,
+            pred_verify_dt_ms,
+        };
+        hint.is_valid().then_some((hint, p_bracket))
+    }
+}
+
 /// Compact `#![no_std]` scene-grouped OOF Platt / temperature calibrator for
 /// `PolicyNetS8` raw logits `[logit_hit_lock, logit_fl_lock, logit_hit_verify,
-/// logit_fl_verify, logit_verify_dt, logit_prefer_bracket]`.
+/// logit_fl_verify, logit_verify_dt, logit_prefer_bracket]`, with optional
+/// `has_pdaf`-conditioned `!has_pdaf` branch (`no_pdaf`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PolicyCalibrator {
     /// Platt slope (`1 / T`) and intercept for `p_hit_lock`.
@@ -458,6 +603,10 @@ pub struct PolicyCalibrator {
     pub bracket_scale: f64,
     #[serde(default)]
     pub bracket_bias: f64,
+    /// Optional `!has_pdaf` (`outer_37` / CDAF-only) OOF Platt branch; when `None`,
+    /// [`Self::calibrate_for_zone`] uses the primary Platt parameters identically for both zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_pdaf: Option<PolicyZonePlatt>,
 }
 
 const fn default_one() -> f64 {
@@ -501,57 +650,55 @@ impl PolicyCalibrator {
             dt_max_ms: 220.0,
             bracket_scale: 1.0,
             bracket_bias: 0.0,
+            no_pdaf: None,
         }
     }
 
-    /// Validates all Platt scales/biases at configuration boundaries.
+    #[inline]
+    const fn primary_platt(&self) -> PolicyZonePlatt {
+        PolicyZonePlatt {
+            hit_lock_scale: self.hit_lock_scale,
+            hit_lock_bias: self.hit_lock_bias,
+            fl_lock_scale: self.fl_lock_scale,
+            fl_lock_bias: self.fl_lock_bias,
+            hit_verify_scale: self.hit_verify_scale,
+            hit_verify_bias: self.hit_verify_bias,
+            fl_verify_scale: self.fl_verify_scale,
+            fl_verify_bias: self.fl_verify_bias,
+            dt_scale: self.dt_scale,
+            dt_bias: self.dt_bias,
+            dt_max_ms: self.dt_max_ms,
+            bracket_scale: self.bracket_scale,
+            bracket_bias: self.bracket_bias,
+        }
+    }
+
+    /// Validates all Platt scales/biases (including optional `no_pdaf`) at configuration boundaries.
     pub fn is_valid(&self) -> bool {
-        let pos = |s: f64| s.is_finite() && (0.05..=10.0).contains(&s);
-        let bias = |b: f64| b.is_finite() && (-10.0..=10.0).contains(&b);
-        pos(self.hit_lock_scale)
-            && bias(self.hit_lock_bias)
-            && pos(self.fl_lock_scale)
-            && bias(self.fl_lock_bias)
-            && pos(self.hit_verify_scale)
-            && bias(self.hit_verify_bias)
-            && pos(self.fl_verify_scale)
-            && bias(self.fl_verify_bias)
-            && pos(self.dt_scale)
-            && bias(self.dt_bias)
-            && self.dt_max_ms.is_finite()
-            && (10.0..=1_000.0).contains(&self.dt_max_ms)
-            && pos(self.bracket_scale)
-            && bias(self.bracket_bias)
+        self.primary_platt().is_valid()
+            && self.no_pdaf.as_ref().is_none_or(PolicyZonePlatt::is_valid)
     }
 
     /// Maps raw 6-D `PolicyNetS8` logits to `(NeuralPolicyHint, p_prefer_bracket)`
     /// (with expected refine hit gain `p_hit_verify - p_hit_lock`).
     pub fn calibrate(&self, logits: &[f32; 6]) -> Option<(NeuralPolicyHint, f64)> {
-        if logits.iter().any(|v| !v.is_finite()) {
-            return None;
+        self.primary_platt().calibrate(logits)
+    }
+
+    /// Regime-conditioned mapping using runtime-observable `has_pdaf`: applies
+    /// `self.no_pdaf` when `!has_pdaf` and configured, otherwise [`Self::calibrate`].
+    #[inline]
+    pub fn calibrate_for_zone(
+        &self,
+        logits: &[f32; 6],
+        has_pdaf: bool,
+    ) -> Option<(NeuralPolicyHint, f64)> {
+        if !has_pdaf {
+            if let Some(ref np) = self.no_pdaf {
+                return np.calibrate(logits);
+            }
         }
-        let p_hit_lock =
-            sigmoid_cal(self.hit_lock_scale * f64::from(logits[0]) + self.hit_lock_bias);
-        let p_fl_lock = sigmoid_cal(self.fl_lock_scale * f64::from(logits[1]) + self.fl_lock_bias);
-        let p_hit_verify =
-            sigmoid_cal(self.hit_verify_scale * f64::from(logits[2]) + self.hit_verify_bias);
-        let p_fl_verify =
-            sigmoid_cal(self.fl_verify_scale * f64::from(logits[3]) + self.fl_verify_bias);
-        let dt_frac = sigmoid_cal(self.dt_scale * f64::from(logits[4]) + self.dt_bias);
-        if !self.dt_max_ms.is_finite() || self.dt_max_ms <= 0.0 {
-            return None;
-        }
-        let dt_lo = 4.0_f64.min(self.dt_max_ms);
-        let pred_verify_dt_ms = (dt_frac * self.dt_max_ms).clamp(dt_lo, self.dt_max_ms);
-        let p_bracket = sigmoid_cal(self.bracket_scale * f64::from(logits[5]) + self.bracket_bias);
-        let hint = NeuralPolicyHint {
-            p_hit_lock,
-            p_fl_lock,
-            p_hit_verify,
-            p_fl_verify,
-            pred_verify_dt_ms,
-        };
-        hint.is_valid().then_some((hint, p_bracket))
+        self.calibrate(logits)
     }
 }
 
@@ -681,5 +828,75 @@ mod tests {
         assert!(ht.pred_verify_dt_ms > 0.0 && ht.pred_verify_dt_ms <= 1.5);
         pc.fl_lock_scale = -0.1;
         assert!(!pc.is_valid());
+    }
+
+    #[test]
+    fn upper_tail_debias_zone_floor_and_has_pdaf_policy_calibrator() {
+        let mut sc = ObsCalibrator {
+            shrinkage: 0.96,
+            non_negative: true,
+            num_knots: 4,
+            sigma_floor_ev: [80.0, 95.0, 120.0],
+            sigma_floor_zone: [80.0, 145.0],
+            upper_cap_units: 750.0,
+            upper_tail_thresh: 500.0,
+            upper_tail_sigma_slope: 0.55,
+            conformal_inflate: 1.05,
+            ..ObsCalibrator::default()
+        };
+        sc.knot_x[..4].copy_from_slice(&[0.0, 250.0, 650.0, 1_800.0]);
+        sc.knot_y[..4].copy_from_slice(&[40.0, 160.0, 480.0, 480.0]);
+        assert!(sc.is_valid());
+        // Upper-tail runaway (3,200 um) is compressed below upper_cap_units with wide sigma.
+        let (y_hi, s_hi) = sc.apply(3_200.0, 600.0, &ctx(-3.0, false)).unwrap();
+        let (y_md, s_md) = sc.apply(300.0, 110.0, &ctx(4.0, true)).unwrap();
+        assert!(y_hi <= 750.0 && y_hi >= y_md);
+        assert!(s_hi > 1_500.0 && s_hi > s_md * 4.0);
+        // OuterNoPdaf sigma_floor_zone raises small-sigma floor strictly above CentralPdaf.
+        let (_, s_c) = sc.apply(200.0, 30.0, &ctx(6.0, true)).unwrap();
+        let (_, s_o) = sc.apply(200.0, 30.0, &ctx(6.0, false)).unwrap();
+        assert!(s_o > s_c && s_o >= 145.0 * 1.05);
+
+        let pcal = PolicyCalibrator {
+            fl_lock_scale: 0.70,
+            fl_lock_bias: -0.10,
+            no_pdaf: Some(PolicyZonePlatt {
+                fl_lock_scale: 0.95,
+                fl_lock_bias: 0.45,
+                ..PolicyZonePlatt::identity()
+            }),
+            ..PolicyCalibrator::identity()
+        };
+        assert!(pcal.is_valid());
+        let (hp, _) = pcal.calibrate_for_zone(&[0.0; 6], true).unwrap();
+        let (hnp, _) = pcal.calibrate_for_zone(&[0.0; 6], false).unwrap();
+        assert!(hp.p_fl_lock < 0.5 && hnp.p_fl_lock > 0.6);
+        let id = PolicyCalibrator::identity();
+        assert_eq!(
+            id.calibrate_for_zone(&[0.3, -0.7, 0.5, -1.2, 0.1, -0.4], false),
+            id.calibrate(&[0.3, -0.7, 0.5, -1.2, 0.1, -0.4])
+        );
+        let bad = PolicyCalibrator {
+            no_pdaf: Some(PolicyZonePlatt {
+                fl_lock_bias: f64::NAN,
+                ..PolicyZonePlatt::identity()
+            }),
+            ..PolicyCalibrator::identity()
+        };
+        assert!(!bad.is_valid());
+
+        // Legacy (`upper_cap_units == 0.0`) flat final knot preserves `0.05` min upper slope;
+        // opt-in `upper_cap_units > 0.0` allows exact `0.0` flat upper-tail extrapolation.
+        let mut legacy = ObsCalibrator {
+            shrinkage: 1.0,
+            num_knots: 3,
+            ..ObsCalibrator::identity()
+        };
+        legacy.knot_x[..3].copy_from_slice(&[0.0, 50.0, 100.0]);
+        legacy.knot_y[..3].copy_from_slice(&[20.0, 50.0, 50.0]);
+        assert!((legacy.apply(200.0, 10.0, &ctx(4.0, true)).unwrap().0 - 55.0).abs() < 1e-9);
+        let mut capped = legacy;
+        capped.upper_cap_units = 100.0;
+        assert!((capped.apply(200.0, 10.0, &ctx(4.0, true)).unwrap().0 - 50.0).abs() < 1e-9);
     }
 }

@@ -495,6 +495,10 @@ fn run_bayes_live_episode(
         }
         if v.park_mode != gr_af_core::PreS1ParkMode::Off {
             ctrl.set_pre_s1_park(v.park_mode);
+            if v.use_h3_pre {
+                let _ =
+                    ctrl.set_pre_s1_shrinkage(Some(gr_af_core::PreS1ShrinkageConfig::balanced()));
+            }
         }
         if v.online_dr_cal {
             ctrl.set_online_dr_cal(true);
@@ -1431,6 +1435,22 @@ where
     let sat_s1_v3_hv = has_v3_s1.then(|| compute_hv_summary(&sat_s1_v3_coords, PROFILE_REF_P95_MS));
     let sat_pre3_hv =
         (has_v3_s1 || has_v3_pre).then(|| compute_hv_summary(&sat_pre3_coords, PROFILE_REF_P95_MS));
+    let mut p4_shrunk_coords = Vec::new();
+    for vr in &v_reports {
+        if vr.variant_id.starts_with("h3_scene_pre_s1_shrunk_")
+            || vr.variant_id.starts_with("h3_scene_pre_s1_conj_shrunk_")
+        {
+            p4_shrunk_coords.extend(vr.points.iter().map(|p| p.hv_coord()));
+        }
+    }
+    let afqw_p4_shrunk_hv = (!p4_shrunk_coords.is_empty())
+        .then(|| compute_hv_summary(&p4_shrunk_coords, PROFILE_REF_P95_MS));
+    let sat_pre3_union_p4_hv =
+        ((has_v3_s1 || has_v3_pre) && !p4_shrunk_coords.is_empty()).then(|| {
+            let mut u = sat_pre3_coords;
+            u.extend(p4_shrunk_coords);
+            compute_hv_summary(&u, PROFILE_REF_P95_MS)
+        });
 
     Ok(AfqwProfileSuiteReport {
         suite_id: sctx.suite_id.to_owned(),
@@ -1443,6 +1463,8 @@ where
         sat_pre2_hv,
         sat_s1_v3_hv,
         sat_pre3_hv,
+        afqw_p4_shrunk_hv,
+        sat_pre3_union_p4_hv,
         variants: v_reports,
         diagnostics: summarize_diagnostics(&diags),
         total_trials_audited: total_audited,
@@ -1795,6 +1817,11 @@ pub fn benchmark_camera_profile_pareto_with_afqw_v3(
     variants.extend(AfqwVariantSpec::classical_ext(
         ext.park_modes,
         ext.online_dr_cal,
+        ext.conj_bracket,
+    ));
+    variants.extend(AfqwVariantSpec::scene_shrunk_ext(
+        afqw.bundle.has_scene(),
+        ext.park_modes,
         ext.conj_bracket,
     ));
     let ap = profile

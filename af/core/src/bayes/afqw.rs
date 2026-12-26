@@ -970,35 +970,97 @@ impl BayesAfController {
         };
         let b_eff = obs.sigma_cal_um.hypot(lash_sig);
         let max_sig = cfg.pre_s1_max_sigma_um.min(0.40 * stroke);
+        let cur_z = self.opt_z_um();
+        let raw_target_z = (cur_z + obs.mu_defocus_um).clamp(z_min, z_max);
+
+        // Opt-in empirical-Bayes shrinkage toward active `PreS1ParkPrior` (default off:
+        // `resolve_pre_s1_scene_shrinkage` returns `None` unless both `PreS1ParkMode != Off`
+        // and `PreS1ShrinkageConfig` are attached).
+        let shrunk = self.resolve_pre_s1_scene_shrinkage(
+            raw_target_z,
+            b_eff,
+            max_sig,
+            super::park::PreS1SceneQuality::UNIT,
+            has_pd,
+            cfg.pre_s1_min_saved_ms_per_extra_mwh,
+        );
+        if let Some(sr) = shrunk {
+            if !sr.used_scene {
+                // Keep causal pan/scene-jump anchors active while falling back to the
+                // exact zero-FLOP optics resting prior (never injecting a noisy rejected
+                // H3 soft prior into on-S1 belief).
+                if let Some(ref mut st) = self.afqw {
+                    if let Some(sig) = obs.scene_sig {
+                        st.last_scene_sig = Some(sig);
+                    }
+                    if ev.is_finite() {
+                        st.last_pre_s1_ev = Some(ev);
+                    }
+                    if mean_luma.is_finite() {
+                        st.last_pre_s1_luma = Some(mean_luma);
+                    }
+                }
+                let (cmd, dec) = self.eval_pre_s1_park_core(has_pd, t_ms, frame_dt_ms);
+                if cmd.is_some() {
+                    if let Some(ref mut pk) = self.park {
+                        pk.stats.scene_fallback_parks =
+                            pk.stats.scene_fallback_parks.saturating_add(1);
+                    }
+                }
+                return self.record_pre_s1_decision(cmd, dec);
+            }
+        }
+
         if b_eff > max_sig {
             return self.record_pre_s1_decision(None, AfqwFusionDecision::SigmaTooWide);
         }
 
         // Uniform-stroke MAD is `stroke / 4`; require genuine posterior contraction.
         let prior_mad = (0.25 * stroke).max(self.r_std_um);
-        let info_gain_nats = ln_f64(prior_mad / b_eff.max(1.0));
+        let (target_z, b_use, used_shrunk) = match shrunk {
+            Some(sr) if sr.used_scene => (
+                (z_min + sr.target_z_um).clamp(z_min, z_max),
+                sr.b_eff_um,
+                true,
+            ),
+            _ => (raw_target_z, b_eff, false),
+        };
+        let info_gain_nats = ln_f64(prior_mad / b_use.max(1.0));
         if info_gain_nats < cfg.pre_s1_min_info_gain_nats {
+            if used_shrunk {
+                let (cmd, dec) = self.eval_pre_s1_park_core(has_pd, t_ms, frame_dt_ms);
+                if cmd.is_some() {
+                    if let Some(ref mut pk) = self.park {
+                        pk.stats.scene_fallback_parks =
+                            pk.stats.scene_fallback_parks.saturating_add(1);
+                    }
+                }
+                return self.record_pre_s1_decision(cmd, dec);
+            }
             return self.record_pre_s1_decision(None, AfqwFusionDecision::UninformativeVsPosterior);
         }
         // Never let a coarser monocular H3_scene prior override an already-sharp
         // classical PDAF posterior (e.g. lens already sitting inside PDAF deadband).
         if has_pd {
             let s = self.posterior_summary();
-            if s.peak_llr_nats >= 2.0 && s.local_sigma_um < 0.75 * b_eff {
+            if s.peak_llr_nats >= 2.0 && s.local_sigma_um < 0.75 * b_use {
                 return self
                     .record_pre_s1_decision(None, AfqwFusionDecision::ClassicalPhasePreferred);
             }
         }
 
-        let cur_z = self.opt_z_um();
-        let target_z = (cur_z + obs.mu_defocus_um).clamp(z_min, z_max);
         // Record soft, non-locking prior & scene anchor even if the slew stays inside deadband.
         if let Some(ref mut st) = self.afqw {
             if cfg.retain_pre_s1_soft_prior {
+                let sc_use = if used_shrunk && b_eff > 1e-6 {
+                    obs.scale_um.hypot(lash_sig) * (b_use / b_eff)
+                } else {
+                    obs.scale_um.hypot(lash_sig)
+                };
                 st.pre_s1_prior = Some(SoftPrior {
                     z_um: target_z,
-                    b_eff_um: b_eff,
-                    scale_um: obs.scale_um.hypot(lash_sig),
+                    b_eff_um: b_use,
+                    scale_um: sc_use.max(1e-3),
                     likelihood: obs.likelihood,
                 });
                 st.pre_s1_flushed = false;
@@ -1016,7 +1078,7 @@ impl BayesAfController {
 
         let (cmd, dec) = self.eval_pre_s1_laplace_move(LaplaceMoveReq {
             target_z_um: target_z,
-            b_eff_um: b_eff,
+            b_eff_um: b_use,
             min_snr_dz: cfg.pre_s1_min_snr_dz,
             min_deadband_dof: cfg.pre_s1_min_deadband_dof,
             min_saved_ms_per_extra_mwh: cfg.pre_s1_min_saved_ms_per_extra_mwh,
@@ -1028,6 +1090,11 @@ impl BayesAfController {
         if cmd.is_some() {
             if let Some(ref mut st) = self.afqw {
                 st.pre_s1_moved_by_afqw = true;
+            }
+            if used_shrunk {
+                if let Some(ref mut pk) = self.park {
+                    pk.stats.scene_shrunk_moves = pk.stats.scene_shrunk_moves.saturating_add(1);
+                }
             }
         }
         self.record_pre_s1_decision(cmd, dec)
@@ -1772,7 +1839,204 @@ impl BayesAfController {
         }
         self.record_pre_s1_decision(cmd, dec)
     }
+}
 
+/// Typed request for [`BayesAfController::observe_pre_s1_scene_shrunk`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy)]
+pub struct PreS1SceneMoveReq<'a> {
+    pub obs: &'a AfqwObservation,
+    pub fobs: &'a AfFrameObs,
+    pub quality: super::park::PreS1SceneQuality,
+    pub scene_valid: bool,
+    pub min_snr_dz: f64,
+    pub min_deadband_dof: f64,
+    pub record_soft_prior: bool,
+}
+
+#[cfg(feature = "alloc")]
+impl BayesAfController {
+    /// Evaluates a pre-S1 monocular `Scene` slew with empirical-Bayes shrinkage toward
+    /// the controller's active [`super::park::PreS1ParkMode`] optics prior (when both
+    /// `PreS1ParkMode != Off` and [`super::park::PreS1ShrinkageConfig`] are active).
+    ///
+    /// When `Scene` is valid and passes the precision & Laplace/DoF + marginal-energy
+    /// utility gates over `z_park_um`, slews to the precision-shrunk target; otherwise
+    /// falls back cleanly to `z_park_um` through the exact same duty-capped Laplace
+    /// energy deadband. When shrinkage is not configured, delegates bit-identically to
+    /// [`Self::observe_pre_s1_neural_move`].
+    pub fn observe_pre_s1_scene_shrunk(
+        &mut self,
+        req: PreS1SceneMoveReq<'_>,
+    ) -> (
+        Option<PreTriggerMotorCmd>,
+        AfqwFusionDecision,
+        Option<super::park::PreS1ShrinkageResult>,
+    ) {
+        if self.pre_s1_shrinkage().is_none() {
+            if !req.scene_valid {
+                return (None, AfqwFusionDecision::SigmaTooWide, None);
+            }
+            let (c, d) = self.observe_pre_s1_neural_move(
+                req.obs,
+                req.fobs,
+                req.min_snr_dz,
+                req.min_deadband_dof,
+                req.record_soft_prior,
+            );
+            return (c, d, None);
+        }
+        let Some((cfg, guard, n_mv)) = self
+            .afqw
+            .as_ref()
+            .and_then(|s| s.guard.map(|g| (s.cfg, g, s.pre_s1_neural_moves)))
+        else {
+            return (None, AfqwFusionDecision::Disabled, None);
+        };
+        if !self.cfg.pre_s1_enabled() {
+            return (None, AfqwFusionDecision::PreS1Disabled, None);
+        }
+        if n_mv >= guard.max_pre_s1_moves || self.pre_s1.moved_this_cycle {
+            return (None, AfqwFusionDecision::AlreadyMoved, None);
+        }
+        let obs = req.obs;
+        let fobs = req.fobs;
+        if obs.head != AfqwHeadKind::Scene {
+            return (None, AfqwFusionDecision::WrongHeadForPreS1, None);
+        }
+        if obs.uses_phase {
+            return (None, AfqwFusionDecision::PhaseLeakage, None);
+        }
+        let omega = if self.profile.imu().present {
+            fobs.gyro_omega_rad_s()
+        } else {
+            0.0
+        };
+        if let Some(reason) =
+            self.check_afqw_scene_continuity(omega, fobs.obs.ev, fobs.obs.cdaf.luma, obs.scene_sig)
+        {
+            return (None, reason, None);
+        }
+        self.sync_pose(fobs.obs.commanded_pulse, fobs.obs.motor_dir);
+        let has_pd = self.profile.phase_detect().is_present() && obs.in_pdaf_region;
+        let lash_sig = if self.seated_flank > 0 {
+            0.0
+        } else {
+            self.pose_lash_sigma_um()
+        };
+        let z_min = self.posterior.z_min_um();
+        let z_max = self.posterior.z_max_um();
+        let (z_cand, b_cand) = if req.scene_valid && obs.is_valid() {
+            (
+                (self.opt_z_um() + obs.mu_defocus_um).clamp(z_min, z_max),
+                obs.sigma_cal_um.hypot(lash_sig),
+            )
+        } else {
+            (f64::NAN, f64::INFINITY)
+        };
+        let Some(sr) = self.resolve_pre_s1_scene_shrinkage(
+            z_cand,
+            b_cand,
+            cfg.pre_s1_max_sigma_um,
+            req.quality,
+            has_pd,
+            cfg.pre_s1_min_saved_ms_per_extra_mwh,
+        ) else {
+            return (None, AfqwFusionDecision::InvalidValue, None);
+        };
+        if let Some(ref mut st) = self.afqw {
+            if sr.used_scene && req.record_soft_prior && cfg.retain_pre_s1_soft_prior {
+                let sc_use = if b_cand.is_finite() && b_cand > 1e-6 {
+                    obs.scale_um.hypot(lash_sig) * (sr.b_eff_um / b_cand)
+                } else {
+                    sr.b_eff_um
+                };
+                st.pre_s1_prior = Some(SoftPrior {
+                    z_um: (z_min + sr.target_z_um).clamp(z_min, z_max),
+                    b_eff_um: sr.b_eff_um,
+                    scale_um: sc_use.max(1e-3),
+                    likelihood: obs.likelihood,
+                });
+                st.pre_s1_flushed = false;
+            }
+            if let Some(sig) = obs.scene_sig {
+                st.last_scene_sig = Some(sig);
+            }
+            if fobs.obs.ev.is_finite() {
+                st.last_pre_s1_ev = Some(fobs.obs.ev);
+            }
+            if fobs.obs.cdaf.luma.is_finite() {
+                st.last_pre_s1_luma = Some(fobs.obs.cdaf.luma);
+            }
+        }
+        let target_z = (z_min + sr.target_z_um).clamp(z_min, z_max);
+        let b_use = if sr.used_scene {
+            sr.b_eff_um
+        } else {
+            sr.b_eff_um.hypot(lash_sig)
+        };
+        let bcfg = AfqwFusionConfig::balanced();
+        if !sr.used_scene {
+            let stroke = (z_max - z_min).max(50.0);
+            let prior_mad = (0.25 * stroke).max(self.r_std_um);
+            if b_use > 0.40 * stroke
+                || ln_f64(prior_mad / b_use.max(1.0)) < bcfg.pre_s1_min_info_gain_nats
+            {
+                let (c, d) =
+                    self.record_pre_s1_decision(None, AfqwFusionDecision::UninformativeVsPosterior);
+                return (c, d, Some(sr));
+            }
+        }
+        let (cmd, dec) = self.eval_pre_s1_laplace_move(LaplaceMoveReq {
+            target_z_um: target_z,
+            b_eff_um: b_use,
+            min_snr_dz: if sr.used_scene {
+                req.min_snr_dz
+            } else {
+                bcfg.pre_s1_min_snr_dz
+            },
+            min_deadband_dof: if sr.used_scene {
+                req.min_deadband_dof
+            } else {
+                bcfg.pre_s1_min_deadband_dof
+            },
+            min_saved_ms_per_extra_mwh: if sr.used_scene {
+                cfg.pre_s1_min_saved_ms_per_extra_mwh
+            } else {
+                bcfg.pre_s1_min_saved_ms_per_extra_mwh
+            },
+            seat_max_sigma_dof: if sr.used_scene {
+                cfg.pre_s1_seat_max_sigma_dof
+            } else {
+                bcfg.pre_s1_seat_max_sigma_dof
+            },
+            has_pd,
+            t_ms: fobs.obs.timestamp_ms,
+            frame_dt_ms: fobs.obs.frame_dt_ms.clamp(2.0, 200.0),
+        });
+        if cmd.is_some() {
+            if let Some(ref mut pk) = self.park {
+                if sr.used_scene {
+                    pk.stats.scene_shrunk_moves = pk.stats.scene_shrunk_moves.saturating_add(1);
+                } else {
+                    pk.moved_by_park = true;
+                    pk.flushed = false;
+                    pk.stats.park_moves = pk.stats.park_moves.saturating_add(1);
+                    pk.stats.scene_fallback_parks = pk.stats.scene_fallback_parks.saturating_add(1);
+                }
+            }
+            if let Some(ref mut st) = self.afqw {
+                st.pre_s1_moved_by_afqw = sr.used_scene;
+                st.pre_s1_neural_moves = st.pre_s1_neural_moves.saturating_add(1);
+            }
+        }
+        let (cmd_out, dec_out) = self.record_pre_s1_decision(cmd, dec);
+        (cmd_out, dec_out, Some(sr))
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl BayesAfController {
     #[inline]
     pub(super) fn has_dark_guided_hop_left(&self) -> bool {
         self.afqw.as_ref().is_some_and(|st| {

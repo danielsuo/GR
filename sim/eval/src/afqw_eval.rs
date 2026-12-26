@@ -2239,6 +2239,13 @@ pub struct AfqwProfileSuiteReport {
     pub sat_s1_v3_hv: Option<AfqwHvSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sat_pre3_hv: Option<AfqwHvSummary>,
+    /// Point-level Pareto envelope of the P4 optics-prior-shrunk `H3_scene` pre-S1 variants
+    /// (`h3_scene_pre_s1_{shrunk,conj_shrunk}_*`; 1-to-1 ML counterpart of `sat_pre3_hv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub afqw_p4_shrunk_hv: Option<AfqwHvSummary>,
+    /// Exact point-level union `Sat_Pre3 ∪ AFQW_P4_shrunk` (non-regressive >= `sat_pre3_hv`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sat_pre3_union_p4_hv: Option<AfqwHvSummary>,
     pub variants: Vec<AfqwVariantReport>,
     pub diagnostics: Vec<AfqwHeadDiagnostics>,
     pub total_trials_audited: usize,
@@ -2388,6 +2395,65 @@ impl AfqwVariantSpec {
                     id,
                     uses_pre_s1: true,
                     use_h3_pre: false,
+                    use_h1: false,
+                    use_h2: false,
+                    use_h3_on_s1: false,
+                    preset: AfqwFusionPreset::Balanced,
+                    park_mode: m,
+                    online_dr_cal: false,
+                    conj_mode: ConjBracketMode::Endgame,
+                });
+            }
+        }
+        out
+    }
+
+    /// Camera-agnostic H3-on-park empirical-Bayes shrinkage arms (with and without zero-FLOP
+    /// `ConjBracketMode::Endgame`, matching `Sat_Pre2` and `Sat_Pre3`) emitted alongside
+    /// canonical H3 and zero-ML park arms when `has_scene && !park_modes.is_empty()`.
+    pub(crate) fn scene_shrunk_ext(
+        has_scene: bool,
+        park_modes: &[gr_af_core::PreS1ParkMode],
+        conj_bracket: bool,
+    ) -> Vec<Self> {
+        use gr_af_core::{ConjBracketMode, PreS1ParkMode};
+        if !has_scene {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for &m in park_modes {
+            let (id, cid) = match m {
+                PreS1ParkMode::Off => continue,
+                PreS1ParkMode::Hyperfocal => (
+                    "h3_scene_pre_s1_shrunk_hyperfocal",
+                    "h3_scene_pre_s1_conj_shrunk_hyperfocal",
+                ),
+                PreS1ParkMode::ExpectedTravel => (
+                    "h3_scene_pre_s1_shrunk_expected_travel",
+                    "h3_scene_pre_s1_conj_shrunk_expected_travel",
+                ),
+                PreS1ParkMode::LogDistance => (
+                    "h3_scene_pre_s1_shrunk_log_distance",
+                    "h3_scene_pre_s1_conj_shrunk_log_distance",
+                ),
+            };
+            out.push(Self {
+                id,
+                uses_pre_s1: true,
+                use_h3_pre: true,
+                use_h1: false,
+                use_h2: false,
+                use_h3_on_s1: false,
+                preset: AfqwFusionPreset::Balanced,
+                park_mode: m,
+                online_dr_cal: false,
+                conj_mode: ConjBracketMode::Off,
+            });
+            if conj_bracket {
+                out.push(Self {
+                    id: cid,
+                    uses_pre_s1: true,
+                    use_h3_pre: true,
                     use_h1: false,
                     use_h2: false,
                     use_h3_on_s1: false,

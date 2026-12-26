@@ -17,13 +17,13 @@
 
 #![forbid(unsafe_code)]
 
+use super::afqw::expected_laplace_dist_gain_um;
 #[cfg(feature = "alloc")]
 use super::afqw::{AfqwFusionConfig, AfqwFusionDecision, AfqwSceneSignature, LaplaceMoveReq};
 #[cfg(feature = "alloc")]
 use super::controller::BayesAfController;
 #[cfg(feature = "alloc")]
 use super::GYRO_PAN_GATE_RAD_S;
-#[cfg(feature = "alloc")]
 use crate::math::ln_f64;
 #[cfg(not(feature = "std"))]
 use crate::math::FloatExt;
@@ -155,6 +155,256 @@ impl PreS1ParkMode {
     }
 }
 
+/// Camera-agnostic, DoF- and optics-prior-normalized empirical-Bayes pre-S1
+/// shrinkage parameters blending a calibrated monocular `Scene` prediction with
+/// [`PreS1ParkPrior`].
+///
+/// Only departs from the zero-FLOP optics park `(z_park_um, b_um)` when the
+/// scene head's quality-adjusted dispersion strictly contracts `b_um` by at least
+/// `min_info_gain_*_nats` AND the precision-shrunk posterior median improves
+/// expected Laplace travel utility over `z_park_um` by at least
+/// `min_utility_gain_*_dof * r_crit_um` (plus any net-extra slew energy cost).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PreS1ShrinkageConfig {
+    /// Minimum posterior contraction `ln(b_optics / b_scene_eff)` inside PDAF (`[0.0, 3.0]`).
+    pub min_info_gain_pdaf_nats: f64,
+    /// Minimum posterior contraction `ln(b_optics / b_scene_eff)` on `!has_pdaf` (`[0.0, 3.0]`).
+    pub min_info_gain_no_pdaf_nats: f64,
+    /// Minimum expected Laplace travel gain over `z_park_um` inside PDAF (`r_crit_um` units, `[0.0, 20.0]`).
+    pub min_utility_gain_pdaf_dof: f64,
+    /// Minimum expected Laplace travel gain over `z_park_um` on `!has_pdaf` (`r_crit_um` units, `[0.0, 20.0]`).
+    pub min_utility_gain_no_pdaf_dof: f64,
+    /// Asymmetric dispersion multiplier (`[1.0, 4.0]`) applied on `!has_pdaf` when
+    /// `z_scene_um > z_park_um`, penalizing upper-tail macro pulls off hyperfocal/expected-travel DoF.
+    pub no_pdaf_near_sigma_mult: f64,
+    /// Heavy-tailed Student-t/Cauchy prior-predictive tempering coefficient (`[0.0, 2.0]`)
+    /// downweighting `tau_scene` by `1 / (1 + c * (|z_s - z_0| / b_0)^2)`.
+    pub outlier_temper: f64,
+    /// Weight on observable foreground/background bimodality in scene confidence (`[0.0, 0.95]`).
+    pub bimodal_discount: f64,
+    /// Weight on observable specular/low-texture cue in scene confidence (`[0.0, 0.95]`).
+    pub spec_lowt_discount: f64,
+}
+
+impl Default for PreS1ShrinkageConfig {
+    fn default() -> Self {
+        Self::balanced()
+    }
+}
+
+impl PreS1ShrinkageConfig {
+    /// Balanced camera-agnostic empirical-Bayes shrinkage defaults.
+    pub const fn balanced() -> Self {
+        Self {
+            min_info_gain_pdaf_nats: 0.05,
+            min_info_gain_no_pdaf_nats: 0.08,
+            min_utility_gain_pdaf_dof: 0.55,
+            min_utility_gain_no_pdaf_dof: 0.65,
+            no_pdaf_near_sigma_mult: 1.18,
+            outlier_temper: 0.15,
+            bimodal_discount: 0.55,
+            spec_lowt_discount: 0.45,
+        }
+    }
+
+    /// Validates all parameters fail-closed at configuration boundaries.
+    pub fn is_valid(&self) -> bool {
+        self.min_info_gain_pdaf_nats.is_finite()
+            && (0.0..=3.0).contains(&self.min_info_gain_pdaf_nats)
+            && self.min_info_gain_no_pdaf_nats.is_finite()
+            && (0.0..=3.0).contains(&self.min_info_gain_no_pdaf_nats)
+            && self.min_utility_gain_pdaf_dof.is_finite()
+            && (0.0..=20.0).contains(&self.min_utility_gain_pdaf_dof)
+            && self.min_utility_gain_no_pdaf_dof.is_finite()
+            && (0.0..=20.0).contains(&self.min_utility_gain_no_pdaf_dof)
+            && self.no_pdaf_near_sigma_mult.is_finite()
+            && (1.0..=4.0).contains(&self.no_pdaf_near_sigma_mult)
+            && self.outlier_temper.is_finite()
+            && (0.0..=2.0).contains(&self.outlier_temper)
+            && self.bimodal_discount.is_finite()
+            && (0.0..=0.95).contains(&self.bimodal_discount)
+            && self.spec_lowt_discount.is_finite()
+            && (0.0..=0.95).contains(&self.spec_lowt_discount)
+    }
+}
+
+/// Strictly observable confidence and non-bimodal/non-specular quality cues for
+/// a monocular `Scene` prediction entering [`PreS1ParkPrior::shrink_scene`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PreS1SceneQuality {
+    /// Calibrated scene confidence in `[0, 1]` (`1.0` when already absorbed into `b_scene_um`).
+    pub conf: f64,
+    /// Observable foreground/background bimodality probability in `[0, 1]`.
+    pub p_bimodal: f64,
+    /// Observable specular-highlight or low-texture probability in `[0, 1]`.
+    pub p_spec_lowt: f64,
+}
+
+impl PreS1SceneQuality {
+    /// Neutral quality cues when auxiliary scene heads are absent (e.g. `AFQW v1` `H3_scene`).
+    pub const UNIT: Self = Self {
+        conf: 1.0,
+        p_bimodal: 0.0,
+        p_spec_lowt: 0.0,
+    };
+
+    /// Computes effective precision multiplier `q in [0, 1]` under `cfg`.
+    #[inline]
+    pub fn precision_factor(self, cfg: &PreS1ShrinkageConfig) -> f64 {
+        if !self.conf.is_finite() || !self.p_bimodal.is_finite() || !self.p_spec_lowt.is_finite() {
+            return 0.0;
+        }
+        let c = self.conf.clamp(0.0, 1.0);
+        let b = 1.0 - cfg.bimodal_discount * self.p_bimodal.clamp(0.0, 1.0);
+        let s = 1.0 - cfg.spec_lowt_discount * self.p_spec_lowt.clamp(0.0, 1.0);
+        (c * b * s).clamp(0.0, 1.0)
+    }
+}
+
+/// Input scene observation (in focus-extension `µm` from infinity) for
+/// [`PreS1ParkPrior::shrink_scene`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreS1SceneCandidate {
+    /// Predicted scene focus extension from infinity (`µm`).
+    pub z_scene_um: f64,
+    /// Calibrated scene dispersion (`µm`, including any unseated pose backlash).
+    pub b_scene_um: f64,
+    /// Maximum admissible scene dispersion (`µm`; e.g. `pre_s1_max_sigma_um`).
+    pub max_scene_sigma_um: f64,
+    /// Observable confidence / bimodality / specular quality cues.
+    pub quality: PreS1SceneQuality,
+    /// Runtime hardware PDAF availability at the active ROI.
+    pub has_pdaf: bool,
+    /// Observable critical half-DoF radius `r_crit_um` (`µm`).
+    pub r_crit_um: f64,
+    /// Actuator focus-extension stroke (`µm`, strictly positive).
+    pub stroke_um: f64,
+}
+
+/// Outcome of [`PreS1ParkPrior::shrink_scene`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PreS1ShrinkageResult {
+    /// Selected resting focus extension from infinity (`µm`, in `[0, stroke_um]`).
+    pub target_z_um: f64,
+    /// Posterior dispersion (`µm`, strictly positive).
+    pub b_eff_um: f64,
+    /// Empirical-Bayes precision weight placed on `Scene` (`0.0` when optics prior retained).
+    pub scene_weight: f64,
+    /// Expected Laplace travel gain (`µm`) over parking at `prior.z_park_um`.
+    pub utility_gain_vs_park_um: f64,
+    /// `true` iff `Scene` passed precision & Laplace/DoF utility gates; `false` = pure optics park.
+    pub used_scene: bool,
+    /// Underlying zero-FLOP optics resting prior.
+    pub prior: PreS1ParkPrior,
+}
+
+impl PreS1ParkPrior {
+    /// Pure optics fallback outcome (`scene_weight == 0.0`, `used_scene == false`).
+    #[inline]
+    pub const fn fallback_result(self) -> PreS1ShrinkageResult {
+        PreS1ShrinkageResult {
+            target_z_um: self.z_park_um,
+            b_eff_um: self.b_um,
+            scene_weight: 0.0,
+            utility_gain_vs_park_um: 0.0,
+            used_scene: false,
+            prior: self,
+        }
+    }
+
+    /// Precision-weighted empirical-Bayes shrinkage between a calibrated monocular
+    /// `Scene` prediction and this zero-FLOP optics prior (`#![no_std]`, zero heap,
+    /// zero camera-specific constants).
+    ///
+    /// Falls back cleanly to [`Self::fallback_result`] whenever `Scene` fails finite/cap
+    /// checks, lacks non-bimodal/non-specular precision gain over `self.b_um`, or fails
+    /// to improve expected Laplace/DoF utility over `self.z_park_um`.
+    pub fn shrink_scene(
+        self,
+        cand: &PreS1SceneCandidate,
+        cfg: &PreS1ShrinkageConfig,
+    ) -> PreS1ShrinkageResult {
+        if !cfg.is_valid()
+            || !self.z_park_um.is_finite()
+            || !self.b_um.is_finite()
+            || self.b_um <= 0.0
+            || !cand.stroke_um.is_finite()
+            || cand.stroke_um <= 0.0
+            || !cand.r_crit_um.is_finite()
+            || !cand.z_scene_um.is_finite()
+            || !cand.b_scene_um.is_finite()
+            || cand.b_scene_um <= 0.0
+            || !cand.max_scene_sigma_um.is_finite()
+            || cand.b_scene_um > cand.max_scene_sigma_um
+        {
+            return self.fallback_result();
+        }
+        let q = cand.quality.precision_factor(cfg);
+        if q <= 1e-3 {
+            return self.fallback_result();
+        }
+        let z0 = self.z_park_um.clamp(0.0, cand.stroke_um);
+        let b0 = self.b_um.max(1e-3);
+        let zs = cand.z_scene_um.clamp(0.0, cand.stroke_um);
+        let mut bs_eff = cand.b_scene_um / q.sqrt();
+        if !cand.has_pdaf && zs > z0 {
+            bs_eff *= cfg.no_pdaf_near_sigma_mult;
+        }
+        if !bs_eff.is_finite() || bs_eff <= 0.0 {
+            return self.fallback_result();
+        }
+        let req_info = if cand.has_pdaf {
+            cfg.min_info_gain_pdaf_nats
+        } else {
+            cfg.min_info_gain_no_pdaf_nats
+        };
+        let info_nats = ln_f64(b0 / bs_eff.max(1e-3));
+        if info_nats < req_info {
+            return self.fallback_result();
+        }
+
+        // Heavy-tailed conjugate precision shrinkage (tempers prior-predictive outliers).
+        let tau0 = 1.0 / (b0 * b0);
+        let z_disc = (zs - z0).abs() / b0.max(1.0);
+        let robust = 1.0 / (1.0 + cfg.outlier_temper * z_disc * z_disc);
+        let taus = robust / (bs_eff * bs_eff);
+        let tau_sum = tau0 + taus;
+        if !tau_sum.is_finite() || tau_sum <= tau0 {
+            return self.fallback_result();
+        }
+        let w = (taus / tau_sum).clamp(0.0, 1.0);
+        let z_post = ((1.0 - w) * z0 + w * zs).clamp(0.0, cand.stroke_um);
+        let b_post = (1.0 / tau_sum).sqrt().max(1e-3);
+
+        // Exact Laplace expected travel savings vs staying with optics park `z0`, plus
+        // hyperfocal DoF coverage guard on `!has_pdaf` when pulling nearer than `z_H`.
+        let rc = cand.r_crit_um.max(1.0);
+        let travel_gain = expected_laplace_dist_gain_um((z_post - z0).abs(), b_post);
+        let hyp_guard = if !cand.has_pdaf && z0 <= self.z_hyperfocal_um + rc && z_post > z0 + rc {
+            0.35 * rc
+        } else {
+            0.0
+        };
+        let req_dof = if cand.has_pdaf {
+            cfg.min_utility_gain_pdaf_dof
+        } else {
+            cfg.min_utility_gain_no_pdaf_dof
+        };
+        let net_gain = travel_gain - hyp_guard;
+        if net_gain < req_dof * rc {
+            return self.fallback_result();
+        }
+        PreS1ShrinkageResult {
+            target_z_um: z_post,
+            b_eff_um: b_post,
+            scene_weight: w,
+            utility_gain_vs_park_um: travel_gain,
+            used_scene: true,
+            prior: self,
+        }
+    }
+}
+
 /// Per-episode counters for [`PreS1ParkMode`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreS1ParkStats {
@@ -164,6 +414,10 @@ pub struct PreS1ParkStats {
     pub phase_preferred_skips: u32,
     pub pan_flushes: u32,
     pub scene_jump_flushes: u32,
+    /// Pre-S1 moves placed at an empirical-Bayes precision-shrunk `Scene <-> PreS1ParkPrior` target.
+    pub scene_shrunk_moves: u32,
+    /// Pre-S1 moves that fell back cleanly to `PreS1ParkPrior` when `Scene` lacked precision/utility.
+    pub scene_fallback_parks: u32,
 }
 
 /// Observable inputs for a single-rate [`BayesAfController::observe_pre_s1_park`] call.
@@ -492,6 +746,7 @@ impl OnlineDrCal {
 #[derive(Debug, Clone)]
 pub(super) struct PreS1ParkState {
     pub mode: PreS1ParkMode,
+    pub shrink: Option<PreS1ShrinkageConfig>,
     pub moved_by_park: bool,
     pub flushed: bool,
     pub last_ev: Option<f64>,
@@ -503,9 +758,10 @@ pub(super) struct PreS1ParkState {
 
 #[cfg(feature = "alloc")]
 impl PreS1ParkState {
-    pub fn new(mode: PreS1ParkMode) -> Self {
+    pub fn with_shrink(mode: PreS1ParkMode, shrink: Option<PreS1ShrinkageConfig>) -> Self {
         Self {
             mode,
+            shrink: shrink.filter(PreS1ShrinkageConfig::is_valid),
             moved_by_park: false,
             flushed: false,
             last_ev: None,
@@ -517,7 +773,7 @@ impl PreS1ParkState {
     }
 
     pub fn reset_episode(&mut self) {
-        *self = Self::new(self.mode);
+        *self = Self::with_shrink(self.mode, self.shrink);
     }
 }
 
@@ -532,11 +788,99 @@ impl BayesAfController {
 
     /// Updates the opt-in [`PreS1ParkMode`] in place.
     pub fn set_pre_s1_park(&mut self, mode: PreS1ParkMode) {
+        let prev_shrink = self.park.as_ref().and_then(|s| s.shrink);
         self.park = if mode == PreS1ParkMode::Off {
             None
         } else {
-            Some(PreS1ParkState::new(mode))
+            Some(PreS1ParkState::with_shrink(mode, prev_shrink))
         };
+    }
+
+    /// Attaches (or clears) opt-in empirical-Bayes [`PreS1ShrinkageConfig`] on the
+    /// active [`PreS1ParkMode`]. Invalid configs fail closed (`false`, unchanged).
+    pub fn set_pre_s1_shrinkage(&mut self, cfg: Option<PreS1ShrinkageConfig>) -> bool {
+        if let Some(ref c) = cfg {
+            if !c.is_valid() {
+                return false;
+            }
+        }
+        let Some(ref mut st) = self.park else {
+            return cfg.is_none();
+        };
+        st.shrink = cfg;
+        true
+    }
+
+    /// Returns the active [`PreS1ShrinkageConfig`] when both parking and shrinkage are enabled.
+    #[inline]
+    pub fn pre_s1_shrinkage(&self) -> Option<PreS1ShrinkageConfig> {
+        self.park.as_ref().and_then(|s| s.shrink)
+    }
+
+    /// Evaluates [`PreS1ParkPrior::shrink_scene`] against the controller's active lens,
+    /// shooting aperture, actuator stroke, and marginal slew-energy deadband over `z_park_um`.
+    pub(super) fn resolve_pre_s1_scene_shrinkage(
+        &self,
+        z_scene_abs_um: f64,
+        b_scene_um: f64,
+        max_scene_sigma_um: f64,
+        quality: PreS1SceneQuality,
+        has_pdaf: bool,
+        min_saved_ms_per_extra_mwh: f64,
+    ) -> Option<PreS1ShrinkageResult> {
+        let (mode, scfg) = self
+            .park
+            .as_ref()
+            .and_then(|s| s.shrink.map(|c| (s.mode, c)))?;
+        let z_min = self.posterior.z_min_um();
+        let z_max = self.posterior.z_max_um();
+        let stroke = (z_max - z_min).max(50.0);
+        let prior = mode.prior_for_lens(&self.profile.lens, self.shooting_aperture_f, stroke)?;
+        let res = prior.shrink_scene(
+            &PreS1SceneCandidate {
+                z_scene_um: (z_scene_abs_um - z_min).clamp(0.0, stroke),
+                b_scene_um,
+                max_scene_sigma_um,
+                quality,
+                has_pdaf,
+                r_crit_um: self.r_crit_um,
+                stroke_um: stroke,
+            },
+            &scfg,
+        );
+        if !res.used_scene {
+            return Some(res);
+        }
+        // Marginal energy check vs pure optics park `z_park`: if slewing to `z_post`
+        // consumes extra coil energy over `z_park`, require the Laplace expected saved
+        // post-S1 slew time over `z_park` to clear `min_saved_ms_per_extra_mwh`.
+        if min_saved_ms_per_extra_mwh.is_finite() && min_saved_ms_per_extra_mwh > 0.0 {
+            let max_pps = self.max_slew_sps();
+            let (_, p_park) =
+                self.plan_move_to_z((z_min + prior.z_park_um).clamp(z_min, z_max), false);
+            let (_, p_post) =
+                self.plan_move_to_z((z_min + res.target_z_um).clamp(z_min, z_max), false);
+            let (_, e_park) = crate::readout::pre_trigger_move_energy(
+                self.profile.actuator(),
+                (p_park - self.last_cmd_pulse).unsigned_abs(),
+                max_pps,
+            );
+            let (_, e_post) = crate::readout::pre_trigger_move_energy(
+                self.profile.actuator(),
+                (p_post - self.last_cmd_pulse).unsigned_abs(),
+                max_pps,
+            );
+            let extra_mwh = (e_post - e_park).max(0.0);
+            if extra_mwh > 1e-9 {
+                let speed_um_per_ms =
+                    (f64::from(max_pps).max(1.0) * self.um_per_step.max(0.1)) * 1e-3;
+                let saved_ms = res.utility_gain_vs_park_um / speed_um_per_ms.max(1e-3);
+                if saved_ms < min_saved_ms_per_extra_mwh * extra_mwh {
+                    return Some(prior.fallback_result());
+                }
+            }
+        }
+        Some(res)
     }
 
     /// Returns the active [`PreS1ParkMode`].
@@ -731,7 +1075,7 @@ impl BayesAfController {
         cmd
     }
 
-    fn eval_pre_s1_park_core(
+    pub(super) fn eval_pre_s1_park_core(
         &mut self,
         has_pd: bool,
         t_ms: f64,

@@ -39,18 +39,20 @@ pub use bayes::{
     expected_laplace_dist_gain_um, gauss_band_prob, gauss_central_prob, lorentz_peak_um,
     student_t4_central_prob, student_t4_two_sided_tail, AfqwFusionConfig, AfqwFusionDecision,
     AfqwFusionStats, AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation, AfqwSceneSignature,
-    BayesAfConfig, BayesBeliefSnapshot, BayesLevers, BayesPosterior1D, ConjBracketMode, ConjDfdObs,
-    ConjSceneObs, ConjScheduleConfig, ConjSpObs, ConjStats, ConjugatePosterior,
-    DarkStackFlushReason, DarkStackObs, DarkStackWindow, DfdPoseCtx, FrameOcclusionCues,
-    HeteroscedasticUpdate, NeuralCommitGuard, NeuralGuardStats, NeuralPolicyHint, ObsCalContext,
-    ObsCalibrator, ObsCalibratorSet, ObsEvBucket, ObsRoiZone, OnlineDrCal, OnlineDrCalSnapshot,
-    OnlineDrCalStep, PhaseTapUpdate, PolicyCalibrator, PosteriorSummary, PreS1ParkMode,
-    PreS1ParkPrior, PreS1ParkStats, SeparateBeliefChannels, SpPoseCtx,
-    AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS, CONJ_FG_TILES, MAX_CONJ_BRACKET_PTS,
-    MAX_DARK_STACK_K, OBS_CAL_EV_BUCKETS, OBS_CAL_MAX_KNOTS, OBS_CAL_ROI_ZONES,
+    BayesAfConfig, BayesBeliefSnapshot, BayesLevers, BayesPosterior1D, ConjBracketLockInfo,
+    ConjBracketMode, ConjDfdObs, ConjSceneObs, ConjScheduleConfig, ConjSpObs, ConjStats,
+    ConjugatePosterior, DarkStackFlushReason, DarkStackObs, DarkStackWindow, DfdPoseCtx,
+    FrameOcclusionCues, HeteroscedasticUpdate, NeuralCommitGuard, NeuralGuardStats,
+    NeuralPolicyHint, ObsCalContext, ObsCalibrator, ObsCalibratorSet, ObsEvBucket, ObsRoiZone,
+    OnlineDrCal, OnlineDrCalSnapshot, OnlineDrCalStep, PhaseTapUpdate, PolicyCalibrator,
+    PolicyZonePlatt, PosteriorSummary, PreS1ParkMode, PreS1ParkPrior, PreS1ParkStats,
+    PreS1SceneCandidate, PreS1SceneQuality, PreS1ShrinkageConfig, PreS1ShrinkageResult,
+    SeparateBeliefChannels, SpPoseCtx, AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS,
+    CONJ_FG_TILES, MAX_CONJ_BRACKET_PTS, MAX_DARK_STACK_K, OBS_CAL_EV_BUCKETS, OBS_CAL_MAX_KNOTS,
+    OBS_CAL_ROI_ZONES,
 };
 #[cfg(feature = "alloc")]
-pub use bayes::{BayesAfController, PreS1ParkObs};
+pub use bayes::{BayesAfController, PreS1ParkObs, PreS1SceneMoveReq};
 #[cfg(feature = "alloc")]
 pub use controller::*;
 pub use frontier::*;

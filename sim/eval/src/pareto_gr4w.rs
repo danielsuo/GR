@@ -19,7 +19,8 @@ use gr_af_core::{
     AfFrameObs, AfqwFusionConfig, AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation,
     AfqwSceneSignature, ConjBracketMode, ConjDfdObs, ConjSceneObs, ConjScheduleConfig, ConjSpObs,
     DarkStackFlushReason, FrameAfCommand, FrameOcclusionCues, NeuralCommitGuard, NeuralPolicyHint,
-    ObsCalContext, ObsCalibratorSet, PolicyCalibrator, PreS1ParkMode, SensorModeRequest,
+    ObsCalContext, ObsCalibratorSet, PolicyCalibrator, PreS1ParkMode, PreS1SceneMoveReq,
+    PreS1SceneQuality, PreS1ShrinkageConfig, SensorModeRequest,
 };
 use gr_af_vision::gr4w::{Gr4wDeltaCache, Gr4wModel, Gr4wWorkspace};
 use gr_sim_camera::CalibratedExposure;
@@ -30,12 +31,12 @@ use sha2::Digest;
 use crate::afqw_eval::{mwh_to_mj, AfqwEvalError};
 use crate::gr4w_features::{
     bill_gr4w_on_s1_latency, bill_u5_scene_frame, build_conj_policy_state_28,
-    build_policy_state_28, calibrate_scenenet_sigma_fg, compute_dfd2_features,
-    compute_dfd3_features, compute_f7_cue, compute_sp_features, decode_zaf_raw_strips,
-    make_scenenet_input, observable_hv_ratio, roi_xyxy_to_xywh, ConjPolicyStateInput, F7CueResult,
-    Gr4wLvScene, LvOptics, PolicyObsHistory, DB120_CAPACITY_MWH, F7_NEON_FULL9_MS_800,
-    GR4W_DFD2_CH, GR4W_DFD3_CH, GR4W_DFD_H, GR4W_DFD_W, GR4W_LV_C, GR4W_LV_H, GR4W_LV_W,
-    GR4W_SP_CH, GR4W_SP_ROWS, GR4W_SP_TAPS, MJ_TO_MWH,
+    build_conj_policy_v3_state_28, build_policy_state_28, calibrate_scenenet_sigma_fg,
+    compute_dfd2_features, compute_dfd3_features, compute_f7_cue, compute_sp_features,
+    decode_zaf_raw_strips, make_scenenet_input, observable_hv_ratio, roi_xyxy_to_xywh,
+    ConjPolicyStateInput, F7CueResult, Gr4wLvScene, LvOptics, PolicyObsHistory, DB120_CAPACITY_MWH,
+    F7_NEON_FULL9_MS_800, GR4W_DFD2_CH, GR4W_DFD3_CH, GR4W_DFD_H, GR4W_DFD_W, GR4W_LV_C, GR4W_LV_H,
+    GR4W_LV_W, GR4W_SP_CH, GR4W_SP_ROWS, GR4W_SP_TAPS, MJ_TO_MWH,
 };
 
 use super::*;
@@ -193,6 +194,10 @@ pub struct Gr4wArmSpec {
     pub pre_mode: Gr4wPreMode,
     #[serde(default)]
     pub park_mode: PreS1ParkMode,
+    /// Optional named [`PreS1ShrinkageConfig`] in [`Gr4wSuiteConfig::park_shrinks`] enabling
+    /// empirical-Bayes H3-on-park shrinkage + Laplace/DoF utility fallback to `park_mode`.
+    #[serde(default)]
+    pub park_shrink: Option<String>,
     #[serde(default)]
     pub online_dr_cal: bool,
     /// Opt-in `#![no_std]` conjugate bracket-refine & separated-channel mode (`Off` default).
@@ -220,6 +225,12 @@ pub struct Gr4wArmSpec {
     /// (implies pre-step staging).
     #[serde(default)]
     pub policy_v2: bool,
+    /// When true (with `conj_mode = "full"` and `policy_id`), drives regime-calibrated
+    /// `PolicyNetS8 v3` from [`build_conj_policy_v3_state_28`] +
+    /// [`PolicyCalibrator::calibrate_for_zone`] on both pre-step `SP`/`DfD` commits and
+    /// post-fit `ConjBracket` Lorentzian peak commits (`audit_conj_bracket_lock`).
+    #[serde(default)]
+    pub policy_v3: bool,
     #[serde(default)]
     pub scene_id: Option<String>,
     #[serde(default)]
@@ -271,6 +282,8 @@ pub struct Gr4wSuiteConfig {
     pub tunes: BTreeMap<String, Gr4wFusionTune>,
     #[serde(default)]
     pub conj_schedules: BTreeMap<String, ConjScheduleConfig>,
+    #[serde(default)]
+    pub park_shrinks: BTreeMap<String, PreS1ShrinkageConfig>,
     #[serde(default)]
     pub obs_cals: BTreeMap<String, ObsCalibratorSet>,
     #[serde(default)]
@@ -620,6 +633,7 @@ struct BoundArm<'a> {
     spec: &'a Gr4wArmSpec,
     tune: Gr4wFusionTune,
     conj_sched: ConjScheduleConfig,
+    park_shrink: Option<PreS1ShrinkageConfig>,
     obs_cal: ObsCalibratorSet,
     policy_cal: PolicyCalibrator,
     scene_prof: Option<&'a W3apProfile>,
@@ -842,6 +856,7 @@ enum TrainOofRec {
         in_pdaf: bool,
         base_locked: bool,
         base_bracketed: bool,
+        is_bracket_lock: bool,
         t_step_ms: f64,
         lock_dt_ms: f64,
         lock_hit: bool,
@@ -851,6 +866,7 @@ enum TrainOofRec {
         ep_rem_dt_ms: f64,
         ep_used_bracket: bool,
         state28: [f32; 28],
+        state28_v3: [f32; 28],
     },
 }
 
@@ -900,6 +916,16 @@ pub struct Gr4wTel {
     pub conj_pol_fast: u64,
     #[serde(default)]
     pub conj_pol_refines: u64,
+    #[serde(default)]
+    pub scene_shrunk_moves: u64,
+    #[serde(default)]
+    pub scene_fallback_parks: u64,
+    #[serde(default)]
+    pub dfd_ambiguity_guards: u64,
+    #[serde(default)]
+    pub bracket_pol_vetoes: u64,
+    #[serde(default)]
+    pub bracket_fg_ext: u64,
 }
 
 impl Gr4wTel {
@@ -939,6 +965,11 @@ impl Gr4wTel {
         self.conj_dark_flushes += o.conj_dark_flushes;
         self.conj_pol_fast += o.conj_pol_fast;
         self.conj_pol_refines += o.conj_pol_refines;
+        self.scene_shrunk_moves += o.scene_shrunk_moves;
+        self.scene_fallback_parks += o.scene_fallback_parks;
+        self.dfd_ambiguity_guards += o.dfd_ambiguity_guards;
+        self.bracket_pol_vetoes += o.bracket_pol_vetoes;
+        self.bracket_fg_ext += o.bracket_fg_ext;
     }
 }
 
@@ -1659,6 +1690,11 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
     let mut ctrl = BayesAfController::new(&gr_af_core::profiles::RICOH_GR4, bcfg);
     if arm.spec.park_mode != PreS1ParkMode::Off {
         ctrl.set_pre_s1_park(arm.spec.park_mode);
+        if let Some(scfg) = arm.park_shrink {
+            if !ctrl.set_pre_s1_shrinkage(Some(scfg)) {
+                return Err("invalid PreS1ShrinkageConfig".into());
+            }
+        }
     }
     if arm.spec.online_dr_cal {
         ctrl.set_online_dr_cal(true);
@@ -1918,7 +1954,12 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                 && tune.pre_sp_before_classical
                 && arm.sp.is_some()
                 && setup.has_pdaf;
-            if !defer_to_neural_sp {
+            let defer_to_scene_shrink = !pre_pan_fast
+                && arm.spec.use_guard
+                && arm.park_shrink.is_some()
+                && arm.scene_prof.is_some()
+                && sc_ready;
+            if !defer_to_neural_sp && !defer_to_scene_shrink {
                 if let Some(pcmd) = ctrl.observe_pre_s1(&gf.fobs) {
                     let (mv, _, spent) = apply_pre_cmd(&mut plant, pcmd, rem_lead);
                     if mv > 0 {
@@ -2171,17 +2212,35 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                             sp.sig,
                         );
                         let eff_lead = rem_lead;
-                        let cmd_opt = if sc_ok {
-                            ctrl.observe_pre_s1_neural_move(
-                                &obs,
-                                &gf0.fobs,
-                                tune.scene_pre_min_snr,
-                                tune.scene_pre_min_deadband_dof,
+                        let (cmd_opt, used_scene) = if arm.park_shrink.is_some() {
+                            let (c, _, sr) = ctrl.observe_pre_s1_scene_shrunk(PreS1SceneMoveReq {
+                                obs: &obs,
+                                fobs: &gf0.fobs,
+                                scene_valid: sc_ok,
+                                quality: PreS1SceneQuality {
+                                    conf: sc_conf,
+                                    p_bimodal: ep.hist.scene_bimodal,
+                                    p_spec_lowt: ep.hist.scene_spec_or_lowt,
+                                },
+                                min_snr_dz: tune.scene_pre_min_snr,
+                                min_deadband_dof: tune.scene_pre_min_deadband_dof,
+                                record_soft_prior: true,
+                            });
+                            (c, sr.is_some_and(|r| r.used_scene))
+                        } else if sc_ok {
+                            (
+                                ctrl.observe_pre_s1_neural_move(
+                                    &obs,
+                                    &gf0.fobs,
+                                    tune.scene_pre_min_snr,
+                                    tune.scene_pre_min_deadband_dof,
+                                    true,
+                                )
+                                .0,
                                 true,
                             )
-                            .0
                         } else {
-                            None
+                            (None, false)
                         };
                         if let Some(pcmd) = cmd_opt {
                             let s0_roi = gf0.roi.clone();
@@ -2191,11 +2250,19 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                                 rem_lead = (eff_lead - spent).max(0.0);
                                 ring.clear();
                                 // Optional +G4b phase-free D2-U 2-frame pre-S1 trim!
+                                // Under `no_pdaf_guard`, reserve `!in_pdaf` pre-S1 `D2-U` trims for
+                                // photon-starved low light (`ev < -2.2`) paired with either a
+                                // confirmed scene-shrunk move or `alpha < 0.75` so unconfirmed
+                                // near-biased `D2-U` never slews off `z_park_um`.
+                                let np_pre_dfd_ok = !arm.conj_sched.no_pdaf_guard
+                                    || in_pdaf
+                                    || (setup.ev < -2.2 && (used_scene || req.alpha < 0.75));
                                 if is_g4b
                                     && tune.dfd_pre_trim
                                     && arm.d2.is_some()
                                     && mv >= 6
                                     && rem_lead >= t_lv + 25.0
+                                    && np_pre_dfd_ok
                                 {
                                     if let Some(s0) = s0_roi {
                                         let t_trim = rem_lead - t_lv;
@@ -2259,9 +2326,13 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                                                         true_val_p: tdp,
                                                     });
                                                 }
+                                                let np_d2_ok = !arm.conj_sched.no_pdaf_guard
+                                                    || in_pdaf
+                                                    || (dr.p_valid >= 0.60 && dr.sig_p <= 15.0);
                                                 if dr.p_valid >= tune.dfd_min_valid
                                                     && dr.sig_p <= tune.dfd_pre_max_sig_p
                                                     && r2_lead >= 12.0
+                                                    && np_d2_ok
                                                 {
                                                     let (ddp, dsc) = if conj_full {
                                                         if let Some(cd) = build_conj_dfd(
@@ -2325,6 +2396,21 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                // Fallback park when `SP` deferred classical park (or `scene` did not fire)
+                // and no neural pre-S1 move ran yet.
+                if total_moved == 0
+                    && arm.park_shrink.is_some()
+                    && arm.spec.park_mode != PreS1ParkMode::Off
+                {
+                    if let Some(pcmd) = ctrl.observe_pre_s1(&gf0.fobs) {
+                        let (mv, _, spent) = apply_pre_cmd(&mut plant, pcmd, rem_lead);
+                        if mv > 0 {
+                            total_moved += mv;
+                            rem_lead = (rem_lead - spent).max(0.0);
+                            ring.clear();
                         }
                     }
                 }
@@ -2731,7 +2817,9 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                     .roi_hist
                     .last()
                     .is_some_and(|s| ep.last_dfd_end != Some((s.motor_p, s.dir)));
-            let want_run = (!in_pdaf || (tune.dfd_on_pdaf_miss && sp_empty)) && new_pose;
+            let want_run = (!in_pdaf || (tune.dfd_on_pdaf_miss && sp_empty))
+                && new_pose
+                && !ctrl.conj_prefers_direct_bracket(fobs);
             if want_run && ep.dfd_on_s1 < tune.dfd_on_s1_max_calls && ep.roi_hist.len() >= 2 {
                 if let Some(dr) = call_dfd(arm, ep, fobs.obs.ev, hw, true, tel)? {
                     ep.dfd_on_s1 += 1;
@@ -2836,8 +2924,8 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
         Ok((lat, f7m, emwh))
     };
 
-    type PolForkSnap = (f64, bool, bool, f64, bool, [f32; 28]);
-    // Pre-step on-policy `PolicyNetS8 v2` (+ optional `--split train` counterfactual recorder).
+    type PolForkSnap = (f64, bool, bool, f64, bool, [f32; 28], [f32; 28]);
+    // Pre-step on-policy `PolicyNetS8 v2/v3` (+ optional `--split train` counterfactual recorder).
     let stage_policy_v2 = |fobs_opt: Option<&AfFrameObs>,
                            pl: &Gr4MultiRatePlant,
                            ctrl: &mut BayesAfController,
@@ -2845,8 +2933,9 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                            tel: &mut Gr4wTel,
                            at_s1: bool|
      -> Result<(f64, f64, Option<PolForkSnap>), String> {
-        let want_stage =
-            conj_full && (arm.spec.policy_v2 || arm.spec.stage_conj_policy) && arm.pol.is_some();
+        let want_stage = conj_full
+            && (arm.spec.policy_v3 || arm.spec.policy_v2 || arm.spec.stage_conj_policy)
+            && arm.pol.is_some();
         let want_rec = conj_full && req.record_oof && arm.spec.record_diag;
         if !want_stage && !want_rec {
             return Ok((0.0, 0.0, None));
@@ -2864,6 +2953,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
             return Ok((0.0, 0.0, None));
         }
         let (dsk, csnr) = ctrl.conj_stack_and_cdaf_snr().unwrap_or((1, 0.0));
+        let rflags = ctrl.conj_regime_flags().unwrap_or((false, false, 0));
         let snap = ctrl.belief_snapshot();
         let in_pdaf = fobs.obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
         let occ = FrameOcclusionCues::from_frame(
@@ -2885,10 +2975,13 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
             has_pdaf: in_pdaf,
             hv_ratio: observable_hv_ratio(fobs),
         };
-        let st_rec = if want_rec {
-            build_conj_policy_state_28(&pinp)
+        let (st_rec, st_rec_v3) = if want_rec {
+            (
+                build_conj_policy_state_28(&pinp),
+                build_conj_policy_v3_state_28(&pinp, req.alpha, rflags, None),
+            )
         } else {
-            [0.0; 28]
+            ([0.0; 28], [0.0; 28])
         };
         let rec_info = if want_rec {
             // Evaluate exact 1-step commit outcome on a cloned plant (zero mutation of `pl`).
@@ -2927,6 +3020,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                 (fork.time_ms - t0).max(0.0),
                 in_pdaf,
                 st_rec,
+                st_rec_v3,
             ))
         } else {
             None
@@ -2937,7 +3031,11 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
         let Some((ref pm, prof)) = arm.pol else {
             return Ok((0.0, 0.0, rec_info));
         };
-        let st_infer = build_staged_policy_features_28(arm.spec.policy_v2, &pinp);
+        let st_infer = if arm.spec.policy_v3 {
+            build_conj_policy_v3_state_28(&pinp, req.alpha, rflags, None)
+        } else {
+            build_staged_policy_features_28(arm.spec.policy_v2, &pinp)
+        };
         let po = pm.infer_policy(&st_infer).map_err(|e| e.to_string())?;
         tel.pol_calls += 1;
         let cold = !ep.pol_warm;
@@ -2953,9 +3051,12 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
             prof.e_mj_hot
         };
         let em = (mj * MJ_TO_MWH).max(ON_S1_POWER_MW * ms / 3.6e6);
-        if let Some((hint, p_brk)) =
+        let decoded = if arm.spec.policy_v3 {
+            arm.policy_cal.calibrate_for_zone(&po.pred, in_pdaf)
+        } else {
             decode_staged_policy_logits(arm.spec.policy_v2, &arm.policy_cal, &po.pred)
-        {
+        };
+        if let Some((hint, p_brk)) = decoded {
             ctrl.stage_conj_policy(hint, p_brk);
         }
         Ok((ms, em, rec_info))
@@ -2968,7 +3069,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
                       ep: &mut EpState,
                       tel: &mut Gr4wTel|
      -> Result<(FrameAfCommand, f64, f64), String> {
-        if conj_full && (arm.spec.policy_v2 || arm.spec.stage_conj_policy) {
+        if conj_full && (arm.spec.policy_v3 || arm.spec.policy_v2 || arm.spec.stage_conj_policy) {
             return Ok((cmd, 0.0, 0.0));
         }
         let Some((ref pm, prof)) = arm.pol else {
@@ -3040,39 +3141,167 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
         (0.0, 0.0, 0.0)
     };
     let mut pol_oofs: Vec<TrainOofRec> = Vec::new();
-    let mut push_pol_rec =
-        |ri: Option<PolForkSnap>, c: &FrameAfCommand, brk_now: bool, step: u32, ev: f64| {
-            if let Some((t0, lhit, lfl, ldt, ipd, st)) = ri {
-                let locked_now = matches!(
-                    c,
-                    FrameAfCommand::Finish(AfStatus::Locked)
-                        | FrameAfCommand::MoveAndFinish {
-                            status: AfStatus::Locked,
-                            ..
-                        }
-                );
-                pol_oofs.push(TrainOofRec::Pol {
-                    arm_id: arm.spec.id.clone(),
-                    scene_id: req.scene.id.clone(),
-                    trial_idx: req.trial_idx,
-                    alpha: req.alpha,
-                    step,
-                    ev,
-                    in_pdaf: ipd,
-                    base_locked: locked_now,
-                    base_bracketed: brk_now,
-                    t_step_ms: t0,
-                    lock_dt_ms: ldt,
-                    lock_hit: lhit,
-                    lock_fl: lfl,
-                    ep_hit: false,
-                    ep_fl: false,
-                    ep_rem_dt_ms: 0.0,
-                    ep_used_bracket: false,
-                    state28: st,
-                });
-            }
+    let mut push_pol_rec = |ri: Option<PolForkSnap>,
+                            c: &FrameAfCommand,
+                            brk_now: bool,
+                            is_brk_lock: bool,
+                            step: u32,
+                            ev: f64| {
+        if let Some((t0, lhit, lfl, ldt, ipd, st, st_v3)) = ri {
+            let locked_now = matches!(
+                c,
+                FrameAfCommand::Finish(AfStatus::Locked)
+                    | FrameAfCommand::MoveAndFinish {
+                        status: AfStatus::Locked,
+                        ..
+                    }
+            );
+            pol_oofs.push(TrainOofRec::Pol {
+                arm_id: arm.spec.id.clone(),
+                scene_id: req.scene.id.clone(),
+                trial_idx: req.trial_idx,
+                alpha: req.alpha,
+                step,
+                ev,
+                in_pdaf: ipd,
+                base_locked: locked_now,
+                base_bracketed: brk_now,
+                is_bracket_lock: is_brk_lock,
+                t_step_ms: t0,
+                lock_dt_ms: ldt,
+                lock_hit: lhit,
+                lock_fl: lfl,
+                ep_hit: false,
+                ep_fl: false,
+                ep_rem_dt_ms: 0.0,
+                ep_used_bracket: false,
+                state28: st,
+                state28_v3: st_v3,
+            });
+        }
+    };
+
+    // Post-fit `ConjBracket` Lorentzian peak audit for `PolicyNetS8 v3` (+ optional `--split train`
+    // rollout recorder; exact measured profile latency/energy billing — `0.030 ms` warm / `0.031 ms`
+    // cold-switch — and zero discarded calls when `policy_v3 = false`).
+    let audit_bracket_v3 = |cmd: FrameAfCommand,
+                            fobs: &AfFrameObs,
+                            pl: &Gr4MultiRatePlant,
+                            ctrl: &mut BayesAfController,
+                            ep: &mut EpState,
+                            tel: &mut Gr4wTel|
+     -> Result<(FrameAfCommand, f64, f64, Option<PolForkSnap>), String> {
+        let want_audit = conj_full && arm.spec.policy_v3 && arm.pol.is_some();
+        let want_rec = conj_full && req.record_oof && arm.spec.record_diag;
+        if !want_audit && !want_rec {
+            return Ok((cmd, 0.0, 0.0, None));
+        }
+        let is_lock = matches!(
+            cmd,
+            FrameAfCommand::Finish(AfStatus::Locked)
+                | FrameAfCommand::MoveAndFinish {
+                    status: AfStatus::Locked,
+                    ..
+                }
+        );
+        if !is_lock {
+            return Ok((cmd, 0.0, 0.0, None));
+        }
+        let Some(blk) = ctrl.last_conj_bracket_lock() else {
+            return Ok((cmd, 0.0, 0.0, None));
         };
+        let (dsk, csnr) = ctrl.conj_stack_and_cdaf_snr().unwrap_or((1, blk.prom_snr));
+        let rflags = ctrl.conj_regime_flags().unwrap_or((false, false, 0));
+        let snap = ctrl.belief_snapshot();
+        let in_pdaf = fobs.obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
+        let dummy_post = ctrl
+            .conj_posterior()
+            .unwrap_or(gr_af_core::ConjugatePosterior {
+                map_z_um: blk.z_lock_um,
+                total_sigma_um: blk.sig_um,
+                sensor_sigma_um: blk.sig_um,
+                p_in_crit: 0.5,
+                p_false_lock: 0.2,
+                n_sensor_obs: u16::from(blk.n_pts),
+                has_sp: false,
+                has_dfd: false,
+                has_cdaf_peak: true,
+                has_scene: ep.hist.has_scene,
+            });
+        let occ = FrameOcclusionCues::from_frame(
+            fobs,
+            blk.z_lock_um - snap.opt_z_um,
+            snap.r_crit_um,
+            false,
+        );
+        let pinp = ConjPolicyStateInput {
+            post: &dummy_post,
+            snap: &snap,
+            hist: &ep.hist,
+            occ,
+            dark_stack_k: dsk,
+            cdaf_snr: csnr,
+            ev: fobs.obs.ev,
+            elapsed_ms: pl.time_ms,
+            cur_dir: pl.dir(),
+            has_pdaf: in_pdaf,
+            hv_ratio: observable_hv_ratio(fobs),
+        };
+        let st_v3 = build_conj_policy_v3_state_28(&pinp, req.alpha, rflags, Some(blk));
+        let brk_rec = if want_rec {
+            let mut fork = pl.clone();
+            let t0 = fork.time_ms;
+            let _ = fork.execute(cmd);
+            let e_um = (fork.optical_extension_um() - req.scene.subject_z_um).abs();
+            let c_um = gr4_coc_um(e_um, cfg.shooting_aperture_f);
+            Some((
+                t0,
+                c_um <= GR4_COC_CRIT_UM,
+                c_um > GR4_COC_FALSE_LOCK_UM,
+                (fork.time_ms - t0).max(0.0),
+                in_pdaf,
+                build_conj_policy_state_28(&pinp),
+                st_v3,
+            ))
+        } else {
+            None
+        };
+        if !want_audit {
+            return Ok((cmd, 0.0, 0.0, brk_rec));
+        }
+        let Some((ref pm, prof)) = arm.pol else {
+            return Ok((cmd, 0.0, 0.0, brk_rec));
+        };
+        let po = pm.infer_policy(&st_v3).map_err(|e| e.to_string())?;
+        tel.pol_calls += 1;
+        let cold = !ep.pol_warm;
+        ep.pol_warm = true;
+        let ms = if cold {
+            prof.ms_800_cold_switch
+        } else {
+            prof.ms_800_warm
+        };
+        let mj = if cold {
+            prof.e_mj_cold_switch
+        } else {
+            prof.e_mj_hot
+        };
+        let em = (mj * MJ_TO_MWH).max(ON_S1_POWER_MW * ms / 3.6e6);
+        let new_cmd =
+            if let Some((hint, p_brk)) = arm.policy_cal.calibrate_for_zone(&po.pred, in_pdaf) {
+                let out = ctrl.audit_conj_bracket_lock(hint, p_brk, fobs, cmd);
+                if out != cmd {
+                    tel.bracket_pol_vetoes += 1;
+                    if ctrl.conj_bracket_active() {
+                        tel.bracket_fg_ext += 1;
+                    }
+                }
+                out
+            } else {
+                cmd
+            };
+        Ok((new_cmd, ms, em, brk_rec))
+    };
 
     let (pv2_ms0, pv2_em0, ri0) = stage_policy_v2(
         on_s1_cache.as_ref().map(|g| &g.fobs),
@@ -3089,6 +3318,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
         ri0,
         &cmd,
         ctrl.conj_bracket_active(),
+        false,
         ep.hist.step,
         setup.ev,
     );
@@ -3181,6 +3411,20 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
             ri,
             &cmd,
             ctrl.conj_bracket_active(),
+            false,
+            ep.hist.step,
+            gf.fobs.obs.ev,
+        );
+        let (bcmd, bms, bem, bri) =
+            audit_bracket_v3(cmd, &gf.fobs, &plant, &mut ctrl, &mut ep, &mut tel)?;
+        cmd = bcmd;
+        slat += bms;
+        sem += bem;
+        push_pol_rec(
+            bri,
+            &cmd,
+            ctrl.conj_bracket_active(),
+            true,
             ep.hist.step,
             gf.fobs.obs.ev,
         );
@@ -3226,6 +3470,8 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
     if let Some(ps) = ctrl.pre_s1_park_stats() {
         tel.park_moves += u64::from(ps.park_moves);
         tel.pre_flushes += u64::from(ps.pan_flushes + ps.scene_jump_flushes);
+        tel.scene_shrunk_moves += u64::from(ps.scene_shrunk_moves);
+        tel.scene_fallback_parks += u64::from(ps.scene_fallback_parks);
     }
     let mut used_brk = false;
     if let Some(cs) = ctrl.conj_stats() {
@@ -3243,6 +3489,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<Trai
         tel.pol_abstains += u64::from(cs.policy_aborts);
         tel.conj_pol_fast += u64::from(cs.policy_fast_locks);
         tel.conj_pol_refines += u64::from(cs.policy_refines);
+        tel.dfd_ambiguity_guards += u64::from(cs.dfd_ambiguity_guards);
     }
 
     let err_um = (plant.optical_extension_um() - req.scene.subject_z_um).abs();
@@ -3639,6 +3886,28 @@ fn parse_and_validate_suite_config(
             split.slug()
         )));
     }
+    for spec in &suite.arms {
+        if spec.policy_v3 {
+            if spec.policy_v2 {
+                return Err(ParetoError::Gr4w(format!(
+                    "arm '{}': policy_v3 and policy_v2 are mutually exclusive",
+                    spec.id
+                )));
+            }
+            if spec.policy_id.is_none() {
+                return Err(ParetoError::Gr4w(format!(
+                    "arm '{}': policy_v3 requires a non-null policy_id",
+                    spec.id
+                )));
+            }
+            if spec.conj_mode != ConjBracketMode::Full {
+                return Err(ParetoError::Gr4w(format!(
+                    "arm '{}': policy_v3 requires conj_mode = 'full'",
+                    spec.id
+                )));
+            }
+        }
+    }
     suite.tunes.entry("default".to_string()).or_default();
     Ok(suite)
 }
@@ -3721,6 +3990,25 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                     return Err(ParetoError::Gr4w(format!("invalid conj_schedule '{sn}'")));
                 }
                 s
+            }
+        };
+        let park_shrink = match a.park_shrink.as_deref() {
+            None => None,
+            Some(ps) => {
+                let s = *suite
+                    .park_shrinks
+                    .get(ps)
+                    .ok_or_else(|| ParetoError::Gr4w(format!("unknown park_shrink '{ps}'")))?;
+                if !s.is_valid() {
+                    return Err(ParetoError::Gr4w(format!("invalid park_shrink '{ps}'")));
+                }
+                if a.park_mode == PreS1ParkMode::Off {
+                    return Err(ParetoError::Gr4w(format!(
+                        "arm '{}' sets park_shrink '{ps}' with park_mode == off",
+                        a.id
+                    )));
+                }
+                Some(s)
             }
         };
         let obs_cal = match a.obs_cal.as_deref() {
@@ -3807,6 +4095,7 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
             spec: a,
             tune,
             conj_sched,
+            park_shrink,
             obs_cal,
             policy_cal,
             scene_prof,
@@ -4133,19 +4422,37 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
             baselines.insert("sat_s1_v3".into(), hv_of(&sat_s1_v3));
             baselines.insert("sat_pre3_pre120".into(), hv_of(&sat_pre3_pre120));
             baselines.insert("sat_pre3".into(), hv_of(&sat_pre3));
-            // Exact point-level Sat_Pre3 u P3_ML union (calibrated `p3c_*` + `p3p2_*` arms).
+            // Exact point-level Sat_Pre3 u P3_ML union (strictly P3 calibrated `p3c_*` + `p3p2_*`
+            // arms) AND Sat_Pre3 u P4_ML union (P4 shrinkage + guarded `!has_pdaf` + `p4p3_*`).
             let mut union_pre3_p3ml = sat_pre3.clone();
+            let mut union_pre3_p4ml = sat_pre3.clone();
             for (ba, (_, p5s, _)) in bound_arms.iter().zip(&arm_pts_all) {
-                if ba.spec.has_ml()
-                    && ba.spec.conj_mode == ConjBracketMode::Full
-                    && ba.spec.obs_cal.is_some()
+                if !ba.spec.has_ml()
+                    || ba.spec.conj_mode != ConjBracketMode::Full
+                    || ba.spec.obs_cal.is_none()
+                {
+                    continue;
+                }
+                let is_p4_arm = ba.spec.park_shrink.is_some()
+                    || ba.spec.policy_v3
+                    || ba.conj_sched.no_pdaf_guard
+                    || ba.conj_sched.sp_1step_guard;
+                if !is_p4_arm
                     && (ba.spec.policy_id.is_none()
                         || (ba.spec.policy_v2 && ba.spec.policy_cal.is_some()))
                 {
                     union_pre3_p3ml.extend_from_slice(p5s);
                 }
+                if is_p4_arm
+                    && (ba.spec.policy_id.is_none()
+                        || ((ba.spec.policy_v3 || ba.spec.policy_v2)
+                            && ba.spec.policy_cal.is_some()))
+                {
+                    union_pre3_p4ml.extend_from_slice(p5s);
+                }
             }
             baselines.insert("union_sat_pre3_p3ml".into(), hv_of(&union_pre3_p3ml));
+            baselines.insert("union_sat_pre3_p4ml".into(), hv_of(&union_pre3_p4ml));
 
             let mut arm_slices = Vec::with_capacity(bound_arms.len());
             for (ba, (apts, p5s, tel)) in bound_arms.iter().zip(arm_pts_all) {
@@ -4630,5 +4937,157 @@ mod tests {
         assert!(pb2 > 0.88);
         assert!((h1.pred_verify_dt_ms - 110.0).abs() < 1e-6);
         assert!((h2.pred_verify_dt_ms - 0.5 * def_cal.dt_max_ms).abs() < 1e-6);
+    }
+
+    #[test]
+    fn roi_xyxy_to_xywh_and_policy_v3_schema_and_zone_calibration_invariants() {
+        // 1. `roi_xyxy_to_xywh`: exact xyxy -> [x0, y0, w, h] conversion, rail clamping,
+        //    and degenerate/NaN safety.
+        let r = roi_xyxy_to_xywh([0.15, 0.25, 0.65, 0.85]);
+        assert!((r[0] - 0.15).abs() < 1e-6);
+        assert!((r[1] - 0.25).abs() < 1e-6);
+        assert!((r[2] - 0.50).abs() < 1e-6);
+        assert!((r[3] - 0.60).abs() < 1e-6);
+        let clamped = roi_xyxy_to_xywh([-0.3, 0.9, 1.4, 0.2]);
+        assert!((0.0..=1.0).contains(&clamped[0]) && (0.0..=1.0).contains(&clamped[1]));
+        assert!(clamped[2] > 0.0 && clamped[0] + clamped[2] <= 1.0 + 1e-6);
+        assert!(clamped[3] > 0.0 && clamped[1] + clamped[3] <= 1.0 + 1e-6);
+        let nan_r = roi_xyxy_to_xywh([f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.5]);
+        assert!(nan_r.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // 2. Unified v3 state schema (`has_pdaf` vs `!has_pdaf` + `ConjBracketLockInfo` audit)
+        //    remains finite, distinct from v1 & v2, and strictly bounded.
+        let post = gr_af_core::ConjugatePosterior {
+            map_z_um: 260.0,
+            sensor_sigma_um: 22.0,
+            total_sigma_um: 19.5,
+            p_in_crit: 0.54,
+            p_false_lock: 0.14,
+            has_sp: false,
+            has_dfd: true,
+            has_cdaf_peak: false,
+            has_scene: true,
+            n_sensor_obs: 2,
+        };
+        let snap = gr_af_core::BayesBeliefSnapshot {
+            opt_z_um: 240.0,
+            map_z_um: 260.0,
+            local_sigma_um: 22.0,
+            mass_in_crit: 0.54,
+            mass_outside_fl: 0.14,
+            r_crit_um: 15.0,
+            r_fl_um: 28.0,
+            um_per_step: gr4::UM_PER_STEP,
+            phase_hits: 0,
+            cdaf_len: 3,
+            first_cdaf_fv: 1.0,
+            best_cdaf_fv: 3.4,
+            seated_flank: 1,
+            gain_est: 1.0,
+            lash_delta_steps: 0.0,
+        };
+        let hist = PolicyObsHistory {
+            step: 2,
+            has_scene: true,
+            scene_fg_rel_p: 135.0,
+            scene_fg_sig_p: 28.0,
+            scene_bimodal: 0.52,
+            scene_spec_or_lowt: 0.22,
+            scene_conf: 0.74,
+            n_dfd2_obs: 1,
+            n_dfd3_obs: 1,
+            last_dfd_valid: 0.79,
+            ..PolicyObsHistory::default()
+        };
+        let occ = FrameOcclusionCues {
+            sec_peak: 0.18,
+            spread_dof: 0.6,
+            center_edge_ratio: 0.45,
+            lr_asym: 0.08,
+            pure_horiz_1d: false,
+            near_fg_dz_um: None,
+        };
+        let inp = ConjPolicyStateInput {
+            post: &post,
+            snap: &snap,
+            hist: &hist,
+            occ,
+            dark_stack_k: 1,
+            cdaf_snr: 4.8,
+            ev: 1.5,
+            elapsed_ms: 92.0,
+            cur_dir: gr_af_core::MotorDir::Near,
+            has_pdaf: false,
+            hv_ratio: 0.95,
+        };
+        let f_v2 = build_conj_policy_state_28(&inp);
+        let f_v3_dfd = build_conj_policy_v3_state_28(&inp, 0.65, (true, false, 1), None);
+        let blk = gr_af_core::ConjBracketLockInfo {
+            z_lock_um: 310.0,
+            sig_um: 5.5,
+            prom_snr: 14.2,
+            nb_snr: 9.4,
+            pk_ratio: 1.48,
+            center_edge_ratio: 0.28,
+            n_pts: 6,
+            is_fg_tile: false,
+            is_lo_band: true,
+            fg_swept: false,
+        };
+        let f_v3_brk = build_conj_policy_v3_state_28(&inp, 0.65, (false, true, 1), Some(blk));
+        assert!(f_v3_dfd.iter().all(|v| v.is_finite()));
+        assert!(f_v3_brk.iter().all(|v| v.is_finite()));
+        assert_ne!(f_v2, f_v3_dfd);
+        assert_ne!(f_v3_dfd, f_v3_brk);
+
+        // 3. `PolicyCalibrator::calibrate_for_zone` preserves legacy identity (`no_pdaf: None`)
+        //    and routes `!has_pdaf` strictly through `no_pdaf` when configured.
+        let logits = [0.4_f32, -0.3, 0.5, -1.2, -0.2, 0.8];
+        let id_cal = PolicyCalibrator::default();
+        assert_eq!(
+            id_cal.calibrate_for_zone(&logits, true),
+            id_cal.calibrate(&logits)
+        );
+        assert_eq!(
+            id_cal.calibrate_for_zone(&logits, false),
+            id_cal.calibrate(&logits)
+        );
+        let mut z_cal = id_cal;
+        let np = gr_af_core::PolicyZonePlatt {
+            fl_lock_bias: 0.75,
+            fl_lock_scale: 0.85,
+            ..Default::default()
+        };
+        z_cal.no_pdaf = Some(np);
+        assert!(z_cal.is_valid());
+        let (h_pd, _) = z_cal.calibrate_for_zone(&logits, true).unwrap();
+        let (h_np, _) = z_cal.calibrate_for_zone(&logits, false).unwrap();
+        assert_eq!(
+            h_pd.p_fl_lock,
+            id_cal.calibrate(&logits).unwrap().0.p_fl_lock
+        );
+        assert!(h_np.p_fl_lock > h_pd.p_fl_lock + 0.12);
+
+        // 4. Config validation rejects `policy_v2 && policy_v3` and `policy_v3` without `policy_id`,
+        //    and preserves true-identity `policy_cal: null` (`policy_cal.is_none()`).
+        let tmp =
+            std::env::temp_dir().join(format!("gr4w_p4_cfg_test_{}.json", std::process::id()));
+        for bad in [
+            r#"{"label":"b1","arms":[{"id":"a","tier":"T3","label":"a","pre_mode":"s1_only","conj_mode":"full","policy_id":"p","policy_v2":true,"policy_v3":true}]}"#,
+            r#"{"label":"b2","arms":[{"id":"a","tier":"T3","label":"a","pre_mode":"s1_only","conj_mode":"full","policy_v3":true}]}"#,
+            r#"{"label":"b3","arms":[{"id":"a","tier":"T3","label":"a","pre_mode":"s1_only","conj_mode":"off","policy_id":"p","policy_v3":true}]}"#,
+        ] {
+            std::fs::write(&tmp, bad).unwrap();
+            let err = format!(
+                "{:?}",
+                parse_and_validate_suite_config(&tmp, ParetoSplit::Val).unwrap_err()
+            );
+            assert!(err.contains("policy_v3"), "unexpected error: {err}");
+        }
+        let ok_id = r#"{"label":"ok","arms":[{"id":"id_arm","tier":"T3","label":"id","pre_mode":"s1_only","conj_mode":"full","policy_id":"p","policy_cal":null}]}"#;
+        std::fs::write(&tmp, ok_id).unwrap();
+        let parsed = parse_and_validate_suite_config(&tmp, ParetoSplit::Val).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(parsed.arms[0].policy_cal.is_none());
     }
 }

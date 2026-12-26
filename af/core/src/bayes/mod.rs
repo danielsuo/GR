@@ -1134,6 +1134,8 @@ mod controller;
 mod frame;
 mod park;
 
+#[cfg(feature = "alloc")]
+pub use afqw::PreS1SceneMoveReq;
 pub use afqw::{
     expected_laplace_dist_gain_um, AfqwFusionConfig, AfqwFusionDecision, AfqwFusionStats,
     AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation, AfqwSceneSignature, BayesBeliefSnapshot,
@@ -1142,13 +1144,14 @@ pub use afqw::{
 };
 pub use cal::{
     ObsCalContext, ObsCalibrator, ObsCalibratorSet, ObsEvBucket, ObsRoiZone, PolicyCalibrator,
-    OBS_CAL_EV_BUCKETS, OBS_CAL_MAX_KNOTS, OBS_CAL_ROI_ZONES,
+    PolicyZonePlatt, OBS_CAL_EV_BUCKETS, OBS_CAL_MAX_KNOTS, OBS_CAL_ROI_ZONES,
 };
 pub use conj::{
-    lorentz_peak_um, student_t4_central_prob, student_t4_two_sided_tail, ConjBracketMode,
-    ConjDfdObs, ConjSceneObs, ConjScheduleConfig, ConjSpObs, ConjStats, ConjugatePosterior,
-    DarkStackFlushReason, DarkStackObs, DarkStackWindow, DfdPoseCtx, FrameOcclusionCues,
-    SeparateBeliefChannels, SpPoseCtx, CONJ_FG_TILES, MAX_CONJ_BRACKET_PTS, MAX_DARK_STACK_K,
+    lorentz_peak_um, student_t4_central_prob, student_t4_two_sided_tail, ConjBracketLockInfo,
+    ConjBracketMode, ConjDfdObs, ConjSceneObs, ConjScheduleConfig, ConjSpObs, ConjStats,
+    ConjugatePosterior, DarkStackFlushReason, DarkStackObs, DarkStackWindow, DfdPoseCtx,
+    FrameOcclusionCues, SeparateBeliefChannels, SpPoseCtx, CONJ_FG_TILES, MAX_CONJ_BRACKET_PTS,
+    MAX_DARK_STACK_K,
 };
 #[cfg(feature = "alloc")]
 pub use controller::BayesAfController;
@@ -1156,7 +1159,8 @@ pub use controller::BayesAfController;
 pub use park::PreS1ParkObs;
 pub use park::{
     OnlineDrCal, OnlineDrCalSnapshot, OnlineDrCalStep, PreS1ParkMode, PreS1ParkPrior,
-    PreS1ParkStats,
+    PreS1ParkStats, PreS1SceneCandidate, PreS1SceneQuality, PreS1ShrinkageConfig,
+    PreS1ShrinkageResult,
 };
 
 /// Fast `#![no_std]` central Gaussian probability `P(|Z| <= z) = erf(z / sqrt(2))`

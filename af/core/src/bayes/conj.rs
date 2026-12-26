@@ -153,6 +153,16 @@ pub struct ConjScheduleConfig {
     pub hi_alpha_min_valid: f64,
     /// Require `>= 2` independent phase poses (or tight in-cone arrival) at `alpha >= this` (`[0.5, 1.05]`).
     pub require_2step_alpha: f64,
+    /// Opt-in camera-agnostic `!has_pdaf` / `last_sp == None` regime discipline (default `false`
+    /// for bit-exact `71362855` backwards compatibility): `D2-U` ambiguity/near-bias & CDAF-sign
+    /// guard, direct bright/mid-EV Lorentzian bracket priority with upper-tail-safe anchoring,
+    /// and monotone mid/high-`alpha` CDAF/DfD commit verification.
+    #[serde(default)]
+    pub no_pdaf_guard: bool,
+    /// Opt-in 1-step DR-slope and low-light (`EV <= -1.5`) phase-commit verification at
+    /// `alpha >= 0.62` (default `false` for bit-exact `71362855` backwards compatibility).
+    #[serde(default)]
+    pub sp_1step_guard: bool,
 }
 
 impl Default for ConjScheduleConfig {
@@ -176,6 +186,8 @@ impl Default for ConjScheduleConfig {
             policy_enable_abort: true,
             hi_alpha_min_valid: 0.52,
             require_2step_alpha: 0.90,
+            no_pdaf_guard: false,
+            sp_1step_guard: false,
         }
     }
 }
@@ -1731,10 +1743,18 @@ impl DarkStackWindow {
     }
 }
 
+#[cfg(feature = "alloc")]
+#[inline]
+fn direct_no_pdaf_bracket_active(ev: f64, alpha: f64) -> bool {
+    (ev >= -0.8 && alpha >= 0.08) || (ev >= -2.2 && alpha >= 0.14)
+}
+
 /// Per-episode telemetry for [`ConjBracketMode`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConjStats {
     pub bracket_entries: u16,
+    /// Candidate Lorentzian bracket peaks emitted by the bracket fitter (prior to any
+    /// optional external post-fit [`BayesAfController::audit_conj_bracket_lock`] veto).
     pub bracket_locks: u16,
     pub bracket_lo_locks: u16,
     pub bracket_fg_locks: u16,
@@ -1754,6 +1774,35 @@ pub struct ConjStats {
     pub policy_refines: u16,
     pub policy_fast_locks: u16,
     pub policy_aborts: u16,
+    /// `D2-U`/`DfD` observations flagged by the observable CDAF-sign / near-bias ambiguity guard.
+    #[serde(default)]
+    pub dfd_ambiguity_guards: u16,
+}
+
+/// Strictly observable summary of a candidate [`ConjBracketMode`] peak commit exposed to
+/// unified `has_pdaf` / `!has_pdaf` `PolicyNetS8 v3` stopping and foreground-extension audit.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ConjBracketLockInfo {
+    /// Fitted Lorentzian peak extension from infinity (`µm`).
+    pub z_lock_um: f64,
+    /// Estimated peak localization 1-sigma (`µm`).
+    pub sig_um: f64,
+    /// Peak prominence signal-to-noise ratio (`(pk - min) / sd`).
+    pub prom_snr: f64,
+    /// Peak-to-floor contrast ratio (`pk / max(min, sd)`).
+    pub pk_ratio: f64,
+    /// Matched-filter 3-point neighbor smoothness SNR.
+    pub nb_snr: f64,
+    /// Center-to-max-edge tile contrast ratio at the peak (`1.0` when tiles unavailable).
+    pub center_edge_ratio: f64,
+    /// Number of sweep samples collected in the bracket.
+    pub n_pts: u8,
+    /// True when selected by the multi-tile closest-foreground detector.
+    pub is_fg_tile: bool,
+    /// True when selected from the wide low-band contrast channel without high-band crest.
+    pub is_lo_band: bool,
+    /// True when this bracket had already extended through foreground (`z_fg_sweep_um`).
+    pub fg_swept: bool,
 }
 
 /// Fixed-capacity zero-heap state for the camera-agnostic directional Near-flank
@@ -1826,14 +1875,8 @@ enum BracketOutcome {
     },
     /// Restart cleanly from legal over-infinity left flank `start_z_um`.
     RestartLeft { start_z_um: f64 },
-    /// Verified two-sided sub-pulse peak lock at `z_lock_um` (`sig_um`, `prom_snr`).
-    Lock {
-        z_lock_um: f64,
-        sig_um: f64,
-        prom_snr: f64,
-        is_fg_tile: bool,
-        is_lo_band: bool,
-    },
+    /// Verified two-sided sub-pulse peak lock.
+    Lock(ConjBracketLockInfo),
     /// Return to verified PDAF fallback `z_fb_um` (foreground check saw no closer peak).
     LockFallback { z_fb_um: f64 },
     /// Exhausted range without a verified peak (caller checks SP fallback or `SnapFallback`).
@@ -1868,6 +1911,14 @@ pub(super) struct ConjRuntime {
     /// `on_s1`/`step` skips duplicate assimilation).
     pub pre_assimilated: bool,
     pub pre_pan_abort: bool,
+    /// Previous pose `(z_um, fv_hi, sd_hi)` for observable CDAF-gradient sign verification of `DfD`.
+    pub prev_cdaf_pose: Option<(f64, f64, f64)>,
+    /// True when the latest `D2-U`/`DfD` update failed CDAF-sign or near-bias ambiguity checks.
+    pub dfd_ambiguous: bool,
+    /// True when observable CDAF contrast rose significantly along the approach into the current pose.
+    pub cdaf_rise_confirmed: bool,
+    /// Most recent `ConjBracket` candidate lock emitted on the current step (cleared on next step).
+    pub last_bracket_lock: Option<ConjBracketLockInfo>,
 }
 
 #[cfg(feature = "alloc")]
@@ -1903,6 +1954,10 @@ impl ConjRuntime {
             neural_dfd_active: false,
             pre_assimilated: false,
             pre_pan_abort: false,
+            prev_cdaf_pose: None,
+            dfd_ambiguous: false,
+            cdaf_rise_confirmed: false,
+            last_bracket_lock: None,
         }
     }
 
@@ -1930,6 +1985,10 @@ impl ConjRuntime {
         self.staged_sig = None;
         self.pre_assimilated = false;
         self.pre_pan_abort = false;
+        self.prev_cdaf_pose = None;
+        self.dfd_ambiguous = false;
+        self.cdaf_rise_confirmed = false;
+        self.last_bracket_lock = None;
     }
 
     fn sync_channel_stats(&mut self) {
@@ -2118,6 +2177,157 @@ impl BayesAfController {
     pub fn conj_stack_and_cdaf_snr(&self) -> Option<(u8, f64)> {
         let cj = self.conj.as_ref()?;
         Some((cj.dark_stack.valid_k(), cj.best_cdaf_snr))
+    }
+
+    /// Returns `(dfd_ambiguous, cdaf_rise_confirmed, sp_post_s1_poses)` for strictly
+    /// observable `PolicyNetS8 v3` feature construction.
+    #[must_use]
+    #[inline]
+    pub fn conj_regime_flags(&self) -> Option<(bool, bool, u16)> {
+        let cj = self.conj.as_ref()?;
+        Some((
+            cj.dfd_ambiguous,
+            cj.cdaf_rise_confirmed,
+            cj.channels.sp_post_s1_poses(),
+        ))
+    }
+
+    /// Returns the [`ConjBracketLockInfo`] emitted on the most recent `ConjBracket` step, if any.
+    #[must_use]
+    #[inline]
+    pub fn last_conj_bracket_lock(&self) -> Option<ConjBracketLockInfo> {
+        self.conj.as_ref().and_then(|c| c.last_bracket_lock)
+    }
+
+    /// Returns `true` when runtime-observable `!in_pdaf` (`last_sp == None`) with
+    /// `no_pdaf_guard` enabled will immediately enter a direct Near-flank Lorentzian
+    /// `ConjBracket` in bright/mid EV without consuming neural `DfD` probes.
+    #[must_use]
+    #[inline]
+    pub fn conj_prefers_direct_bracket(&self, fobs: &AfFrameObs) -> bool {
+        let Some(ref cj) = self.conj else {
+            return false;
+        };
+        if cj.mode != ConjBracketMode::Full || !cj.sched.no_pdaf_guard {
+            return false;
+        }
+        let in_pdaf = self.profile.phase_detect().is_present()
+            && fobs.obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
+        if in_pdaf || cj.channels.sp_obs_count() > 0 {
+            return false;
+        }
+        let a = self.cfg.alpha.clamp(0.0, 1.0);
+        let ev = fobs.obs.ev;
+        direct_no_pdaf_bracket_active(ev, a)
+    }
+
+    /// Audits a just-emitted [`ConjBracketMode`] peak commit with an OOF-calibrated
+    /// `PolicyNetS8 v3` hint across both `has_pdaf` and `!has_pdaf` regimes.
+    ///
+    /// If the policy vetoes a far/mid-range `!has_pdaf` peak that has not yet swept
+    /// foreground and `p_prefer_bracket` (or hollow-center geometry) indicates a closer
+    /// subject within episode budget, resumes the seated Near-flank sweep through
+    /// `z_fg_sweep_um`; otherwise blocks the commit (`SnapFallback`) and increments
+    /// `policy_vetoes` strictly once (`ConjStats::bracket_locks` records candidate
+    /// peaks emitted prior to this post-fit audit).
+    pub fn audit_conj_bracket_lock(
+        &mut self,
+        hint: NeuralPolicyHint,
+        p_prefer_bracket: f64,
+        fobs: &AfFrameObs,
+        cmd: FrameAfCommand,
+    ) -> FrameAfCommand {
+        if !hint.is_valid() || !p_prefer_bracket.is_finite() {
+            return cmd;
+        }
+        let is_lock = matches!(
+            cmd,
+            FrameAfCommand::Finish(AfStatus::Locked)
+                | FrameAfCommand::MoveAndFinish {
+                    status: AfStatus::Locked,
+                    ..
+                }
+        );
+        let Some(info) = self.conj.as_mut().and_then(|c| c.last_bracket_lock.take()) else {
+            return cmd;
+        };
+        if !is_lock {
+            return cmd;
+        }
+        let a = self.cfg.alpha.clamp(0.0, 1.0);
+        if a < 0.16 {
+            return cmd;
+        }
+        let (sched, has_sp, bmode) = match self.conj.as_ref() {
+            Some(c) => (c.sched, c.channels.sp_obs_count() > 0, c.bracket.mode),
+            None => return cmd,
+        };
+        let p_fl_pol = (sched.policy_fl_weight * hint.p_fl_lock).clamp(0.0, 1.0);
+        let crisp_hi = !info.is_lo_band
+            && !info.is_fg_tile
+            && info.prom_snr >= 22.0
+            && info.pk_ratio >= 1.48
+            && info.center_edge_ratio >= 0.42;
+        let disc = if !crisp_hi {
+            1.0
+        } else if a >= 0.85 {
+            0.90
+        } else {
+            0.74
+        };
+        if p_fl_pol * disc <= sched.policy_veto_thresh(a) {
+            return cmd;
+        }
+
+        let opt = self.bracket_optics();
+        let rc = opt.r_crit_um;
+        let elapsed = fobs.obs.timestamp_ms.max(0.0);
+        let budget_ms = (180.0 + 780.0 * a).min(960.0);
+        let cur_z = self.opt_z_um();
+        let can_extend_fg = !has_sp
+            && !info.fg_swept
+            && !info.is_fg_tile
+            && fobs.obs.ev >= -1.2
+            && (0.22..0.90).contains(&a)
+            && info.z_lock_um <= opt.z_bg_max_um
+            && cur_z + 3.5 * rc < opt.z_fg_sweep_um
+            && elapsed + 85.0 < budget_ms
+            && (p_prefer_bracket >= 0.42 || info.center_edge_ratio < 0.34);
+
+        if let Some(ref mut cj) = self.conj {
+            cj.stats.policy_vetoes = cj.stats.policy_vetoes.saturating_add(1);
+            cj.channels.cdaf = CdafPeakChannel::EMPTY;
+        }
+        if can_extend_fg {
+            let step_min = self.um_per_step.max(0.5);
+            let step_um = (1.82 * rc).max(2.0 * step_min);
+            let end_z = opt.z_fg_sweep_um.min(opt.z_max_um);
+            let next_z = (cur_z + step_um).min(end_z);
+            let raw_opt = self.inf_pulse + (next_z / step_min).round() as i32;
+            let tgt = self.clamp_cmd_pulse(raw_opt.max(self.last_cmd_pulse + 1));
+            if tgt > self.last_cmd_pulse {
+                if let Some(ref mut cj) = self.conj {
+                    cj.stats.policy_refines = cj.stats.policy_refines.saturating_add(1);
+                    cj.bracket.active = true;
+                    cj.bracket.fg_checked = true;
+                    cj.bracket.bim_extend = true;
+                    cj.bracket.drops = 0;
+                    cj.bracket.end_z_um = end_z;
+                }
+                let max_pps = self.max_slew_sps();
+                let cur_m = SensorModeRequest::new(fobs.sensor_mode, fobs.svr);
+                let opt_m = (bmode.normalized() != cur_m.normalized()).then_some(bmode);
+                self.slew_count = self.slew_count.saturating_add(1);
+                return FrameAfCommand::MoveTo {
+                    target_pulse: tgt,
+                    max_pps,
+                    flyby: true,
+                    in_motion_read: opt_m.is_none() && fobs.obs.ev >= -2.5,
+                    mode_req: opt_m,
+                };
+            }
+        }
+        FrameAfCommand::Finish(AfStatus::SnapFallback)
     }
 
     /// Stages a split-pupil observation for the next `on_s1` or `step` in `Full` mode.
@@ -2478,21 +2688,38 @@ impl BayesAfController {
         } else {
             ((1.50 + 1.05 * a) * sigma_z_um).clamp(4.1 * rc, 16.5 * rc)
         };
-        let (has_scene, sc_fg, sc_bim, sp_bim) =
-            self.conj.as_ref().map_or((false, 0.0, 0.0, 0.0), |c| {
-                (
-                    c.channels.scene.has_scene,
-                    c.channels.scene.z_fg_um,
-                    c.channels.scene.p_bimodal,
-                    c.channels.sp.last_bimodal,
-                )
-            });
-        let localized = sigma_z_um <= 5.3 * rc && center_z_um >= 6.0 * rc && sc_bim < 0.42;
+        let (has_scene, sc_fg, sc_bim, sp_bim, strict_no_pdaf_loc) =
+            self.conj
+                .as_ref()
+                .map_or((false, 0.0, 0.0, 0.0, false), |c| {
+                    let guard_np = c.sched.no_pdaf_guard && c.channels.sp_obs_count() == 0;
+                    let blocked_loc = guard_np
+                        && (c.dfd_ambiguous
+                            || sigma_z_um > 3.6 * rc
+                            || (c.channels.scene.has_scene
+                                && (c.channels.scene.conf < 0.70
+                                    || c.channels.scene.p_bimodal >= 0.34
+                                    || c.channels.scene.p_spec_lowt >= 0.38)));
+                    (
+                        c.channels.scene.has_scene,
+                        c.channels.scene.z_fg_um,
+                        c.channels.scene.p_bimodal,
+                        c.channels.sp.last_bimodal,
+                        blocked_loc,
+                    )
+                });
+        let localized = !strict_no_pdaf_loc
+            && sigma_z_um <= 5.3 * rc
+            && center_z_um >= 6.0 * rc
+            && sc_bim < 0.42;
         let start_z = if trim_only {
             (center_z_um - half).max(opt.z_over_inf_um)
         } else if fallback_z_um.is_some() {
             (center_z_um - half).max(0.0)
-        } else if ev >= -2.5 && center_z_um <= 14.2 * rc && !localized {
+        } else if ev >= -2.5
+            && !localized
+            && (center_z_um <= 14.2 * rc || (strict_no_pdaf_loc && center_z_um <= 22.0 * rc))
+        {
             opt.z_over_inf_um
         } else {
             (center_z_um - half).max(opt.z_over_inf_um)
@@ -2564,6 +2791,11 @@ impl BayesAfController {
         let Some(ref mut cj) = self.conj else {
             return BracketOutcome::Exhausted;
         };
+        cj.last_bracket_lock = None;
+        // Runtime-observable `!has_pdaf` / `last_sp == None` guard active on CDAF-only
+        // cameras and outer non-PDAF ROIs when `sched.no_pdaf_guard` is enabled.
+        let guard_no_pdaf =
+            cj.sched.no_pdaf_guard && cj.channels.sp_obs_count() == 0 && self.phase_hits == 0;
         let fg9 = cj.channels.fg9();
         let (fv_hi, sd_hi, fv_lo, sd_lo, tiles, has_t, tsd) = extract_observable_cdaf(cdaf, &fg9);
         if sd_hi > 0.0 {
@@ -2610,19 +2842,30 @@ impl BayesAfController {
         let snr_hi = prom_hi / max_sd;
         let rat_hi = pk_hi / min_hi.max(max_sd);
         let strict = a >= 0.96;
-        let req_snr = if strict { 9.5 } else { 4.9 + 2.5 * a };
-        let req_nb = if strict { 6.6 } else { 3.2 + 1.7 * a };
-        let req_rat = if strict { 1.52 } else { 1.24 + 0.16 * a };
-        let rat_ok = rat_hi >= req_rat
-            || (snr_hi >= 11.5 && rat_hi >= 1.13)
-            || (snr_hi >= 24.0 && rat_hi >= 1.07);
+        let np_s = if guard_no_pdaf && a >= 0.26 {
+            ((a - 0.26) / 0.74).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let req_snr = (if strict { 9.5 } else { 4.9 + 2.5 * a }) + 0.65 * np_s;
+        let req_nb = (if strict { 6.6 } else { 3.2 + 1.7 * a }) + 0.45 * np_s;
+        let req_rat = (if strict { 1.52 } else { 1.24 + 0.16 * a }) + 0.04 * np_s;
         let nb_hi = if bi > 0 && bi + 1 < n {
             (0.5 * (br.fv_hi[bi - 1] + br.fv_hi[bi + 1]) - min_hi) / max_sd
         } else {
             0.0
         };
+        let rat_mid_floor = if guard_no_pdaf {
+            1.14 + 0.05 * np_s
+        } else {
+            1.13
+        };
+        let rat_ok = rat_hi >= req_rat
+            || (snr_hi >= 11.5 + 1.8 * np_s && rat_hi >= rat_mid_floor)
+            || (snr_hi >= 24.0 && rat_hi >= 1.07 && (!guard_no_pdaf || nb_hi >= 14.0));
         let near_inf = br.z_pts[bi] <= 2.3 * rc;
-        let left_req = if near_inf { 0.12 } else { 0.18 };
+        let left_req = (if near_inf { 0.12 } else { 0.18 }) + 0.08 * np_s;
+        let right_req = 0.20 + 0.07 * np_s;
         // Sub-quantization featureless sky/wall guard when normalized luma is positive.
         let non_flat = cdaf.luma <= 0.0 || pk_hi >= 1.0e-5;
         let conf_hi = non_flat
@@ -2634,7 +2877,7 @@ impl BayesAfController {
             && nb_hi >= req_nb
             && rat_ok
             && (pk_hi - br.fv_hi[0]) >= left_req * prom_hi
-            && (pk_hi - br.fv_hi[n - 1]) >= 0.20 * prom_hi;
+            && (pk_hi - br.fv_hi[n - 1]) >= right_req * prom_hi;
 
         // Monotone infinity-rail crest on cameras without over-infinity travel (`z_over_inf == 0`).
         let conf_inf_rail = non_flat
@@ -2700,12 +2943,14 @@ impl BayesAfController {
 
         // 3. Observable defocus-occlusion auto-extension: far background peak with blurred interior tile(s).
         let best_z = br.z_pts[bi];
+        let occ_min_a = if guard_no_pdaf { 0.28 } else { 0.36 };
+        let occ_min_ev = if guard_no_pdaf { -0.5 } else { 0.5 };
         if !br.bim_extend
             && !br.trim_only
             && br.has_tiles
             && (conf_hi || conf_lo)
-            && a >= 0.36
-            && ev >= 0.5
+            && a >= occ_min_a
+            && ev >= occ_min_ev
             && best_z >= opt.z_bg_min_um
             && best_z <= opt.z_bg_max_um
         {
@@ -2828,6 +3073,7 @@ impl BayesAfController {
                 let mut cand_z = [0.0_f64; MAX_ZONE_TILES];
                 let mut cand_snr = [0.0_f64; MAX_ZONE_TILES];
                 let mut cand_w = [0.0_f64; MAX_ZONE_TILES];
+                let mut cand_core = [false; MAX_ZONE_TILES];
                 let mut nc = 0usize;
                 for (t, &fw_raw) in fg9.iter().enumerate().take(MAX_ZONE_TILES) {
                     let fw = f64::from(fw_raw).clamp(0.45, 1.4);
@@ -2865,15 +3111,15 @@ impl BayesAfController {
                             let nb_t = (0.5 * (vkm + vkp) - tmin) / tsd_cur;
                             let rat_l = vk / lmin.max(tsd_cur);
                             let rat_r = vk / rmin.max(tsd_cur);
-                            let req_fg_snr = if a >= 0.88 {
+                            let req_fg_snr = (if a >= 0.88 {
                                 13.5 + 45.0 * (a - 0.88)
                             } else {
                                 10.0 + 3.5 * a
-                            };
+                            }) + 2.4 * np_s;
                             if snr_t >= req_fg_snr
-                                && nb_t >= 6.8 + 2.2 * a
-                                && rat_l >= 1.30 + if a >= 0.88 { 0.15 } else { 0.0 }
-                                && rat_r >= 1.26 + if a >= 0.88 { 0.12 } else { 0.0 }
+                                && nb_t >= 6.8 + 2.2 * a + 1.4 * np_s
+                                && rat_l >= 1.30 + 0.06 * np_s + if a >= 0.88 { 0.15 } else { 0.0 }
+                                && rat_r >= 1.26 + 0.06 * np_s + if a >= 0.88 { 0.12 } else { 0.0 }
                                 && (vk - lmin) >= 0.26 * prom_t
                                 && (vk - rmin) >= 0.26 * prom_t
                             {
@@ -2896,6 +3142,7 @@ impl BayesAfController {
                         cand_z[nc] = z_t;
                         cand_snr[nc] = best_s;
                         cand_w[nc] = (if t == 4 { 1.35 } else { 1.0 }) * fw;
+                        cand_core[nc] = matches!(t, 1 | 3 | 4 | 5 | 7);
                         nc += 1;
                     }
                 }
@@ -2907,40 +3154,74 @@ impl BayesAfController {
                             cand_z.swap(j, j - 1);
                             cand_snr.swap(j, j - 1);
                             cand_w.swap(j, j - 1);
+                            cand_core.swap(j, j - 1);
                             j -= 1;
                         }
                     }
                     for i in 0..nc {
                         let zc = cand_z[i];
-                        let (mut nag, mut ws, mut zs, mut smax) = (0usize, 0.0, 0.0, 0.0_f64);
+                        let (mut nag, mut ncore, mut ws, mut zs, mut smax) =
+                            (0usize, 0usize, 0.0, 0.0, 0.0_f64);
                         for j in 0..nc {
                             if (cand_z[j] - zc).abs() <= fg_agree {
                                 nag += 1;
+                                ncore += usize::from(cand_core[j]);
                                 let w = cand_w[j] * cand_snr[j].sqrt();
                                 ws += w;
                                 zs += w * cand_z[j];
                                 smax = smax.max(cand_snr[j]);
                             }
                         }
-                        if nag >= 2 && (!req_closer || zc >= base_z + fg_sep) && ws > 0.0 {
+                        // On `!has_pdaf` at mid/high alpha, reject pure 2-corner edge noise unless
+                        // at least one center/cardinal tile agrees or 3+ tiles corroborate.
+                        let core_ok = !guard_no_pdaf || a < 0.26 || ncore >= 1 || nag >= 3;
+                        if nag >= 2 && core_ok && (!req_closer || zc >= base_z + fg_sep) && ws > 0.0
+                        {
+                            let fg_sw = br.bim_extend || br.fg_checked;
                             br.active = false;
                             br.fallback_z_um = None;
                             let z_fg = (zs / ws).clamp(0.0, opt.z_max_um);
-                            return BracketOutcome::Lock {
+                            return BracketOutcome::Lock(ConjBracketLockInfo {
                                 z_lock_um: z_fg,
                                 sig_um: (0.28 * rc).max(0.5 * step_min_um),
                                 prom_snr: smax,
+                                pk_ratio: rat_hi.max(1.30),
+                                nb_snr: smax * 0.72,
+                                center_edge_ratio: if ncore >= 1 { 0.85 } else { 0.45 },
+                                n_pts: n.min(255) as u8,
                                 is_fg_tile: true,
                                 is_lo_band: false,
-                            };
+                                fg_swept: fg_sw,
+                            });
                         }
                     }
                 }
             }
 
+            let center_edge_at = |idx: usize| -> f64 {
+                if !br.has_tiles || idx >= n {
+                    return 1.0;
+                }
+                let row = &br.tiles[idx];
+                let c4 = f64::from(row[4]);
+                let mut em = 0.0_f64;
+                for (ti, &tv) in row.iter().enumerate() {
+                    if ti != 4 {
+                        em = em.max(f64::from(tv));
+                    }
+                }
+                if em > 8.0 * br.tile_sd.max(1e-12) {
+                    (c4 / em).clamp(0.0, 2.0)
+                } else {
+                    1.0
+                }
+            };
+            let fg_swept_now = br.bim_extend || br.fg_checked || br.end_z_um >= opt.z_fg_sweep_um;
+
             // Fallback-only foreground verification: lock closer whole-ROI peak only if unmistakable.
             if !br.trim_only {
                 if let Some(fb_z) = br.fallback_z_um.take() {
+                    let ce = center_edge_at(bi);
                     br.active = false;
                     if conf_hi
                         && n >= 4
@@ -2958,25 +3239,36 @@ impl BayesAfController {
                             min_hi,
                         )
                         .clamp(0.0, opt.z_max_um);
-                        return BracketOutcome::Lock {
+                        return BracketOutcome::Lock(ConjBracketLockInfo {
                             z_lock_um: z_star,
                             sig_um: (0.22 * rc).max(0.4 * step_min_um),
                             prom_snr: snr_hi,
+                            pk_ratio: rat_hi,
+                            nb_snr: nb_hi,
+                            center_edge_ratio: ce,
+                            n_pts: n.min(255) as u8,
                             is_fg_tile: false,
                             is_lo_band: false,
-                        };
+                            fg_swept: true,
+                        });
                     }
                     return BracketOutcome::LockFallback { z_fb_um: fb_z };
                 }
             }
 
-            // Reject whole-ROI hollow-center background locks on the high-precision wing
-            // (`a >= 0.68`, allowing `is_fg_tile` above to claim verified foreground peaks).
+            // Reject whole-ROI hollow-center background locks (from `a >= 0.26` when
+            // `guard_no_pdaf` is active on phase-free ROIs, `a >= 0.68` otherwise;
+            // `is_fg_tile` above still claims verified closer foreground peaks).
+            let (hollow_min_a, hollow_span) = if guard_no_pdaf {
+                (0.26, 0.74)
+            } else {
+                (0.68, 0.32)
+            };
             let hollow_at = |idx: usize| -> bool {
-                if !br.has_tiles || a < 0.68 {
+                if !br.has_tiles || a < hollow_min_a {
                     return false;
                 }
-                let s = ((a - 0.68) / 0.32).clamp(0.0, 1.0);
+                let s = ((a - hollow_min_a) / hollow_span).clamp(0.0, 1.0);
                 let row = &br.tiles[idx];
                 let c4 = f64::from(row[4]);
                 let mut em = 0.0_f64;
@@ -2985,15 +3277,32 @@ impl BayesAfController {
                         em = em.max(f64::from(tv));
                     }
                 }
-                em > 12.0 * br.tile_sd.max(1e-12) && c4 < (0.14 + 0.26 * s) * em
+                let frac = if guard_no_pdaf {
+                    0.12 + 0.14 * s
+                } else {
+                    0.14 + 0.26 * s
+                };
+                em > 12.0 * br.tile_sd.max(1e-12) && c4 < frac * em
             };
             let hi_snr_ok = a < 0.86 || snr_hi >= 9.0 + 38.0 * (a - 0.86);
-            let lo_snr_ok = a < 0.86 || (a < 0.95 && snr_lo >= 11.0 + 45.0 * (a - 0.86));
+            let lo_snr_ok = if guard_no_pdaf && a >= 0.26 {
+                // Coarse low-band-only peaks without a high-band crest are prone to >1.5*r_crit
+                // false locks on bimodal/DR `!has_pdaf` ROIs; enforce smooth ratio & prominence
+                // verification on the balanced/quality wing while keeping rapid low-alpha recall.
+                a < 0.94
+                    && snr_lo >= 7.2 + 5.0 * a
+                    && rat_lo >= 1.21 + 0.12 * a
+                    && nb_lo >= 4.6 + 2.6 * a
+            } else {
+                a < 0.86 || (a < 0.95 && snr_lo >= 11.0 + 45.0 * (a - 0.86))
+            };
+            let inf_rail_max_a = if guard_no_pdaf { 0.80 } else { 0.88 };
 
             let was_trim = br.trim_only;
             br.trim_only = false;
             let trim_guard = 3.0 * rc;
             if conf_hi && n >= 3 && hi_snr_ok && (was_trim || !hollow_at(bi)) {
+                let ce = center_edge_at(bi);
                 br.active = false;
                 let fb_opt = br.fallback_z_um.take();
                 let z_star = lorentz_peak_um(
@@ -3010,26 +3319,38 @@ impl BayesAfController {
                     (true, Some(fb)) if (z_star - fb).abs() > trim_guard => fb,
                     _ => z_star,
                 };
-                return BracketOutcome::Lock {
+                return BracketOutcome::Lock(ConjBracketLockInfo {
                     z_lock_um: z_use,
                     sig_um: (0.20 * rc).max(0.35 * step_min_um),
                     prom_snr: snr_hi,
+                    pk_ratio: rat_hi,
+                    nb_snr: nb_hi,
+                    center_edge_ratio: ce,
+                    n_pts: n.min(255) as u8,
                     is_fg_tile: false,
                     is_lo_band: false,
-                };
+                    fg_swept: fg_swept_now,
+                });
             }
-            if conf_inf_rail && a < 0.88 && !hollow_at(0) {
+            if conf_inf_rail && a < inf_rail_max_a && !hollow_at(0) {
+                let ce = center_edge_at(0);
                 br.active = false;
                 br.fallback_z_um = None;
-                return BracketOutcome::Lock {
+                return BracketOutcome::Lock(ConjBracketLockInfo {
                     z_lock_um: 0.25 * step_min_um,
                     sig_um: (0.32 * rc).max(0.5 * step_min_um),
                     prom_snr: snr_hi,
+                    pk_ratio: rat_hi,
+                    nb_snr: snr_hi * 0.65,
+                    center_edge_ratio: ce,
+                    n_pts: n.min(255) as u8,
                     is_fg_tile: false,
                     is_lo_band: false,
-                };
+                    fg_swept: fg_swept_now,
+                });
             }
             if conf_lo && n >= 4 && lo_snr_ok && (was_trim || !hollow_at(bi_lo)) {
+                let ce = center_edge_at(bi_lo);
                 br.active = false;
                 let fb_opt = br.fallback_z_um.take();
                 let z_star = lorentz_peak_um(
@@ -3046,13 +3367,18 @@ impl BayesAfController {
                     (true, Some(fb)) if (z_star - fb).abs() > trim_guard => fb,
                     _ => z_star,
                 };
-                return BracketOutcome::Lock {
+                return BracketOutcome::Lock(ConjBracketLockInfo {
                     z_lock_um: z_use,
                     sig_um: (0.28 * rc).max(0.45 * step_min_um),
                     prom_snr: snr_lo,
+                    pk_ratio: rat_lo,
+                    nb_snr: nb_lo,
+                    center_edge_ratio: ce,
+                    n_pts: n.min(255) as u8,
                     is_fg_tile: false,
                     is_lo_band: true,
-                };
+                    fg_swept: fg_swept_now,
+                });
             }
             if let Some(fb_z) = br.fallback_z_um.take() {
                 br.active = false;
@@ -3194,24 +3520,20 @@ impl BayesAfController {
                 self.slew_count = self.slew_count.saturating_add(1);
                 self.emit_frame_move(via, tgt, max_pps, false, opt_m)
             }
-            BracketOutcome::Lock {
-                z_lock_um,
-                sig_um,
-                prom_snr,
-                is_fg_tile,
-                is_lo_band,
-            } => {
+            BracketOutcome::Lock(info) => {
                 if let Some(ref mut cj) = self.conj {
-                    cj.channels.set_cdaf_peak(z_lock_um, sig_um, prom_snr);
+                    cj.channels
+                        .set_cdaf_peak(info.z_lock_um, info.sig_um, info.prom_snr);
+                    cj.last_bracket_lock = Some(info);
                     cj.stats.bracket_locks = cj.stats.bracket_locks.saturating_add(1);
-                    if is_fg_tile {
+                    if info.is_fg_tile {
                         cj.stats.bracket_fg_locks = cj.stats.bracket_fg_locks.saturating_add(1);
                     }
-                    if is_lo_band {
+                    if info.is_lo_band {
                         cj.stats.bracket_lo_locks = cj.stats.bracket_lo_locks.saturating_add(1);
                     }
                 }
-                self.emit_conj_lock(z_lock_um, max_pps, false, false)
+                self.emit_conj_lock(info.z_lock_um, max_pps, false, false)
             }
             BracketOutcome::LockFallback { z_fb_um } => {
                 if let Some(ref mut cj) = self.conj {
@@ -3409,26 +3731,22 @@ impl BayesAfController {
                         self.slew_count = self.slew_count.saturating_add(1);
                         self.emit_conj_single_move(via, tgt, max_pps, false)
                     }
-                    BracketOutcome::Lock {
-                        z_lock_um,
-                        sig_um,
-                        prom_snr,
-                        is_fg_tile,
-                        is_lo_band,
-                    } => {
+                    BracketOutcome::Lock(info) => {
                         if let Some(ref mut cj) = self.conj {
-                            cj.channels.set_cdaf_peak(z_lock_um, sig_um, prom_snr);
+                            cj.channels
+                                .set_cdaf_peak(info.z_lock_um, info.sig_um, info.prom_snr);
+                            cj.last_bracket_lock = Some(info);
                             cj.stats.bracket_locks = cj.stats.bracket_locks.saturating_add(1);
-                            if is_fg_tile {
+                            if info.is_fg_tile {
                                 cj.stats.bracket_fg_locks =
                                     cj.stats.bracket_fg_locks.saturating_add(1);
                             }
-                            if is_lo_band {
+                            if info.is_lo_band {
                                 cj.stats.bracket_lo_locks =
                                     cj.stats.bracket_lo_locks.saturating_add(1);
                             }
                         }
-                        let (via, tgt) = self.plan_seated_near_z(z_lock_um);
+                        let (via, tgt) = self.plan_seated_near_z(info.z_lock_um);
                         if via.is_none() && tgt == self.last_cmd_pulse {
                             AfCommand::Finish(AfStatus::Locked)
                         } else {
@@ -3649,8 +3967,13 @@ impl BayesAfController {
                 if at_s1 {
                     cj.channels.flush_on_discontinuity();
                     cj.has_pre_s1_dfd = false;
+                    cj.prev_cdaf_pose = None;
+                    cj.dfd_ambiguous = false;
+                    cj.cdaf_rise_confirmed = false;
                 } else {
                     cj.channels.clear_scene();
+                    cj.prev_cdaf_pose = None;
+                    cj.cdaf_rise_confirmed = false;
                 }
             }
             cj.sync_channel_stats();
@@ -3688,7 +4011,26 @@ impl BayesAfController {
         let cmd_p = fobs.obs.commanded_pulse;
 
         let (had_neural_sp, neural_sp_on) = self.conj.as_mut().map_or((false, false), |cj| {
+            cj.last_bracket_lock = None;
             cj.best_cdaf_snr = cj.best_cdaf_snr.max(cur_cdaf_snr);
+            // Observable frame-to-frame CDAF high-band gradient along actuator displacement.
+            let mut dfv_snr = 0.0_f64;
+            let mut dz_step = 0.0_f64;
+            if let Some((pz, pfv, psd)) = cj.prev_cdaf_pose {
+                let d = cur_z - pz;
+                if d.abs() >= 0.8 * rc {
+                    dz_step = d;
+                    dfv_snr = (fv_hi - pfv) / sd_hi.max(psd).max(1e-12);
+                    if dfv_snr >= 2.6 && cur_cdaf_snr >= 5.5 {
+                        cj.cdaf_rise_confirmed = true;
+                    } else if dfv_snr <= -2.2 {
+                        cj.cdaf_rise_confirmed = false;
+                    }
+                }
+            }
+            if !pan_now && sd_hi.is_finite() && sd_hi > 0.0 && fv_hi.is_finite() {
+                cj.prev_cdaf_pose = Some((cur_z, fv_hi, sd_hi));
+            }
             cj.frame_seq = cj.frame_seq.wrapping_add(1);
             let seq = cj.frame_seq;
             if let Some(sc_obs) = cj.staged_scene.take() {
@@ -3716,8 +4058,38 @@ impl BayesAfController {
                     );
                 }
             }
-            if let Some(dfd_obs) = cj.staged_dfd.take() {
+            if let Some(mut dfd_obs) = cj.staged_dfd.take() {
                 if !pan_now {
+                    // Camera-agnostic `!has_pdaf` / `last_sp == None` D2-U ambiguity & near-bias guard:
+                    // uses strictly runtime-observable CDAF contrast gradient, head validity, and
+                    // bimodal scene disagreement (zero ground truth, zero camera-specific constants).
+                    let guard_np = cj.sched.no_pdaf_guard && cj.channels.sp_obs_count() == 0;
+                    if guard_np && dfd_obs.is_valid() {
+                        let sign_contra = dz_step.abs() >= 1.2 * rc
+                            && dfv_snr <= -2.0
+                            && dfd_obs.defocus_um * dz_step.signum() > 1.5 * rc;
+                        let d2_near_unconf = !dfd_obs.is_3frame
+                            && (dfd_obs.p_valid < 0.56
+                                || (dfd_obs.defocus_um > 2.2 * rc && dfv_snr < 2.0));
+                        let bim_disagree = !dfd_obs.is_3frame
+                            && cj.channels.scene.has_scene
+                            && cj.channels.scene.p_bimodal >= 0.42
+                            && (cur_z + dfd_obs.defocus_um - cj.channels.scene.z_fg_um).abs()
+                                > 6.0 * rc;
+                        if sign_contra || d2_near_unconf || bim_disagree {
+                            let mult = if sign_contra { 2.25 } else { 1.65 };
+                            dfd_obs.sigma_um = (dfd_obs.sigma_um * mult).min(27.5 * rc);
+                            cj.dfd_ambiguous = true;
+                            cj.stats.dfd_ambiguity_guards =
+                                cj.stats.dfd_ambiguity_guards.saturating_add(1);
+                        } else if dfd_obs.is_3frame
+                            && dfd_obs.p_valid >= 0.66
+                            && !sign_contra
+                            && (ev < -2.2 || cj.cdaf_rise_confirmed)
+                        {
+                            cj.dfd_ambiguous = false;
+                        }
+                    }
                     let _ = cj.channels.update_dfd(
                         &dfd_obs,
                         &DfdPoseCtx {
@@ -3725,7 +4097,7 @@ impl BayesAfController {
                             cur_z_um: cur_z,
                             seated_flank: flank,
                             lash_sigma_um: lash_sig,
-                            min_valid: 0.30,
+                            min_valid: if guard_np { 0.38 } else { 0.30 },
                             max_sigma_um: 28.0 * rc,
                             is_post_s1: true,
                         },
@@ -3918,6 +4290,8 @@ impl BayesAfController {
                     cj.channels.dfd.min_sig_um,
                     cj.dfd_probes,
                     cj.has_pre_s1_dfd,
+                    cj.dfd_ambiguous,
+                    cj.cdaf_rise_confirmed,
                 );
                 let sc_s = (
                     cj.channels.scene.has_scene,
@@ -3943,7 +4317,17 @@ impl BayesAfController {
 
         let (sp_poses, sp_last_dz, sp_last_sig, sp_valid, sp_alias, sp_min_sig, f7_dis, sp_moves) =
             sp_snap;
-        let (_n_d2, n_d3, dfd_post_obs, dfd_valid, dfd_min_sig, dfd_probes, has_pre_dfd) = dfd_snap;
+        let (
+            _n_d2,
+            n_d3,
+            dfd_post_obs,
+            dfd_valid,
+            dfd_min_sig,
+            dfd_probes,
+            has_pre_dfd,
+            dfd_ambig,
+            cdaf_rise,
+        ) = dfd_snap;
         let (has_scene, sc_fg, sc_bg, sc_bim, sc_conf) = sc_snap;
 
         let p_fl_max = sched.p_fl_max(a);
@@ -4214,6 +4598,17 @@ impl BayesAfController {
                         return self.start_conj_bracket_frame(fobs, fg_z, 4.2 * rc, false, fb);
                     }
                 }
+                let one_step_ok = !sched.sp_1step_guard
+                    || a < 0.62
+                    || sp_poses >= 2
+                    || (sp_valid >= (0.54 + 0.20 * a)
+                        && sp_alias <= (0.34 - 0.12 * a)
+                        && !f7_dis
+                        && p_fl_eff <= 0.64 * p_fl_max
+                        && post.sensor_sigma_um <= 0.85 * sp_cap
+                        && dz_abs <= 0.75 * max_direct_um
+                        && (ev > -1.5
+                            || (dz_abs <= 1.6 * rc && post.sensor_sigma_um <= 0.80 * sp_cap)));
                 let direct_lock_ready = post.n_sensor_obs >= 1
                     && post.has_sp
                     && post.sensor_sigma_um <= sp_cap * if pol_fast { 1.18 } else { 1.0 }
@@ -4221,6 +4616,7 @@ impl BayesAfController {
                     && occ_ok
                     && alias_ok
                     && hi_alpha_ok
+                    && one_step_ok
                     && !scene_bg_trap
                     && (!f7_dis || sp_poses >= 2 || a < 0.06)
                     && (a < 0.15 || texture_ok)
@@ -4439,9 +4835,58 @@ impl BayesAfController {
 
         // 3. Branch B: Phase-free `DfD` + directional `ConjBracket` (`outer_37`, CDAF-only,
         //    and horizontal-only / wide-OOW central ROIs where `SP` yielded no lock).
+        //    When `sched.no_pdaf_guard` is enabled on `!in_pdaf` (`last_sp == None`) in
+        //    bright/mid EV, dispatch direct Near-flank Lorentzian CDAF bracketing immediately
+        //    (avoiding slow/near-biased unconfirmed `D2-U`/`D3-U` probes and anchoring safely
+        //    from `z_over_inf_um` unless `Scene` has sharp non-bimodal posterior precision),
+        //    while reserving neural `DfD` probes for photon-starved low light (`ev < -2.2`)
+        //    under strict CDAF-sign/ambiguity and multi-pose verification.
+        //    On ultra-rapid `a < 0.08`, abstain cleanly in `0` moves (`0%` FL, exact optics park)
+        //    whenever `post_opt` has no sharp verified sensor lock; from `a >= 0.08` in bright/mid
+        //    EV (and `a >= 0.14` down to `ev >= -2.2`), dispatch direct Near-flank Lorentzian CDAF
+        //    bracketing immediately (centering on calibrated non-bimodal `Scene` when
+        //    `total_sigma_um <= 3.8 * rc`, otherwise full optics foreground sweep), reserving
+        //    neural `DfD` probes for dark `ev < -2.2`.
+        if sched.no_pdaf_guard
+            && !in_pdaf
+            && a < 0.08
+            && post_opt.is_none_or(|p| !p.has_sp && p.sensor_sigma_um > 0.75 * dfd_cap)
+        {
+            return FrameAfCommand::Finish(AfStatus::SnapFallback);
+        }
+        let direct_np_bracket = sched.no_pdaf_guard
+            && !in_pdaf
+            && post_opt.is_none_or(|p| !p.has_sp)
+            && direct_no_pdaf_bracket_active(ev, a);
+        if direct_np_bracket {
+            let opt = self.bracket_optics();
+            let (ctr, sig) = match post_opt {
+                Some(p)
+                    if !dfd_ambig
+                        && p.total_sigma_um <= 3.8 * rc
+                        && (!has_scene || (sc_conf >= 0.70 && sc_bim < 0.36)) =>
+                {
+                    (p.map_z_um, p.total_sigma_um)
+                }
+                _ => (0.55 * opt.z_fg_sweep_um, 0.44 * opt.z_fg_sweep_um),
+            };
+            return self.start_conj_bracket_frame(fobs, ctr, sig, false, None);
+        }
+
         if use_dfd {
             if let Some(post) = post_opt {
                 let dz_abs = (post.map_z_um - cur_z).abs();
+                let np_guard = sched.no_pdaf_guard && !post.has_sp;
+                let np_direct_ok = !np_guard
+                    || (!dfd_ambig
+                        && (!has_scene || sc_bim < 0.48)
+                        && dfd_valid >= (0.60 + 0.22 * a)
+                        && dz_abs <= (if a < 0.08 { 12.0 } else { 3.2 }) * rc
+                        && (a < 0.08
+                            || (ev < -2.2
+                                && a < 0.84
+                                && (n_d3 >= 1 || dfd_post_obs >= 2)
+                                && post.sensor_sigma_um <= 0.88 * dfd_cap)));
                 let dfd_direct_ready = post.n_sensor_obs >= 1
                     && dfd_post_obs >= 1
                     && post.sensor_sigma_um <= dfd_cap
@@ -4449,7 +4894,8 @@ impl BayesAfController {
                     && dfd_valid >= (0.48 + 0.18 * a)
                     && (a < 0.12 || (ev < -2.5 && a < 0.88))
                     && (a < 0.15 || texture_ok)
-                    && dz_abs <= (if a < 0.10 { 22.0 } else { 5.5 }) * rc;
+                    && dz_abs <= (if a < 0.10 { 22.0 } else { 5.5 }) * rc
+                    && np_direct_ok;
                 if dfd_direct_ready {
                     if pol_veto {
                         if let Some(ref mut cj) = self.conj {
@@ -4475,8 +4921,14 @@ impl BayesAfController {
                         cj.dfd_probes = cj.dfd_probes.saturating_add(1);
                     }
                     let dmode = self.select_conj_dfd_mode(ev, false);
-                    let trust_jump =
-                        post.sensor_sigma_um.is_finite() || post.total_sigma_um <= 4.2 * rc;
+                    let trust_jump = if np_guard {
+                        !dfd_ambig
+                            && ((post.sensor_sigma_um.is_finite()
+                                && post.sensor_sigma_um <= 5.5 * rc)
+                                || post.total_sigma_um <= 3.4 * rc)
+                    } else {
+                        post.sensor_sigma_um.is_finite() || post.total_sigma_um <= 4.2 * rc
+                    };
                     if dz_abs >= 2.3 * rc && trust_jump {
                         let seat = a >= 0.70 && dfd_probes >= 1;
                         return emit_flyby_or_seat(self, post.map_z_um, dmode, seat);
@@ -4505,18 +4957,32 @@ impl BayesAfController {
                     return emit_flyby_or_seat(self, next_z, dmode, need_seat);
                 }
 
-                // Post-probe high-confidence dark DfD direct lock.
+                // Post-probe high-confidence dark DfD direct lock (strictly CDAF- or multi-pose
+                // confirmed and non-ambiguous when `np_guard` is active).
+                let np_post_ok = !np_guard
+                    || (!dfd_ambig
+                        && dfd_valid >= (0.60 + 0.22 * a)
+                        && (!has_scene || sc_bim < 0.48)
+                        && (n_d3 >= 1 || dfd_post_obs >= 2 || cdaf_rise)
+                        && (ev < -2.2 || (cdaf_rise && a < 0.50))
+                        && post.sensor_sigma_um <= 0.90 * dfd_cap
+                        && post.sensor_sigma_um <= 0.88 * rc
+                        && dz_abs <= 3.2 * rc);
                 let dfd_post_ready = post.n_sensor_obs >= 1
                     && dfd_post_obs >= 1
                     && post.sensor_sigma_um <= dfd_cap * (if a >= 0.82 { 1.0 } else { 1.06 })
                     && post.sensor_sigma_um <= 1.02 * rc
                     && p_fl_eff <= p_fl_max
                     && dz_abs <= 4.6 * rc
-                    && (a < 0.15 || texture_ok);
+                    && (a < 0.15 || texture_ok)
+                    && np_post_ok;
                 if dfd_post_ready {
                     if pol_veto {
-                        if let Some(ref mut cj) = self.conj {
-                            cj.stats.policy_vetoes = cj.stats.policy_vetoes.saturating_add(1);
+                        // Avoid double-incrementing if `dfd_direct_ready` already logged this block.
+                        if !dfd_direct_ready {
+                            if let Some(ref mut cj) = self.conj {
+                                cj.stats.policy_vetoes = cj.stats.policy_vetoes.saturating_add(1);
+                            }
                         }
                     } else {
                         return self.emit_conj_lock(post.map_z_um, max_pps, false, false);
@@ -4526,9 +4992,19 @@ impl BayesAfController {
                 // Hand off localized DfD/Scene posterior to fast Near-flank Lorentzian bracket!
                 if (ev >= -2.5 && a >= 0.14) || (ev >= -4.5 && a >= 0.35) {
                     let cap_s = (if ev < -2.5 { 5.5 } else { 7.4 }) * rc;
-                    if (post.sensor_sigma_um.is_finite() && post.total_sigma_um <= 12.0 * rc)
-                        || (has_scene && post.total_sigma_um <= 10.6 * rc)
-                    {
+                    let loc_ok = if np_guard {
+                        !dfd_ambig
+                            && ((post.sensor_sigma_um.is_finite()
+                                && post.total_sigma_um <= 7.5 * rc)
+                                || (has_scene
+                                    && sc_conf >= 0.68
+                                    && sc_bim < 0.38
+                                    && post.total_sigma_um <= 5.5 * rc))
+                    } else {
+                        (post.sensor_sigma_um.is_finite() && post.total_sigma_um <= 12.0 * rc)
+                            || (has_scene && post.total_sigma_um <= 10.6 * rc)
+                    };
+                    if loc_ok {
                         return self.start_conj_bracket_frame(
                             fobs,
                             post.map_z_um,
@@ -5081,24 +5557,37 @@ mod tests {
             }
         }
 
-        // Adversarial slow-slew (`max_pps = 25 < 60`) + coarse-step (`um_per_step = 40 > r_crit`).
+        // Adversarial slow-slew (`max_pps = 25 < 60`) + coarse-step (`um_per_step = 40 > r_crit`
+        // at `min_f_number` where `r_crit = 31.92 um < 40.0 um`, and `max_f_number` as well).
         let mut custom = profiles::RICOH_GR4;
         custom.lens.actuator.max_velocity_sps = 25;
         custom.lens.actuator.scan_velocity_sps = 25;
         custom.lens.actuator.cold_max_velocity_sps = 25;
         custom.lens.image_plane_um_per_step = 40.0;
-        let mut cc = BayesAfController::for_profile_alpha(&custom, 0.65);
-        cc.set_conj_bracket(ConjBracketMode::Full);
-        let cctx = ControllerContext::new(&custom).with_aperture(custom.lens.max_f_number);
-        cc.init_for_context(&cctx, true);
-        let p0 = custom.actuator().infinity_pos_steps;
-        let mut f0 = mk_test_frame(1, p0, true, 50.0, 15.0);
-        f0.in_motion_blur_um = 4.0;
-        let opt = cc.bracket_optics();
-        let _ = cc.start_conj_bracket_frame(&f0, opt.z_max_um, 10.0, true, None);
-        let mut f1 = mk_test_frame(2, p0, true, 40.0, 15.0);
-        f1.in_motion_blur_um = 4.0;
-        let _ = FrameAfController::step(&mut cc, &f1);
+        for (ap_idx, ap) in [custom.lens.min_f_number, custom.lens.max_f_number]
+            .into_iter()
+            .enumerate()
+        {
+            let mut cc = BayesAfController::for_profile_alpha(&custom, 0.65);
+            cc.set_conj_bracket(ConjBracketMode::Full);
+            let cctx = ControllerContext::new(&custom).with_aperture(ap);
+            cc.init_for_context(&cctx, true);
+            let opt = cc.bracket_optics();
+            if ap_idx == 0 {
+                assert!(
+                    opt.r_crit_um < custom.lens.image_plane_um_per_step,
+                    "expected r_crit ({}) < um_per_step (40.0) at min_f_number",
+                    opt.r_crit_um
+                );
+            }
+            let p0 = custom.actuator().infinity_pos_steps;
+            let mut f0 = mk_test_frame(1, p0, true, 50.0, 15.0);
+            f0.in_motion_blur_um = 4.0;
+            let _ = cc.start_conj_bracket_frame(&f0, opt.z_max_um, 10.0, true, None);
+            let mut f1 = mk_test_frame(2, p0, true, 40.0, 15.0);
+            f1.in_motion_blur_um = 4.0;
+            let _ = FrameAfController::step(&mut cc, &f1);
+        }
 
         // Public `SeparateBeliefChannels::new` with negative `z_max_um < 0.0` never panics.
         let mut neg = SeparateBeliefChannels::new(-80.0, -10.0, 2.0, true);
@@ -5119,5 +5608,379 @@ mod tests {
         neg.set_cdaf_peak(0.0, 4.0, 5.0);
         let pn = neg.posterior(10.0, 20.0).unwrap();
         assert!(pn.map_z_um.is_finite() && pn.map_z_um <= -10.0);
+    }
+
+    #[test]
+    fn dfd_veto_never_double_increments_and_no_pdaf_guards_unconfirmed_d2_and_shrinkage() {
+        use crate::bayes::park::{
+            PreS1ParkMode, PreS1SceneCandidate, PreS1SceneQuality, PreS1ShrinkageConfig,
+        };
+        use crate::types::ControllerContext;
+
+        // 1. P3-2 regression: dark outer-37% step passing BOTH `dfd_direct_ready` and
+        //    `dfd_post_ready` with `pol_veto` increments `policy_vetoes` strictly once.
+        let prof = &profiles::RICOH_GR4;
+        let mut ctrl = BayesAfController::for_profile_alpha(prof, 0.55);
+        ctrl.set_conj_bracket(ConjBracketMode::Full);
+        ctrl.set_conj_neural_channels(false, true);
+        let ctx = ControllerContext::new(prof).with_aperture(prof.lens.min_f_number);
+        ctrl.init_for_context(&ctx, true);
+        let p0 = prof.actuator().infinity_pos_steps + 20;
+        if let Some(ref mut cj) = ctrl.conj {
+            cj.dfd_probes = 4;
+        }
+        assert_eq!(
+            ctrl.stage_conj_dfd(ConjDfdObs {
+                defocus_um: 2.0,
+                sigma_um: 4.0,
+                is_3frame: true,
+                supersedes_prev_d2: false,
+                mixed_flank: false,
+                p_valid: 0.92,
+                lash_cue: None,
+                uses_phase: false,
+            }),
+            AfqwFusionDecision::Accepted
+        );
+        let mut f_dark = mk_test_frame(1, p0, false, 0.0, 50.0);
+        f_dark.obs.ev = -3.5;
+        assert!(ctrl.prepare_conj_step(&f_dark, true));
+        assert!(ctrl.stage_conj_policy(
+            NeuralPolicyHint {
+                p_hit_lock: 0.25,
+                p_fl_lock: 0.85,
+                p_hit_verify: 0.20,
+                p_fl_verify: 0.30,
+                pred_verify_dt_ms: 60.0,
+            },
+            0.0,
+        ));
+        let cmd = FrameAfController::on_s1(&mut ctrl, Some(&f_dark));
+        assert!(
+            !matches!(
+                cmd,
+                FrameAfCommand::Finish(AfStatus::Locked)
+                    | FrameAfCommand::MoveAndFinish {
+                        status: AfStatus::Locked,
+                        ..
+                    }
+            ),
+            "vetoed dfd lock must not commit: {cmd:?}"
+        );
+        assert_eq!(ctrl.conj_stats().unwrap().policy_vetoes, 1);
+
+        // 2. `no_pdaf_guard` blocks unconfirmed near-biased `D2-U` commits even at tight sigma
+        //    and flags `dfd_ambiguity_guards` when CDAF contrast contradicts positive near-bias.
+        let mut gc = BayesAfController::for_profile_alpha(prof, 0.55);
+        gc.set_conj_bracket_with_schedule(
+            ConjBracketMode::Full,
+            ConjScheduleConfig {
+                no_pdaf_guard: true,
+                sp_1step_guard: true,
+                ..ConjScheduleConfig::default()
+            },
+        );
+        gc.set_conj_neural_channels(false, true);
+        gc.init_for_context(&ctx, true);
+        let mut f_a = mk_test_frame(1, p0, false, 0.0, 50.0);
+        f_a.obs.ev = -3.5;
+        f_a.obs.cdaf.fv_hi = 0.080;
+        f_a.obs.cdaf.noise_floor_est = 0.002;
+        assert_eq!(
+            gc.stage_conj_dfd(ConjDfdObs {
+                defocus_um: 90.0,
+                sigma_um: 55.0,
+                is_3frame: false,
+                supersedes_prev_d2: false,
+                mixed_flank: false,
+                p_valid: 0.65,
+                lash_cue: None,
+                uses_phase: false,
+            }),
+            AfqwFusionDecision::Accepted
+        );
+        let cmd_a = FrameAfController::on_s1(&mut gc, Some(&f_a));
+        let p1 = match cmd_a {
+            FrameAfCommand::MoveTo { target_pulse, .. }
+            | FrameAfCommand::MoveVia { target_pulse, .. } => target_pulse,
+            other => panic!("expected MoveTo/MoveVia near-flank probe from {p0}, got {other:?}"),
+        };
+        assert!(
+            p1 > p0,
+            "expected near-flank probe move from {p0}, got {cmd_a:?}"
+        );
+        // Step nearer (`p1 > p0`), contrast drops sharply, yet `D2-U` predicts `+40 um` nearer!
+        assert_eq!(
+            gc.stage_conj_dfd(ConjDfdObs {
+                defocus_um: 40.0,
+                sigma_um: 5.0,
+                is_3frame: false,
+                supersedes_prev_d2: false,
+                mixed_flank: false,
+                p_valid: 0.72,
+                lash_cue: None,
+                uses_phase: false,
+            }),
+            AfqwFusionDecision::Accepted
+        );
+        let mut f_b = mk_test_frame(2, p1, false, 0.0, 50.0);
+        f_b.obs.ev = -3.5;
+        f_b.obs.timestamp_ms = 35.0;
+        f_b.obs.cdaf.fv_hi = 0.020;
+        f_b.obs.cdaf.noise_floor_est = 0.002;
+        let cmd_b = FrameAfController::step(&mut gc, &f_b);
+        assert!(gc.conj_stats().unwrap().dfd_ambiguity_guards >= 1);
+        assert!(gc.conj_regime_flags().unwrap().0);
+        assert!(!matches!(
+            cmd_b,
+            FrameAfCommand::Finish(AfStatus::Locked)
+                | FrameAfCommand::MoveAndFinish {
+                    status: AfStatus::Locked,
+                    ..
+                }
+        ));
+
+        // 3. `PreS1ParkPrior::shrink_scene` across all 8 built-in profiles: falls back cleanly
+        //    to exact optics park when `Scene` has wide/bimodal/upper-tail uncertainty, and
+        //    blends smoothly between `z_park_um` and `z_scene_um` when `Scene` is sharp.
+        let scfg = PreS1ShrinkageConfig::balanced();
+        assert!(scfg.is_valid());
+        for p in profiles::ALL {
+            let stroke = p.actuator().usable_stroke_steps().max(10) as f64
+                * p.lens.image_plane_um_per_step.max(1.0);
+            let rc = p.lens.critical_half_dof_um(p.lens.min_f_number).max(1.0);
+            for mode in [
+                PreS1ParkMode::Hyperfocal,
+                PreS1ParkMode::ExpectedTravel,
+                PreS1ParkMode::LogDistance,
+            ] {
+                let pr = mode
+                    .prior_for_lens(&p.lens, p.lens.min_f_number, stroke)
+                    .unwrap();
+                // Wide H3 uncertainty (> b_um) -> exact fallback to z_park_um!
+                let fb = pr.shrink_scene(
+                    &PreS1SceneCandidate {
+                        z_scene_um: (pr.z_park_um + 12.0 * rc).min(stroke),
+                        b_scene_um: pr.b_um * 1.15,
+                        max_scene_sigma_um: stroke,
+                        quality: PreS1SceneQuality::UNIT,
+                        has_pdaf: false,
+                        r_crit_um: rc,
+                        stroke_um: stroke,
+                    },
+                    &scfg,
+                );
+                assert!(!fb.used_scene && (fb.target_z_um - pr.z_park_um).abs() < 1e-12);
+                // Bimodal/specular scene on `!has_pdaf` -> exact fallback to z_park_um!
+                let fb_bim = pr.shrink_scene(
+                    &PreS1SceneCandidate {
+                        z_scene_um: (pr.z_park_um + 12.0 * rc).min(stroke),
+                        b_scene_um: pr.b_um * 0.68,
+                        max_scene_sigma_um: stroke,
+                        quality: PreS1SceneQuality {
+                            conf: 0.55,
+                            p_bimodal: 0.75,
+                            p_spec_lowt: 0.50,
+                        },
+                        has_pdaf: false,
+                        r_crit_um: rc,
+                        stroke_um: stroke,
+                    },
+                    &scfg,
+                );
+                assert!(!fb_bim.used_scene);
+                // High-precision confident non-bimodal scene -> strict shrinkage in (z_0, z_s)!
+                let z_sharp = (pr.z_park_um + (8.0 * rc).max(0.85 * pr.b_um)).min(0.95 * stroke);
+                if z_sharp > pr.z_park_um + (4.0 * rc).max(0.45 * pr.b_um) {
+                    let sh = pr.shrink_scene(
+                        &PreS1SceneCandidate {
+                            z_scene_um: z_sharp,
+                            b_scene_um: pr.b_um * 0.30,
+                            max_scene_sigma_um: stroke,
+                            quality: PreS1SceneQuality {
+                                conf: 0.95,
+                                p_bimodal: 0.02,
+                                p_spec_lowt: 0.02,
+                            },
+                            has_pdaf: false,
+                            r_crit_um: rc,
+                            stroke_um: stroke,
+                        },
+                        &scfg,
+                    );
+                    assert!(sh.used_scene);
+                    assert!(sh.target_z_um > pr.z_park_um && sh.target_z_um < z_sharp);
+                    assert!(
+                        sh.b_eff_um < pr.b_um && sh.scene_weight > 0.0 && sh.scene_weight < 1.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn default_off_bracket_rat_1135_and_audit_extend_invariants() {
+        use crate::types::ControllerContext;
+
+        let prof = &profiles::RICOH_GR4;
+        let ctx = ControllerContext::new(prof).with_aperture(prof.lens.min_f_number);
+
+        // 1. Default-off `no_pdaf_guard = false` preserves exact `71362855` `rat_hi >= 1.13`
+        //    (`rat_hi = 1.135`, `snr_hi = 16.875`, `alpha = 0.25` so `np_s = 0.0`), while
+        //    opt-in `no_pdaf_guard = true` rejects `1.135 < 1.14` on phase-free ROIs.
+        let run_rat = |guard: bool| -> bool {
+            let mut c = BayesAfController::for_profile_alpha(prof, 0.25);
+            c.set_conj_bracket_with_schedule(
+                ConjBracketMode::Full,
+                ConjScheduleConfig {
+                    no_pdaf_guard: guard,
+                    ..ConjScheduleConfig::default()
+                },
+            );
+            c.init_for_context(&ctx, true);
+            {
+                let cj = c.conj.as_mut().unwrap();
+                cj.bracket.active = true;
+                cj.bracket.len = 3;
+                cj.bracket.z_pts[..3].copy_from_slice(&[0.0, 140.0, 280.0]);
+                // After appending `(420.0, 1.010)`: min_hi = 1.000, pk_hi = 1.135 -> rat_hi = 1.135,
+                // max_sd = 0.008 -> snr_hi = 16.875 in `[11.5, 24.0)`. Set `fv_lo` flat so the
+                // decision exercises `conf_hi`'s `rat_mid_floor` (`1.13` vs `1.14 + 0.05 * np_s`).
+                cj.bracket.fv_hi[..3].copy_from_slice(&[1.000, 1.070, 1.135]);
+                cj.bracket.fv_lo[..3].copy_from_slice(&[1.000; 3]);
+                cj.bracket.sd_hi[..3].copy_from_slice(&[0.008; 3]);
+                cj.bracket.sd_lo[..3].copy_from_slice(&[0.008; 3]);
+                cj.bracket.has_tiles = false;
+                cj.bracket.end_z_um = 400.0;
+                cj.bracket.fg_checked = true;
+                cj.bracket.drops = 2;
+            }
+            let mut s = mk_test_frame(4, prof.actuator().infinity_pos_steps, false, 0.0, 50.0)
+                .obs
+                .cdaf;
+            s.noise_floor_est = 1e-6;
+            s.luma = 0.4;
+            s.detail = Some(crate::types::CdafDetail {
+                fv_hi_h: 1.010,
+                fv_hi_v: 1.010,
+                fv_lo_h: 1.000,
+                fv_lo_v: 1.000,
+                noise_floor_lo_est: 1e-6,
+                noise_sd_hi_est: 0.008,
+                noise_sd_lo_est: 0.008,
+                tile_fv_hi: [1.010; MAX_ZONE_TILES],
+                tile_fv_lo: [1.000; MAX_ZONE_TILES],
+                tile_noise_floor: [1e-6; MAX_ZONE_TILES],
+                tile_clipped_frac: [0.0; MAX_ZONE_TILES],
+                luma_p99: 0.5,
+                noise_sigma_est: 0.004,
+                clipped_fraction: 0.0,
+            });
+            matches!(
+                c.eval_conj_bracket_sample(&s, 8.0, 420.0, true),
+                BracketOutcome::Lock { .. }
+            )
+        };
+        assert!(
+            run_rat(false),
+            "default-off must accept rat_hi=1.135 @ snr_hi=16.875 (exact 71362855)"
+        );
+        assert!(
+            !run_rat(true),
+            "no_pdaf_guard=true must reject weak rat_hi=1.135 on !has_pdaf"
+        );
+
+        // 2. Continuous-alpha parity between `conj_prefers_direct_bracket` and `direct_np_bracket`.
+        for (ev, a, want) in [
+            (4.0, 0.06, false),
+            (4.0, 0.08, true),
+            (-1.5, 0.13, false),
+            (-1.5, 0.14, true),
+        ] {
+            let mut c = BayesAfController::for_profile_alpha(prof, a);
+            c.set_conj_bracket_with_schedule(
+                ConjBracketMode::Full,
+                ConjScheduleConfig {
+                    no_pdaf_guard: true,
+                    ..ConjScheduleConfig::default()
+                },
+            );
+            c.init_for_context(&ctx, true);
+            let mut f = mk_test_frame(0, prof.actuator().infinity_pos_steps, false, 0.0, 50.0);
+            f.obs.ev = ev;
+            assert_eq!(c.conj_prefers_direct_bracket(&f), want, "ev={ev} a={a}");
+        }
+
+        // 3. `audit_conj_bracket_lock` foreground-extension path increments `policy_refines`
+        //    on a real forward `MoveTo` and does NOT increment `policy_refines` (or leave
+        //    `bracket.active = true`) when already clamped at the near rail.
+        let veto_hint = NeuralPolicyHint {
+            p_hit_lock: 0.10,
+            p_fl_lock: 0.85,
+            p_hit_verify: 0.80,
+            p_fl_verify: 0.05,
+            pred_verify_dt_ms: 40.0,
+        };
+        let lock_info = ConjBracketLockInfo {
+            z_lock_um: 120.0,
+            sig_um: 25.0,
+            pk_ratio: 1.25,
+            prom_snr: 14.0,
+            nb_snr: 18.0,
+            is_lo_band: false,
+            is_fg_tile: false,
+            fg_swept: false,
+            center_edge_ratio: 0.25,
+            n_pts: 4,
+        };
+        let mut c = BayesAfController::for_profile_alpha(prof, 0.80);
+        c.set_conj_bracket_with_schedule(
+            ConjBracketMode::Full,
+            ConjScheduleConfig {
+                no_pdaf_guard: true,
+                ..ConjScheduleConfig::default()
+            },
+        );
+        c.init_for_context(&ctx, true);
+        let p0 = prof.actuator().infinity_pos_steps + 10;
+        let f = mk_test_frame(1, p0, false, 0.0, 50.0);
+        c.last_cmd_pulse = p0;
+        {
+            let cj = c.conj.as_mut().unwrap();
+            cj.last_bracket_lock = Some(lock_info);
+            cj.bracket.active = false;
+            cj.bracket.fg_checked = false;
+            cj.bracket.bim_extend = false;
+        }
+        let lock_cmd = FrameAfCommand::Finish(AfStatus::Locked);
+        let ext = c.audit_conj_bracket_lock(veto_hint, 0.80, &f, lock_cmd);
+        assert!(
+            matches!(ext, FrameAfCommand::MoveTo { target_pulse, .. } if target_pulse > p0),
+            "expected foreground extension MoveTo, got {ext:?}"
+        );
+        let st = c.conj_stats().unwrap();
+        assert_eq!((st.policy_vetoes, st.policy_refines), (1, 1));
+        assert!(c.conj.as_ref().unwrap().bracket.active);
+
+        // Rail-clamped case: place `inf_pulse` & `last_cmd_pulse` at near rail so `cur_z == 0`
+        // (`can_extend_fg == true`) yet `clamp_cmd_pulse` yields `tgt == last_cmd_pulse`.
+        let p_rail = c.clamp_cmd_pulse(i32::MAX / 2);
+        c.inf_pulse = p_rail;
+        c.last_cmd_pulse = p_rail;
+        {
+            let cj = c.conj.as_mut().unwrap();
+            cj.last_bracket_lock = Some(lock_info);
+            cj.bracket.active = false;
+            cj.bracket.fg_checked = false;
+            cj.bracket.bim_extend = false;
+            cj.stats.policy_vetoes = 0;
+            cj.stats.policy_refines = 0;
+        }
+        let f_rail = mk_test_frame(2, p_rail, false, 0.0, 50.0);
+        let clamped = c.audit_conj_bracket_lock(veto_hint, 0.80, &f_rail, lock_cmd);
+        assert_eq!(clamped, FrameAfCommand::Finish(AfStatus::SnapFallback));
+        let st2 = c.conj_stats().unwrap();
+        assert_eq!((st2.policy_vetoes, st2.policy_refines), (1, 0));
+        assert!(!c.conj.as_ref().unwrap().bracket.active);
     }
 }
