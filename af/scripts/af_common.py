@@ -236,6 +236,7 @@ class FeatureMode(StrEnum):
     PHYSICS_V2_BASE = "physics_v2_base"
     PHYSICS_V2_STACK = "physics_v2_stack"
     PHYSICS_V2 = "physics_v2"
+    SPATIAL2D = "spatial2d"
 
 
 class EarlyStopMetric(StrEnum):
@@ -261,7 +262,7 @@ AFDS_NON_PHASE_SCALAR_COLS: tuple[int, ...] = (
 )
 AFDS_PHASE_SCALAR_COLS: tuple[int, ...] = (17, 21, 22, 23, 24, 25)
 AFDS_KINDS: tuple[str, ...] = ("split_pupil", "defocus2", "defocus3", "scenenet")
-AFDS_MODEL_KINDS: tuple[str, ...] = (*AFDS_KINDS, "subject_occ")
+AFDS_MODEL_KINDS: tuple[str, ...] = (*AFDS_KINDS, "subject_occ", "policy")
 AFDS_V2_FEATURE_MODES: tuple[str, ...] = (
     FeatureMode.PHYSICS_V2_BASE.value,
     FeatureMode.PHYSICS_V2_STACK.value,
@@ -270,9 +271,12 @@ AFDS_V2_FEATURE_MODES: tuple[str, ...] = (
 AFDS_PHYSICS_FEATURE_MODES: tuple[str, ...] = (
     FeatureMode.PHYSICS.value,
     *AFDS_V2_FEATURE_MODES,
+    FeatureMode.SPATIAL2D.value,
 )
 SUBJECT_OCC_TILES = 16
 SUBJECT_OCC_OUT_DIM = 2 + SUBJECT_OCC_TILES  # (mu, log_sigma) + 4x4 FG tile logits
+POLICY_NUM_ACTIONS = 4
+POLICY_OUT_DIM = 2 + POLICY_NUM_ACTIONS  # (resid_mu, log_sigma) + 4 action logits
 PHASE_U16_PEDESTAL = 16_384.0
 PHASE_U16_SCALE = 32_768.0
 PHASE_ADC_CLIP_U16_DEFAULT = 48_497
@@ -298,6 +302,8 @@ def afds_shard_kind(kind: str) -> str:
     """Map a logical model kind to its underlying ``AFDSHD01``/``AFDSHD02`` shard kind."""
     if kind == "subject_occ":
         return "defocus2"
+    if kind == "policy":
+        return "defocus3"
     if kind in AFDS_KINDS:
         return kind
     raise ValueError(f"unsupported AFDS kind {kind!r}")
@@ -688,6 +694,7 @@ class ActuatorSpec:
     drive_power_mw: float
     hold_power_mw: float
     is_estimated: bool = False
+    infinity_pos_steps: int = 0
 
 
 @dataclass(frozen=True)
@@ -1087,7 +1094,7 @@ def _builtin_profiles() -> dict[str, CameraProfile]:
                 100.0, 100.0, 7.320, 1.2, 0.03, 2.0, False,
                 ActuatorSpec(
                     ActuatorKind.STEPPER, -160, 400, 2500.0, 500_000.0, 5000.0,
-                    10.0, 1.0, 0.75, 1000.0, 0.0, False,
+                    10.0, 1.0, 0.75, 1000.0, 0.0, False, -130,
                 ),
             ),
             shutter_lag_us=30_000.0,
@@ -1391,6 +1398,7 @@ def _parse_lens_toml(
         drive_power_mw=_as_float(_pick(act_t, ("drive_power_mw",), ba.drive_power_mw if ba else 800.0, "actuator.drive_power_mw"), "actuator.drive_power_mw"),
         hold_power_mw=_as_float(_pick(act_t, ("hold_power_mw",), ba.hold_power_mw if ba else 0.0, "actuator.hold_power_mw"), "actuator.hold_power_mw"),
         is_estimated=bool(_pick(act_t, ("is_estimated",), ba.is_estimated if ba else False, "actuator.is_estimated")),
+        infinity_pos_steps=_as_int(_pick(act_t, ("infinity_pos_steps", "inf_pulse"), ba.infinity_pos_steps if ba else 0, "actuator.infinity_pos_steps"), "actuator.infinity_pos_steps"),
     )
     return LensSpec(
         lens_id=str(_pick(ln_t, ("lens_id", "id"), base.lens_id if base else "custom_lens", "lens.lens_id")),
@@ -3258,6 +3266,7 @@ def extract_afds_physics_batch(
     feature_mode: FeatureMode | str = FeatureMode.PHYSICS,
     stack_k: int = 8,
     pair_mode: PairMode | str = PairMode.PRIOR_ONLY,
+    anchor_mode: str = "legacy_2m",
 ) -> dict[str, Any] | None:
     """Extract physics-informed residual features, anchors, and spatial tensors.
 
@@ -3266,6 +3275,22 @@ def extract_afds_physics_batch(
     phase tensor or phase scalar column (``AFDS_PHASE_SCALAR_COLS``).
     """
     fmode = FeatureMode(feature_mode)
+    if fmode == FeatureMode.SPATIAL2D:
+        if kind != "scenenet":
+            raise ValueError(f"feature_mode='spatial2d' is only supported for kind='scenenet', got {kind!r}")
+        from af_gate4 import extract_scenenet_spatial2d_batch
+        return extract_scenenet_spatial2d_batch(
+            raw_obs, raw_gt, raw_meta,
+            profile=profile, defocus_scale_um=defocus_scale_um,
+            include_spatial=include_spatial, anchor_mode=anchor_mode, np=np,
+        )
+    if kind == "policy":
+        from af_gate4 import extract_policy_batch
+        return extract_policy_batch(
+            raw_obs, raw_gt, raw_meta,
+            profile=profile, defocus_scale_um=defocus_scale_um,
+            include_spatial=include_spatial, feature_mode=fmode, np=np,
+        )
     if kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
         raise ValueError("kind='subject_occ' requires an AFDSHD02 feature_mode (physics_v2_base or physics_v2)")
     if fmode != FeatureMode.PHYSICS and kind != "scenenet":
@@ -3621,8 +3646,17 @@ def extract_afds_physics_batch(
                 float(icb.std()), float(icr.std()),
             )
         feat = np.concatenate([sc, ym, yg / 6.0, br12, br24, cbm, crm, v_y, v_g, v_br, roi_feats], axis=1)
-        anchor_mu_um = (ext_2m_um - nom_opt_um).astype(np.float32)
-        anchor_sig_um = np.full((n,), float(defocus_scale_um), dtype=np.float32)
+        if str(anchor_mode) == "legacy_2m":
+            anchor_mu_um = (ext_2m_um - nom_opt_um).astype(np.float32)
+            anchor_sig_um = np.full((n,), float(defocus_scale_um), dtype=np.float32)
+        else:
+            from af_gate4 import scene_anchor_arrays_np
+            anchor_mu_um, anchor_sig_um, _, _ = scene_anchor_arrays_np(
+                np, profile,
+                shoot_f=np.maximum(sc_raw[:, 4], 0.5), fl_mm=fl_mm,
+                nom_opt_um=nom_opt_um, defocus_scale_um=defocus_scale_um,
+                anchor_mode=anchor_mode,
+            )
         cond = np.stack([
             roi_nx, roi_ny,
             sc_raw[:, 0] / 10.0, af_f / 8.0,
@@ -3702,6 +3736,7 @@ def iter_afds_batches(
     feature_mode: FeatureMode | str = FeatureMode.PHYSICS,
     stack_k: int = 8,
     pair_mode: PairMode | str = PairMode.PRIOR_ONLY,
+    anchor_mode: str = "legacy_2m",
 ) -> Iterator[dict[str, Any]]:
     """Stream physics-residual mini-batches directly from ``AFDSHD01``/``AFDSHD02`` shards."""
     root_list = [Path(roots)] if isinstance(roots, (str, Path)) else [Path(r) for r in roots]
@@ -3711,8 +3746,10 @@ def iter_afds_batches(
         raise ValueError(f"unsupported AFDS kind {kind!r}")
     fmode = FeatureMode(feature_mode)
     pmode = PairMode(pair_mode)
-    if kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
-        raise ValueError("kind='subject_occ' requires an AFDSHD02 feature_mode")
+    if kind in ("subject_occ", "policy") and fmode.value not in AFDS_V2_FEATURE_MODES:
+        raise ValueError(f"kind={kind!r} requires an AFDSHD02 feature_mode (physics_v2_*)")
+    if fmode == FeatureMode.SPATIAL2D and kind != "scenenet":
+        raise ValueError(f"feature_mode='spatial2d' requires kind='scenenet', got {kind!r}")
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1 (got {batch_size})")
     import numpy as np
@@ -3721,7 +3758,7 @@ def iter_afds_batches(
     req = int(ad.ValidMask.DEFOCUS_TARGET)
     if kind == "split_pupil":
         req |= int(ad.ValidMask.PHASE_STRIPS)
-    elif fmode != FeatureMode.PHYSICS and kind in ("defocus2", "defocus3", "subject_occ"):
+    elif fmode.value in AFDS_V2_FEATURE_MODES and kind in ("defocus2", "defocus3", "subject_occ", "policy"):
         req |= int(ad.ValidMask.NATIVE_ROI_DFD)
     ds = ad.AfShardDataset(
         roots=root_list,
@@ -3766,6 +3803,7 @@ def iter_afds_batches(
             profile=profile, kind=kind,
             defocus_scale_um=scale, include_spatial=include_spatial, np=np,
             feature_mode=fmode, stack_k=stack_k, pair_mode=pmode,
+            anchor_mode=anchor_mode,
         )
         if out is None:
             return None
@@ -3868,6 +3906,7 @@ def physics_res_dims(
     out_dim: int = 2,
     cond_dim: int = 6,
     feature_mode: FeatureMode | str = FeatureMode.PHYSICS,
+    base_c_override: int | None = None,
 ) -> dict[str, Any]:
     """Exact active/total param & MAC sizing for ``physics_res`` architectures.
 
@@ -3880,7 +3919,17 @@ def physics_res_dims(
         raise ValueError(f"unsupported kind {kind!r}")
     if num_experts < 1 or not (1 <= top_k <= num_experts):
         raise ValueError(f"invalid (num_experts={num_experts}, top_k={top_k})")
-    if target_active <= 12_000:
+    if base_c_override is not None:
+        if int(base_c_override) < 1:
+            raise ValueError(f"base_c_override must be >= 1, got {base_c_override}")
+        c0 = int(base_c_override)
+    elif fmode == FeatureMode.SPATIAL2D:
+        from af_gate4 import spatial2d_base_c
+        c0 = spatial2d_base_c(target_active)
+    elif kind == "policy":
+        from af_gate4 import policy_base_c
+        c0 = policy_base_c(target_active)
+    elif target_active <= 12_000:
         c0 = 6 if kind == "scenenet" else 8
     elif target_active <= 48_000:
         c0 = 12
@@ -3965,6 +4014,16 @@ def physics_res_encoder_spec(
     fmode = FeatureMode(feature_mode)
     if kind not in AFDS_MODEL_KINDS:
         raise ValueError(f"unsupported kind {kind!r}")
+    if fmode == FeatureMode.SPATIAL2D:
+        if kind != "scenenet":
+            raise ValueError(f"feature_mode='spatial2d' requires kind='scenenet', got {kind!r}")
+        from af_gate4 import spatial2d_encoder_spec
+        return spatial2d_encoder_spec(spatial_shape, base_c, cond_dim)
+    if kind == "policy":
+        if fmode.value not in AFDS_V2_FEATURE_MODES:
+            raise ValueError("kind='policy' requires an AFDSHD02 feature_mode (physics_v2_*)")
+        from af_gate4 import policy_encoder_spec
+        return policy_encoder_spec(spatial_shape, base_c, cond_dim)
     if kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
         raise ValueError("kind='subject_occ' requires an AFDSHD02 feature_mode")
     if base_c < 1 or cond_dim < 1:
@@ -4073,6 +4132,7 @@ class ModelArch:
     moe_init: str = "cold"
     unit_gate_top1: bool = False
     feature_mode: str = "physics"
+    anchor_mode: str = "legacy_2m"
 
     @property
     def is_moe(self) -> bool:
@@ -4175,6 +4235,8 @@ class ModelArch:
             })
             if self.feature_mode != FeatureMode.PHYSICS.value:
                 d["feature_mode"] = self.feature_mode
+            if self.anchor_mode != "legacy_2m":
+                d["anchor_mode"] = self.anchor_mode
         if self.loss_kind != "laplace":
             d["loss_kind"] = self.loss_kind
             d["student_t_df"] = float(self.student_t_df)
@@ -4513,6 +4575,10 @@ def load_afqw(path: Path) -> AfqwModel:
         loss_kind = str(LossKind(str(ad.get("loss_kind", "laplace"))))
         moe_init = str(MoeInitMode(str(ad.get("moe_init", "cold"))))
         feature_mode = str(FeatureMode(str(ad.get("feature_mode", "physics"))))
+        anchor_mode = str(ad.get("anchor_mode", "legacy_2m"))
+        if anchor_mode != "legacy_2m":
+            from af_gate4 import SceneAnchorMode
+            anchor_mode = str(SceneAnchorMode(anchor_mode))
         arch = ModelArch(
             family=family,
             in_dim=int(ad["in_dim"]),
@@ -4533,6 +4599,7 @@ def load_afqw(path: Path) -> AfqwModel:
             moe_init=moe_init,
             unit_gate_top1=bool(ad.get("unit_gate_top1", False)),
             feature_mode=feature_mode,
+            anchor_mode=anchor_mode,
         )
         if arch.arch_kind == ArchKind.PHYSICS_RES:
             physics_res_encoder_spec(
@@ -4547,6 +4614,7 @@ def load_afqw(path: Path) -> AfqwModel:
         else (
             arch.out_dim in (2, OUT_DIM)
             or (arch.afds_kind == "subject_occ" and arch.out_dim == SUBJECT_OCC_OUT_DIM)
+            or (arch.afds_kind == "policy" and arch.out_dim == POLICY_OUT_DIM)
         )
     )
     exp_ok = arch.expert_dim > 0 if (arch.is_moe or arch.arch_kind == ArchKind.PHYSICS_RES) else True

@@ -49,6 +49,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import af_common as ac  # noqa: E402
+import af_gate4 as ag4  # noqa: E402
 import bench  # noqa: E402
 import train as af_train  # noqa: E402
 
@@ -85,6 +86,7 @@ KIND_TO_HEAD: dict[str, str] = {
     "defocus3": "H2_defocus",
     "scenenet": "H3_scene_s1",
     "subject_occ": "H4_subject_occlusion",
+    "policy": "H5_policy",
 }
 
 # Default sweep grids & pre-registered gate thresholds.
@@ -163,9 +165,13 @@ FEATURE_OVERHEAD_MS_800MHZ: dict[tuple[str, str], float] = {
     ("scenenet", "rich"): 0.60,
     ("scenenet", "canonical"): 0.08,
     ("scenenet", "physics"): 0.70,
+    ("scenenet", "spatial2d"): 1.00,
     ("subject_occ", "physics_v2_base"): 0.75,
     ("subject_occ", "physics_v2_stack"): 0.95,
     ("subject_occ", "physics_v2"): 0.95,
+    ("policy", "physics_v2_base"): 0.95,
+    ("policy", "physics_v2_stack"): 1.05,
+    ("policy", "physics_v2"): 1.05,
 }
 
 # Exact bottleneck diagnosis labels.
@@ -1876,13 +1882,16 @@ def _extract_shard_features(
     profile: ac.CameraProfile | None = None,
     stack_k: int = 8,
     pair_mode: str = ac.PairMode.PRIOR_ONLY.value,
+    anchor_mode: str = "legacy_2m",
 ) -> dict[str, Any] | None:
     """Read one ``AFDSHD01``/``AFDSHD02`` shard read-only and copy all derived arrays before closing mmap."""
     assert_not_holdout(paths=[shard_path])
     is_v2 = features in ac.AFDS_V2_FEATURE_MODES
     is_phys = features in ac.AFDS_PHYSICS_FEATURE_MODES
-    if kind == "subject_occ" and not is_v2:
-        raise ValueError("kind='subject_occ' requires an AFDSHD02 feature mode (physics_v2_base or physics_v2)")
+    if kind in ("subject_occ", "policy") and not is_v2:
+        raise ValueError(f"kind={kind!r} requires an AFDSHD02 feature mode (physics_v2_base or physics_v2)")
+    if features == ac.FeatureMode.SPATIAL2D.value and kind != "scenenet":
+        raise ValueError(f"features='spatial2d' requires kind='scenenet', got {kind!r}")
 
     def _read_copies(reader: Any) -> dict[str, Any] | None:
         assert_not_holdout(split=reader.split)
@@ -1896,7 +1905,7 @@ def _extract_shard_features(
         req = int(ad.ValidMask.DEFOCUS_TARGET)
         if kind == "split_pupil":
             req |= int(ad.ValidMask.PHASE_STRIPS)
-        elif is_v2 and kind in ("defocus2", "defocus3", "subject_occ"):
+        elif is_v2 and kind in ("defocus2", "defocus3", "subject_occ", "policy"):
             req |= int(ad.ValidMask.NATIVE_ROI_DFD)
         idx = np.flatnonzero((vm & req) == req)
         if idx.size == 0:
@@ -1926,7 +1935,7 @@ def _extract_shard_features(
                         raise ValueError(f"AFDSHD02 split_pupil shard {shard_path} missing obs/{k}")
                     raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
             raw["gt_target"] = np.array(reader.tensor("gt", "target")[idx], copy=True)
-        elif kind in ("defocus2", "defocus3", "subject_occ"):
+        elif kind in ("defocus2", "defocus3", "subject_occ", "policy"):
             # Strictly exclude zaf_taps49_seq and zones_seq (pure-DfD backbone).
             for k in ("cdaf_seq", "roi_luma_seq", "scalar_seq"):
                 raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
@@ -1936,7 +1945,7 @@ def _extract_shard_features(
                         raise ValueError(f"AFDSHD02 {kind} shard {shard_path} missing obs/{k}")
                     raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
                 if (
-                    kind == "subject_occ"
+                    kind in ("subject_occ", "policy")
                     and features != ac.FeatureMode.PHYSICS_V2_BASE.value
                     and profile is not None
                     and profile.has_phase
@@ -1949,20 +1958,26 @@ def _extract_shard_features(
                         if k in obs_hdr:
                             raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
             raw["gt_target"] = np.array(reader.tensor("gt", "target")[idx], copy=True)
-            if kind == "subject_occ":
+            if kind in ("subject_occ", "policy"):
                 for gk in ("fg_tiles16", "tile_defocus_um16"):
                     if gk in gt_hdr:
                         raw[f"gt_{gk}"] = np.array(reader.tensor("gt", gk)[idx], copy=True)
         elif kind == "scenenet":
             raw["scalar"] = np.array(reader.tensor("obs", "scalar")[idx], copy=True)
             raw["ycc_128x96"] = np.array(reader.tensor("obs", "ycc_128x96")[idx], copy=True)
+            if features == ac.FeatureMode.SPATIAL2D.value:
+                if "ycc_192x128" not in obs_hdr:
+                    raise ValueError(f"scenenet shard {shard_path} missing obs/ycc_192x128")
+                raw["ycc_192x128"] = np.array(reader.tensor("obs", "ycc_192x128")[idx], copy=True)
             raw["gt_roi_target"] = np.array(reader.tensor("gt", "roi_target")[idx], copy=True)
         else:
             raise ValueError(f"unsupported kind {kind!r}")
         return raw
 
     reader = ad.AfShardReader(shard_path)
+    hdr_src = None
     try:
+        hdr_src = dict(reader.header) if kind == "scenenet" else None
         raw = _read_copies(reader)
     finally:
         reader.close()
@@ -1982,7 +1997,10 @@ def _extract_shard_features(
                 if f"gt_{gk}" in raw:
                     raw_gt[gk] = raw[f"gt_{gk}"]
         raw_obs = {k: v for k, v in raw.items() if k not in meta_keys and not k.startswith("gt_")}
-        return ac.extract_afds_physics_batch(
+        if kind == "scenenet" and (features == ac.FeatureMode.SPATIAL2D.value or anchor_mode != "legacy_2m"):
+            ss = ag4.source_stratum_from_header(hdr_src, str(shard_path))
+            raw_meta["source_stratum"] = np.full((raw["valid_mask"].shape[0],), ss, dtype=np.uint8)
+        out_b = ac.extract_afds_physics_batch(
             raw_obs, raw_gt, raw_meta,
             profile=profile, kind=kind,
             defocus_scale_um=defocus_scale_um,
@@ -1991,7 +2009,11 @@ def _extract_shard_features(
             feature_mode=features,
             stack_k=stack_k,
             pair_mode=pair_mode,
+            anchor_mode=anchor_mode,
         )
+        if out_b is not None and kind == "scenenet" and "source_stratum" in raw_meta and "source_stratum" not in out_b:
+            out_b["source_stratum"] = np.full((out_b["x"].shape[0],), int(raw_meta["source_stratum"][0]), dtype=np.uint8)
+        return out_b
 
     img_out = None
     if kind == "split_pupil":
@@ -2265,6 +2287,7 @@ def extract_corpus_cache(
     stack_k: int = 8,
     pair_mode: str = ac.PairMode.PRIOR_ONLY.value,
     shard_kind: str | None = None,
+    anchor_mode: str = "legacy_2m",
 ) -> dict[str, Any]:
     """Stream ``AFDSHD01``/``AFDSHD02`` shards read-only and return concatenated feature arrays."""
     assert_not_holdout(split=split, paths=roots)
@@ -2297,6 +2320,7 @@ def extract_corpus_cache(
             profile=profile,
             stack_k=stack_k,
             pair_mode=pair_mode,
+            anchor_mode=anchor_mode,
         )
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -2690,6 +2714,25 @@ def _train_one_jax(
     pair_used_ev: Any | None = None,
     stack_k_cap: int = 1,
     pair_mode: str = ac.PairMode.PRIOR_ONLY.value,
+    base_c_override: int | None = None,
+    anchor_mode: str = "legacy_2m",
+    debias_mode: str = "none",
+    debias_spec: ag4.DebiasWeightSpec | None = None,
+    sample_weights_tr: Any | None = None,
+    sample_weights_sel: Any | None = None,
+    sample_weights_ev: Any | None = None,
+    source_stratum_ev: Any | None = None,
+    subj_depth_ev: Any | None = None,
+    group_hash_sel: Any | None = None,
+    group_hash_ev: Any | None = None,
+    policy_action_tr: Any | None = None,
+    policy_action_sel: Any | None = None,
+    policy_action_ev: Any | None = None,
+    policy_fl_def_ev: Any | None = None,
+    has_phase_ev: Any | None = None,
+    policy_ce_weight: float = 0.5,
+    cost_model: str = "legacy",
+    export_afqw_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Train one ``(N, P_active, K, quant)`` model to convergence in pure JAX."""
     t0 = time.perf_counter()
@@ -2700,6 +2743,7 @@ def _train_one_jax(
     es_mode = ac.EarlyStopMetric(early_stop)
     mi = ac.MoeInitMode(moe_init)
     is_subj_occ = kind == "subject_occ"
+    is_policy = kind == "policy"
     recipe = _format_recipe_key(str(dpol), str(lk), str(cal_mode), student_t_df, recipe_tag, str(es_mode))
 
     # Standardize strictly on this N-subset's training features (zero val leakage).
@@ -2717,6 +2761,9 @@ def _train_one_jax(
     if n_tr_metric == 0:
         raise ValueError(f"0 metric training samples under depth_policy={dpol!s} (n_tr={n_tr})")
     m_met_tr = m_met_b.astype(np.float32)
+    has_sw = sample_weights_tr is not None and str(debias_mode) != "none"
+    if has_sw:
+        m_met_tr = (m_met_tr * np.asarray(sample_weights_tr, dtype=np.float32)).astype(np.float32)
     m_rel_tr = m_rel_b.astype(np.float32)
     nom_opt_tr_n = (
         np.zeros((n_tr,), dtype=np.float32)
@@ -2839,11 +2886,15 @@ def _train_one_jax(
             raise ValueError("--arch physics_res requires --features physics* and cached spatial tensors (--include-images)")
         if features not in ac.AFDS_PHYSICS_FEATURE_MODES:
             raise ValueError(f"--arch physics_res requires physics feature mode, got {features!r}")
-        out_dim_pr = ac.SUBJECT_OCC_OUT_DIM if is_subj_occ else 2
+        out_dim_pr = (
+            ac.SUBJECT_OCC_OUT_DIM if is_subj_occ
+            else (ac.POLICY_OUT_DIM if is_policy else 2)
+        )
         dims = ac.physics_res_dims(
             kind, int(x_tr_n.shape[1]), tuple(int(d) for d in img_tr.shape[1:]),
             target_active, num_experts=num_experts, top_k=1, out_dim=out_dim_pr,
             cond_dim=int(cond_tr.shape[1]), feature_mode=features,
+            base_c_override=base_c_override,
         )
         k_exp = int(dims["num_experts"])
         params, decay_mask = af_train.init_physics_res_params_jax(jax, jnp, dims, key)
@@ -2910,8 +2961,12 @@ def _train_one_jax(
         if (has_fg and is_bimodal_tr is not None)
         else (jnp.zeros((n_tr,), dtype=jnp.float32) if has_fg else dummy_f)
     )
+    if is_policy and arch == "physics_res" and policy_ce_weight > 0.0 and policy_action_tr is None:
+        raise ValueError("kind='policy' with policy_ce_weight > 0 requires policy_action_tr")
+    has_pol = is_policy and arch == "physics_res" and policy_action_tr is not None and policy_ce_weight > 0.0
+    pol_tr_j = jnp.asarray(policy_action_tr, dtype=jnp.int32) if has_pol else jnp.zeros((1,), dtype=jnp.int32)
     has_rel = n_tr_rel > 0 and rel_aux_weight > 0.0
-    all_metric = n_tr_metric == n_tr
+    all_metric = (n_tr_metric == n_tr) and not has_sw
     active_mask_b = m_met_b | m_rel_b if has_rel else m_met_b
     active_idx_np = np.flatnonzero(active_mask_b).astype(np.int32)
     n_active = int(active_idx_np.size)
@@ -2932,7 +2987,7 @@ def _train_one_jax(
     def _make_chunk_fn(use_qat: bool, dense_warmup: bool) -> Any:
         def _loss(
             p: Mapping[str, Any], xb: Any, ib: Any, cb: Any, am: Any, al: Any,
-            yb: Any, mm: Any, mr: Any, no: Any, fgb: Any, bimb: Any, anc: Mapping[str, Any],
+            yb: Any, mm: Any, mr: Any, no: Any, fgb: Any, bimb: Any, polb: Any, anc: Mapping[str, Any],
         ) -> tuple[Any, Any]:
             out, aux, _ = _forward(p, xb, ib, cb, am, al, use_qat, dense_warmup)
             s = jnp.clip(out[:, 1], ac.LOG_SIGMA_MIN, ac.LOG_SIGMA_MAX)
@@ -2954,6 +3009,11 @@ def _train_one_jax(
                     jnp, out[:, 2 : 2 + ac.SUBJECT_OCC_TILES], fgb,
                     is_bimodal=bimb, valid=None if all_metric else mm,
                 )
+            if has_pol:
+                tot = tot + jnp.float32(policy_ce_weight) * ag4.policy_action_ce_jax(
+                    jnp, out[:, 2 : 2 + ac.POLICY_NUM_ACTIONS], polb,
+                    valid=None if all_metric else mm,
+                )
             if use_warm and not dense_warmup and eff_anc_l2 > 0.0:
                 tot = tot + af_train.moe_anchor_l2_jax(
                     jnp, p["e1_w"], p["e1_b"], p["e2_w"], p["e2_b"], anc, jnp.float32(eff_anc_l2),
@@ -2964,7 +3024,7 @@ def _train_one_jax(
 
         @jax.jit
         def _run_chunk(p: Any, m: Any, v: Any, step0: Any, rng_k: Any, anc: Any, bufs: Any) -> Any:
-            bx, by, bi, bc, bam, bal, bmm, bmr, bno, baidx, bfg, bbim = bufs
+            bx, by, bi, bc, bam, bal, bmm, bmr, bno, baidx, bfg, bbim, bpol = bufs
 
             def _body(i: Any, carry: Any) -> Any:
                 pc, mc, vc, rk, acc = carry
@@ -2985,7 +3045,8 @@ def _train_one_jax(
                 no = bno[idx] if has_rel else dummy_f
                 fgb = bfg[idx] if has_fg else dummy_f
                 bimb = bbim[idx] if has_fg else dummy_f
-                (_, nll), grads = vg(pc, xb, ib, cb, am, al, yb, mm, mr, no, fgb, bimb, anc)
+                polb = bpol[idx] if has_pol else bpol
+                (_, nll), grads = vg(pc, xb, ib, cb, am, al, yb, mm, mr, no, fgb, bimb, polb, anc)
                 gnorm = jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree_util.tree_leaves(grads)) + 1e-12)
                 gscale = jnp.minimum(1.0, 2.0 / gnorm)
                 st_f = st.astype(jnp.float32) + 1.0
@@ -3150,7 +3211,7 @@ def _train_one_jax(
             chunk_fns[(use_qat, dw)] = fn
         params, opt_m, opt_v, rng_k, tr_acc = fn(
             params, opt_m, opt_v, jnp.int32(st0), rng_k, moe_anchor,
-            (x_tr_j, y_tr_j, img_tr_j, cond_tr_j, am_tr_j, al_tr_j, m_met_j, m_rel_j, nom_opt_j, active_idx_j, fg_tr_j, bim_tr_j),
+            (x_tr_j, y_tr_j, img_tr_j, cond_tr_j, am_tr_j, al_tr_j, m_met_j, m_rel_j, nom_opt_j, active_idx_j, fg_tr_j, bim_tr_j, pol_tr_j),
         )
         st_end = st0 + chunk_steps
         tr_curve.append(float(tr_acc) / chunk_steps)
@@ -3165,7 +3226,10 @@ def _train_one_jax(
 
     best_p_j = {k: jnp.asarray(v) for k, v in best_params.items()}
     # Fit post-hoc sigma calibration strictly on val_sel (never touching val_eval).
-    mu_s, b_s, _ = _predict_all(best_p_j, x_sel_n, img_sel, cond_sel, am_sel_n, al_sel_n, dense_warmup=False)
+    mu_s, b_s, _, extra_s = _predict_all(
+        best_p_j, x_sel_n, img_sel, cond_sel, am_sel_n, al_sel_n,
+        dense_warmup=False, return_extra=True,
+    )
     sel_err = np.abs(mu_s - y_sel_um)
     cal_all = ac.fit_sigma_calibration(
         sel_err.tolist(), b_s.tolist(), mode=cal_mode,
@@ -3358,6 +3422,68 @@ def _train_one_jax(
     comp_lat_int8_ms = estimate_on_camera_latency_ms(
         profile, dims["active_macs"], kind=kind, features=features, arch=arch, quant="int8"
     )
+    comp_lat_legacy_int8_ms = comp_lat_int8_ms
+    a7_cost: dict[str, Any] | None = None
+    if arch == "physics_res" and (
+        features == ac.FeatureMode.SPATIAL2D.value or is_policy or cost_model == "a7_strict_64b"
+    ):
+        a7_cost = ag4.estimate_a7_strict_cost(profile, dims, quant_mode="int8")
+        comp_lat_int8_ms = float(a7_cost["latency_ms"])
+        if quant == "int8":
+            comp_lat_ms = comp_lat_int8_ms
+    val_policy: dict[str, Any] | None = None
+    if (
+        is_policy and extra_s is not None and extra_e is not None
+        and policy_action_sel is not None and policy_action_ev is not None
+    ):
+        fl_ev_arr = (
+            np.full_like(y_ev_um, float(fl_def_um), dtype=np.float32)
+            if policy_fl_def_ev is None else np.asarray(policy_fl_def_ev, dtype=np.float32)
+        )
+        val_policy = ag4.compute_policy_metrics(
+            np,
+            logits_sel=extra_s[:, : ac.POLICY_NUM_ACTIONS],
+            actions_sel=policy_action_sel,
+            logits_ev=extra_e[:, : ac.POLICY_NUM_ACTIONS],
+            actions_ev=policy_action_ev,
+            y_ev_um=y_ev_um,
+            fl_def_ev_um=fl_ev_arr,
+            groups_sel=group_hash_sel,
+            has_phase_ev=has_phase_ev,
+            mu_ev_um=mu_e,
+        )
+    val_scene_debias: dict[str, Any] | None = None
+    bias_shift_um = 0.0
+    if kind == "scenenet" and subj_depth_ev is not None:
+        dm_ev = ev_dk1_mask if int(ev_dk1_mask.sum()) >= 16 else np.ones_like(ev_dk1_mask, dtype=bool)
+        dm_sel = sel_dk1_mask if int(sel_dk1_mask.sum()) >= 16 else np.ones_like(sel_dk1_mask, dtype=bool)
+        bias_shift_um = ag4.fit_val_sel_bias_shift(
+            np, mu_s, y_sel_um, weights=sample_weights_sel, mask=dm_sel, fit_split="val_sel",
+        )
+        diag_raw = ag4.compute_scene_debias_diagnostics(
+            np, mu_e[dm_ev], b_e_cal[dm_ev], y_ev_um[dm_ev],
+            source_stratum=source_stratum_ev[dm_ev] if source_stratum_ev is not None else None,
+            depth_m=subj_depth_ev[dm_ev],
+            weights=sample_weights_ev[dm_ev] if sample_weights_ev is not None else None,
+            group_hash=group_hash_ev[dm_ev] if group_hash_ev is not None else None,
+            n_boot=400, seed=seed,
+        )
+        diag_sh = ag4.compute_scene_debias_diagnostics(
+            np, mu_e[dm_ev] + bias_shift_um, b_e_cal[dm_ev], y_ev_um[dm_ev],
+            source_stratum=source_stratum_ev[dm_ev] if source_stratum_ev is not None else None,
+            depth_m=subj_depth_ev[dm_ev],
+            weights=sample_weights_ev[dm_ev] if sample_weights_ev is not None else None,
+            group_hash=group_hash_ev[dm_ev] if group_hash_ev is not None else None,
+            n_boot=400, seed=seed + 1,
+        )
+        val_scene_debias = {
+            "anchor_mode": str(anchor_mode),
+            "debias_mode": str(debias_mode),
+            "debias_spec": debias_spec.to_dict() if debias_spec is not None else None,
+            "val_sel_bias_shift_um": float(bias_shift_um),
+            "dk1_raw": diag_raw,
+            "dk1_bias_shifted": diag_sh,
+        }
     dark_m = ev_ev <= 0.0
     m2_m = ev_ev <= -2.0
     mean_stack_k = float(np.mean(stack_k_used_ev)) if stack_k_used_ev is not None else 1.0
@@ -3398,8 +3524,56 @@ def _train_one_jax(
         rid_suffix += f"_{recipe}"
     if use_warm:
         rid_suffix += "_warm"
+    if base_c_override is not None:
+        rid_suffix += f"_c{int(base_c_override)}"
+    run_id = f"{kind}_{arch}_{features}{rid_suffix}_N{n_tr}_P{target_active}_K{k_exp}_{quant}_s{seed}"
+    afqw_export: dict[str, Any] | None = None
+    if export_afqw_dir is not None and arch == "physics_res" and quant == "int8":
+        bp_np = {k: np.asarray(v, dtype=np.float32) for k, v in best_params.items()}
+        fit_m_exp = sel_dk1_mask if (dpol != ac.DepthPolicy.ALL and int(sel_dk1_mask.sum()) >= 16) else np.ones_like(sel_dk1_mask, dtype=bool)
+        cal_exp = (
+            cal_all if bool(np.all(fit_m_exp))
+            else ac.fit_sigma_calibration(
+                sel_err[fit_m_exp].tolist(), b_s[fit_m_exp].tolist(), mode=cal_mode,
+                loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+            )
+        )
+        emeta = {
+            "debias_mode": str(debias_mode),
+            "policy_logit_temp": val_policy.get("logit_temp") if val_policy else None,
+            "policy_commit_iso_x": val_policy.get("commit_iso_knots_x") if val_policy else None,
+            "policy_commit_iso_y": val_policy.get("commit_iso_knots_y") if val_policy else None,
+        }
+        afqw_export = ag4.export_physics_res_afqw(
+            np=np, jnp=jnp, profile=profile, dims=dims, params_np=bp_np,
+            feat_mean=mean.reshape(-1), feat_std=std.reshape(-1),
+            calibration=cal_exp, defocus_scale_um=defocus_scale_um,
+            loss_kind=str(lk), student_t_df=float(student_t_df),
+            moe_init=str(mi) if k_exp > 1 else "cold",
+            unit_gate_top1=bool(unit_gate), anchor_mode=str(anchor_mode),
+            out_dir=Path(export_afqw_dir), run_id=run_id,
+            bias_shift_um=0.0, extra_meta=emeta,
+        )
+        if abs(bias_shift_um) > 0.1:
+            cal_sh = ac.fit_sigma_calibration(
+                np.abs(mu_s[fit_m_exp] + bias_shift_um - y_sel_um[fit_m_exp]).tolist(),
+                b_s[fit_m_exp].tolist(), mode=cal_mode,
+                loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+            )
+            afqw_export["bias_shifted"] = ag4.export_physics_res_afqw(
+                np=np, jnp=jnp, profile=profile, dims=dims, params_np=bp_np,
+                feat_mean=mean.reshape(-1), feat_std=std.reshape(-1),
+                calibration=cal_sh, defocus_scale_um=defocus_scale_um,
+                loss_kind=str(lk), student_t_df=float(student_t_df),
+                moe_init=str(mi) if k_exp > 1 else "cold",
+                unit_gate_top1=bool(unit_gate), anchor_mode=str(anchor_mode),
+                out_dir=Path(export_afqw_dir), run_id=f"{run_id}_bshift",
+                bias_shift_um=float(bias_shift_um), extra_meta=emeta,
+            )
+    if a7_cost is not None and quant == "int8":
+        ram_b = int(a7_cost["total_ram_bytes"])
     return {
-        "run_id": f"{kind}_{arch}_{features}{rid_suffix}_N{n_tr}_P{target_active}_K{k_exp}_{quant}_s{seed}",
+        "run_id": run_id,
         "kind": kind,
         "head_mode": KIND_TO_HEAD[kind],
         "arch": arch,
@@ -3481,6 +3655,13 @@ def _train_one_jax(
         "pair_used_frac": pair_used_frac,
         "latency_int8_billed_dark_ms": comp_lat_int8_ms + mean_extra_stack_ms_dark + mean_extra_pair_ms,
         "ram_bytes": ram_b,
+        "compute_latency_legacy_int8_ms": comp_lat_legacy_int8_ms,
+        **({"anchor_mode": str(anchor_mode)} if anchor_mode != "legacy_2m" else {}),
+        **({"debias_mode": str(debias_mode)} if debias_mode != "none" else {}),
+        **({"a7_strict_64b": a7_cost, "arch_dims": dict(dims)} if a7_cost is not None else {}),
+        **({"val_policy": val_policy} if val_policy is not None else {}),
+        **({"val_scene_debias": val_scene_debias} if val_scene_debias is not None else {}),
+        **({"afqw_export": afqw_export} if afqw_export is not None else {}),
         "wall_s": round(elapsed, 3),
         "val_sel_curve": [round(v, 5) for v in sel_curve],
         "train_curve": [round(v, 5) for v in tr_curve],
@@ -3695,21 +3876,25 @@ def analyze_scaling_runs(
         extra_acq_b = float(best_run.get("mean_extra_stack_ms", 0.0)) + float(best_run.get("mean_extra_pair_ms", 0.0))
         best_p = max(1.0, float(best_run["active_params"]))
         best_macs = float(best_run.get("active_macs", best_run["active_params"]))
-        lat_4x = estimate_on_camera_latency_ms(
-            profile, int(round(best_macs * 4.0)),
-            kind=kind, features=feat, arch=arch, quant="int8",
-        ) + extra_acq_b
+        b_dims = best_run.get("arch_dims") if best_run.get("a7_strict_64b") else None
+
+        def _proj_lat(tgt_p: float) -> float:
+            if isinstance(b_dims, Mapping) and arch == "physics_res":
+                pd = ac.physics_res_dims(
+                    kind, int(b_dims["in_dim"]), tuple(int(v) for v in b_dims["spatial_shape"]),
+                    max(1000, int(round(tgt_p))), num_experts=1, top_k=1,
+                    out_dim=int(b_dims.get("out_dim", 2)), cond_dim=int(b_dims.get("cond_dim", 6)),
+                    feature_mode=feat,
+                )
+                return float(ag4.estimate_a7_strict_cost(profile, pd, quant_mode="int8")["latency_ms"]) + extra_acq_b
+            return estimate_on_camera_latency_ms(
+                profile, int(round(best_macs * (tgt_p / best_p))),
+                kind=kind, features=feat, arch=arch, quant="int8",
+            ) + extra_acq_b
+
+        lat_4x = max(lat_b, _proj_lat(best_p * 4.0))
         t_p_val = float(mae_fit["target_p"])
-        if t_p_val > best_p * (1.0 + 1e-6):
-            lat_tgt = max(
-                lat_b,
-                estimate_on_camera_latency_ms(
-                    profile, int(round(best_macs * (t_p_val / best_p))),
-                    kind=kind, features=feat, arch=arch, quant="int8",
-                ) + extra_acq_b,
-            )
-        else:
-            lat_tgt = lat_b
+        lat_tgt = max(lat_b, _proj_lat(t_p_val)) if t_p_val > best_p * (1.0 + 1e-6) else lat_b
         edir_c = str(best_run.get("val_ece_cal_dir", best_run.get("val_ece_dir", "over")))
         proj_10x_cl = proj_4x_cl = proj_tgt_cl = None
         proj_tgt_ci_dhv50 = None
@@ -4607,6 +4792,10 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
             stack_k=args.stack_k,
             pair_mode=args.pair_mode,
             shard_kind=args.shard_kind,
+            anchor_mode=(
+                ("expected_travel" if args.features == ac.FeatureMode.SPATIAL2D.value else "legacy_2m")
+                if args.scene_anchor == "auto" else args.scene_anchor
+            ) if args.kind == "scenenet" else "legacy_2m",
         )
         out_p = Path(args.save_cache)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -4694,6 +4883,30 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                 f"detected {overlap} overlapping group_hash entries between train and val"
             )
 
+        eff_anchor = (
+            ("expected_travel" if args.features == ac.FeatureMode.SPATIAL2D.value else "legacy_2m")
+            if args.scene_anchor == "auto" else str(args.scene_anchor)
+        ) if args.kind == "scenenet" else "legacy_2m"
+        if args.kind == "scenenet" and "shoot_f" in tr and "fl_mm" in tr and "nom_opt_um" in tr:
+            for buf in (tr, va):
+                am_u, as_u, _, _ = ag4.scene_anchor_arrays_np(
+                    np, profile, shoot_f=buf["shoot_f"], fl_mm=buf["fl_mm"],
+                    nom_opt_um=buf["nom_opt_um"], defocus_scale_um=args.defocus_scale_um,
+                    anchor_mode=eff_anchor,
+                )
+                buf["anchor_mu_um"] = am_u
+                buf["anchor_sig_um"] = as_u
+        elif args.kind == "scenenet" and eff_anchor != "legacy_2m" and "nom_opt_um" in tr:
+            for buf in (tr, va):
+                sf = np.full_like(buf["nom_opt_um"], float(profile.lens.min_f_number), dtype=np.float32)
+                fl = np.full_like(buf["nom_opt_um"], float(profile.lens.focal_length_mm), dtype=np.float32)
+                am_u, as_u, _, _ = ag4.scene_anchor_arrays_np(
+                    np, profile, shoot_f=sf, fl_mm=fl,
+                    nom_opt_um=buf["nom_opt_um"], defocus_scale_um=args.defocus_scale_um,
+                    anchor_mode=eff_anchor,
+                )
+                buf["anchor_mu_um"] = am_u
+                buf["anchor_sig_um"] = as_u
         # Group-disjoint val_sel (early-stop + temperature T) vs val_eval (unbiased metrics).
         sel_mask = (va["group_hash"] % np.uint64(5)) == np.uint64(0)
         if not np.any(sel_mask) or np.all(sel_mask):
@@ -4780,21 +4993,69 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
         tr_nom_opt = (tr["nom_opt_um"] if "nom_opt_um" in tr else tr["cmd_um"])[keep]
         keep_keys = (
             "x", "y_um", "depth_kind", "anchor_mu_um", "anchor_sig_um", "cond",
-            "fg_tiles16", "is_bimodal",
+            "fg_tiles16", "is_bimodal", "policy_action", "source_stratum", "subj_depth_m",
         )
         tr_trim: dict[str, Any] = {k: tr[k][keep] for k in keep_keys if k in tr}
         if "img" in tr and need_spatial:
-            img_keep = tr["img"][keep]
-            tr.clear()
-            tr_trim["img"] = jnp.asarray(img_keep) if len(sizes) == 1 else img_keep
+            if len(sizes) == 1:
+                img_keep = ag4.aligned_take_jax(jax, jnp, np, tr["img"], keep)
+                tr.clear()
+                tr_trim["img"] = img_keep
+            else:
+                img_keep = tr["img"][keep]
+                tr.clear()
+                tr_trim["img"] = img_keep
             del img_keep
         else:
             tr.clear()
         tr = tr_trim
 
+        debias_mode = str(args.debias_mode)
+        debias_spec_ev: ag4.DebiasWeightSpec | None = None
+        sw_sel = sw_ev = None
+        if args.kind == "scenenet" and "subj_depth_m" in tr:
+            mm_full, _ = ac.depth_kind_masks_np(np, tr["depth_kind"], ac.DepthPolicy(args.depth_policy))
+            ev_dm = debias_mode if debias_mode != "none" else ag4.DebiasMode.SOURCE_LOGDIST_IPW.value
+            debias_spec_ev = ag4.fit_debias_weights(
+                np, mode=ev_dm,
+                source_stratum=tr.get("source_stratum"), depth_m=tr.get("subj_depth_m"),
+                metric_mask=mm_full, profile=profile,
+                target_prior=eff_anchor if eff_anchor in ("expected_travel", "log_distance") else "expected_travel",
+                w_max=float(args.debias_max_weight), fit_split="corpus_train",
+            )
+            sw_sel = ag4.apply_debias_weights(
+                np, debias_spec_ev,
+                source_stratum=va["source_stratum"][sel_idx] if "source_stratum" in va else None,
+                depth_m=va["subj_depth_m"][sel_idx] if "subj_depth_m" in va else None,
+                n_rows=int(sel_idx.size),
+            )
+            sw_ev = ag4.apply_debias_weights(
+                np, debias_spec_ev,
+                source_stratum=va["source_stratum"][ev_idx] if "source_stratum" in va else None,
+                depth_m=va["subj_depth_m"][ev_idx] if "subj_depth_m" in va else None,
+                n_rows=int(ev_idx.size),
+            )
         for n_req in sizes:
             sub = slice(0, n_req)
             steps = default_steps_for_n(n_req, arch=args.arch, step_scale=args.step_scale)
+            sw_tr_sub = None
+            db_spec_sub = debias_spec_ev
+            if debias_mode != "none" and args.kind == "scenenet":
+                mm_sub, _ = ac.depth_kind_masks_np(np, tr["depth_kind"][sub], ac.DepthPolicy(args.depth_policy))
+                db_spec_sub = ag4.fit_debias_weights(
+                    np, mode=debias_mode,
+                    source_stratum=tr["source_stratum"][sub] if "source_stratum" in tr else None,
+                    depth_m=tr["subj_depth_m"][sub] if "subj_depth_m" in tr else None,
+                    metric_mask=mm_sub, profile=profile,
+                    target_prior=eff_anchor if eff_anchor in ("expected_travel", "log_distance") else "expected_travel",
+                    w_max=float(args.debias_max_weight), fit_split="corpus_train",
+                )
+                sw_tr_sub = ag4.apply_debias_weights(
+                    np, db_spec_sub,
+                    source_stratum=tr["source_stratum"][sub] if "source_stratum" in tr else None,
+                    depth_m=tr["subj_depth_m"][sub] if "subj_depth_m" in tr else None,
+                    metric_mask=mm_sub, n_rows=int(n_req),
+                )
             for p_req in params_list:
                 for k_exp in experts_list:
                     for q in quants:
@@ -4855,6 +5116,25 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                                     else args.stack_k
                                 ),
                                 pair_mode=args.pair_mode,
+                                base_c_override=args.base_c,
+                                anchor_mode=eff_anchor,
+                                debias_mode=debias_mode,
+                                debias_spec=db_spec_sub,
+                                sample_weights_tr=sw_tr_sub,
+                                sample_weights_sel=sw_sel if debias_mode != "none" else None,
+                                sample_weights_ev=sw_ev,
+                                source_stratum_ev=va["source_stratum"][ev_idx] if "source_stratum" in va else None,
+                                subj_depth_ev=va["subj_depth_m"][ev_idx] if "subj_depth_m" in va else None,
+                                group_hash_sel=va["group_hash"][sel_idx],
+                                group_hash_ev=va["group_hash"][ev_idx],
+                                policy_action_tr=tr["policy_action"][sub] if "policy_action" in tr else None,
+                                policy_action_sel=va["policy_action"][sel_idx] if "policy_action" in va else None,
+                                policy_action_ev=va["policy_action"][ev_idx] if "policy_action" in va else None,
+                                policy_fl_def_ev=va["policy_fl_def_um"][ev_idx] if "policy_fl_def_um" in va else None,
+                                has_phase_ev=va["has_phase_obs"][ev_idx] if "has_phase_obs" in va else None,
+                                policy_ce_weight=args.policy_ce_weight,
+                                cost_model=args.cost_model,
+                                export_afqw_dir=args.export_afqw_dir,
                             )
                             runs.append(rec)
                             dk1_s = ""
@@ -4895,7 +5175,11 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
 
 def _run_gate(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
     assert_not_holdout(
-        paths=[args.sensitivity_json, args.scaling_json, args.prereg_json, args.fit_selection_json, args.out_json, args.out_md]
+        paths=[
+            args.sensitivity_json, args.baseline_sensitivity_json,
+            args.scaling_json, args.baseline_scaling_json,
+            args.prereg_json, args.fit_selection_json, args.out_json, args.out_md,
+        ]
     )
     if not args.sensitivity_json:
         raise ValueError("--mode gate requires --sensitivity-json")
@@ -4907,7 +5191,19 @@ def _run_gate(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
     prereg = json.loads(Path(args.prereg_json).read_text(encoding="utf-8")) if args.prereg_json else None
     fit_sel = json.loads(Path(args.fit_selection_json).read_text(encoding="utf-8")) if args.fit_selection_json else None
     rep = evaluate_six_gates(profile=profile, sensitivity=sens, scaling=scal, prereg=prereg, fit_selection=fit_sel)
-    _write_outputs(rep, format_gate_markdown(rep), Path(args.out_json), Path(args.out_md) if args.out_md else None)
+    md = format_gate_markdown(rep)
+    if args.baseline_sensitivity_json:
+        bsens = json.loads(Path(args.baseline_sensitivity_json).read_text(encoding="utf-8"))
+        _check_input_doc(bsens, str(args.baseline_sensitivity_json), expected_camera=profile.camera_id, default_split="val")
+        bscal = scal
+        if args.baseline_scaling_json:
+            bscal = json.loads(Path(args.baseline_scaling_json).read_text(encoding="utf-8"))
+            _check_input_doc(bscal, str(args.baseline_scaling_json), expected_camera=profile.camera_id)
+        brep = evaluate_six_gates(profile=profile, sensitivity=bsens, scaling=bscal, prereg=prereg, fit_selection=fit_sel)
+        sbs = ag4.compare_gates_side_by_side(brep, rep)
+        rep["side_by_side_gates"] = sbs
+        md = md.rstrip() + "\n\n" + ag4.format_gate_side_by_side_markdown(sbs) + "\n"
+    _write_outputs(rep, md, Path(args.out_json), Path(args.out_md) if args.out_md else None)
     return 0
 
 
@@ -4945,6 +5241,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--shard-kind", default=None, choices=ac.AFDS_KINDS, help="Optional shard kind override (e.g. defocus3 for subject_occ)")
     p.add_argument("--early-stop", default="nll", choices=tuple(str(x) for x in ac.EarlyStopMetric), help="val_sel checkpoint metric")
     p.add_argument("--fg-bce-weight", type=float, default=0.5, help="Weight on 4x4 FG tile BCE loss for subject_occ")
+    p.add_argument("--policy-ce-weight", type=float, default=0.5, help="Weight on 4-class action CE loss for policy")
+    p.add_argument("--scene-anchor", default="auto", choices=("auto", *(str(x) for x in ag4.SceneAnchorMode)))
+    p.add_argument("--debias-mode", default="none", choices=tuple(str(x) for x in ag4.DebiasMode))
+    p.add_argument("--debias-max-weight", type=float, default=6.0, help="Upper clip on corpus_train IPW weights")
+    p.add_argument("--base-c", type=int, default=None, help="Optional physics_res encoder base_c override")
+    p.add_argument("--cost-model", default="legacy", choices=("legacy", "a7_strict_64b"))
+    p.add_argument("--export-afqw-dir", default=None, help="Optional dir to export INT8 QAT AFQW v1 weights")
     p.add_argument("--arch", default="mlp", choices=("mlp", "conv", "physics_res"))
     p.add_argument(
         "--depth-policy",
@@ -4993,7 +5296,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Gate options.
     p.add_argument("--sensitivity-json", default=None)
+    p.add_argument("--baseline-sensitivity-json", default=None, help="Optional Sat_Pre sensitivity JSON for side-by-side gate diff")
     p.add_argument("--scaling-json", default=None)
+    p.add_argument("--baseline-scaling-json", default=None, help="Optional Sat_Pre scaling JSON for side-by-side gate diff")
     p.add_argument("--prereg-json", default=None)
     p.add_argument("--fit-selection-json", default=None, help="Optional JSON mapping head_mode -> fit_key")
     return p

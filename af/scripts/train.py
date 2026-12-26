@@ -55,6 +55,8 @@ from af_common import (  # noqa: E402
     LOG_SIGMA_MIN,
     MOE_MIN_EXAMPLES_PER_EXPERT,
     OUT_DIM,
+    POLICY_NUM_ACTIONS,
+    POLICY_OUT_DIM,
     SUBJECT_OCC_OUT_DIM,
     SUBJECT_OCC_TILES,
     AfSample,
@@ -546,7 +548,16 @@ def forward_physics_res_jax(
         return acc + b
 
     fmode = FeatureMode(str(dims.get("feature_mode", FeatureMode.PHYSICS.value)))
-    if fmode != FeatureMode.PHYSICS and kind != "scenenet":
+    if fmode == FeatureMode.SPATIAL2D:
+        from af_gate4 import forward_spatial2d_encoder_jax
+        enc = forward_spatial2d_encoder_jax(
+            jax, jnp, lax, img, cond, c0,
+            wb_fn=_wb, pw_fn=_pw, dw2d_fn=_dw2d, edge_grad_lap_fn=_edge_grad_lap_jax,
+        )
+    elif kind == "policy":
+        from af_gate4 import forward_policy_encoder_jax
+        enc = forward_policy_encoder_jax(jax, jnp, img, cond, c0, _wb)
+    elif fmode != FeatureMode.PHYSICS and kind != "scenenet":
         zf = img.astype(jnp.float32)
         hi, wi = zf.shape[1], zf.shape[2]
         yy = jnp.broadcast_to(jnp.linspace(-1.0, 1.0, hi, dtype=jnp.float32)[None, :, None, None], (bsz, hi, wi, 1))
@@ -1320,8 +1331,15 @@ def _run_physics_res_streaming(
     fmode = FeatureMode(args.feature_mode)
     pair_mode = PairMode(args.pair_mode)
     stack_k = int(args.stack_k)
-    if afds_kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
-        raise ValueError("--afds-kind subject_occ requires an AFDSHD02 --feature-mode (physics_v2_*)")
+    anchor_mode = str(args.scene_anchor)
+    if anchor_mode == "auto":
+        anchor_mode = "expected_travel" if (afds_kind == "scenenet" and fmode == FeatureMode.SPATIAL2D) else "legacy_2m"
+    if afds_kind != "scenenet":
+        anchor_mode = "legacy_2m"
+    if afds_kind in ("subject_occ", "policy") and fmode in (FeatureMode.PHYSICS, FeatureMode.SPATIAL2D):
+        raise ValueError(f"--afds-kind {afds_kind} requires an AFDSHD02 --feature-mode (physics_v2_*)")
+    if fmode == FeatureMode.SPATIAL2D and afds_kind != "scenenet":
+        raise ValueError("--feature-mode spatial2d requires --afds-kind scenenet")
     lk = LossKind(args.loss)
     mi = MoeInitMode(args.moe_init)
     cal_mode = SigmaCalMode(args.sigma_cal)
@@ -1346,6 +1364,7 @@ def _run_physics_res_streaming(
         batch_size=args.batch_size, defocus_scale_um=scale,
         include_spatial=True, depth_policy=depth_pol,
         feature_mode=fmode, stack_k=stack_k, pair_mode=pair_mode,
+        anchor_mode=anchor_mode,
         shuffle=False, seed=args.seed, max_samples=args.max_train_samples,
         strict=args.strict, allow_empty=True,
     ):
@@ -1387,11 +1406,14 @@ def _run_physics_res_streaming(
     x_std = np.where(x_std > 1e-5, x_std, 1.0).astype(np.float32)
     x_mu = x_mean.astype(np.float32)
 
-    out_dim = SUBJECT_OCC_OUT_DIM if afds_kind == "subject_occ" else 2
+    out_dim = (
+        SUBJECT_OCC_OUT_DIM if afds_kind == "subject_occ"
+        else (POLICY_OUT_DIM if afds_kind == "policy" else 2)
+    )
     dims = physics_res_dims(
         afds_kind, int(x_mu.shape[0]), spatial_shape, int(args.active_params),
         num_experts=k_exp, top_k=top_k, out_dim=out_dim, cond_dim=cond_dim,
-        feature_mode=fmode,
+        feature_mode=fmode, base_c_override=args.base_c,
     )
     arch = ModelArch(
         family=family,
@@ -1413,6 +1435,7 @@ def _run_physics_res_streaming(
         moe_init=str(mi) if k_exp > 1 else "cold",
         unit_gate_top1=bool(use_warm and top_k == 1),
         feature_mode=str(fmode),
+        anchor_mode=anchor_mode,
     )
 
     n_dev = len(rt.devices)
@@ -1470,6 +1493,8 @@ def _run_physics_res_streaming(
         if afds_kind == "subject_occ":
             d["fg_tiles16"] = b["fg_tiles16"].astype(np.float32)
             d["is_bimodal"] = b["is_bimodal"].astype(np.float32)
+        elif afds_kind == "policy":
+            d["policy_action"] = b["policy_action"].astype(np.int32)
         if pad > 0:
             for k, arr in list(d.items()):
                 d[k] = np.concatenate([arr, np.zeros((pad, *arr.shape[1:]), dtype=arr.dtype)], axis=0)
@@ -1507,9 +1532,17 @@ def _run_physics_res_streaming(
                 if afds_kind == "subject_occ"
                 else jnp.float32(0.0)
             )
+            if afds_kind == "policy":
+                from af_gate4 import policy_action_ce_jax
+                l_pol = float(args.policy_ce_weight) * policy_action_ce_jax(
+                    jnp, out[:, 2 : 2 + POLICY_NUM_ACTIONS], bd["policy_action"],
+                    valid=bd["m_met"],
+                )
+            else:
+                l_pol = jnp.float32(0.0)
             oh = jax.nn.one_hot(top_i, k_exp, dtype=jnp.float32)
             cnts = jnp.sum(oh * bd["sv"][:, None, None], axis=(0, 1))
-            return l_met + l_rel + l_fg + aux + l_anc, cnts
+            return l_met + l_rel + l_fg + l_pol + aux + l_anc, cnts
 
         (lv, cnts), grads = jax.value_and_grad(_loss_fn, has_aux=True)(p)
         si, om, ov = st
@@ -1571,6 +1604,7 @@ def _run_physics_res_streaming(
             batch_size=args.batch_size, defocus_scale_um=scale,
             include_spatial=True, depth_policy=depth_pol,
             feature_mode=fmode, stack_k=stack_k, pair_mode=pair_mode,
+            anchor_mode=anchor_mode,
             shuffle=True, seed=args.seed + ep + 1, max_samples=args.max_train_samples,
             strict=args.strict, allow_empty=True,
         ):
@@ -1597,6 +1631,7 @@ def _run_physics_res_streaming(
         batch_size=args.batch_size, defocus_scale_um=scale,
         include_spatial=True, depth_policy=depth_pol,
         feature_mode=fmode, stack_k=stack_k, pair_mode=pair_mode,
+        anchor_mode=anchor_mode,
         shuffle=False, seed=args.seed, max_samples=args.max_val_samples,
         strict=args.strict, allow_empty=True,
     ))
@@ -1727,7 +1762,7 @@ def _run_physics_res_streaming(
         "stabilization": str(profile.stabilization),
         "phase_channel_present": profile.has_phase and (
             afds_kind == "split_pupil"
-            or (afds_kind == "subject_occ" and fmode != FeatureMode.PHYSICS_V2_BASE)
+            or (afds_kind in ("subject_occ", "policy") and fmode != FeatureMode.PHYSICS_V2_BASE)
         ),
         "family": str(family),
         "arch_kind": str(ArchKind.PHYSICS_RES),
@@ -1969,6 +2004,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=PairMode.PRIOR_ONLY.value,
         help="AFDSHD02 causal 2-step split_pupil pairing policy: prior_only or all.",
     )
+    ap.add_argument(
+        "--scene-anchor",
+        choices=("auto", "legacy_2m", "hyperfocal", "expected_travel", "log_distance"),
+        default="auto",
+        help="Scenenet anchor mode (auto: expected_travel for spatial2d, legacy_2m otherwise).",
+    )
+    ap.add_argument("--base-c", type=int, default=None, help="Optional physics_res encoder base_c override.")
+    ap.add_argument("--policy-ce-weight", type=float, default=0.5, help="4-class action CE weight for policy head.")
     ap.add_argument(
         "--depth-policy",
         choices=[p.value for p in DepthPolicy],

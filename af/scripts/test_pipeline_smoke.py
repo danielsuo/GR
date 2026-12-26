@@ -2176,6 +2176,438 @@ class TestMotivateTraining(unittest.TestCase):
             self.assertGreater(abs(float(so_cli["val_subject_occ"]["fg_bce"]) - math.log(2.0)), 1e-4)
             self.assertIn("subject_occ:physics_v2:v2_smoke", so_doc["zero_ml_baselines"])
 
+    def test_af_gate4_offline_anchors_cost_ring_and_sat_pre2(self) -> None:
+        import af_gate4 as ag4
+
+        # 1. Pre-S1 optics park priors match af/core/src/bayes/park.rs (incl. GR IV -130 inf pulse).
+        gr4 = ac.load_camera_profile("ricoh_gr4")
+        self.assertEqual(gr4.lens.actuator.infinity_pos_steps, -130)
+        ph = ag4.compute_pre_s1_park_prior(gr4, 2.8, "hyperfocal")
+        pe = ag4.compute_pre_s1_park_prior(gr4, 2.8, "expected_travel")
+        pl = ag4.compute_pre_s1_park_prior(gr4, 2.8, "log_distance")
+        self.assertAlmostEqual(ph.z_park_um, 53.2, places=3)
+        self.assertAlmostEqual(ph.z_mfd_um, 3879.6, places=3)
+        self.assertAlmostEqual(pl.z_park_um, math.sqrt(ph.z_hyperfocal_um * ph.z_mfd_um), places=6)
+        self.assertLess(ph.z_park_um, pe.z_park_um)
+        self.assertLess(pe.z_park_um, pl.z_park_um)
+        for cid in ("fuji_x100vi", "ref_compact_cdaf"):
+            cp = ac.load_camera_profile(cid)
+            ch = ag4.compute_pre_s1_park_prior(cp, cp.lens.min_f_number, "hyperfocal")
+            ce = ag4.compute_pre_s1_park_prior(cp, cp.lens.min_f_number, "expected_travel")
+            cl = ag4.compute_pre_s1_park_prior(cp, cp.lens.min_f_number, "log_distance")
+            self.assertTrue(0.0 < ch.z_park_um <= ce.z_park_um <= cl.z_park_um <= ch.z_mfd_um)
+
+        # 2. Exact Cortex-A7 a7_strict_64b billing & .ceil() VD slip + SI energy.
+        prev_lat = 0.0
+        for tp in (8000, 32000, 128000, 512000, 1500000):
+            d = ac.physics_res_dims(
+                "scenenet", 476, (48, 64, 8), tp,
+                num_experts=1, out_dim=2, cond_dim=8, feature_mode="spatial2d",
+            )
+            c = ag4.estimate_a7_strict_cost(gr4, d, quant_mode="int8")
+            self.assertGreater(c["latency_ms"], prev_lat)
+            self.assertGreaterEqual(c["a7_800mhz_latency_ms"], c["flat_ref_800mhz_latency_ms"])
+            self.assertAlmostEqual(c["energy_mwh"], c["energy_mj"] / 3600.0, places=12)
+            self.assertEqual(
+                c["total_ram_bytes"],
+                c["weight_bytes"] + c["scale_bias_bytes"] + c["peak_act_sram_bytes"],
+            )
+            if c["latency_ms"] > 5.0:
+                exp_slip = math.ceil(c["latency_ms"] / 5.0) * 5.0 - c["latency_ms"]
+                self.assertAlmostEqual(c["vd_slip_200hz_ms"], exp_slip, places=9)
+            prev_lat = c["latency_ms"]
+        dp = ac.physics_res_dims(
+            "policy", 96, (3, 12), 8000,
+            num_experts=1, out_dim=ac.POLICY_OUT_DIM, cond_dim=6, feature_mode="physics_v2",
+        )
+        cp_cost = ag4.estimate_a7_strict_cost(gr4, dp, quant_mode="int8")
+        self.assertGreater(cp_cost["latency_ms"], 1.05)
+
+        # 3. AFQW v1 backward-compat: legacy_2m omits anchor_mode; spatial2d & policy round-trip.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d_leg = ac.physics_res_dims("scenenet", 16, (8, 8, 4), 2048, out_dim=2, cond_dim=6)
+            a_leg = ac.ModelArch(
+                family=ac.ModelFamily.SCENE, in_dim=16, hidden_dim=d_leg["hidden"],
+                expert_dim=d_leg["d_ff"], out_dim=2, num_experts=1, top_k=1,
+                defocus_scale_um=210.0, arch_kind=ac.ArchKind.PHYSICS_RES,
+                afds_kind="scenenet", spatial_shape=(8, 8, 4), cond_dim=6,
+                base_c=d_leg["base_c"], residual_anchor=True,
+            )
+            self.assertNotIn("anchor_mode", a_leg.to_dict())
+            self.assertNotIn("feature_mode", a_leg.to_dict())
+            d_sp = ac.physics_res_dims(
+                "scenenet", 16, (8, 8, 8), 2048, out_dim=2, cond_dim=6, feature_mode="spatial2d",
+            )
+            a_sp = ac.ModelArch(
+                family=ac.ModelFamily.SCENE, in_dim=16, hidden_dim=d_sp["hidden"],
+                expert_dim=d_sp["d_ff"], out_dim=2, num_experts=1, top_k=1,
+                defocus_scale_um=210.0, arch_kind=ac.ArchKind.PHYSICS_RES,
+                afds_kind="scenenet", spatial_shape=(8, 8, 8), cond_dim=6,
+                base_c=d_sp["base_c"], residual_anchor=True,
+                feature_mode="spatial2d", anchor_mode="expected_travel",
+            )
+            a_pol = ac.ModelArch(
+                family=ac.ModelFamily.DEFOCUS, in_dim=96, hidden_dim=dp["hidden"],
+                expert_dim=dp["d_ff"], out_dim=ac.POLICY_OUT_DIM, num_experts=1, top_k=1,
+                defocus_scale_um=210.0, arch_kind=ac.ArchKind.PHYSICS_RES,
+                afds_kind="policy", spatial_shape=(3, 12), cond_dim=6,
+                base_c=dp["base_c"], residual_anchor=True, feature_mode="physics_v2",
+            )
+            for tag, arch in (("leg", a_leg), ("sp2d", a_sp), ("pol", a_pol)):
+                z_layers = {
+                    nm: ac.LinearLayer([[0.0] * c for _ in range(r)], [0.0] * r)
+                    for nm, (r, c) in ac.layer_shapes_for(arch).items()
+                }
+                raw, _ = ac.encode_afqw(gr4, arch, ac.QuantMode.INT8, z_layers)
+                wp = root / f"{tag}.afqw"
+                wp.write_bytes(raw)
+                rl = ac.load_afqw(wp)
+                self.assertEqual(rl.arch.anchor_mode, arch.anchor_mode)
+                self.assertEqual(rl.arch.out_dim, arch.out_dim)
+                self.assertEqual(rl.arch.feature_mode, arch.feature_mode)
+            with self.assertRaises(ValueError):
+                ac.physics_res_dims("defocus2", 16, (8, 8, 8), 2048, feature_mode="spatial2d")
+            with self.assertRaises(ValueError):
+                ac.physics_res_dims("policy", 16, (3, 12), 2048, feature_mode="physics")
+
+            # 4. Causal H1 sliding-window dark-stack ring billing (flushes & modes).
+            seq = [
+                {"ev": -2.0, "cmd_pulse": 100, "motor_dir": 1, "mode_id": 0, "gyro_omega_rad_s": 0.02, "t_vd_ms": 20.0},
+                {"ev": -2.0, "cmd_pulse": 100, "motor_dir": 1, "mode_id": 0, "gyro_omega_rad_s": 0.02, "t_vd_ms": 20.0},
+                {"ev": -2.0, "cmd_pulse": 110, "motor_dir": 1, "mode_id": 0, "gyro_omega_rad_s": 0.02, "t_vd_ms": 20.0},
+                {"ev": -2.0, "cmd_pulse": 110, "motor_dir": -1, "mode_id": 0, "gyro_omega_rad_s": 0.02, "t_vd_ms": 20.0},
+                {"ev": -2.0, "cmd_pulse": 110, "motor_dir": -1, "mode_id": 1, "gyro_omega_rad_s": 0.02, "t_vd_ms": 20.0},
+                {"ev": -2.0, "cmd_pulse": 110, "motor_dir": -1, "mode_id": 1, "gyro_omega_rad_s": 0.25, "t_vd_ms": 20.0},
+                {"ev": 4.0, "cmd_pulse": 110, "motor_dir": -1, "mode_id": 1, "gyro_omega_rad_s": 0.01, "t_vd_ms": 20.0},
+            ]
+            r_ps = ag4.simulate_h1_ring_billing(seq, k_cap=4, mode="per_step")
+            r_sr = ag4.simulate_h1_ring_billing(seq, k_cap=4, mode="sliding_ring")
+            r_ad = ag4.simulate_h1_ring_billing(
+                seq, k_cap=4, mode="sliding_ring_adaptive", mae_by_k={1: 100.0, 4: 50.0},
+            )
+            self.assertEqual(r_ps["total_extra_frames"], 18.0)
+            self.assertEqual(r_sr["total_extra_frames"], 15.0)  # step 1 reuses retained K=4
+            self.assertEqual(r_sr["steps"][1]["extra_frames"], 0.0)
+            self.assertEqual(r_sr["flushes"], 4)  # pulse, dir, mode, gyro
+            self.assertEqual(r_ad["total_extra_acq_ms"], 0.0)
+            self.assertEqual([s["k_used"] for s in r_ad["steps"]], [1, 2, 1, 1, 1, 1, 1])
+            self.assertAlmostEqual(r_ad["steps"][1]["eff_mae_um"], 75.0, places=6)
+
+            # 5. Sat_Pre vs Sat_Pre2 side-by-side gate CLI + unmodified THRESH_* constants.
+            self.assertEqual(
+                (mt.THRESH_DHV50, mt.THRESH_DHV95, mt.THRESH_DHV50_INCR, mt.THRESH_DHV95_INCR,
+                 mt.THRESH_SHAPLEY_HV50, mt.THRESH_LOO_HV95, mt.THRESH_FIT_R2, mt.THRESH_REDUCIBLE_FRAC),
+                (0.010, 0.015, 0.005, 0.008, 0.005, 0.010, 0.80, 0.05),
+            )
+            self.assertEqual(mt.KIND_TO_HEAD["policy"], "H5_policy")
+            s1_p = root / "sens_pre.json"
+            s2_p = root / "sens_pre2.json"
+            g_p = root / "gate.json"
+            g_md = root / "gate.md"
+            self.assertEqual(mt.main([
+                "--camera", "ricoh_gr4", "--mode", "sensitivity", "--smoke",
+                "--out-json", str(s1_p),
+            ]), 0)
+            s2_doc = json.loads(s1_p.read_text("utf-8"))
+            s2_doc["baseline_pre_s1"]["hv50"] = float(s2_doc["baseline_pre_s1"]["hv50"]) + 0.02
+            s2_doc["heads"]["H3_scene_pre_s1"]["ceiling_1_5ms"]["delta_hv50"] = 0.001
+            s2_p.write_text(json.dumps(s2_doc), encoding="utf-8")
+            self.assertEqual(mt.main([
+                "--camera", "ricoh_gr4", "--mode", "gate",
+                "--sensitivity-json", str(s2_p),
+                "--baseline-sensitivity-json", str(s1_p),
+                "--out-json", str(g_p), "--out-md", str(g_md),
+            ]), 0)
+            g_doc = json.loads(g_p.read_text("utf-8"))
+            self.assertIn("side_by_side_gates", g_doc)
+            self.assertEqual(g_doc["side_by_side_gates"]["n_total"], 6)
+            self.assertIn("Sat_Pre2", g_md.read_text("utf-8"))
+            # Holdout blocked on --baseline-sensitivity-json as well.
+            self.assertEqual(mt.main([
+                "--camera", "ricoh_gr4", "--mode", "gate",
+                "--sensitivity-json", str(s2_p),
+                "--baseline-sensitivity-json", str(root / "holdout_sens.json"),
+                "--out-json", str(g_p),
+            ]), 2)
+
+    def test_jax_af_gate4_spatial2d_debias_and_h5_policy_smoke(self) -> None:
+        if not HAS_JAX:
+            if REQUIRE_JAX:
+                self.fail("JAX required but not installed")
+            self.skipTest("JAX/NumPy not installed")
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        import af_gate4 as ag4
+
+        ad = ac.import_af_dataset()
+        prof = ac.load_camera_profile("ricoh_gr4")
+        prof_cdaf = ac.load_camera_profile("ref_compact_cdaf")
+        rng = np.random.default_rng(20261226)
+
+        def _write_v2(path: Path, skind: str, split: str, obs: dict[str, Any], gt_d: dict[str, Any], mt_d: dict[str, Any]) -> None:
+            rev = {v: k for k, v in ad.DTYPE_MAP.items()}
+            cnt = int(mt_d["valid_mask"].shape[0])
+            descs: dict[str, dict[str, Any]] = {"obs_tensors": {}, "gt_tensors": {}, "meta_tensors": {}}
+            blobs: list[tuple[int, bytes]] = []
+            cur = 0
+            for gk, mp in (("obs_tensors", obs), ("gt_tensors", gt_d), ("meta_tensors", mt_d)):
+                for nm, arr in mp.items():
+                    raw = np.ascontiguousarray(arr).tobytes()
+                    descs[gk][nm] = {"dtype": rev[arr.dtype], "shape": list(arr.shape), "offset": cur, "nbytes": len(raw)}
+                    blobs.append((cur, raw))
+                    cur = (cur + len(raw) + 63) & ~63
+            hdr = {
+                "schema": ad.SHARD_SCHEMA_V2, "shard_id": path.stem, "kind": skind,
+                "split": split, "camera_id": "ricoh_gr4", "num_samples": cnt,
+                "data_offset": 0, "valid_mask_legend": {}, "feature_names": {}, **descs,
+            }
+            for _ in range(4):
+                hb = json.dumps(hdr).encode("utf-8")
+                hdr["data_offset"] = (16 + len(hb) + 63) & ~63
+            hb = json.dumps(hdr).encode("utf-8")
+            doff = int(hdr["data_offset"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as fh:
+                fh.write(ad.SHARD_MAGIC_V2 + struct.pack("<Q", len(hb)) + hb + b"\x00" * (doff - 16 - len(hb)))
+                pos = 0
+                for off, raw in blobs:
+                    if off > pos:
+                        fh.write(b"\x00" * (off - pos))
+                    fh.write(raw)
+                    pos = off + len(raw)
+                if cur > pos:
+                    fh.write(b"\x00" * (cur - pos))
+
+        def _make_sc(cnt: int, g_off: int, d_lo: float, d_hi: float) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            sc = np.zeros((cnt, 12), dtype=np.float32)
+            sc[:, 0] = rng.uniform(-2.0, 8.0, size=cnt)
+            sc[:, 1] = 20.0
+            sc[:, 2] = 1.0
+            sc[:, 3] = 2.8
+            sc[:, 4] = 2.8
+            sc[:, 5] = 18.3
+            sc[:, 6] = 0.5
+            sc[:, 7] = rng.uniform(0.2, 0.8, size=cnt)
+            sc[:, 8] = rng.uniform(0.2, 0.8, size=cnt)
+            sc[:, 9] = 0.15
+            sc[:, 10] = 0.15
+            sc[:, 11] = 1.0
+            obs = {
+                "scalar": sc,
+                "ycc_128x96": rng.integers(10, 240, size=(cnt, 3, 96, 128), dtype=np.uint8),
+                "ycc_192x128": rng.integers(10, 240, size=(cnt, 3, 128, 192), dtype=np.uint8),
+            }
+            dep = rng.uniform(d_lo, d_hi, size=cnt).astype(np.float32)
+            rt = np.zeros((cnt, 4), dtype=np.float32)
+            rt[:, 0] = dep
+            rt[:, 3] = rng.normal(scale=12.0, size=cnt).astype(np.float32)
+            mt_d = {
+                "valid_mask": np.full(cnt, int(ad.ValidMask.DEFOCUS_TARGET), np.uint32),
+                "sample_hash": np.arange(g_off, g_off + cnt, dtype=np.uint64),
+                "group_hash": np.arange(g_off, g_off + cnt, dtype=np.uint64),
+                "depth_kind": np.ones(cnt, dtype=np.uint8),
+            }
+            return obs, {"roi_target": rt}, mt_d
+
+        # 1. BOP/log-distance IPW debiasing + split-hygiene refusal + val_sel bias shift.
+        src = np.array([int(ag4.SourceStratum.BOP)] * 70 + [int(ag4.SourceStratum.TARTANAIR)] * 30, dtype=np.uint8)
+        dep = np.concatenate([rng.uniform(0.45, 0.9, 70), rng.uniform(2.0, 12.0, 30)]).astype(np.float32)
+        mm = np.ones(100, dtype=bool)
+        for bad in ("val_eval", "corpus_val", "holdout", "val_sel"):
+            with self.assertRaises((ValueError, ac.OracleLeakageError, bench.SplitHygieneError)):
+                ag4.fit_debias_weights(
+                    np, mode="source_logdist_ipw", source_stratum=src, depth_m=dep,
+                    metric_mask=mm, profile=prof, fit_split=bad,
+                )
+        with self.assertRaises((ValueError, ac.OracleLeakageError, bench.SplitHygieneError)):
+            ag4.fit_val_sel_bias_shift(np, np.zeros(10), np.ones(10), fit_split="val_eval")
+        spec = ag4.fit_debias_weights(
+            np, mode="source_logdist_ipw", source_stratum=src, depth_m=dep,
+            metric_mask=mm, profile=prof, w_min=0.1, w_max=6.0, fit_split="corpus_train",
+        )
+        ws = ag4.apply_debias_weights(np, spec, source_stratum=src, depth_m=dep, metric_mask=mm)
+        self.assertAlmostEqual(float(ws.mean()), 1.0, places=4)
+        self.assertTrue(bool(np.all((ws >= 0.099) & (ws <= 6.001))))
+        self.assertLess(float(ws[:70].sum() / ws.sum()), 0.55)  # down from 0.70 BOP dominance
+        sh = ag4.fit_val_sel_bias_shift(np, np.full(300, 100.0), np.zeros(300), fit_split="val_sel")
+        self.assertLess(sh, -40.0)
+        diag = ag4.compute_scene_debias_diagnostics(
+            np, np.full(100, 100.0), np.full(100, 50.0), np.zeros(100),
+            source_stratum=src, depth_m=dep, weights=ws,
+            group_hash=np.arange(100, dtype=np.uint64), n_boot=40, seed=1,
+        )
+        self.assertAlmostEqual(diag["signed_bias_um"], 100.0, places=5)
+        self.assertIn("weighted_boot", diag)
+
+        # 2. scenenet_spatial2d phase/GT invariance & forbidden-obs guard.
+        so, sg, sm = _make_sc(12, 10, 0.5, 5.0)
+        so_p = {**so, "zaf_taps49": np.full((12, 49), 9e6, np.float32)}
+        sg_p = {"roi_target": sg["roi_target"] + 9999.0}
+        b0 = ac.extract_afds_physics_batch(so, sg, sm, profile=prof, kind="scenenet", defocus_scale_um=210.0, feature_mode="spatial2d", anchor_mode="expected_travel", np=np)
+        b1 = ac.extract_afds_physics_batch(so_p, sg_p, sm, profile=prof, kind="scenenet", defocus_scale_um=210.0, feature_mode="spatial2d", anchor_mode="expected_travel", np=np)
+        assert b0 is not None and b1 is not None
+        self.assertEqual(b0["img"].shape, (12, 48, 64, 8))
+        for k in ("x", "img", "cond", "anchor_mu_um", "anchor_sig_um", "nom_opt_um"):
+            self.assertTrue(np.array_equal(b0[k], b1[k]), f"spatial2d leaked into {k}")
+        with self.assertRaises(ac.OracleLeakageError):
+            ac.extract_afds_physics_batch({**so, "gt_depth": np.zeros(12)}, sg, sm, profile=prof, kind="scenenet", defocus_scale_um=210.0, feature_mode="spatial2d", np=np)
+
+        # 3. H5_policy phase invariance on physics_v2_base, CDAF, and outer_37 (pd_en=0).
+        w = 116
+        sm_row = np.array([[2048, 48497, 0, 0x1FF, w, 96, 10, 20, 3, 3, 1, 1]], np.uint16)
+
+        def _make_d3(cnt: int, g_off: int, pd_en: float = 1.0) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            sc = rng.uniform(0.5, 4.0, size=(cnt, 3, 26)).astype(np.float32)
+            sc[:, :, 5] = 2.8
+            for ti in range(3):
+                sc[:, ti, 8] = 100.0 + 15.0 * ti
+            sc[:, :, 9] = 1.0
+            sc[:, :, 17] = pd_en
+            sc[:, :, 19] = 1.0
+            sc[:, :, 21] = 15.0
+            em = np.zeros((cnt, 3, 8), dtype=np.float32)
+            em[:, :, 0], em[:, :, 1], em[:, :, 3], em[:, :, 4] = 1e-4, 1e-5, 1.0, 1.0
+            em[:, :, 5], em[:, :, 6] = float(prof.sensor.pixel_pitch_um), 0.5
+            obs = {
+                "cdaf_seq": rng.uniform(0.1, 2.0, size=(cnt, 3, 50)).astype(np.float32),
+                "roi_luma_seq": rng.integers(10, 240, size=(cnt, 3, 32, 48), dtype=np.uint8),
+                "scalar_seq": sc,
+                "roi_native_seq": rng.uniform(0.05, 0.9, size=(cnt, 3, 64, 64)).astype(np.float16),
+                "subtile_dfd_seq": rng.uniform(0.01, 1.0, size=(cnt, 3, 4, 4, 16)).astype(np.float32),
+                "roi_exp_meta_seq": em,
+                "phase_left_last": rng.integers(18000, 30000, size=(cnt, 9, w), dtype=np.uint32),
+                "phase_right_last": rng.integers(18000, 30000, size=(cnt, 9, w), dtype=np.uint32),
+                "phase_left_clip_last": np.zeros((cnt, 9, 4), dtype=np.uint32),
+                "phase_right_clip_last": np.zeros((cnt, 9, 4), dtype=np.uint32),
+                "phase_strip_meta_last": np.tile(sm_row, (cnt, 1)),
+                "phase_step_idx_last": np.full(cnt, 2, dtype=np.uint8),
+            }
+            tgt = np.zeros((cnt, 8), dtype=np.float32)
+            tgt[:, 1] = np.array([5.0, 45.0, 180.0, 420.0] * ((cnt + 3) // 4), dtype=np.float32)[:cnt]
+            tgt[:, 7] = (np.arange(cnt) % 2).astype(np.float32)
+            vm = int(ad.ValidMask.DEFOCUS_TARGET | ad.ValidMask.NATIVE_ROI_DFD)
+            mt_d = {
+                "valid_mask": np.full(cnt, vm, np.uint32),
+                "sample_hash": np.arange(g_off, g_off + cnt, dtype=np.uint64),
+                "group_hash": np.arange(g_off, g_off + cnt, dtype=np.uint64),
+                "depth_kind": np.ones(cnt, dtype=np.uint8),
+            }
+            return obs, {"target": tgt}, mt_d
+
+        for prf, fm, pde in (
+            (prof, "physics_v2_base", 1.0),
+            (prof_cdaf, "physics_v2", 1.0),
+            (prof, "physics_v2", 0.0),
+        ):
+            do, dg, dm = _make_d3(8, 50, pd_en=pde)
+            do_p = {k: v.copy() for k, v in do.items()}
+            do_p["phase_left_last"][:] = 45000
+            do_p["phase_right_last"][:] = 100
+            for col in ac.AFDS_PHASE_SCALAR_COLS:
+                if col != 17 or pde > 0.5:
+                    do_p["scalar_seq"][:, :, col] = 9999.0
+            dg_p = {"target": dg["target"] + 5000.0}
+            p0 = ac.extract_afds_physics_batch(do, dg, dm, profile=prf, kind="policy", defocus_scale_um=210.0, feature_mode=fm, np=np)
+            p1 = ac.extract_afds_physics_batch(do_p, dg_p, dm, profile=prf, kind="policy", defocus_scale_um=210.0, feature_mode=fm, np=np)
+            assert p0 is not None and p1 is not None
+            self.assertEqual(int(p0["has_phase_obs"].sum()), 0)
+            for k in ("x", "img", "cond", "anchor_mu_um", "anchor_sig_um", "nom_opt_um"):
+                self.assertTrue(np.array_equal(p0[k], p1[k]), f"policy/{fm}/{prf.camera_id}/pd={pde} leaked {k}")
+
+        # 4. End-to-end streaming train.py + motivate_training.py (spatial2d + policy K=1 & K=4 MoE).
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dd = root / "corpus"
+            _write_v2(dd / "shards/bop1_sc_tr.afds", "scenenet", "corpus_train", *_make_sc(12, 100, 0.5, 0.9))
+            _write_v2(dd / "shards/tartan10_sc_tr.afds", "scenenet", "corpus_train", *_make_sc(8, 200, 2.0, 8.0))
+            _write_v2(dd / "shards/bop1_sc_va.afds", "scenenet", "corpus_val", *_make_sc(20, 1000, 0.5, 6.0))
+            _write_v2(dd / "shards/d3_tr.afds", "defocus3", "corpus_train", *_make_d3(16, 300, 1.0))
+            _write_v2(dd / "shards/d3_va.afds", "defocus3", "corpus_val", *_make_d3(20, 2000, 1.0))
+
+            for fam, ak, fm in (("scene", "scenenet", "spatial2d"), ("defocus", "policy", "physics_v2")):
+                od = root / f"tr_{ak}"
+                rc, _, err = _call_main(train.main, [
+                    "--camera", "ricoh_gr4", "--family", fam, "--arch", "physics_res",
+                    "--afds-kind", ak, "--feature-mode", fm,
+                    "--data-dir", str(dd), "--out-dir", str(od),
+                    "--epochs", "2", "--batch-size", "8", "--active-params", "2048",
+                    "--loss", "student_t", "--sigma-cal", "temp", "--quant", "int8",
+                    "--seed", "9", "--quiet",
+                ])
+                self.assertEqual(rc, 0, err)
+                rep = json.loads((od / "train_report.json").read_text("utf-8"))
+                self.assertLess(rep["reload_parity_max_abs_diff"], 1e-4)
+                rc_v, _, err_v = _call_main(train.main, ["--verify-export", rep["weights_path"], "--quiet"])
+                self.assertEqual(rc_v, 0, err_v)
+
+            sc_out = root / "sc_scal.json"
+            exp_dir = root / "exports"
+            self.assertEqual(mt.main([
+                "--camera", "ricoh_gr4", "--mode", "scaling", "--seed", "5",
+                "--kind", "scenenet", "--features", "spatial2d", "--arch", "physics_res",
+                "--scene-anchor", "expected_travel", "--debias-mode", "source_logdist_ipw",
+                "--data-dir", str(dd), "--sizes", "16", "--params", "4096",
+                "--quants", "int8", "--batch-size", "8", "--step-scale", "0.02",
+                "--bootstrap", "0", "--loss", "student_t", "--early-stop", "cal_nll",
+                "--export-afqw-dir", str(exp_dir), "--out-json", str(sc_out),
+            ]), 0)
+            sc_r = json.loads(sc_out.read_text("utf-8"))["runs"][0]
+            self.assertLess(float(sc_r["zero_init_anchor_max_diff_um"]), 1e-3)
+            self.assertEqual(sc_r["anchor_mode"], "expected_travel")
+            self.assertEqual(sc_r["a7_strict_64b"]["model"], "a7_strict_64b")
+            self.assertIn("val_scene_debias", sc_r)
+            self.assertTrue(Path(sc_r["afqw_export"]["path"]).is_file())
+
+            pol_out = root / "pol_scal.json"
+            self.assertEqual(mt.main([
+                "--camera", "ricoh_gr4", "--mode", "scaling", "--seed", "5",
+                "--kind", "policy", "--features", "physics_v2", "--arch", "physics_res",
+                "--data-dir", str(dd), "--sizes", "16", "--params", "4096",
+                "--experts", "1,4", "--moe-init", "warm_residual",
+                "--quants", "int8", "--batch-size", "8", "--step-scale", "0.03",
+                "--bootstrap", "0", "--loss", "student_t", "--early-stop", "cal_nll",
+                "--export-afqw-dir", str(exp_dir), "--out-json", str(pol_out),
+            ]), 0)
+            pol_runs = json.loads(pol_out.read_text("utf-8"))["runs"]
+            self.assertEqual(len(pol_runs), 2)
+            for pr in pol_runs:
+                self.assertEqual(pr["head_mode"], "H5_policy")
+                self.assertEqual(pr["a7_strict_64b"]["model"], "a7_strict_64b")
+                self.assertGreater(abs(float(pr["val_policy"]["action_nll_raw"]) - math.log(4.0)), 1e-4)
+                self.assertIsNotNone(pr["afqw_export"]["policy_logit_temp"])
+                self.assertTrue(Path(pr["afqw_export"]["path"]).is_file())
+
+            # Fail-closed when policy_action_tr is missing with policy_ce_weight > 0.
+            c_p = mt.extract_corpus_cache(
+                [dd], kind="policy", split="corpus_train", camera_id="ricoh_gr4",
+                features="physics_v2", um_per_step=prof.lens.um_per_step,
+                defocus_scale_um=210.0, include_images=True, workers=1,
+                max_samples=None, seed=1, profile=prof,
+            )
+            with self.assertRaises(ValueError):
+                mt._train_one_jax(
+                    jax=jax, jnp=jnp, np=np, profile=prof,
+                    kind="policy", features="physics_v2", arch="physics_res",
+                    x_tr=c_p["x"], y_tr_um=c_p["y_um"],
+                    x_sel=c_p["x"][:4], y_sel_um=c_p["y_um"][:4],
+                    x_ev=c_p["x"][4:], y_ev_um=c_p["y_um"][4:],
+                    ev_ev=c_p["ev"][4:], dk_ev=c_p["depth_kind"][4:],
+                    img_tr=c_p["img"], img_sel=c_p["img"][:4], img_ev=c_p["img"][4:],
+                    target_active=2048, num_experts=1, quant="fp32", seed=1,
+                    batch_size=8, total_steps=4, defocus_scale_um=210.0, fl_def_um=84.0,
+                    anc_mu_tr_um=c_p["anchor_mu_um"], anc_sig_tr_um=c_p["anchor_sig_um"], cond_tr=c_p["cond"],
+                    anc_mu_sel_um=c_p["anchor_mu_um"][:4], anc_sig_sel_um=c_p["anchor_sig_um"][:4], cond_sel=c_p["cond"][:4],
+                    anc_mu_ev_um=c_p["anchor_mu_um"][4:], anc_sig_ev_um=c_p["anchor_sig_um"][4:], cond_ev=c_p["cond"][4:],
+                    policy_action_tr=None, policy_ce_weight=0.5,
+                )
+            # Zero-copy 64-byte-aligned CPU gather matches exact NumPy fancy indexing.
+            src_u8 = np.arange(17 * 6 * 8 * 4, dtype=np.uint8).reshape(17, 6, 8, 4)
+            idx_u8 = np.array([15, 0, 7, 3, 16], dtype=np.int64)
+            got_u8 = ag4.aligned_take_jax(jax, jnp, np, src_u8, idx_u8)
+            np.testing.assert_array_equal(np.asarray(got_u8), src_u8[idx_u8])
+
 
 def main(argv: list[str] | None = None) -> int:
     global REQUIRE_JAX
