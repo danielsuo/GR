@@ -229,6 +229,30 @@ class ArchKind(StrEnum):
     PHYSICS_RES = "physics_res"
 
 
+class FeatureMode(StrEnum):
+    """Physics feature-extraction mode (``physics`` = legacy ``AFDSHD01``)."""
+
+    PHYSICS = "physics"
+    PHYSICS_V2_BASE = "physics_v2_base"
+    PHYSICS_V2_STACK = "physics_v2_stack"
+    PHYSICS_V2 = "physics_v2"
+
+
+class EarlyStopMetric(StrEnum):
+    """``val_sel`` checkpoint-selection metric (``nll`` preserves legacy behavior)."""
+
+    NLL = "nll"
+    CAL_NLL = "cal_nll"
+    MAE = "mae"
+
+
+class PairMode(StrEnum):
+    """Causal 2-step ``split_pupil`` pairing policy for ``AFDSHD02``."""
+
+    PRIOR_ONLY = "prior_only"
+    ALL = "all"
+
+
 # Non-phase columns of AFDSHD01 scalar[0..26]; strictly drops pdaf_enabled=17,
 # lag_step_um=21, tap_noise_sigma=22, lr_asymmetry=23, sat_fraction=24,
 # valid_ring_slots=25.
@@ -237,9 +261,46 @@ AFDS_NON_PHASE_SCALAR_COLS: tuple[int, ...] = (
 )
 AFDS_PHASE_SCALAR_COLS: tuple[int, ...] = (17, 21, 22, 23, 24, 25)
 AFDS_KINDS: tuple[str, ...] = ("split_pupil", "defocus2", "defocus3", "scenenet")
+AFDS_MODEL_KINDS: tuple[str, ...] = (*AFDS_KINDS, "subject_occ")
+AFDS_V2_FEATURE_MODES: tuple[str, ...] = (
+    FeatureMode.PHYSICS_V2_BASE.value,
+    FeatureMode.PHYSICS_V2_STACK.value,
+    FeatureMode.PHYSICS_V2.value,
+)
+AFDS_PHYSICS_FEATURE_MODES: tuple[str, ...] = (
+    FeatureMode.PHYSICS.value,
+    *AFDS_V2_FEATURE_MODES,
+)
+SUBJECT_OCC_TILES = 16
+SUBJECT_OCC_OUT_DIM = 2 + SUBJECT_OCC_TILES  # (mu, log_sigma) + 4x4 FG tile logits
+PHASE_U16_PEDESTAL = 16_384.0
+PHASE_U16_SCALE = 32_768.0
+PHASE_ADC_CLIP_U16_DEFAULT = 48_497
+ADC_CLIP_NORM_DEFAULT = 0.98
+ZAF_RING_PAN_INVALIDATE_RAD_S = 0.14
+DFD_OTF_MAX_PSF_RADIUS_PX = 28.0
+SUBTILE_FILTER_NORM_SQ: tuple[float, float, float] = (4.0, 20.0, 1.5)  # Brenner, Lap, Tenengrad
+H1_GAIN_GRID: tuple[float, ...] = (0.88, 0.94, 1.0, 1.06, 1.12)
+DFD_OTF_GRID_UM: tuple[float, ...] = (
+    -1200.0, -900.0, -700.0, -580.0, -500.0, -430.0, -370.0, -315.0,
+    -265.0, -220.0, -180.0, -145.0, -115.0, -90.0, -70.0, -54.0,
+    -40.0, -29.0, -20.0, -13.0, -8.0, -4.0, -2.0, -0.5, 0.0,
+    0.5, 2.0, 4.0, 8.0, 13.0, 20.0, 29.0, 40.0,
+    54.0, 70.0, 90.0, 115.0, 145.0, 180.0, 220.0, 265.0,
+    315.0, 370.0, 430.0, 500.0, 580.0, 700.0, 900.0, 1200.0,
+)
 ECE_QUANTILES: tuple[float, ...] = tuple(i / 20.0 for i in range(1, 20))
 SIGMA_CAL_MIN_SCALE = 0.1
 SIGMA_CAL_MAX_SCALE = 10.0
+
+
+def afds_shard_kind(kind: str) -> str:
+    """Map a logical model kind to its underlying ``AFDSHD01``/``AFDSHD02`` shard kind."""
+    if kind == "subject_occ":
+        return "defocus2"
+    if kind in AFDS_KINDS:
+        return kind
+    raise ValueError(f"unsupported AFDS kind {kind!r}")
 
 
 def depth_kind_masks_scalar(
@@ -3194,6 +3255,9 @@ def extract_afds_physics_batch(
     defocus_scale_um: float,
     include_spatial: bool = True,
     np: Any = None,
+    feature_mode: FeatureMode | str = FeatureMode.PHYSICS,
+    stack_k: int = 8,
+    pair_mode: PairMode | str = PairMode.PRIOR_ONLY,
 ) -> dict[str, Any] | None:
     """Extract physics-informed residual features, anchors, and spatial tensors.
 
@@ -3201,6 +3265,20 @@ def extract_afds_physics_batch(
     and ``img``. ``defocus2``/``defocus3`` and ``scenenet`` never access any
     phase tensor or phase scalar column (``AFDS_PHASE_SCALAR_COLS``).
     """
+    fmode = FeatureMode(feature_mode)
+    if kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
+        raise ValueError("kind='subject_occ' requires an AFDSHD02 feature_mode (physics_v2_base or physics_v2)")
+    if fmode != FeatureMode.PHYSICS and kind != "scenenet":
+        return extract_afds_physics_v2_batch(
+            raw_obs, raw_gt, raw_meta,
+            profile=profile, kind=kind,
+            defocus_scale_um=defocus_scale_um,
+            include_spatial=include_spatial,
+            feature_mode=fmode,
+            stack_k=stack_k,
+            pair_mode=pair_mode,
+            np=np,
+        )
     if np is None:
         import numpy as np  # type: ignore[no-redef]
     ad = import_af_dataset()
@@ -3591,6 +3669,20 @@ def extract_afds_physics_batch(
     return res
 
 
+def jinc_np(np: Any, x: Any) -> Any:
+    """Delegate to af_features_v2.jinc_np (avoids circular import)."""
+    from af_features_v2 import jinc_np as _impl
+
+    return _impl(np, x)
+
+
+def extract_afds_physics_v2_batch(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
+    """Delegate to af_features_v2.extract_afds_physics_v2_batch."""
+    from af_features_v2 import extract_afds_physics_v2_batch as _impl
+
+    return _impl(*args, **kwargs)
+
+
 def iter_afds_batches(
     roots: str | Path | Sequence[str | Path],
     profile: CameraProfile,
@@ -3607,23 +3699,33 @@ def iter_afds_batches(
     strict: bool = False,
     allow_empty: bool = False,
     drop_last: bool = False,
+    feature_mode: FeatureMode | str = FeatureMode.PHYSICS,
+    stack_k: int = 8,
+    pair_mode: PairMode | str = PairMode.PRIOR_ONLY,
 ) -> Iterator[dict[str, Any]]:
-    """Stream physics-residual mini-batches directly from ``AFDSHD01`` shards via ``af_dataset``."""
+    """Stream physics-residual mini-batches directly from ``AFDSHD01``/``AFDSHD02`` shards."""
     root_list = [Path(roots)] if isinstance(roots, (str, Path)) else [Path(r) for r in roots]
     for r in root_list:
         assert_not_holdout_path(r, split=split)
-    if kind not in AFDS_KINDS:
-        raise ValueError(f"unsupported AFDSHD01 kind {kind!r}")
+    if kind not in AFDS_MODEL_KINDS:
+        raise ValueError(f"unsupported AFDS kind {kind!r}")
+    fmode = FeatureMode(feature_mode)
+    pmode = PairMode(pair_mode)
+    if kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
+        raise ValueError("kind='subject_occ' requires an AFDSHD02 feature_mode")
     if batch_size < 1:
         raise ValueError(f"batch_size must be >= 1 (got {batch_size})")
     import numpy as np
     ad = import_af_dataset()
+    shard_kind = afds_shard_kind(kind)
     req = int(ad.ValidMask.DEFOCUS_TARGET)
     if kind == "split_pupil":
         req |= int(ad.ValidMask.PHASE_STRIPS)
+    elif fmode != FeatureMode.PHYSICS and kind in ("defocus2", "defocus3", "subject_occ"):
+        req |= int(ad.ValidMask.NATIVE_ROI_DFD)
     ds = ad.AfShardDataset(
         roots=root_list,
-        kind=kind,
+        kind=shard_kind,
         split=split,
         camera_id=profile.camera_id,
         obs_only=False,
@@ -3663,6 +3765,7 @@ def iter_afds_batches(
             obs_s, gt_s, meta_s,
             profile=profile, kind=kind,
             defocus_scale_um=scale, include_spatial=include_spatial, np=np,
+            feature_mode=fmode, stack_k=stack_k, pair_mode=pmode,
         )
         if out is None:
             return None
@@ -3764,6 +3867,7 @@ def physics_res_dims(
     top_k: int = 1,
     out_dim: int = 2,
     cond_dim: int = 6,
+    feature_mode: FeatureMode | str = FeatureMode.PHYSICS,
 ) -> dict[str, Any]:
     """Exact active/total param & MAC sizing for ``physics_res`` architectures.
 
@@ -3771,7 +3875,8 @@ def physics_res_dims(
     ``K in {1, 4, 8}`` Sparse-MoE shares the exact same spatial encoder and
     matches ``target_active`` honestly (including router & residual gate).
     """
-    if kind not in AFDS_KINDS:
+    fmode = FeatureMode(feature_mode)
+    if kind not in AFDS_MODEL_KINDS:
         raise ValueError(f"unsupported kind {kind!r}")
     if num_experts < 1 or not (1 <= top_k <= num_experts):
         raise ValueError(f"invalid (num_experts={num_experts}, top_k={top_k})")
@@ -3785,7 +3890,9 @@ def physics_res_dims(
         c0 = 24
 
     chs = (c0, 2 * c0, 2 * c0)
-    _, enc_out, enc_p, enc_m = physics_res_encoder_spec(kind, spatial_shape, c0, cond_dim)
+    _, enc_out, enc_p, enc_m = physics_res_encoder_spec(
+        kind, spatial_shape, c0, cond_dim, feature_mode=fmode
+    )
 
     trunk_in = in_dim + enc_out
     head_rows = out_dim + 1  # out_dim + 1 residual gate scalar
@@ -3819,6 +3926,7 @@ def physics_res_dims(
     act_p, tot_p, act_m = _counts(h, d_ff)
     return {
         "kind": kind,
+        "feature_mode": str(fmode),
         "in_dim": in_dim,
         "spatial_shape": [int(v) for v in spatial_shape],
         "cond_dim": cond_dim,
@@ -3850,17 +3958,48 @@ def physics_res_encoder_spec(
     spatial_shape: Sequence[int],
     base_c: int,
     cond_dim: int = 6,
+    *,
+    feature_mode: FeatureMode | str = FeatureMode.PHYSICS,
 ) -> tuple[dict[str, tuple[int, int]], int, int, int]:
     """Return ``(enc_layer_shapes, enc_out, enc_params, enc_macs)`` for ``physics_res``."""
-    if kind not in AFDS_KINDS:
+    fmode = FeatureMode(feature_mode)
+    if kind not in AFDS_MODEL_KINDS:
         raise ValueError(f"unsupported kind {kind!r}")
+    if kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
+        raise ValueError("kind='subject_occ' requires an AFDSHD02 feature_mode")
     if base_c < 1 or cond_dim < 1:
         raise ValueError(f"invalid base_c={base_c} or cond_dim={cond_dim}")
     c0 = int(base_c)
     chs = (c0, 2 * c0, 2 * c0)
     shapes: dict[str, tuple[int, int]] = {}
     enc_m = 0
-    if kind == "split_pupil":
+    if fmode != FeatureMode.PHYSICS and kind != "scenenet":
+        if len(spatial_shape) != 3 or min(spatial_shape) < 1:
+            raise ValueError(f"AFDSHD02 {kind} spatial_shape must be (H, W, C), got {spatial_shape!r}")
+        h_cur, w_cur, c_raw = int(spatial_shape[0]), int(spatial_shape[1]), int(spatial_shape[2])
+        ci = c_raw + 2  # append normalized (x, y) or (lag, row) coords
+        if kind == "split_pupil":
+            strides = ((1, 2), (2, 2), (2, 2))
+        elif kind in ("defocus2", "defocus3"):
+            strides = ((2, 2), (2, 2), (1, 1))
+        else:  # subject_occ (4x4 sub-tile grid)
+            strides = ((1, 1), (1, 1), (1, 1))
+        for i, (co, (sy, sx)) in enumerate(zip(chs, strides)):
+            h_out = (h_cur + sy - 1) // sy
+            w_out = (w_cur + sx - 1) // sx
+            shapes[f"enc_dw{i}"] = (ci, 9)
+            shapes[f"enc_pw{i}"] = (co, ci)
+            enc_m += h_out * w_out * (ci * 9 + co * ci)
+            h_cur, w_cur, ci = h_out, w_out, co
+        shapes["enc_film2"] = (2 * ci, cond_dim)
+        enc_m += 2 * ci * cond_dim + h_cur * w_cur * ci
+        if kind == "subject_occ":
+            shapes["enc_tile_pw"] = (4, ci)
+            enc_m += h_cur * w_cur * 4 * ci
+            enc_out = 2 * ci + 4 * h_cur * w_cur
+        else:
+            enc_out = 3 * ci
+    elif kind == "split_pupil":
         if len(spatial_shape) != 2 or min(spatial_shape) < 1:
             raise ValueError(f"split_pupil spatial_shape must be (W, C), got {spatial_shape!r}")
         w_cur, ci = int(spatial_shape[0]), int(spatial_shape[1])
@@ -3933,6 +4072,7 @@ class ModelArch:
     residual_anchor: bool = False
     moe_init: str = "cold"
     unit_gate_top1: bool = False
+    feature_mode: str = "physics"
 
     @property
     def is_moe(self) -> bool:
@@ -3944,7 +4084,8 @@ class ModelArch:
         """Return (active_params, total_params)."""
         if self.arch_kind == ArchKind.PHYSICS_RES:
             _, enc_out, enc_p, _ = physics_res_encoder_spec(
-                self.afds_kind, self.spatial_shape, self.base_c, self.cond_dim
+                self.afds_kind, self.spatial_shape, self.base_c, self.cond_dim,
+                feature_mode=self.feature_mode,
             )
             trunk_in = self.in_dim + enc_out
             head_rows = self.out_dim + 1
@@ -3974,7 +4115,8 @@ class ModelArch:
         """Return (active_macs, total_macs) per single sample."""
         if self.arch_kind == ArchKind.PHYSICS_RES:
             _, enc_out, _, enc_m = physics_res_encoder_spec(
-                self.afds_kind, self.spatial_shape, self.base_c, self.cond_dim
+                self.afds_kind, self.spatial_shape, self.base_c, self.cond_dim,
+                feature_mode=self.feature_mode,
             )
             trunk_in = self.in_dim + enc_out
             head_rows = self.out_dim + 1
@@ -4031,6 +4173,8 @@ class ModelArch:
                 "base_c": self.base_c,
                 "residual_anchor": bool(self.residual_anchor),
             })
+            if self.feature_mode != FeatureMode.PHYSICS.value:
+                d["feature_mode"] = self.feature_mode
         if self.loss_kind != "laplace":
             d["loss_kind"] = self.loss_kind
             d["student_t_df"] = float(self.student_t_df)
@@ -4076,7 +4220,8 @@ def size_model_arch(
 def layer_shapes_for(arch: ModelArch) -> dict[str, tuple[int, int]]:
     if arch.arch_kind == ArchKind.PHYSICS_RES:
         enc_shapes, enc_out, _, _ = physics_res_encoder_spec(
-            arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim
+            arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim,
+            feature_mode=arch.feature_mode,
         )
         shapes = dict(enc_shapes)
         shapes["stem"] = (arch.hidden_dim, arch.in_dim + enc_out)
@@ -4367,6 +4512,7 @@ def load_afqw(path: Path) -> AfqwModel:
         arch_kind = ArchKind(str(ad.get("arch_kind", "mlp")))
         loss_kind = str(LossKind(str(ad.get("loss_kind", "laplace"))))
         moe_init = str(MoeInitMode(str(ad.get("moe_init", "cold"))))
+        feature_mode = str(FeatureMode(str(ad.get("feature_mode", "physics"))))
         arch = ModelArch(
             family=family,
             in_dim=int(ad["in_dim"]),
@@ -4386,12 +4532,23 @@ def load_afqw(path: Path) -> AfqwModel:
             residual_anchor=bool(ad.get("residual_anchor", False)),
             moe_init=moe_init,
             unit_gate_top1=bool(ad.get("unit_gate_top1", False)),
+            feature_mode=feature_mode,
         )
         if arch.arch_kind == ArchKind.PHYSICS_RES:
-            physics_res_encoder_spec(arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim)
+            physics_res_encoder_spec(
+                arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim,
+                feature_mode=arch.feature_mode,
+            )
     except (KeyError, TypeError, ValueError) as exc:
         raise ContainerError(f"{path}: malformed arch metadata: {exc}") from exc
-    out_ok = (arch.out_dim == OUT_DIM) if arch.arch_kind == ArchKind.MLP else (arch.out_dim in (2, OUT_DIM))
+    out_ok = (
+        (arch.out_dim == OUT_DIM)
+        if arch.arch_kind == ArchKind.MLP
+        else (
+            arch.out_dim in (2, OUT_DIM)
+            or (arch.afds_kind == "subject_occ" and arch.out_dim == SUBJECT_OCC_OUT_DIM)
+        )
+    )
     exp_ok = arch.expert_dim > 0 if (arch.is_moe or arch.arch_kind == ArchKind.PHYSICS_RES) else True
     if (
         arch.in_dim <= 0

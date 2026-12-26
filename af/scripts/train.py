@@ -45,6 +45,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from af_common import (  # noqa: E402
     AFDS_KINDS,
+    AFDS_MODEL_KINDS,
     AFQW_BIAS_SCALE,
     DEFAULT_SEED,
     ECE_QUANTILES,
@@ -54,18 +55,22 @@ from af_common import (  # noqa: E402
     LOG_SIGMA_MIN,
     MOE_MIN_EXAMPLES_PER_EXPERT,
     OUT_DIM,
+    SUBJECT_OCC_OUT_DIM,
+    SUBJECT_OCC_TILES,
     AfSample,
     ArchKind,
     CameraProfile,
     ContainerError,
     DepthKind,
     DepthPolicy,
+    FeatureMode,
     LinearLayer,
     LossKind,
     ModelArch,
     ModelFamily,
     MoeInitMode,
     OracleLeakageError,
+    PairMode,
     ProfileError,
     QuantMode,
     SigmaCalMode,
@@ -316,6 +321,25 @@ def upcycle_dense_to_moe_jax(
     return (n1w, n1b, n2w, n2b), anchor
 
 
+def fg_tile_bce_jax(
+    jnp: Any,
+    logits: Any,
+    targets: Any,
+    *,
+    is_bimodal: Any | None = None,
+    valid: Any | None = None,
+) -> Any:
+    """Numerically stable soft-target BCE over 4x4 FG tile logits (2x bimodal weight)."""
+    y = jnp.clip(targets.astype(jnp.float32), 0.0, 1.0)
+    bce = jnp.maximum(logits, 0.0) - logits * y + jnp.log1p(jnp.exp(-jnp.abs(logits)))
+    per_row = jnp.mean(bce, axis=-1)
+    w = jnp.ones_like(per_row) if valid is None else valid.astype(jnp.float32)
+    if is_bimodal is not None:
+        w = w * (1.0 + is_bimodal.astype(jnp.float32))
+    ws = jnp.sum(w)
+    return jnp.where(ws > 0.0, jnp.sum(per_row * w) / jnp.maximum(ws, 1.0), jnp.float32(0.0))
+
+
 def init_physics_res_params_jax(
     jax: Any,
     jnp: Any,
@@ -324,10 +348,13 @@ def init_physics_res_params_jax(
 ) -> tuple[dict[str, Any], dict[str, bool]]:
     """Initialize flat ``physics_res`` params with exact zero-residual output head."""
     kind = str(dims["kind"])
+    fmode = FeatureMode(str(dims.get("feature_mode", FeatureMode.PHYSICS.value)))
     sp = tuple(int(v) for v in dims["spatial_shape"])
     base_c = int(dims["base_c"])
     cond_dim = int(dims["cond_dim"])
-    enc_shapes, enc_out, _, _ = physics_res_encoder_spec(kind, sp, base_c, cond_dim)
+    enc_shapes, enc_out, _, _ = physics_res_encoder_spec(
+        kind, sp, base_c, cond_dim, feature_mode=fmode
+    )
     trunk_in = int(dims["in_dim"]) + enc_out
     h = int(dims["hidden"])
     d_ff = int(dims["d_ff"])
@@ -382,7 +409,8 @@ def physics_res_params_to_layers(
 ) -> dict[str, LinearLayer]:
     """Convert flat ``physics_res`` JAX/NumPy params into ``AFQW v1`` ``LinearLayer``s."""
     enc_shapes, _, _, _ = physics_res_encoder_spec(
-        arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim
+        arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim,
+        feature_mode=arch.feature_mode,
     )
 
     def _lin(w: Any, b: Any) -> LinearLayer:
@@ -411,7 +439,8 @@ def layers_to_physics_res_params(
 ) -> dict[str, Any]:
     """Reconstruct flat ``physics_res`` float32 arrays from ``AFQW v1`` ``LinearLayer``s."""
     enc_shapes, _, _, _ = physics_res_encoder_spec(
-        arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim
+        arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim,
+        feature_mode=arch.feature_mode,
     )
     params: dict[str, Any] = {}
     for name in enc_shapes:
@@ -500,22 +529,62 @@ def forward_physics_res_jax(
             acc = acc + zp[:, kx : kx + ow * stride : stride, :] * w[:, kx]
         return acc + b
 
-    def _dw2d(z: Any, w: Any, b: Any, kh: int, stride: int) -> Any:
+    def _dw2d(z: Any, w: Any, b: Any, kh: int, stride: int | tuple[int, int]) -> Any:
         # Exact SAME-padded depthwise 2D conv via shifted slices (matches
         # NHWC/HWIO conv_general_dilated with feature_group_count=ci).
+        sy, sx = stride if isinstance(stride, tuple) else (stride, stride)
         zh, zw, ci = z.shape[1], z.shape[2], z.shape[3]
-        (py0, py1), (px0, px1) = lax.padtype_to_pads((zh, zw), (kh, kh), (stride, stride), "SAME")
+        (py0, py1), (px0, px1) = lax.padtype_to_pads((zh, zw), (kh, kh), (sy, sx), "SAME")
         zp = jnp.pad(z, ((0, 0), (py0, py1), (px0, px1), (0, 0))) if (py0 or py1 or px0 or px1) else z
-        oh, ow = (zh + stride - 1) // stride, (zw + stride - 1) // stride
+        oh, ow = (zh + sy - 1) // sy, (zw + sx - 1) // sx
         kw = w.reshape(ci, kh, kh)
         acc = None
         for ky in range(kh):
             for kx in range(kh):
-                term = zp[:, ky : ky + oh * stride : stride, kx : kx + ow * stride : stride, :] * kw[:, ky, kx]
+                term = zp[:, ky : ky + oh * sy : sy, kx : kx + ow * sx : sx, :] * kw[:, ky, kx]
                 acc = term if acc is None else acc + term
         return acc + b
 
-    if kind == "split_pupil":
+    fmode = FeatureMode(str(dims.get("feature_mode", FeatureMode.PHYSICS.value)))
+    if fmode != FeatureMode.PHYSICS and kind != "scenenet":
+        zf = img.astype(jnp.float32)
+        hi, wi = zf.shape[1], zf.shape[2]
+        yy = jnp.broadcast_to(jnp.linspace(-1.0, 1.0, hi, dtype=jnp.float32)[None, :, None, None], (bsz, hi, wi, 1))
+        xx = jnp.broadcast_to(jnp.linspace(-1.0, 1.0, wi, dtype=jnp.float32)[None, None, :, None], (bsz, hi, wi, 1))
+        z = jnp.concatenate([zf, xx, yy], axis=-1)
+        if kind == "split_pupil":
+            strides = ((1, 2), (2, 2), (2, 2))
+        elif kind in ("defocus2", "defocus3"):
+            strides = ((2, 2), (2, 2), (1, 1))
+        else:  # subject_occ
+            strides = ((1, 1), (1, 1), (1, 1))
+        for i, st in enumerate(strides):
+            dw, db = _wb(f"enc_dw{i}")
+            pw, pb = _wb(f"enc_pw{i}")
+            z = jax.nn.relu(_dw2d(z, dw, db, 3, st))
+            z = jax.nn.relu(_pw(z, pw, pb))
+        co = z.shape[-1]
+        fw_m, fb_m = _wb("enc_film2")
+        film = cond @ fw_m.T + fb_m
+        z = z * (1.0 + film[:, :co][:, None, None, :]) + film[:, co:][:, None, None, :]
+        zm = jnp.mean(z, axis=(1, 2))
+        zx = jnp.max(z, axis=(1, 2))
+        if kind == "split_pupil":
+            # Signed lag-coordinate-weighted pooling preserves exact lag direction/centroid.
+            lc = jnp.linspace(-1.0, 1.0, z.shape[2], dtype=jnp.float32)[None, None, :, None]
+            zl = jnp.mean(z * lc, axis=(1, 2))
+            enc = jnp.concatenate([zm, zx, zl], axis=-1)
+        elif kind in ("defocus2", "defocus3"):
+            fh, fw = z.shape[1], z.shape[2]
+            y0, y1 = fh // 4, max(fh // 4 + 1, fh - fh // 4)
+            x0, x1 = fw // 4, max(fw // 4 + 1, fw - fw // 4)
+            zc = jnp.mean(z[:, y0:y1, x0:x1, :], axis=(1, 2))
+            enc = jnp.concatenate([zm, zx, zc], axis=-1)
+        else:
+            tw, tb = _wb("enc_tile_pw")
+            zt = _pw(z, tw, tb).reshape(bsz, -1)
+            enc = jnp.concatenate([zm, zx, zt], axis=-1)
+    elif kind == "split_pupil":
         z = img.astype(jnp.float32)
         for i in range(3):
             dw, db = _wb(f"enc_dw{i}")
@@ -1248,6 +1317,11 @@ def _run_physics_res_streaming(
     coc_fl_um = max(30.0, 2.5 * float(profile.sensor.coc_crit_um))
     fl_def_um = float(profile.half_dof_um(coc_um=coc_fl_um))
     depth_pol = DepthPolicy(args.depth_policy)
+    fmode = FeatureMode(args.feature_mode)
+    pair_mode = PairMode(args.pair_mode)
+    stack_k = int(args.stack_k)
+    if afds_kind == "subject_occ" and fmode == FeatureMode.PHYSICS:
+        raise ValueError("--afds-kind subject_occ requires an AFDSHD02 --feature-mode (physics_v2_*)")
     lk = LossKind(args.loss)
     mi = MoeInitMode(args.moe_init)
     cal_mode = SigmaCalMode(args.sigma_cal)
@@ -1271,6 +1345,7 @@ def _run_physics_res_streaming(
         args.data_dir, profile, kind=afds_kind, split="corpus_train",
         batch_size=args.batch_size, defocus_scale_um=scale,
         include_spatial=True, depth_policy=depth_pol,
+        feature_mode=fmode, stack_k=stack_k, pair_mode=pair_mode,
         shuffle=False, seed=args.seed, max_samples=args.max_train_samples,
         strict=args.strict, allow_empty=True,
     ):
@@ -1312,16 +1387,18 @@ def _run_physics_res_streaming(
     x_std = np.where(x_std > 1e-5, x_std, 1.0).astype(np.float32)
     x_mu = x_mean.astype(np.float32)
 
+    out_dim = SUBJECT_OCC_OUT_DIM if afds_kind == "subject_occ" else 2
     dims = physics_res_dims(
         afds_kind, int(x_mu.shape[0]), spatial_shape, int(args.active_params),
-        num_experts=k_exp, top_k=top_k, out_dim=2, cond_dim=cond_dim,
+        num_experts=k_exp, top_k=top_k, out_dim=out_dim, cond_dim=cond_dim,
+        feature_mode=fmode,
     )
     arch = ModelArch(
         family=family,
         in_dim=int(x_mu.shape[0]),
         hidden_dim=int(dims["hidden"]),
         expert_dim=int(dims["d_ff"]),
-        out_dim=2,
+        out_dim=out_dim,
         num_experts=k_exp,
         top_k=top_k,
         defocus_scale_um=scale,
@@ -1335,6 +1412,7 @@ def _run_physics_res_streaming(
         residual_anchor=True,
         moe_init=str(mi) if k_exp > 1 else "cold",
         unit_gate_top1=bool(use_warm and top_k == 1),
+        feature_mode=str(fmode),
     )
 
     n_dev = len(rt.devices)
@@ -1389,6 +1467,9 @@ def _run_physics_res_streaming(
             "m_rel": b["rel_aux_mask"].astype(np.float32),
             "sv": np.ones((nb,), dtype=np.float32),
         }
+        if afds_kind == "subject_occ":
+            d["fg_tiles16"] = b["fg_tiles16"].astype(np.float32)
+            d["is_bimodal"] = b["is_bimodal"].astype(np.float32)
         if pad > 0:
             for k, arr in list(d.items()):
                 d[k] = np.concatenate([arr, np.zeros((pad, *arr.shape[1:]), dtype=arr.dtype)], axis=0)
@@ -1418,9 +1499,17 @@ def _run_physics_res_streaming(
                 if (k_exp > 1 and not dense_warmup and eff_anc_l2 > 0.0)
                 else jnp.float32(0.0)
             )
+            l_fg = (
+                0.5 * fg_tile_bce_jax(
+                    jnp, out[:, 2 : 2 + SUBJECT_OCC_TILES], bd["fg_tiles16"],
+                    is_bimodal=bd["is_bimodal"], valid=bd["m_met"],
+                )
+                if afds_kind == "subject_occ"
+                else jnp.float32(0.0)
+            )
             oh = jax.nn.one_hot(top_i, k_exp, dtype=jnp.float32)
             cnts = jnp.sum(oh * bd["sv"][:, None, None], axis=(0, 1))
-            return l_met + l_rel + aux + l_anc, cnts
+            return l_met + l_rel + l_fg + aux + l_anc, cnts
 
         (lv, cnts), grads = jax.value_and_grad(_loss_fn, has_aux=True)(p)
         si, om, ov = st
@@ -1481,6 +1570,7 @@ def _run_physics_res_streaming(
             args.data_dir, profile, kind=afds_kind, split="corpus_train",
             batch_size=args.batch_size, defocus_scale_um=scale,
             include_spatial=True, depth_policy=depth_pol,
+            feature_mode=fmode, stack_k=stack_k, pair_mode=pair_mode,
             shuffle=True, seed=args.seed + ep + 1, max_samples=args.max_train_samples,
             strict=args.strict, allow_empty=True,
         ):
@@ -1506,6 +1596,7 @@ def _run_physics_res_streaming(
         val_root, profile, kind=afds_kind, split="corpus_val",
         batch_size=args.batch_size, defocus_scale_um=scale,
         include_spatial=True, depth_policy=depth_pol,
+        feature_mode=fmode, stack_k=stack_k, pair_mode=pair_mode,
         shuffle=False, seed=args.seed, max_samples=args.max_val_samples,
         strict=args.strict, allow_empty=True,
     ))
@@ -1634,10 +1725,14 @@ def _run_physics_res_streaming(
         "profile_source": profile.source,
         "cfa_pattern": str(profile.sensor.cfa_pattern),
         "stabilization": str(profile.stabilization),
-        "phase_channel_present": profile.has_phase and afds_kind == "split_pupil",
+        "phase_channel_present": profile.has_phase and (
+            afds_kind == "split_pupil"
+            or (afds_kind == "subject_occ" and fmode != FeatureMode.PHYSICS_V2_BASE)
+        ),
         "family": str(family),
         "arch_kind": str(ArchKind.PHYSICS_RES),
         "afds_kind": afds_kind,
+        "feature_mode": str(fmode),
         "depth_policy": str(depth_pol),
         "loss_kind": str(lk),
         "student_t_df": float(args.student_t_df),
@@ -1857,9 +1952,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--afds-kind",
-        choices=["auto", *AFDS_KINDS],
+        choices=["auto", *AFDS_MODEL_KINDS],
         default="auto",
-        help="AFDSHD01 shard kind when reading .afds shards (auto maps from --family).",
+        help="AFDSHD01/02 shard kind when reading .afds shards (auto maps from --family).",
+    )
+    ap.add_argument(
+        "--feature-mode",
+        choices=[m.value for m in FeatureMode],
+        default=FeatureMode.PHYSICS.value,
+        help="AFDS feature mode: physics (v1 default) or AFDSHD02 physics_v2_base/physics_v2_stack/physics_v2.",
+    )
+    ap.add_argument("--stack-k", type=int, choices=[1, 2, 4, 8], default=8, help="AFDSHD02 causal dark-stack depth K (1, 2, 4, 8).")
+    ap.add_argument(
+        "--pair-mode",
+        choices=[m.value for m in PairMode],
+        default=PairMode.PRIOR_ONLY.value,
+        help="AFDSHD02 causal 2-step split_pupil pairing policy: prior_only or all.",
     )
     ap.add_argument(
         "--depth-policy",

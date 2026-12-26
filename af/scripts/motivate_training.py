@@ -84,6 +84,7 @@ KIND_TO_HEAD: dict[str, str] = {
     "defocus2": "H2_defocus",
     "defocus3": "H2_defocus",
     "scenenet": "H3_scene_s1",
+    "subject_occ": "H4_subject_occlusion",
 }
 
 # Default sweep grids & pre-registered gate thresholds.
@@ -144,15 +145,27 @@ FEATURE_OVERHEAD_MS_800MHZ: dict[tuple[str, str], float] = {
     ("split_pupil", "rich"): 0.25,
     ("split_pupil", "canonical"): 0.05,
     ("split_pupil", "physics"): 0.45,
+    ("split_pupil", "physics_v2_base"): 0.60,
+    ("split_pupil", "physics_v2_stack"): 0.70,
+    ("split_pupil", "physics_v2"): 0.85,
     ("defocus2", "rich"): 0.30,
     ("defocus2", "canonical"): 0.06,
     ("defocus2", "physics"): 0.35,
+    ("defocus2", "physics_v2_base"): 0.50,
+    ("defocus2", "physics_v2_stack"): 0.75,
+    ("defocus2", "physics_v2"): 0.75,
     ("defocus3", "rich"): 0.40,
     ("defocus3", "canonical"): 0.08,
     ("defocus3", "physics"): 0.45,
+    ("defocus3", "physics_v2_base"): 0.65,
+    ("defocus3", "physics_v2_stack"): 0.95,
+    ("defocus3", "physics_v2"): 0.95,
     ("scenenet", "rich"): 0.60,
     ("scenenet", "canonical"): 0.08,
     ("scenenet", "physics"): 0.70,
+    ("subject_occ", "physics_v2_base"): 0.75,
+    ("subject_occ", "physics_v2_stack"): 0.95,
+    ("subject_occ", "physics_v2"): 0.95,
 }
 
 # Exact bottleneck diagnosis labels.
@@ -1861,13 +1874,21 @@ def _extract_shard_features(
     ad: Any,
     np: Any,
     profile: ac.CameraProfile | None = None,
+    stack_k: int = 8,
+    pair_mode: str = ac.PairMode.PRIOR_ONLY.value,
 ) -> dict[str, Any] | None:
-    """Read one ``AFDSHD01`` shard read-only and copy all derived arrays before closing mmap."""
+    """Read one ``AFDSHD01``/``AFDSHD02`` shard read-only and copy all derived arrays before closing mmap."""
     assert_not_holdout(paths=[shard_path])
+    is_v2 = features in ac.AFDS_V2_FEATURE_MODES
+    is_phys = features in ac.AFDS_PHYSICS_FEATURE_MODES
+    if kind == "subject_occ" and not is_v2:
+        raise ValueError("kind='subject_occ' requires an AFDSHD02 feature mode (physics_v2_base or physics_v2)")
 
     def _read_copies(reader: Any) -> dict[str, Any] | None:
         assert_not_holdout(split=reader.split)
-        for obs_name in reader.header.get("obs_tensors", {}):
+        obs_hdr = reader.header.get("obs_tensors", {})
+        gt_hdr = reader.header.get("gt_tensors", {})
+        for obs_name in obs_hdr:
             low = obs_name.lower()
             if any(tok in low for tok in ad.FORBIDDEN_OBS_TOKENS):
                 raise ac.OracleLeakageError(f"forbidden obs tensor {obs_name!r} in {shard_path}")
@@ -1875,6 +1896,8 @@ def _extract_shard_features(
         req = int(ad.ValidMask.DEFOCUS_TARGET)
         if kind == "split_pupil":
             req |= int(ad.ValidMask.PHASE_STRIPS)
+        elif is_v2 and kind in ("defocus2", "defocus3", "subject_occ"):
+            req |= int(ad.ValidMask.NATIVE_ROI_DFD)
         idx = np.flatnonzero((vm & req) == req)
         if idx.size == 0:
             return None
@@ -1890,15 +1913,46 @@ def _extract_shard_features(
                 "prev_scalar", "cdaf", "scalar", "strip_meta",
             ):
                 raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
-            if features in ("rich", "physics"):
+            if features == "rich" or is_phys:
                 for k in ("left_sum", "right_sum", "left_clip", "right_clip"):
                     raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
+            if is_v2:
+                for k in (
+                    "left_stack", "right_stack", "stack_frame_meta", "stack_summary",
+                    "pair_left_sum", "pair_right_sum", "pair_left_clip", "pair_right_clip",
+                    "pair_strip_meta", "pair_zones", "pair_meta",
+                ):
+                    if k not in obs_hdr:
+                        raise ValueError(f"AFDSHD02 split_pupil shard {shard_path} missing obs/{k}")
+                    raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
             raw["gt_target"] = np.array(reader.tensor("gt", "target")[idx], copy=True)
-        elif kind in ("defocus2", "defocus3"):
-            # Strictly exclude zaf_taps49_seq and zones_seq (pure-DfD head).
+        elif kind in ("defocus2", "defocus3", "subject_occ"):
+            # Strictly exclude zaf_taps49_seq and zones_seq (pure-DfD backbone).
             for k in ("cdaf_seq", "roi_luma_seq", "scalar_seq"):
                 raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
+            if is_v2:
+                for k in ("roi_native_seq", "subtile_dfd_seq", "roi_exp_meta_seq"):
+                    if k not in obs_hdr:
+                        raise ValueError(f"AFDSHD02 {kind} shard {shard_path} missing obs/{k}")
+                    raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
+                if (
+                    kind == "subject_occ"
+                    and features != ac.FeatureMode.PHYSICS_V2_BASE.value
+                    and profile is not None
+                    and profile.has_phase
+                ):
+                    for k in (
+                        "phase_left_last", "phase_right_last",
+                        "phase_left_clip_last", "phase_right_clip_last",
+                        "phase_strip_meta_last", "phase_step_idx_last",
+                    ):
+                        if k in obs_hdr:
+                            raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
             raw["gt_target"] = np.array(reader.tensor("gt", "target")[idx], copy=True)
+            if kind == "subject_occ":
+                for gk in ("fg_tiles16", "tile_defocus_um16"):
+                    if gk in gt_hdr:
+                        raw[f"gt_{gk}"] = np.array(reader.tensor("gt", gk)[idx], copy=True)
         elif kind == "scenenet":
             raw["scalar"] = np.array(reader.tensor("obs", "scalar")[idx], copy=True)
             raw["ycc_128x96"] = np.array(reader.tensor("obs", "ycc_128x96")[idx], copy=True)
@@ -1915,16 +1969,18 @@ def _extract_shard_features(
     if raw is None:
         return None
 
-    if features == "physics":
+    if is_phys:
         if profile is None:
-            raise ValueError("features='physics' requires a CameraProfile")
+            raise ValueError(f"features={features!r} requires a CameraProfile")
         meta_keys = ("valid_mask", "sample_hash", "group_hash", "depth_kind")
         raw_meta = {k: raw[k] for k in meta_keys}
-        raw_gt = (
-            {"roi_target": raw["gt_roi_target"]}
-            if kind == "scenenet"
-            else {"target": raw["gt_target"]}
-        )
+        if kind == "scenenet":
+            raw_gt: dict[str, Any] = {"roi_target": raw["gt_roi_target"]}
+        else:
+            raw_gt = {"target": raw["gt_target"]}
+            for gk in ("fg_tiles16", "tile_defocus_um16"):
+                if f"gt_{gk}" in raw:
+                    raw_gt[gk] = raw[f"gt_{gk}"]
         raw_obs = {k: v for k, v in raw.items() if k not in meta_keys and not k.startswith("gt_")}
         return ac.extract_afds_physics_batch(
             raw_obs, raw_gt, raw_meta,
@@ -1932,6 +1988,9 @@ def _extract_shard_features(
             defocus_scale_um=defocus_scale_um,
             include_spatial=include_images,
             np=np,
+            feature_mode=features,
+            stack_k=stack_k,
+            pair_mode=pair_mode,
         )
 
     img_out = None
@@ -2203,14 +2262,18 @@ def extract_corpus_cache(
     max_samples: int | None,
     seed: int,
     profile: ac.CameraProfile | None = None,
+    stack_k: int = 8,
+    pair_mode: str = ac.PairMode.PRIOR_ONLY.value,
+    shard_kind: str | None = None,
 ) -> dict[str, Any]:
-    """Stream ``AFDSHD01`` shards read-only and return concatenated feature arrays."""
+    """Stream ``AFDSHD01``/``AFDSHD02`` shards read-only and return concatenated feature arrays."""
     assert_not_holdout(split=split, paths=roots)
     import numpy as np
     ad = _import_af_dataset()
+    sk = shard_kind if shard_kind is not None else ac.afds_shard_kind(kind)
     ds = ad.AfShardDataset(
         roots=[Path(r) for r in roots],
-        kind=kind,
+        kind=sk,
         split=split,
         camera_id=camera_id,
         obs_only=False,
@@ -2218,7 +2281,7 @@ def extract_corpus_cache(
     )
     shard_paths = [ref.path for ref in ds._shards]  # noqa: SLF001
     if not shard_paths:
-        raise RuntimeError(f"no AFDSHD01 shards found for kind={kind!r} split={split!r} in {list(roots)}")
+        raise RuntimeError(f"no AFDS shards found for kind={kind!r} (shard_kind={sk!r}) split={split!r} in {list(roots)}")
     assert_not_holdout(paths=shard_paths)
 
     def _work(p: Path) -> dict[str, Any] | None:
@@ -2232,6 +2295,8 @@ def extract_corpus_cache(
             ad=ad,
             np=np,
             profile=profile,
+            stack_k=stack_k,
+            pair_mode=pair_mode,
         )
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -2430,19 +2495,133 @@ def _compute_laplace_metrics(
     return res
 
 
+def _binary_auroc_np(np: Any, scores: Any, labels_bin: Any) -> float | None:
+    """Exact tie-aware Mann-Whitney AUROC; returns None if degenerate."""
+    s = np.asarray(scores, dtype=np.float64).ravel()
+    y = np.asarray(labels_bin, dtype=bool).ravel()
+    n_pos = int(np.sum(y))
+    n_neg = int(y.size - n_pos)
+    if n_pos == 0 or n_neg == 0:
+        return None
+    ss = np.sort(s)
+    sp = s[y]
+    left = np.searchsorted(ss, sp, side="left")
+    right = np.searchsorted(ss, sp, side="right")
+    pos_sum = float(np.sum(0.5 * (left + right - 1.0) + 1.0))
+    return float((pos_sum - n_pos * (n_pos + 1) * 0.5) / (n_pos * n_neg))
+
+
+def _compute_subject_occ_metrics(
+    np: Any,
+    mu_um: Any,
+    b_um: Any,
+    b_cal_um: Any,
+    y_um: Any,
+    *,
+    fg_logits: Any | None,
+    fg_tiles16: Any | None,
+    tile_defocus_um16: Any | None,
+    obs_tile_mu_um16: Any | None,
+    is_bimodal: Any,
+    defocus_scale_um: float,
+    fl_def_um: float,
+) -> dict[str, Any]:
+    """Compute H4 4x4 FG-tile selection and bimodal/unimodal defocus metrics."""
+    bim = np.asarray(is_bimodal, dtype=np.uint8) > 0
+    n_tot = int(bim.size)
+    n_bim = int(np.sum(bim))
+    out: dict[str, Any] = {
+        "n_total": n_tot,
+        "n_bimodal": n_bim,
+        "bimodal_frac": float(n_bim / max(1, n_tot)),
+    }
+    if n_bim >= 8:
+        mb_raw = _compute_laplace_metrics(
+            np, mu_um[bim], b_um[bim], y_um[bim],
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+        mb_cal = _compute_laplace_metrics(
+            np, mu_um[bim], b_cal_um[bim], y_um[bim],
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+        out.update({
+            "bimodal_mae_um": mb_raw["mae_um"],
+            "bimodal_medae_um": mb_raw["medae_um"],
+            "bimodal_p90_ae_um": mb_raw["p90_ae_um"],
+            "bimodal_nll": mb_raw["nll"],
+            "bimodal_ece": mb_raw["ece"],
+            "bimodal_outlier_rate": mb_raw["outlier_rate"],
+            "bimodal_confident_outlier_rate": mb_raw["confident_outlier_rate"],
+            "bimodal_nll_cal": mb_cal["nll"],
+            "bimodal_ece_cal": mb_cal["ece"],
+            "bimodal_ece_cal_dir": mb_cal["ece_dir"],
+            "bimodal_confident_outlier_rate_cal": mb_cal["confident_outlier_rate"],
+        })
+    uni = ~bim
+    if int(np.sum(uni)) >= 8:
+        out["unimodal_mae_um"] = float(np.mean(np.abs(mu_um[uni] - y_um[uni])))
+    if fg_tiles16 is not None and tile_defocus_um16 is not None and n_bim >= 8:
+        fg_b = np.clip(np.asarray(fg_tiles16[bim], dtype=np.float64), 0.0, 1.0)
+        td_b = np.asarray(tile_defocus_um16[bim], dtype=np.float64)
+        bg_w = 1.0 - fg_b
+        bg_s = np.sum(bg_w, axis=1)
+        has_bg = bg_s > 0.25
+        if np.any(has_bg):
+            bg_mu = np.sum(bg_w[has_bg] * td_b[has_bg], axis=1) / bg_s[has_bg]
+            mu_h = np.asarray(mu_um[bim][has_bg], dtype=np.float64)
+            y_h = np.asarray(y_um[bim][has_bg], dtype=np.float64)
+            out["bimodal_bg_lock_rate"] = float(np.mean(np.abs(mu_h - bg_mu) < np.abs(mu_h - y_h)))
+            out["bimodal_mean_fg_bg_sep_um"] = float(np.mean(np.abs(y_h - bg_mu)))
+    if fg_logits is not None and fg_tiles16 is not None:
+        z = np.asarray(fg_logits, dtype=np.float64)
+        yt = np.clip(np.asarray(fg_tiles16, dtype=np.float64), 0.0, 1.0)
+        bce = np.maximum(z, 0.0) - z * yt + np.log1p(np.exp(-np.abs(z)))
+        prob = 1.0 / (1.0 + np.exp(-np.clip(z, -40.0, 40.0)))
+        pred_b = prob >= 0.5
+        true_b = yt >= 0.5
+        inter = float(np.sum(pred_b & true_b))
+        union = float(np.sum(pred_b | true_b))
+        out["fg_bce"] = float(np.mean(bce))
+        out["fg_iou"] = float(inter / union) if union > 0.0 else 1.0
+        out["fg_auroc"] = _binary_auroc_np(np, prob, true_b)
+        if n_bim >= 8:
+            ib = float(np.sum(pred_b[bim] & true_b[bim]))
+            ub = float(np.sum(pred_b[bim] | true_b[bim]))
+            out["bimodal_fg_bce"] = float(np.mean(bce[bim]))
+            out["bimodal_fg_iou"] = float(ib / ub) if ub > 0.0 else 1.0
+            out["bimodal_fg_auroc"] = _binary_auroc_np(np, prob[bim], true_b[bim])
+            if obs_tile_mu_um16 is not None:
+                ot = np.asarray(obs_tile_mu_um16[bim], dtype=np.float64)
+                pw = prob[bim]
+                ps = np.sum(pw, axis=1)
+                sel_mu = np.where(ps > 1e-6, np.sum(pw * ot, axis=1) / np.maximum(ps, 1e-6), np.mean(ot, axis=1))
+                out["bimodal_tile_weighted_mae_um"] = float(np.mean(np.abs(sel_mu - y_um[bim])))
+                out["bimodal_tile_uniform_mae_um"] = float(np.mean(np.abs(np.mean(ot, axis=1) - y_um[bim])))
+            if tile_defocus_um16 is not None:
+                td = np.asarray(tile_defocus_um16[bim], dtype=np.float64)
+                pw = prob[bim]
+                ps = np.sum(pw, axis=1)
+                sel_td = np.where(ps > 1e-6, np.sum(pw * td, axis=1) / np.maximum(ps, 1e-6), np.mean(td, axis=1))
+                out["bimodal_mask_on_gt_tiles_mae_um"] = float(np.mean(np.abs(sel_td - y_um[bim])))
+                out["bimodal_uniform_on_gt_tiles_mae_um"] = float(np.mean(np.abs(np.mean(td, axis=1) - y_um[bim])))
+    return out
+
+
 def _format_recipe_key(
     depth_policy: str,
     loss_kind: str,
     sigma_cal: str,
     student_t_df: float = 4.0,
     recipe_tag: str = "",
+    early_stop: str = "nll",
 ) -> str:
     if recipe_tag:
         return recipe_tag
-    if depth_policy == "all" and loss_kind == "laplace" and sigma_cal == "temp":
+    if depth_policy == "all" and loss_kind == "laplace" and sigma_cal == "temp" and early_stop == "nll":
         return "default"
     lk = loss_kind if (loss_kind != "student_t" or abs(student_t_df - 4.0) < 1e-6) else f"student_t{student_t_df:g}"
-    return f"{depth_policy}+{lk}+{sigma_cal}"
+    base = f"{depth_policy}+{lk}+{sigma_cal}"
+    return base if early_stop == "nll" else f"{base}+es_{early_stop}"
 
 
 def _train_one_jax(
@@ -2496,6 +2675,21 @@ def _train_one_jax(
     moe_warmup_frac: float = 0.5,
     moe_anchor_l2: float = 1e-2,
     recipe_tag: str = "",
+    early_stop: str = "nll",
+    fg_tiles_tr: Any | None = None,
+    fg_tiles_ev: Any | None = None,
+    is_bimodal_tr: Any | None = None,
+    is_bimodal_ev: Any | None = None,
+    tile_defocus_ev: Any | None = None,
+    obs_tile_mu_ev: Any | None = None,
+    fg_bce_weight: float = 0.5,
+    stack_k_used_ev: Any | None = None,
+    extra_stack_frames_ev: Any | None = None,
+    extra_stack_ms_ev: Any | None = None,
+    extra_pair_ms_ev: Any | None = None,
+    pair_used_ev: Any | None = None,
+    stack_k_cap: int = 1,
+    pair_mode: str = ac.PairMode.PRIOR_ONLY.value,
 ) -> dict[str, Any]:
     """Train one ``(N, P_active, K, quant)`` model to convergence in pure JAX."""
     t0 = time.perf_counter()
@@ -2503,8 +2697,10 @@ def _train_one_jax(
     dpol = ac.DepthPolicy(depth_policy)
     lk = ac.LossKind(loss_kind)
     cal_mode = ac.SigmaCalMode(sigma_cal)
+    es_mode = ac.EarlyStopMetric(early_stop)
     mi = ac.MoeInitMode(moe_init)
-    recipe = _format_recipe_key(str(dpol), str(lk), str(cal_mode), student_t_df, recipe_tag)
+    is_subj_occ = kind == "subject_occ"
+    recipe = _format_recipe_key(str(dpol), str(lk), str(cal_mode), student_t_df, recipe_tag, str(es_mode))
 
     # Standardize strictly on this N-subset's training features (zero val leakage).
     mean = x_tr.mean(axis=0, keepdims=True)
@@ -2640,11 +2836,14 @@ def _train_one_jax(
             or anc_mu_sel_um is None or anc_sig_sel_um is None or cond_sel is None
             or anc_mu_ev_um is None or anc_sig_ev_um is None or cond_ev is None
         ):
-            raise ValueError("--arch physics_res requires --features physics and cached spatial tensors (--include-images)")
+            raise ValueError("--arch physics_res requires --features physics* and cached spatial tensors (--include-images)")
+        if features not in ac.AFDS_PHYSICS_FEATURE_MODES:
+            raise ValueError(f"--arch physics_res requires physics feature mode, got {features!r}")
+        out_dim_pr = ac.SUBJECT_OCC_OUT_DIM if is_subj_occ else 2
         dims = ac.physics_res_dims(
             kind, int(x_tr_n.shape[1]), tuple(int(d) for d in img_tr.shape[1:]),
-            target_active, num_experts=num_experts, top_k=1, out_dim=2,
-            cond_dim=int(cond_tr.shape[1]),
+            target_active, num_experts=num_experts, top_k=1, out_dim=out_dim_pr,
+            cond_dim=int(cond_tr.shape[1]), feature_mode=features,
         )
         k_exp = int(dims["num_experts"])
         params, decay_mask = af_train.init_physics_res_params_jax(jax, jnp, dims, key)
@@ -2702,6 +2901,13 @@ def _train_one_jax(
     cond_tr_j = jnp.asarray(cond_tr, dtype=jnp.float32) if (arch == "physics_res" and cond_tr is not None) else dummy_f
     am_tr_j = jnp.asarray(am_tr_n) if (arch == "physics_res" and am_tr_n is not None) else dummy_f
     al_tr_j = jnp.asarray(al_tr_n) if (arch == "physics_res" and al_tr_n is not None) else dummy_f
+    has_fg = bool(is_subj_occ and arch == "physics_res" and fg_tiles_tr is not None and fg_bce_weight > 0.0)
+    fg_tr_j = jnp.asarray(fg_tiles_tr, dtype=jnp.float32) if has_fg else dummy_f
+    bim_tr_j = (
+        jnp.asarray(is_bimodal_tr, dtype=jnp.float32)
+        if (has_fg and is_bimodal_tr is not None)
+        else (jnp.zeros((n_tr,), dtype=jnp.float32) if has_fg else dummy_f)
+    )
     has_rel = n_tr_rel > 0 and rel_aux_weight > 0.0
     all_metric = n_tr_metric == n_tr
     active_mask_b = m_met_b | m_rel_b if has_rel else m_met_b
@@ -2724,7 +2930,7 @@ def _train_one_jax(
     def _make_chunk_fn(use_qat: bool, dense_warmup: bool) -> Any:
         def _loss(
             p: Mapping[str, Any], xb: Any, ib: Any, cb: Any, am: Any, al: Any,
-            yb: Any, mm: Any, mr: Any, no: Any, anc: Mapping[str, Any],
+            yb: Any, mm: Any, mr: Any, no: Any, fgb: Any, bimb: Any, anc: Mapping[str, Any],
         ) -> tuple[Any, Any]:
             out, aux, _ = _forward(p, xb, ib, cb, am, al, use_qat, dense_warmup)
             s = jnp.clip(out[:, 1], ac.LOG_SIGMA_MIN, ac.LOG_SIGMA_MAX)
@@ -2741,6 +2947,11 @@ def _train_one_jax(
                 tot = tot + jnp.float32(rel_aux_weight) * af_train.scale_shift_aligned_loss_jax(
                     jnp, out[:, 0] + no, yb + no, mr,
                 )
+            if has_fg:
+                tot = tot + jnp.float32(fg_bce_weight) * af_train.fg_tile_bce_jax(
+                    jnp, out[:, 2 : 2 + ac.SUBJECT_OCC_TILES], fgb,
+                    is_bimodal=bimb, valid=None if all_metric else mm,
+                )
             if use_warm and not dense_warmup and eff_anc_l2 > 0.0:
                 tot = tot + af_train.moe_anchor_l2_jax(
                     jnp, p["e1_w"], p["e1_b"], p["e2_w"], p["e2_b"], anc, jnp.float32(eff_anc_l2),
@@ -2751,7 +2962,7 @@ def _train_one_jax(
 
         @jax.jit
         def _run_chunk(p: Any, m: Any, v: Any, step0: Any, rng_k: Any, anc: Any, bufs: Any) -> Any:
-            bx, by, bi, bc, bam, bal, bmm, bmr, bno, baidx = bufs
+            bx, by, bi, bc, bam, bal, bmm, bmr, bno, baidx, bfg, bbim = bufs
 
             def _body(i: Any, carry: Any) -> Any:
                 pc, mc, vc, rk, acc = carry
@@ -2770,7 +2981,9 @@ def _train_one_jax(
                 mm = dummy_f if all_metric else bmm[idx]
                 mr = bmr[idx] if has_rel else dummy_f
                 no = bno[idx] if has_rel else dummy_f
-                (_, nll), grads = vg(pc, xb, ib, cb, am, al, yb, mm, mr, no, anc)
+                fgb = bfg[idx] if has_fg else dummy_f
+                bimb = bbim[idx] if has_fg else dummy_f
+                (_, nll), grads = vg(pc, xb, ib, cb, am, al, yb, mm, mr, no, fgb, bimb, anc)
                 gnorm = jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree_util.tree_leaves(grads)) + 1e-12)
                 gscale = jnp.minimum(1.0, 2.0 / gnorm)
                 st_f = st.astype(jnp.float32) + 1.0
@@ -2816,8 +3029,8 @@ def _train_one_jax(
     def _predict_all(
         p: Any, xa: Any, ia: Any | None,
         ca: Any | None = None, ama: Any | None = None, ala: Any | None = None,
-        *, dense_warmup: bool = False,
-    ) -> tuple[Any, Any, Any]:
+        *, dense_warmup: bool = False, return_extra: bool = False,
+    ) -> Any:
         pfn = pred_fns.get(dense_warmup)
         if pfn is None:
             pfn = _make_pred_fn(dense_warmup)
@@ -2847,6 +3060,8 @@ def _train_one_jax(
         mu_um = cat[:, 0] * defocus_scale_um
         ls = np.clip(cat[:, 1], ac.LOG_SIGMA_MIN, ac.LOG_SIGMA_MAX)
         b_um = np.exp(ls) * defocus_scale_um
+        if return_extra:
+            return mu_um, b_um, cnt_tot, (cat[:, 2:] if cat.shape[1] > 2 else None)
         return mu_um, b_um, cnt_tot
 
     zero_init_diff_um: float | None = None
@@ -2868,8 +3083,20 @@ def _train_one_jax(
     ev_dk1_mask = np.asarray(dk_ev, dtype=np.int32) == int(ac.DepthKind.METRIC_NATIVE)
 
     def _sel_objective(mu_s: Any, b_s: Any) -> float:
+        err_um = np.abs(mu_s[sel_es_mask] - y_sel_um[sel_es_mask])
+        if es_mode == ac.EarlyStopMetric.MAE:
+            return float(np.mean(err_um))
         d_s = (mu_s[sel_es_mask] - y_sel_um[sel_es_mask]) / defocus_scale_um
-        bn_s = np.maximum(b_s[sel_es_mask] / defocus_scale_um, 1e-6)
+        b_es_um = np.maximum(b_s[sel_es_mask], 1e-6 * defocus_scale_um)
+        if es_mode == ac.EarlyStopMetric.CAL_NLL:
+            # Single-scalar temperature fitted strictly on val_sel removes raw-NLL
+            # sigma-shrinkage bimodality while keeping val_eval completely untouched.
+            cal_es = ac.fit_sigma_calibration(
+                err_um.tolist(), b_es_um.tolist(), mode=ac.SigmaCalMode.TEMP,
+                loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+            )
+            b_es_um = cal_es.apply_np(np, b_es_um)
+        bn_s = np.maximum(b_es_um / defocus_scale_um, 1e-6)
         if lk == ac.LossKind.LAPLACE:
             r_s = np.sqrt(d_s * d_s + af_train.LAPLACE_EPS)
             return float(np.mean(r_s / bn_s + np.log(bn_s)))
@@ -2921,7 +3148,7 @@ def _train_one_jax(
             chunk_fns[(use_qat, dw)] = fn
         params, opt_m, opt_v, rng_k, tr_acc = fn(
             params, opt_m, opt_v, jnp.int32(st0), rng_k, moe_anchor,
-            (x_tr_j, y_tr_j, img_tr_j, cond_tr_j, am_tr_j, al_tr_j, m_met_j, m_rel_j, nom_opt_j, active_idx_j),
+            (x_tr_j, y_tr_j, img_tr_j, cond_tr_j, am_tr_j, al_tr_j, m_met_j, m_rel_j, nom_opt_j, active_idx_j, fg_tr_j, bim_tr_j),
         )
         st_end = st0 + chunk_steps
         tr_curve.append(float(tr_acc) / chunk_steps)
@@ -2959,13 +3186,17 @@ def _train_one_jax(
     )
 
     # Evaluate on unbiased val_eval (raw + calibrated) and a capped train slice.
-    mu_e, b_e, cnt_e = _predict_all(best_p_j, x_ev_n, img_ev, cond_ev, am_ev_n, al_ev_n, dense_warmup=False)
+    mu_e, b_e, cnt_e, extra_e = _predict_all(
+        best_p_j, x_ev_n, img_ev, cond_ev, am_ev_n, al_ev_n,
+        dense_warmup=False, return_extra=True,
+    )
+    b_e_cal = cal_all.apply_np(np, b_e)
     m_raw = _compute_laplace_metrics(
         np, mu_e, b_e, y_ev_um,
         defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um, ev=ev_ev, depth_kind=dk_ev,
     )
     m_cal = _compute_laplace_metrics(
-        np, mu_e, cal_all.apply_np(np, b_e), y_ev_um,
+        np, mu_e, b_e_cal, y_ev_um,
         defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
     )
     m_cal_temp = (
@@ -3046,6 +3277,50 @@ def _train_one_jax(
             "slice_mae_um": md_raw.get("slice_mae_um", {}),
         }
 
+    # Extra diagnostic slices (near-focus 20-80 um, EV<=0 / EV>0, bimodal, H4 FG tiles).
+    err_e = np.abs(mu_e - y_ev_um)
+    ay_e = np.abs(y_ev_um)
+    sl_extra = m_raw.setdefault("slice_mae_um", {})
+    for sname, smask in (
+        ("near_20_80um", (ay_e >= 20.0) & (ay_e <= 80.0)),
+        ("near_le_80um", ay_e <= 80.0),
+        ("ev_le_0", ev_ev <= 0.0),
+        ("ev_gt_0", ev_ev > 0.0),
+        ("ev_le_m2", ev_ev <= -2.0),
+    ):
+        if int(np.sum(smask)) >= 16:
+            sl_extra[sname] = float(np.mean(err_e[smask]))
+    if is_bimodal_ev is not None:
+        bm_e = np.asarray(is_bimodal_ev, dtype=np.uint8) > 0
+        if int(np.sum(bm_e)) >= 16:
+            sl_extra["bimodal"] = float(np.mean(err_e[bm_e]))
+        if int(np.sum(~bm_e)) >= 16:
+            sl_extra["unimodal"] = float(np.mean(err_e[~bm_e]))
+    if pair_used_ev is not None:
+        pu_e = np.asarray(pair_used_ev, dtype=np.uint8) > 0
+        if int(np.sum(pu_e)) >= 16:
+            sl_extra["pair_used"] = float(np.mean(err_e[pu_e]))
+        if int(np.sum(~pu_e)) >= 16:
+            sl_extra["pair_absent"] = float(np.mean(err_e[~pu_e]))
+    val_subject_occ: dict[str, Any] | None = None
+    if is_subj_occ and is_bimodal_ev is not None:
+        fg_log_e = extra_e[:, : ac.SUBJECT_OCC_TILES] if (extra_e is not None and extra_e.shape[1] >= ac.SUBJECT_OCC_TILES) else None
+        val_subject_occ = _compute_subject_occ_metrics(
+            np, mu_e, b_e, b_e_cal, y_ev_um,
+            fg_logits=fg_log_e, fg_tiles16=fg_tiles_ev,
+            tile_defocus_um16=tile_defocus_ev, obs_tile_mu_um16=obs_tile_mu_ev,
+            is_bimodal=is_bimodal_ev, defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+        if val_metric_dk1 is not None:
+            val_metric_dk1["val_subject_occ"] = _compute_subject_occ_metrics(
+                np, mu_e[ev_dk1_mask], b_e[ev_dk1_mask], cal_dk1.apply_np(np, b_e[ev_dk1_mask]), y_ev_um[ev_dk1_mask],
+                fg_logits=fg_log_e[ev_dk1_mask] if fg_log_e is not None else None,
+                fg_tiles16=fg_tiles_ev[ev_dk1_mask] if fg_tiles_ev is not None else None,
+                tile_defocus_um16=tile_defocus_ev[ev_dk1_mask] if tile_defocus_ev is not None else None,
+                obs_tile_mu_um16=obs_tile_mu_ev[ev_dk1_mask] if obs_tile_mu_ev is not None else None,
+                is_bimodal=is_bimodal_ev[ev_dk1_mask], defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+            )
+
     tr_cap = min(n_tr, 8192)
     mu_t, b_t, _ = _predict_all(
         best_p_j, x_tr_n[:tr_cap],
@@ -3075,12 +3350,42 @@ def _train_one_jax(
         ent = float(-sum(float(p) * math.log(float(p)) for p in pf if p > 0.0) / math.log(k_exp))
     else:
         ent = 1.0
-    lat_ms = estimate_on_camera_latency_ms(
+    comp_lat_ms = estimate_on_camera_latency_ms(
         profile, dims["active_macs"], kind=kind, features=features, arch=arch, quant=quant
     )
-    lat_int8_ms = estimate_on_camera_latency_ms(
+    comp_lat_int8_ms = estimate_on_camera_latency_ms(
         profile, dims["active_macs"], kind=kind, features=features, arch=arch, quant="int8"
     )
+    dark_m = ev_ev <= 0.0
+    m2_m = ev_ev <= -2.0
+    mean_stack_k = float(np.mean(stack_k_used_ev)) if stack_k_used_ev is not None else 1.0
+    mean_stack_k_dark = (
+        float(np.mean(stack_k_used_ev[dark_m]))
+        if (stack_k_used_ev is not None and np.any(dark_m))
+        else 1.0
+    )
+    mean_extra_frames_dark = (
+        float(np.mean(extra_stack_frames_ev[dark_m]))
+        if (extra_stack_frames_ev is not None and np.any(dark_m))
+        else 0.0
+    )
+    mean_extra_stack_ms = float(np.mean(extra_stack_ms_ev)) if extra_stack_ms_ev is not None else 0.0
+    mean_extra_stack_ms_dark = (
+        float(np.mean(extra_stack_ms_ev[dark_m]))
+        if (extra_stack_ms_ev is not None and np.any(dark_m))
+        else 0.0
+    )
+    mean_extra_stack_ms_m2 = (
+        float(np.mean(extra_stack_ms_ev[m2_m]))
+        if (extra_stack_ms_ev is not None and np.any(m2_m))
+        else 0.0
+    )
+    mean_extra_pair_ms = float(np.mean(extra_pair_ms_ev)) if extra_pair_ms_ev is not None else 0.0
+    pair_used_frac = float(np.mean(pair_used_ev)) if pair_used_ev is not None else 0.0
+    extra_acq_ms = mean_extra_stack_ms + mean_extra_pair_ms
+    # Never grant K>1 dark stacks or dedicated forward 2-step probes free 1-frame latency.
+    lat_ms = comp_lat_ms + extra_acq_ms
+    lat_int8_ms = comp_lat_int8_ms + extra_acq_ms
     ram_b = estimate_ram_bytes(dims["total_params"], quant=quant, hidden_dim=dims["hidden"])
     ex_per_exp = float(n_tr_metric) / float(k_exp)
     chunk_fns.clear()
@@ -3102,6 +3407,9 @@ def _train_one_jax(
         "loss_kind": str(lk),
         "student_t_df": float(student_t_df),
         "sigma_cal": str(cal_mode),
+        "early_stop": str(es_mode),
+        "stack_k_cap": int(stack_k_cap),
+        "pair_mode": str(pair_mode),
         "moe_init": str(mi) if k_exp > 1 else "dense",
         "moe_anchor_l2": eff_anc_l2,
         "n_train": n_tr,
@@ -3150,6 +3458,7 @@ def _train_one_jax(
         "val_nll_cal_iso": m_cal_iso["nll"],
         "val_confident_outlier_rate_cal_iso": m_cal_iso["confident_outlier_rate"],
         "val_metric_dk1": val_metric_dk1,
+        "val_subject_occ": val_subject_occ,
         "gen_gap_nll": m_raw["nll"] - m_tr["nll"],
         "slice_mae_um": m_raw.get("slice_mae_um", {}),
         "expert_counts": [int(round(float(c))) for c in cnt_e],
@@ -3158,6 +3467,17 @@ def _train_one_jax(
         "below_10k_floor": k_exp > 1 and ex_per_exp < ac.MOE_MIN_EXAMPLES_PER_EXPERT,
         "latency_ms": lat_ms,
         "latency_int8_ms": lat_int8_ms,
+        "compute_latency_ms": comp_lat_ms,
+        "compute_latency_int8_ms": comp_lat_int8_ms,
+        "mean_stack_k_used": mean_stack_k,
+        "mean_stack_k_dark": mean_stack_k_dark,
+        "mean_extra_stack_frames_dark": mean_extra_frames_dark,
+        "mean_extra_stack_ms": mean_extra_stack_ms,
+        "mean_extra_stack_ms_dark": mean_extra_stack_ms_dark,
+        "mean_extra_stack_ms_ev_le_m2": mean_extra_stack_ms_m2,
+        "mean_extra_pair_ms": mean_extra_pair_ms,
+        "pair_used_frac": pair_used_frac,
+        "latency_int8_billed_dark_ms": comp_lat_int8_ms + mean_extra_stack_ms_dark + mean_extra_pair_ms,
         "ram_bytes": ram_b,
         "wall_s": round(elapsed, 3),
         "val_sel_curve": [round(v, 5) for v in sel_curve],
@@ -3199,6 +3519,14 @@ def _compute_zero_ml_baselines(
             np, ev["anchor_mu_um"], ev["anchor_sig_um"], y_ev,
             defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
         )
+        if "is_bimodal" in ev:
+            out["physics_anchor_subject_occ"] = _compute_subject_occ_metrics(
+                np, ev["anchor_mu_um"], ev["anchor_sig_um"], ev["anchor_sig_um"], y_ev,
+                fg_logits=None, fg_tiles16=ev.get("fg_tiles16"),
+                tile_defocus_um16=ev.get("tile_defocus_um16"),
+                obs_tile_mu_um16=ev.get("obs_tile_mu_um16"),
+                is_bimodal=ev["is_bimodal"], defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+            )
     if "depth_kind" in ev:
         dm = np.asarray(ev["depth_kind"], dtype=np.int32) == int(ac.DepthKind.METRIC_NATIVE)
         if int(dm.sum()) >= 16:
@@ -3362,12 +3690,13 @@ def analyze_scaling_runs(
         hm = KIND_TO_HEAD.get(kind, str(best_run["head_mode"]))
         hs = sens_heads.get(hm)
         lat_b = float(best_run.get("latency_int8_ms", best_run["latency_ms"]))
+        extra_acq_b = float(best_run.get("mean_extra_stack_ms", 0.0)) + float(best_run.get("mean_extra_pair_ms", 0.0))
         best_p = max(1.0, float(best_run["active_params"]))
         best_macs = float(best_run.get("active_macs", best_run["active_params"]))
         lat_4x = estimate_on_camera_latency_ms(
             profile, int(round(best_macs * 4.0)),
             kind=kind, features=feat, arch=arch, quant="int8",
-        )
+        ) + extra_acq_b
         t_p_val = float(mae_fit["target_p"])
         if t_p_val > best_p * (1.0 + 1e-6):
             lat_tgt = max(
@@ -3375,7 +3704,7 @@ def analyze_scaling_runs(
                 estimate_on_camera_latency_ms(
                     profile, int(round(best_macs * (t_p_val / best_p))),
                     kind=kind, features=feat, arch=arch, quant="int8",
-                ),
+                ) + extra_acq_b,
             )
         else:
             lat_tgt = lat_b
@@ -3499,6 +3828,12 @@ def analyze_scaling_runs(
             dhv_drop_cal = None
             if fp.get("closed_loop_cal") and q8.get("closed_loop_cal"):
                 dhv_drop_cal = float(fp["closed_loop_cal"]["delta_hv50"]) - float(q8["closed_loop_cal"]["delta_hv50"])
+            dhv_drop_pre_s1_cal = None
+            if fp.get("closed_loop_pre_s1_cal") and q8.get("closed_loop_pre_s1_cal"):
+                dhv_drop_pre_s1_cal = (
+                    float(fp["closed_loop_pre_s1_cal"]["delta_hv50"])
+                    - float(q8["closed_loop_pre_s1_cal"]["delta_hv50"])
+                )
             dnll_cal = None
             if "val_nll_cal" in fp and "val_nll_cal" in q8:
                 dnll_cal = float(q8["val_nll_cal"]) - float(fp["val_nll_cal"])
@@ -3514,6 +3849,7 @@ def analyze_scaling_runs(
                 "delta_ece": float(q8["val_ece"]) - float(fp["val_ece"]),
                 "delta_hv50_drop": dhv_drop,
                 "delta_hv50_drop_cal": dhv_drop_cal,
+                "delta_hv50_drop_pre_s1_cal": dhv_drop_pre_s1_cal,
                 "fp32_best_step": fp.get("best_step"),
                 "int8_best_step": q8.get("best_step"),
             })
@@ -3713,18 +4049,42 @@ def evaluate_six_gates(
             ]
             if rel_qats:
                 max_n_q = max(int(q["n_train"]) for q in rel_qats)
-                top_q = [q for q in rel_qats if int(q["n_train"]) == max_n_q]
+                all_top_q = [q for q in rel_qats if int(q["n_train"]) == max_n_q]
+                tp_int = int(round(float(mf["target_p"])))
+                tp_tol = max(1, int(round(0.05 * tp_int)))
+                scoped_q = [
+                    q for q in all_top_q
+                    if q.get("target_active_params") is not None
+                    and abs(int(q["target_active_params"]) - tp_int) <= tp_tol
+                ]
+                if scoped_q:
+                    top_q = scoped_q
+                    p_scope = f"target_p={tp_int}"
+                else:
+                    top_q = all_top_q
+                    p_scope = "all_p"
                 worst_rel = max(float(q["rel_mae_gap"]) for q in top_q)
+                pre_drops = (
+                    [float(q["delta_hv50_drop_pre_s1_cal"]) for q in top_q if q.get("delta_hv50_drop_pre_s1_cal") is not None]
+                    if hm == "H3_scene_pre_s1"
+                    else []
+                )
                 cal_drops = [float(q["delta_hv50_drop_cal"]) for q in top_q if q.get("delta_hv50_drop_cal") is not None]
                 raw_drops = [float(q["delta_hv50_drop"]) for q in top_q if q.get("delta_hv50_drop") is not None]
-                if cal_drops:
+                if pre_drops:
+                    worst_drop = max(pre_drops)
+                    drop_lbl = "dhv50_drop_pre_s1_cal"
+                elif cal_drops:
                     worst_drop = max(cal_drops)
                     drop_lbl = "dhv50_drop_cal"
                 else:
                     worst_drop = max(raw_drops) if raw_drops else 0.0
                     drop_lbl = "dhv50_drop"
                 qat_ok = worst_rel <= THRESH_QAT_REL_MAE_GAP and worst_drop <= THRESH_QAT_DHV50_DROP
-                qat_msg = f"K={pr_k}, int8_rel_mae_gap={worst_rel:+.3f}, {drop_lbl}={worst_drop:+.4f}"
+                qat_msg = (
+                    f"K={pr_k}, scope={p_scope} (n={len(top_q)}/{len(all_top_q)}), "
+                    f"int8_rel_mae_gap={worst_rel:+.3f}, {drop_lbl}={worst_drop:+.4f}"
+                )
             else:
                 qat_ok = False
                 qat_msg = f"no matched INT8 STE-QAT pair (K={pr_k})"
@@ -4242,6 +4602,9 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
             max_samples=args.max_samples,
             seed=args.seed,
             profile=profile,
+            stack_k=args.stack_k,
+            pair_mode=args.pair_mode,
+            shard_kind=args.shard_kind,
         )
         out_p = Path(args.save_cache)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -4305,7 +4668,8 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                 um_per_step=profile.lens.um_per_step, defocus_scale_um=args.defocus_scale_um,
                 include_images=need_spatial, workers=args.workers,
                 max_samples=args.max_samples, seed=args.seed,
-                profile=profile,
+                profile=profile, stack_k=args.stack_k,
+                pair_mode=args.pair_mode, shard_kind=args.shard_kind,
             )
             va = extract_corpus_cache(
                 args.data_dir, kind=args.kind, split=args.val_split,
@@ -4313,7 +4677,8 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                 um_per_step=profile.lens.um_per_step, defocus_scale_um=args.defocus_scale_um,
                 include_images=need_spatial, workers=args.workers,
                 max_samples=args.max_val_samples, seed=args.seed + 1,
-                profile=profile,
+                profile=profile, stack_k=args.stack_k,
+                pair_mode=args.pair_mode, shard_kind=args.shard_kind,
             )
         else:
             raise ValueError("--mode scaling requires --runs-json, --train-cache/--val-cache, or --data-dir")
@@ -4365,9 +4730,15 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
         if "anchor_mu_um" in va and "anchor_sig_um" in va:
             ev_sub["anchor_mu_um"] = va["anchor_mu_um"][ev_idx]
             ev_sub["anchor_sig_um"] = va["anchor_sig_um"][ev_idx]
-        zero_ml[args.kind] = _compute_zero_ml_baselines(
+        for ok_k in ("is_bimodal", "fg_tiles16", "tile_defocus_um16", "obs_tile_mu_um16"):
+            if ok_k in va:
+                ev_sub[ok_k] = va[ok_k][ev_idx]
+        zml = _compute_zero_ml_baselines(
             np, tr, ev_sub, defocus_scale_um=args.defocus_scale_um, fl_def_um=fl_def_um
         )
+        zero_ml[args.kind] = zml
+        if args.features in ac.AFDS_PHYSICS_FEATURE_MODES:
+            zero_ml[f"{args.kind}:{args.features}"] = zml
         data_audit[f"{args.kind}:{args.features}"] = {
             "n_train_pool": int(tr["x"].shape[0]),
             "n_train_groups": int(tr_groups.size),
@@ -4455,6 +4826,24 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                                 moe_warmup_frac=args.moe_warmup_frac,
                                 moe_anchor_l2=args.moe_anchor_l2,
                                 recipe_tag=args.recipe_tag,
+                                early_stop=args.early_stop,
+                                fg_tiles_tr=tr["fg_tiles16"][sub] if "fg_tiles16" in tr else None,
+                                fg_tiles_ev=va["fg_tiles16"][ev_idx] if "fg_tiles16" in va else None,
+                                is_bimodal_tr=tr["is_bimodal"][sub] if "is_bimodal" in tr else None,
+                                is_bimodal_ev=va["is_bimodal"][ev_idx] if "is_bimodal" in va else None,
+                                tile_defocus_ev=va["tile_defocus_um16"][ev_idx] if "tile_defocus_um16" in va else None,
+                                obs_tile_mu_ev=va["obs_tile_mu_um16"][ev_idx] if "obs_tile_mu_um16" in va else None,
+                                fg_bce_weight=args.fg_bce_weight,
+                                stack_k_used_ev=va["stack_k_used"][ev_idx] if "stack_k_used" in va else None,
+                                extra_stack_frames_ev=va["extra_stack_frames"][ev_idx] if "extra_stack_frames" in va else None,
+                                extra_stack_ms_ev=va["extra_stack_ms"][ev_idx] if "extra_stack_ms" in va else None,
+                                extra_pair_ms_ev=va["extra_pair_ms"][ev_idx] if "extra_pair_ms" in va else None,
+                                pair_used_ev=va["pair_used"][ev_idx] if "pair_used" in va else None,
+                                stack_k_cap=(
+                                    1 if args.features in ("rich", "canonical", "physics", "physics_v2_base")
+                                    else args.stack_k
+                                ),
+                                pair_mode=args.pair_mode,
                             )
                             runs.append(rec)
                             dk1_s = ""
@@ -4538,8 +4927,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--smoke", action="store_true", help="Compact fast grid for smoke tests")
 
     # Scaling options.
-    p.add_argument("--kind", default="split_pupil", choices=("split_pupil", "defocus2", "defocus3", "scenenet"))
-    p.add_argument("--features", default="rich", choices=("rich", "canonical", "physics"))
+    p.add_argument("--kind", default="split_pupil", choices=ac.AFDS_MODEL_KINDS)
+    p.add_argument("--features", default="rich", choices=("rich", "canonical", *ac.AFDS_PHYSICS_FEATURE_MODES))
+    p.add_argument("--stack-k", type=int, default=8, choices=(1, 2, 4, 8), help="AFDSHD02 causal dark-stack cap K")
+    p.add_argument("--pair-mode", default=ac.PairMode.PRIOR_ONLY.value, choices=tuple(str(x) for x in ac.PairMode))
+    p.add_argument("--shard-kind", default=None, choices=ac.AFDS_KINDS, help="Optional shard kind override (e.g. defocus3 for subject_occ)")
+    p.add_argument("--early-stop", default="nll", choices=tuple(str(x) for x in ac.EarlyStopMetric), help="val_sel checkpoint metric")
+    p.add_argument("--fg-bce-weight", type=float, default=0.5, help="Weight on 4x4 FG tile BCE loss for subject_occ")
     p.add_argument("--arch", default="mlp", choices=("mlp", "conv", "physics_res"))
     p.add_argument(
         "--depth-policy",
