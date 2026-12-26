@@ -2633,6 +2633,349 @@ class TestMotivateTraining(unittest.TestCase):
             got_u8 = ag4.aligned_take_jax(jax, jnp, np, src_u8, idx_u8)
             np.testing.assert_array_equal(np.asarray(got_u8), src_u8[idx_u8])
 
+    def test_af_sem1_offline_battery_shooter_anchors_and_cost(self) -> None:
+        import af_gate4 as ag4
+        import af_sem1 as as1
+
+        prof = ac.load_camera_profile("ricoh_gr4")
+        box = as1.pdaf_box_for_profile(prof)
+        x0, y0, x1, y1 = box
+        self.assertAlmostEqual((x1 - x0) * (y1 - y0), 0.625, delta=0.02)
+        gr3_box = as1.pdaf_box_for_profile(ac.load_camera_profile("ricoh_gr3"))
+        self.assertLess((gr3_box[2] - gr3_box[0]) * (gr3_box[3] - gr3_box[1]), 0.30)
+
+        # Every outer ROI maps to 4 anchors strictly inside the inner PDAF box.
+        for ox, oy in ((0.02, 0.05), (0.98, 0.50), (0.50, 0.04), (0.50, 0.96), (0.01, 0.99)):
+            ancs = as1.select_inner_anchors(box, ox, oy)
+            self.assertEqual(len(ancs), as1.NUM_INNER_ANCHORS)
+            for ax, ay in ancs:
+                self.assertGreater(ax, x0)
+                self.assertLess(ax, x1)
+                self.assertGreater(ay, y0)
+                self.assertLess(ay, y1)
+        # Inner ROI must be rejected (strict outer-only cross-zone contract).
+        with self.assertRaises(ValueError):
+            as1.select_inner_anchors(box, 0.50, 0.50)
+
+        # Trajectory parser & FNV-1a determinism (offline stdlib).
+        self.assertEqual(as1.fnv1a_64("abc"), as1.fnv1a_64("abc"))
+        self.assertNotEqual(as1.fnv1a_64("abc"), as1.fnv1a_64("abd"))
+        t1, o1, _ = as1.parse_trajectory_and_order(
+            "tartanair_v2", "ModernCity", "tartanair_v2:ModernCity/Data_easy/P003/image_lcam_front/000042_lcam_front",
+        )
+        t2, o2, _ = as1.parse_trajectory_and_order(
+            "tartanair_v2", "ModernCity", "tartanair_v2:ModernCity/Data_easy/P004/image_lcam_front/000001_lcam_front",
+        )
+        self.assertNotEqual(t1, t2)
+        self.assertEqual((o1, o2), (42.0, 1.0))
+
+        # AFDCZR01 request writer round-trip & holdout path refusal.
+        with tempfile.TemporaryDirectory() as td:
+            rp = Path(td) / "req.bin"
+            as1.write_inner_phase_requests(rp, [(12345, 0.02, 0.5, 0.0, 2.8, 10.0, 18.3)])
+            raw = rp.read_bytes()
+            self.assertEqual(raw[:8], as1.CZ_REQ_MAGIC)
+            self.assertEqual(len(raw), 16 + as1.CZ_REQ_ROW_BYTES)
+            with self.assertRaises(Exception):
+                as1.write_inner_phase_requests(Path(td) / "holdout_req.bin", [])
+
+        # Exact a7_strict_64b sizing across 32K -> 4.5M -> ~12M MoE (equal-latency K=1 vs K=4,8).
+        sp = (ag4.SPATIAL2D_H, ag4.SPATIAL2D_W, ag4.SPATIAL2D_CH)
+        d_k1 = ac.physics_res_dims(
+            "cross_zone_rel", 140, sp, 2_500_000, num_experts=1, top_k=1,
+            out_dim=as1.CROSS_ZONE_OUT_DIM, cond_dim=as1.CROSS_ZONE_COND_DIM,
+            feature_mode=ac.FeatureMode.SPATIAL2D, base_c_override=56,
+        )
+        d_k8 = ac.physics_res_dims(
+            "cross_zone_rel", 140, sp, 2_500_000, num_experts=8, top_k=1,
+            out_dim=as1.CROSS_ZONE_OUT_DIM, cond_dim=as1.CROSS_ZONE_COND_DIM,
+            feature_mode=ac.FeatureMode.SPATIAL2D, base_c_override=56,
+        )
+        c_k1 = ag4.estimate_a7_strict_cost(prof, d_k1, quant_mode="int8")
+        c_k8 = ag4.estimate_a7_strict_cost(prof, d_k8, quant_mode="int8")
+        self.assertAlmostEqual(c_k1["latency_ms"], c_k8["latency_ms"], delta=0.05)
+        self.assertGreater(d_k8["total_params"], 11_000_000)
+        self.assertLess(d_k8["total_params"], 13_500_000)
+        d_45 = ac.physics_res_dims(
+            "sem_target_2d", 140, sp, 4_500_000, num_experts=1, top_k=1,
+            out_dim=as1.SEM_TARGET_OUT_DIM, cond_dim=as1.SEM_TARGET_COND_DIM,
+            feature_mode=ac.FeatureMode.SPATIAL2D,
+        )
+        c_45 = ag4.estimate_a7_strict_cost(prof, d_45, quant_mode="int8")
+        self.assertLessEqual(c_45["total_ram_bytes"], as1.ON_CHIP_SRAM_BUDGET_BYTES)
+        self.assertGreater(c_45["latency_ms"], 16.67)
+        c_tab = as1.estimate_tabular_a7_strict_cost(prof, in_dim=140, hidden=64, d_ff=64, out_dim=50)
+        self.assertGreater(c_tab["latency_ms"], 0.25)
+
+        # DB-120 (6,930 mWh = 24,948,000 mJ, 250 shots = 99,792 mJ/shot) battery & shooter scorecard.
+        b0 = as1.compute_db120_battery_accounting(
+            ml_energy_mj_per_call=0.0, motor_mj_per_shot_s1=120.0, base_af_mj_per_shot=120.0,
+        )
+        self.assertAlmostEqual(b0["capacity_mj"], 24_948_000.0, places=3)
+        self.assertAlmostEqual(b0["half_press_only"]["net_shots_per_charge"], 250.0, places=6)
+        self.assertAlmostEqual(b0["event_gated_preview"]["net_shots_per_charge"], 250.0, places=6)
+        self.assertEqual(b0["half_press_only"]["avg_preview_mw"], 0.0)
+        b_save = as1.compute_db120_battery_accounting(
+            ml_energy_mj_per_call=5.9, motor_mj_per_shot_s1=90.0, base_af_mj_per_shot=120.0,
+            motor_mj_per_shot_pre=80.0, reframes_per_shot=4.0, unshot_reframe_motor_mj=20.0,
+            latency_ms=15.5,
+        )
+        self.assertGreater(b_save["half_press_only"]["delta_shots_per_charge"], 0.0)
+        self.assertLess(
+            b_save["continuous_60hz_ref"]["net_shots_per_charge"],
+            b_save["event_gated_preview"]["net_shots_per_charge"],
+        )
+        r0 = as1.build_shooter_scorecard_row(
+            tier_label="0MB", model_bytes=0, peak_sram_bytes=0, latency_int8_ms=0.0,
+            p50_ms=180.0, p95_ms=420.0, sharp_rate=0.72, false_lock_rate=0.03,
+            visible_hunt_rate=0.25, wrong_subject_rate=0.18, battery=b0, hv50=0.58, mae_um=140.0,
+        )
+        r1 = as1.build_shooter_scorecard_row(
+            tier_label="1.5MB", model_bytes=1_500_000, peak_sram_bytes=230_000, latency_int8_ms=15.5,
+            p50_ms=150.0, p95_ms=360.0, sharp_rate=0.78, false_lock_rate=0.025,
+            visible_hunt_rate=0.15, wrong_subject_rate=0.10, battery=b_save, hv50=0.61, mae_um=80.0,
+        )
+        mg = as1.compute_marginal_gain_per_mb([r0, r1])
+        self.assertEqual(len(mg), 1)
+        self.assertAlmostEqual(mg[0]["sharp_per_100_per_mb"], 4.0, places=5)
+        self.assertAlmostEqual(mg[0]["mae_gain_um_per_mb"], 40.0, places=5)
+        with self.assertRaises(ValueError):
+            as1.build_shooter_scorecard_row(
+                tier_label="bad", model_bytes=0, peak_sram_bytes=0, latency_int8_ms=0.0,
+                p50_ms=1.0, p95_ms=2.0, sharp_rate=1.2, false_lock_rate=0.0,
+                visible_hunt_rate=0.0, wrong_subject_rate=0.0, battery=b0,
+            )
+
+    def test_jax_af_sem1_split_cross_zone_sem_target_and_dark_smoke(self) -> None:
+        if not HAS_JAX:
+            if REQUIRE_JAX:
+                self.fail("JAX required but not installed")
+            self.skipTest("JAX/NumPy not installed")
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+        import af_gate4 as ag4
+        import af_sem1 as as1
+        import af_sem1_train as ast1
+
+        prof = ac.load_camera_profile("ricoh_gr4")
+        box = as1.pdaf_box_for_profile(prof)
+        rng = np.random.default_rng(7008)
+
+        # 1. Stratified splitter fixes single-group tartanair skew while preserving legacy_hash5.
+        n_t, n_b = 200, 100
+        gh = np.concatenate([
+            np.full(n_t, 10, dtype=np.uint64),  # 10 % 5 == 0 -> 100% val_sel in legacy!
+            np.repeat(np.arange(101, 111, dtype=np.uint64), 10),
+        ])
+        ss = np.concatenate([np.full(n_t, 2, dtype=np.int32), np.full(n_b, 0, dtype=np.int32)])
+        sh = np.arange(1, n_t + n_b + 1, dtype=np.uint64) * np.uint64(131)
+        sg = np.concatenate([
+            np.repeat(np.arange(1, 11, dtype=np.uint64), 20),  # 10 disjoint trajectories
+            np.repeat(np.arange(101, 111, dtype=np.uint64), 10),
+        ])
+        sgr = np.concatenate([
+            np.full(n_t, int(as1.SubgroupGranularity.TRAJECTORY), dtype=np.int32),
+            np.full(n_b, int(as1.SubgroupGranularity.GROUP), dtype=np.int32),
+        ])
+        fo = np.concatenate([np.tile(np.arange(20, dtype=np.int32), 10), np.zeros(n_b, dtype=np.int32)])
+        dk = np.ones(n_t + n_b, dtype=np.int32)
+        leg = as1.split_val_sel_eval(np, gh, mode="legacy_hash5", source_stratum=ss, depth_kind=dk)
+        np.testing.assert_array_equal(leg.sel_mask, (gh % 5) == 0)
+        self.assertEqual(int(np.sum(ss[leg.ev_mask] == 2)), 0)
+        st = as1.split_val_sel_eval(
+            np, gh, mode="stratified_source", source_stratum=ss, sample_hash=sh,
+            subgroup_hash=sg, subgroup_granularity=sgr, frame_order=fo, depth_kind=dk,
+        )
+        self.assertFalse(bool(np.any(st.sel_mask & st.ev_mask)))
+        self.assertEqual(np.intersect1d(st.eff_group_hash[st.sel_mask], st.eff_group_hash[st.ev_mask]).size, 0)
+        self.assertEqual(np.intersect1d(sg[st.sel_mask], sg[st.ev_mask]).size, 0)
+        t_sel = int(np.sum(ss[st.sel_mask] == 2))
+        t_ev = int(np.sum(ss[st.ev_mask] == 2))
+        self.assertEqual((t_sel, t_ev), (40, 160))
+
+        # 2. Cross-zone zero-outer-PDAF / zero-leakage validation + JAX/NumPy fusion parity.
+        def _mk_cz(n: int, gh_base: int) -> dict[str, object]:
+            yhi = rng.integers(0, 255, size=(n, 3, 128, 192), dtype=np.uint8)
+            ylo = rng.integers(0, 255, size=(n, 3, 96, 128), dtype=np.uint8)
+            sc = np.zeros((n, 12), dtype=np.float32)
+            sc[:, 0] = rng.uniform(-4.0, 10.0, size=n)  # ev
+            sc[:, 3] = 2.8
+            sc[:, 4] = 2.8
+            sc[:, 5] = 18.3
+            sc[:, 8] = np.where(np.arange(n) % 2 == 0, 0.02, 0.98)  # strictly outer
+            sc[:, 9] = rng.uniform(0.05, 0.95, size=n)
+            oa = np.zeros((n, 4, as1.ANCHOR_OBS_COLS), dtype=np.float32)
+            for i in range(n):
+                for j, (ax, ay) in enumerate(as1.select_inner_anchors(box, float(sc[i, 8]), float(sc[i, 9]))):
+                    oa[i, j] = [ax, ay, 1.0, float(rng.normal(20.0, 30.0)), 25.0, 0.7, 1.8, 0.3, 0.3, 0.0, 0.0, 0.8]
+            oa[0, :, 2] = 0.0  # all-invalid anchor row
+            meta = {
+                "valid_mask": np.full(n, 0xFF, dtype=np.uint32),
+                "sample_hash": np.arange(gh_base * 100, gh_base * 100 + n, dtype=np.uint64),
+                "group_hash": (gh_base + (np.arange(n) // 2)).astype(np.uint64),
+                "depth_kind": np.ones(n, dtype=np.uint8),
+                "source_stratum": ((np.arange(n) // 2) % 2).astype(np.uint8),
+            }
+            feat = as1.extract_cross_zone_features_np(
+                yhi, ylo, sc, oa, meta, profile=prof, pdaf_box=box, defocus_scale_um=210.0, np=np,
+            )
+            feat["meta_x_abs_dim"] = np.int32(feat.pop("x_abs_dim"))
+            feat["y_um"] = rng.normal(30.0, 120.0, size=n).astype(np.float32)
+            gta = np.zeros((n, 4, 2), dtype=np.float32)
+            gta[:, :, 0] = rng.normal(20.0, 40.0, size=(n, 4))
+            gta[:, :, 1] = 1.0
+            feat["gt_anchors"] = gta
+            feat["is_outer"] = np.ones(n, dtype=np.int32)
+            # Reject outer anchor & inner ROI.
+            bad_oa = oa.copy()
+            bad_oa[0, 0, 0] = 0.01
+            with self.assertRaises(Exception):
+                as1.validate_inner_anchors_obs_np(np, sc[:, 8], sc[:, 9], bad_oa, box)
+            bad_ox = sc[:, 8].copy()
+            bad_ox[0] = 0.5
+            bad_oy = sc[:, 9].copy()
+            bad_oy[0] = 0.5
+            with self.assertRaises(Exception):
+                as1.validate_inner_anchors_obs_np(np, bad_ox, bad_oy, oa, box)
+            return feat
+
+        tr_cz = _mk_cz(24, 1000)
+        va_cz = _mk_cz(40, 2000)
+        raw_h = rng.normal(0.0, 0.5, size=(6, as1.CROSS_ZONE_OUT_DIM)).astype(np.float32)
+        fn = as1.fuse_cross_zone_np(
+            np, raw_h, tr_cz["anc_shift_um"][:6], tr_cz["anc_sig_um"][:6], tr_cz["anc_valid"][:6],
+            tr_cz["park_mu_um"][:6], tr_cz["park_sig_um"][:6], defocus_scale_um=210.0,
+        )
+        fj = as1.fuse_cross_zone_jax(
+            jax, jnp, jnp.asarray(raw_h),
+            jnp.asarray(tr_cz["anc_shift_um"][:6] / 210.0), jnp.asarray(tr_cz["anc_sig_um"][:6] / 210.0),
+            jnp.asarray(tr_cz["anc_valid"][:6]),
+            jnp.asarray(tr_cz["park_mu_um"][:6] / 210.0), jnp.asarray(tr_cz["park_sig_um"][:6] / 210.0),
+        )
+        np.testing.assert_allclose(fn["mu_um"], np.asarray(fj["mu_norm"]) * 210.0, atol=1e-3, rtol=1e-4)
+        # Row 0 has zero valid anchors -> exact fallback to optics park!
+        self.assertEqual(float(fn["gate"][0]), 0.0)
+        self.assertAlmostEqual(float(fn["mu_um"][0]), float(tr_cz["park_mu_um"][0]), places=4)
+        self.assertAlmostEqual(float(fn["sig_um"][0]), float(tr_cz["park_sig_um"][0]), places=4)
+        # Zero-ML tuning refuses val_eval and holdout.
+        for bad_sp in ("val_eval", "holdout"):
+            with self.assertRaises(Exception):
+                as1.fit_zero_ml_cross_zone_np(np, va_cz, va_cz["y_um"], fit_split=bad_sp)
+
+        # 3. PreadImageArray parity + end-to-end tiny JAX training + AFQW v1 export.
+        with tempfile.TemporaryDirectory() as td:
+            tr_img = tr_cz.pop("img")
+            va_img = va_cz.pop("img")
+            ip = Path(td) / "tr_img.npy"
+            np.save(ip, tr_img)
+            pa = ast1.PreadImageArray(ip, np)
+            try:
+                ix = np.array([23, 0, 7, 3, 12], dtype=np.int64)
+                np.testing.assert_array_equal(pa.take(ix), tr_img[ix])
+                # Train/val group overlap must fail closed.
+                with self.assertRaises(ValueError):
+                    ast1.train_sem_run(
+                        profile=prof, regime="cross_zone_rel",
+                        tr_full=tr_cz, tr_img=pa, va_full=tr_cz, va_img=tr_img,
+                        target_active=16_000, steps=16, batch_size=4, n_boot=0,
+                    )
+                r_cz = ast1.train_sem_run(
+                    profile=prof, regime="cross_zone_rel",
+                    tr_full=tr_cz, tr_img=pa, va_full=va_cz, va_img=va_img,
+                    target_active=16_000, num_experts=1, quant="int8",
+                    steps=16, batch_size=4, n_boot=10, export_afqw_dir=Path(td) / "ck",
+                )
+                self.assertIsNotNone(r_cz["afqw_export"])
+                self.assertTrue(math.isfinite(r_cz["val_cal"]["mae_um"]))
+                self.assertEqual(r_cz["train_val_group_overlap"], 0)
+                r_moe = ast1.train_sem_run(
+                    profile=prof, regime="cross_zone_rel",
+                    tr_full=tr_cz, tr_img=pa, va_full=va_cz, va_img=va_img,
+                    target_active=16_000, num_experts=2, quant="int8",
+                    moe_init="warm_residual", steps=16, batch_size=4, n_boot=0,
+                )
+                self.assertEqual(r_moe["num_experts"], 2)
+                r_abs = ast1.train_sem_run(
+                    profile=prof, regime="scene_abs_2d",
+                    tr_full=tr_cz, tr_img=pa, va_full=va_cz, va_img=va_img,
+                    target_active=16_000, steps=16, batch_size=4, n_boot=0,
+                )
+                self.assertEqual(r_abs["dims"]["in_dim"], int(tr_cz["meta_x_abs_dim"]))
+                self.assertEqual(r_abs["dims"]["cond_dim"], 8)
+                bl_cz = ast1.run_baselines(profile=prof, regime="cross_zone_rel", va_full=va_cz, n_boot=0)
+                self.assertIn("zml_color_edge_plane", bl_cz["baselines"])
+            finally:
+                pa.close()
+
+            # 4. sem_target_2d + sem_tabular_h4 + dark_lowtex_2d smoke.
+            def _mk_sem(n: int, gh_base: int) -> tuple[dict[str, object], object]:
+                yhi = rng.integers(0, 255, size=(n, 3, 128, 192), dtype=np.uint8)
+                ylo = rng.integers(0, 255, size=(n, 3, 96, 128), dtype=np.uint8)
+                sc = np.zeros((n, 12), dtype=np.float32)
+                sc[:, 0] = np.where(np.arange(n) % 2 == 0, -3.0, 6.0)
+                sc[:, 3] = 2.8
+                sc[:, 4] = 2.8
+                sc[:, 5] = 18.3
+                sc[:, 8] = 0.5
+                sc[:, 9] = 0.5
+                meta = {
+                    "valid_mask": np.full(n, 0xFF, dtype=np.uint32),
+                    "sample_hash": np.arange(gh_base * 100, gh_base * 100 + n, dtype=np.uint64),
+                    "group_hash": (gh_base + (np.arange(n) // 2)).astype(np.uint64),
+                    "depth_kind": np.ones(n, dtype=np.uint8),
+                    "source_stratum": np.zeros(n, dtype=np.uint8),
+                }
+                f = as1.extract_sem_target_features_np(
+                    yhi, ylo, sc, meta, profile=prof, defocus_scale_um=210.0, np=np,
+                )
+                tc = np.zeros((n, 16), dtype=np.int32)
+                tc[:, [5, 6, 9, 10]] = int(as1.SemTileClass.SUBJECT)
+                tc[:, [0, 4]] = int(as1.SemTileClass.OCCLUDER)
+                td16 = np.where(tc == 0, -150.0, np.where(tc == 1, 10.0, 220.0)).astype(np.float32)
+                f["tile_cls16"] = tc
+                f["tile_def_um16"] = td16
+                f["tile_valid16"] = np.ones((n, 16), dtype=np.uint8)
+                f["y_um"] = np.full(n, 10.0, dtype=np.float32)
+                f["bg_def_um"] = np.full(n, -150.0, dtype=np.float32)
+                f["occ_def_um"] = np.full(n, 220.0, dtype=np.float32)
+                f["has_bg"] = np.ones(n, dtype=np.uint8)
+                f["has_occ"] = np.ones(n, dtype=np.uint8)
+                f["is_bop_fgmask"] = np.ones(n, dtype=np.uint8)
+                f["is_synth_fence"] = (np.arange(n) % 3 == 0).astype(np.uint8)
+                f["is_outer"] = (np.arange(n) % 4 == 0).astype(np.uint8)
+                f["roi_log_grad"] = rng.uniform(-3.0, 1.0, size=n).astype(np.float32)
+                f["shoot_f"] = np.full(n, 2.8, dtype=np.float32)
+                f["fl_mm"] = np.full(n, 18.3, dtype=np.float32)
+                return f, f.pop("img")
+
+            tr_s, tr_si = _mk_sem(24, 3000)
+            va_s, va_si = _mk_sem(40, 4000)
+            r_sem = ast1.train_sem_run(
+                profile=prof, regime="sem_target_2d",
+                tr_full=tr_s, tr_img=tr_si, va_full=va_s, va_img=va_si,
+                target_active=16_000, quant="int8", steps=16, batch_size=4, n_boot=0,
+                export_afqw_dir=Path(td) / "ck",
+            )
+            self.assertIn("all", r_sem["metrics"]["slices"])
+            r_tab = ast1.train_sem_run(
+                profile=prof, regime="sem_tabular_h4",
+                tr_full=tr_s, tr_img=None, va_full=va_s, va_img=None,
+                target_active=16_000, quant="int8", steps=16, batch_size=4, n_boot=0,
+            )
+            self.assertIn("all", r_tab["metrics"]["slices"])
+            r_dk = ast1.train_sem_run(
+                profile=prof, regime="dark_lowtex_2d",
+                tr_full=tr_s, tr_img=tr_si, va_full=va_s, va_img=va_si,
+                target_active=16_000, quant="int8", steps=16, batch_size=4, n_boot=0,
+                dark_weight=2.0, early_stop_slice="dark_or_low_tex",
+            )
+            self.assertIn("ev_le_m2", r_dk["metrics"]["slices"])
+            bl_s = ast1.run_baselines(profile=prof, regime="sem_target_2d", va_full=va_s, n_boot=0)
+            self.assertGreaterEqual(len(bl_s["baselines"]), 2)
+            bl_d = ast1.run_baselines(profile=prof, regime="dark_lowtex_2d", va_full=va_s, n_boot=0)
+            self.assertIn("zml_park_expected_travel", bl_d["baselines"])
+
 
 def main(argv: list[str] | None = None) -> int:
     global REQUIRE_JAX

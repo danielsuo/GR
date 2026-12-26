@@ -20,6 +20,7 @@ pub mod build;
 pub mod camera;
 pub mod canonical;
 pub mod config;
+pub mod cross_zone;
 pub mod decode;
 pub mod dedup;
 pub mod disk;

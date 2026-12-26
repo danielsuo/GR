@@ -347,7 +347,9 @@ def spatial2d_base_c(target_active: int) -> int:
         return 16
     if target_active <= 750_000:
         return 32
-    return 56
+    if target_active <= 2_600_000:
+        return 56
+    return 80
 
 
 def policy_base_c(target_active: int) -> int:
@@ -632,6 +634,12 @@ def estimate_a7_strict_cost(
     import af_common as ac
 
     kind = str(dims["kind"])
+    if kind in ("cross_zone_rel", "sem_target_2d"):
+        from af_sem1 import estimate_sem_a7_strict_cost
+        return estimate_sem_a7_strict_cost(
+            profile, dims, quant_mode=quant_mode,
+            feature_cycles_override=feature_cycles_override,
+        )
     fmode = str(dims.get("feature_mode", "physics"))
     sp = tuple(int(v) for v in dims["spatial_shape"])
     c0 = int(dims["base_c"])
@@ -2250,7 +2258,7 @@ def export_physics_res_afqw(
         family = ac.ModelFamily.MOE
     elif kind == "split_pupil":
         family = ac.ModelFamily.SPLIT_PUPIL
-    elif kind == "scenenet":
+    elif kind in ("scenenet", "cross_zone_rel", "sem_target_2d"):
         family = ac.ModelFamily.SCENE
     else:
         family = ac.ModelFamily.DEFOCUS

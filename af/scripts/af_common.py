@@ -262,7 +262,9 @@ AFDS_NON_PHASE_SCALAR_COLS: tuple[int, ...] = (
 )
 AFDS_PHASE_SCALAR_COLS: tuple[int, ...] = (17, 21, 22, 23, 24, 25)
 AFDS_KINDS: tuple[str, ...] = ("split_pupil", "defocus2", "defocus3", "scenenet")
-AFDS_MODEL_KINDS: tuple[str, ...] = (*AFDS_KINDS, "subject_occ", "policy")
+AFDS_MODEL_KINDS: tuple[str, ...] = (
+    *AFDS_KINDS, "subject_occ", "policy", "cross_zone_rel", "sem_target_2d",
+)
 AFDS_V2_FEATURE_MODES: tuple[str, ...] = (
     FeatureMode.PHYSICS_V2_BASE.value,
     FeatureMode.PHYSICS_V2_STACK.value,
@@ -277,6 +279,8 @@ SUBJECT_OCC_TILES = 16
 SUBJECT_OCC_OUT_DIM = 2 + SUBJECT_OCC_TILES  # (mu, log_sigma) + 4x4 FG tile logits
 POLICY_NUM_ACTIONS = 4
 POLICY_OUT_DIM = 2 + POLICY_NUM_ACTIONS  # (resid_mu, log_sigma) + 4 action logits
+CROSS_ZONE_OUT_DIM = 8  # (dz_rel, log_sigma_rel, same_logit, gate_logit, attn_0..3)
+SEM_TARGET_OUT_DIM = 50  # (mu_subj, log_sigma_subj) + 4x4x3 {bg, subj, occ} logits
 PHASE_U16_PEDESTAL = 16_384.0
 PHASE_U16_SCALE = 32_768.0
 PHASE_ADC_CLIP_U16_DEFAULT = 48_497
@@ -304,6 +308,8 @@ def afds_shard_kind(kind: str) -> str:
         return "defocus2"
     if kind == "policy":
         return "defocus3"
+    if kind in ("cross_zone_rel", "sem_target_2d"):
+        return "scenenet"
     if kind in AFDS_KINDS:
         return kind
     raise ValueError(f"unsupported AFDS kind {kind!r}")
@@ -4015,10 +4021,21 @@ def physics_res_encoder_spec(
     if kind not in AFDS_MODEL_KINDS:
         raise ValueError(f"unsupported kind {kind!r}")
     if fmode == FeatureMode.SPATIAL2D:
-        if kind != "scenenet":
-            raise ValueError(f"feature_mode='spatial2d' requires kind='scenenet', got {kind!r}")
-        from af_gate4 import spatial2d_encoder_spec
-        return spatial2d_encoder_spec(spatial_shape, base_c, cond_dim)
+        if kind == "scenenet":
+            from af_gate4 import spatial2d_encoder_spec
+            return spatial2d_encoder_spec(spatial_shape, base_c, cond_dim)
+        if kind == "cross_zone_rel":
+            from af_sem1 import cross_zone_encoder_spec
+            return cross_zone_encoder_spec(spatial_shape, base_c, cond_dim)
+        if kind == "sem_target_2d":
+            from af_sem1 import sem_target_encoder_spec
+            return sem_target_encoder_spec(spatial_shape, base_c, cond_dim)
+        raise ValueError(
+            f"feature_mode='spatial2d' requires kind='scenenet', 'cross_zone_rel', "
+            f"or 'sem_target_2d', got {kind!r}"
+        )
+    if kind in ("cross_zone_rel", "sem_target_2d"):
+        raise ValueError(f"kind={kind!r} requires feature_mode='spatial2d'")
     if kind == "policy":
         if fmode.value not in AFDS_V2_FEATURE_MODES:
             raise ValueError("kind='policy' requires an AFDSHD02 feature_mode (physics_v2_*)")
@@ -4615,6 +4632,8 @@ def load_afqw(path: Path) -> AfqwModel:
             arch.out_dim in (2, OUT_DIM)
             or (arch.afds_kind == "subject_occ" and arch.out_dim == SUBJECT_OCC_OUT_DIM)
             or (arch.afds_kind == "policy" and arch.out_dim == POLICY_OUT_DIM)
+            or (arch.afds_kind == "cross_zone_rel" and arch.out_dim == CROSS_ZONE_OUT_DIM)
+            or (arch.afds_kind == "sem_target_2d" and arch.out_dim == SEM_TARGET_OUT_DIM)
         )
     )
     exp_ok = arch.expert_dim > 0 if (arch.is_moe or arch.arch_kind == ArchKind.PHYSICS_RES) else True

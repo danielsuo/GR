@@ -549,8 +549,13 @@ def forward_physics_res_jax(
 
     fmode = FeatureMode(str(dims.get("feature_mode", FeatureMode.PHYSICS.value)))
     if fmode == FeatureMode.SPATIAL2D:
-        from af_gate4 import forward_spatial2d_encoder_jax
-        enc = forward_spatial2d_encoder_jax(
+        if kind == "cross_zone_rel":
+            from af_sem1 import forward_cross_zone_encoder_jax as _enc_fn
+        elif kind == "sem_target_2d":
+            from af_sem1 import forward_sem_target_encoder_jax as _enc_fn
+        else:
+            from af_gate4 import forward_spatial2d_encoder_jax as _enc_fn
+        enc = _enc_fn(
             jax, jnp, lax, img, cond, c0,
             wb_fn=_wb, pw_fn=_pw, dw2d_fn=_dw2d, edge_grad_lap_fn=_edge_grad_lap_jax,
         )

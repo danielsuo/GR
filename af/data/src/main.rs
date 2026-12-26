@@ -4,6 +4,7 @@ use clap::{Args, Parser, Subcommand};
 use gr_af_data::build::{run_build, BuildOptions};
 use gr_af_data::camera::{CameraProfile, DEFAULT_CAMERA_ID};
 use gr_af_data::config::SourceRegistry;
+use gr_af_data::cross_zone::{run_inner_phase, InnerPhaseOptions};
 use gr_af_data::dedup::{run_dedup, DedupOptions};
 use gr_af_data::disk::{dir_size_bytes, remove_stale_parts};
 use gr_af_data::error::{DataError, DataResult};
@@ -186,6 +187,33 @@ enum Cmd {
         shards: bool,
         #[arg(long)]
         all: bool,
+    },
+    /// Render strictly causal inner-PDAF split-pupil anchor observations (`AFDCZP01`)
+    /// from `canonical/*.afdc` bundles for phase-blind outer-zone ROIs.
+    InnerPhase {
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long, default_value = "data/sensor_noise_calibration.json")]
+        calibration: PathBuf,
+        #[arg(long, default_value = DEFAULT_CAMERA_ID)]
+        camera: String,
+        #[arg(long)]
+        requests: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional `x0,y0,x1,y1` PDAF coverage box override (e.g. narrower partial-PDAF test).
+        #[arg(long, value_delimiter = ',')]
+        pdaf_box: Option<Vec<f64>>,
+        #[arg(long, default_value_t = 20_261_225)]
+        seed: u64,
+        /// Causal stationary dark-frame stack count (`1..=8`) applied at `EV <= -2`.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=8))]
+        stack_n_dark: u8,
+        /// Disable domain-randomized plant tolerances (nominal optics/noise only).
+        #[arg(long)]
+        nominal: bool,
+        #[arg(long)]
+        threads: Option<usize>,
     },
     /// Run `fetch -> dedup -> build -> verify` end-to-end.
     Run {
@@ -439,6 +467,46 @@ fn run_cli(cli: Cli) -> DataResult<()> {
                 }
             }
             println!("clean ok: removed {parts} .part file(s), freed {freed} bytes");
+        }
+        Cmd::InnerPhase {
+            work_dir,
+            calibration,
+            camera,
+            requests,
+            out,
+            pdaf_box,
+            seed,
+            stack_n_dark,
+            nominal,
+            threads,
+        } => {
+            init_threads(threads);
+            let cam = CameraProfile::resolve(&camera)?;
+            let pdaf_box_override = match pdaf_box {
+                None => None,
+                Some(v) if v.len() == 4 => Some([v[0], v[1], v[2], v[3]]),
+                Some(v) => {
+                    return Err(DataError::InvalidConfig {
+                        path: PathBuf::from("--pdaf-box"),
+                        reason: format!("expected 4 comma-separated floats, got {}", v.len()),
+                    });
+                }
+            };
+            let sum = run_inner_phase(&InnerPhaseOptions {
+                work_dir,
+                calibration_path: calibration,
+                requests_path: requests,
+                out_path: out,
+                camera: cam,
+                pdaf_box_override,
+                seed,
+                stack_n_dark,
+                domain_randomize: !nominal,
+            })?;
+            println!(
+                "inner-phase ok: rows={} matched={} valid_anchors={} bytes={} sha256={}",
+                sum.num_rows, sum.num_matched, sum.num_valid_anchors, sum.out_bytes, sum.out_sha256
+            );
         }
         Cmd::Run {
             common,

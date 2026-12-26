@@ -4923,26 +4923,52 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                 buf["anchor_mu_um"] = am_u
                 buf["anchor_sig_um"] = as_u
         # Group-disjoint val_sel (early-stop + temperature T) vs val_eval (unbiased metrics).
-        sel_mask = (va["group_hash"] % np.uint64(5)) == np.uint64(0)
-        if not np.any(sel_mask) or np.all(sel_mask):
-            raise RuntimeError("val_sel / val_eval group split is empty")
-        ev_mask = ~sel_mask
-        if args.max_val_samples is not None:
-            rng_v = np.random.default_rng(args.seed + 7)
-            sel_idx = np.flatnonzero(sel_mask)
-            ev_idx = np.flatnonzero(ev_mask)
-            cap_s = max(128, args.max_val_samples // 5)
-            cap_e = max(512, args.max_val_samples - cap_s)
-            if sel_idx.size > cap_s:
-                sel_idx = np.sort(rng_v.choice(sel_idx, size=cap_s, replace=False))
-            if ev_idx.size > cap_e:
-                ev_idx = np.sort(rng_v.choice(ev_idx, size=cap_e, replace=False))
+        vsplit_mode = str(getattr(args, "val_split_mode", "legacy_hash5"))
+        vsplit_audit: dict[str, Any] | None = None
+        if vsplit_mode == "legacy_hash5":
+            sel_mask = (va["group_hash"] % np.uint64(5)) == np.uint64(0)
+            if not np.any(sel_mask) or np.all(sel_mask):
+                raise RuntimeError("val_sel / val_eval group split is empty")
+            ev_mask = ~sel_mask
+            eff_va_gh = va["group_hash"]
+            if args.max_val_samples is not None:
+                rng_v = np.random.default_rng(args.seed + 7)
+                sel_idx = np.flatnonzero(sel_mask)
+                ev_idx = np.flatnonzero(ev_mask)
+                cap_s = max(128, args.max_val_samples // 5)
+                cap_e = max(512, args.max_val_samples - cap_s)
+                if sel_idx.size > cap_s:
+                    sel_idx = np.sort(rng_v.choice(sel_idx, size=cap_s, replace=False))
+                if ev_idx.size > cap_e:
+                    ev_idx = np.sort(rng_v.choice(ev_idx, size=cap_e, replace=False))
+            else:
+                sel_idx = np.flatnonzero(sel_mask)
+                ev_idx = np.flatnonzero(ev_mask)
         else:
-            sel_idx = np.flatnonzero(sel_mask)
-            ev_idx = np.flatnonzero(ev_mask)
+            import af_sem1 as as1
+            sgh_v, sgr_v, ford_v = va.get("subgroup_hash"), va.get("subgroup_granularity"), va.get("frame_order")
+            if getattr(args, "val_dedup_index", None):
+                lut = as1.derive_subgroups_from_dedup_index(args.val_dedup_index, split_filter=args.val_split)
+                sgh_v, sgr_v, ford_v, _ = as1.attach_subgroups_np(np, va["sample_hash"], va["group_hash"], lut)
+            vsr = as1.split_val_sel_eval(
+                np, va["group_hash"], mode=vsplit_mode,
+                source_stratum=va.get("source_stratum"), sample_hash=va.get("sample_hash"),
+                subgroup_hash=sgh_v, subgroup_granularity=sgr_v, frame_order=ford_v,
+                depth_kind=va.get("depth_kind"), seed=args.seed,
+            )
+            eff_va_gh = vsr.eff_group_hash
+            vsplit_audit = vsr.audit
+            sel_idx = np.flatnonzero(vsr.sel_mask)
+            ev_idx = np.flatnonzero(vsr.ev_mask)
+            if args.max_val_samples is not None:
+                rng_v = np.random.default_rng(args.seed + 7)
+                cap_s = max(128, args.max_val_samples // 5)
+                cap_e = max(512, args.max_val_samples - cap_s)
+                sel_idx = as1.cap_stratified_indices(np, sel_idx, cap_s, va.get("source_stratum"), rng_v)
+                ev_idx = as1.cap_stratified_indices(np, ev_idx, cap_e, va.get("source_stratum"), rng_v)
 
         sel_ev_overlap = int(
-            np.intersect1d(np.unique(va["group_hash"][sel_idx]), np.unique(va["group_hash"][ev_idx])).size
+            np.intersect1d(np.unique(eff_va_gh[sel_idx]), np.unique(eff_va_gh[ev_idx])).size
         )
         if sel_ev_overlap > 0:
             raise bench.SplitHygieneError(
@@ -4990,6 +5016,8 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
             "fl_def_um": fl_def_um,
             "jax_version": str(jax.__version__),
         }
+        if vsplit_audit is not None:
+            data_audit[f"{args.kind}:{args.features}"]["val_split_audit"] = vsplit_audit
 
         # Deterministic nested permutation across all shards/sources.
         perm = np.random.default_rng(args.seed).permutation(tr["x"].shape[0])
@@ -5144,8 +5172,8 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                                 sample_weights_ev=sw_ev,
                                 source_stratum_ev=va["source_stratum"][ev_idx] if "source_stratum" in va else None,
                                 subj_depth_ev=va["subj_depth_m"][ev_idx] if "subj_depth_m" in va else None,
-                                group_hash_sel=va["group_hash"][sel_idx],
-                                group_hash_ev=va["group_hash"][ev_idx],
+                                group_hash_sel=eff_va_gh[sel_idx],
+                                group_hash_ev=eff_va_gh[ev_idx],
                                 policy_action_tr=tr["policy_action"][sub] if "policy_action" in tr else None,
                                 policy_action_sel=va["policy_action"][sel_idx] if "policy_action" in va else None,
                                 policy_action_ev=va["policy_action"][ev_idx] if "policy_action" in va else None,
@@ -5298,6 +5326,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--data-dir", action="append", default=None, help="AFDSHD01 corpus root (repeatable, read-only)")
     p.add_argument("--train-split", default="corpus_train")
     p.add_argument("--val-split", default="corpus_val")
+    p.add_argument(
+        "--val-split-mode", default="legacy_hash5", choices=("legacy_hash5", "stratified_source"),
+        help="val_sel/val_eval splitter (default legacy_hash5 is byte-identical to group_hash %% 5 == 0)",
+    )
+    p.add_argument("--val-dedup-index", action="append", default=None, help="Optional dedup_index.jsonl for stratified_source sub-groups")
     p.add_argument("--extract-only", action="store_true", help="Extract & save .npz feature cache then exit")
     p.add_argument("--include-images", action="store_true", help="Also store uint8 images in extracted cache")
     p.add_argument("--save-cache", default=None, help="Destination .npz path for --extract-only")
