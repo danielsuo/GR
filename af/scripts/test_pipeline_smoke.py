@@ -1809,6 +1809,25 @@ class TestMotivateTraining(unittest.TestCase):
         self.assertAlmostEqual(mt._binary_auroc_np(np, [0, 1, 1, 2], [0, 0, 1, 1]), 0.875, places=12)
         self.assertIsNone(mt._binary_auroc_np(np, [0, 1], [1, 1]))
 
+        # 1b. Empirical-Bayes OTF Occam invariance: pure-noise spectra (r <= 1) yield
+        #     flat log-likelihood across dz (no noise-absorption collapse to dz = 0).
+        import af_features_v2 as fv2
+        plan_n = fv2._get_otf_plan(np, 64, 64, 24)
+        nv_n = np.full((1, 2, 24), 0.05, dtype=np.float32)
+        cm_n = np.zeros((1, 2, 2, 24), dtype=np.float32)
+        cm_n[0, 0, 0] = 0.05 * plan_n["m_bin"]
+        cm_n[0, 1, 1] = 0.05 * plan_n["m_bin"]
+        ll_n = fv2._otf_eval_ll_np(
+            np, cm_n, nv_n, np.full((1, 24), 10.0, dtype=np.float32), plan_n,
+            np.array([[-80.0, 0.0]], dtype=np.float32),
+            np.full((1, 2), 2.8, dtype=np.float32),
+            np.zeros((1, 2), dtype=np.float32),
+            np.full((1, 2), 0.48, dtype=np.float32),
+            np.full((1, 2), 3.76, dtype=np.float32),
+            np.asarray(ac.DFD_OTF_GRID_UM, dtype=np.float32),
+        )
+        self.assertLess(float(ll_n.max() - ll_n.min()), 1e-4)
+
         w = 116
         sm_row = np.array([[2048, 48497, 0, 0x1FF, w, 96, 10, 20, 3, 3, 1, 1]], np.uint16)
 

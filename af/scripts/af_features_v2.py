@@ -553,9 +553,21 @@ def _compute_multirow_phase_v2_np(
     n_conf_r = (r_conf > 0.10).sum(axis=1).astype(np.float32)
     t_spread = t_p80 - t_p20
     r_spread = r_p80 - r_p20
-    # Nearest-plane FG-selective anchor (p80 of defocus when bimodal & >=3 confident tiles).
-    near_cnt = ((t_conf > 0.15) & (t_mu >= t_p80[:, None] - 45.0)).sum(axis=1)
-    fg_bim = (t_spread >= 85.0) & (n_conf_t >= 4.0) & (near_cnt >= 2)
+    # Nearest-plane FG-selective anchor (p80 when bimodal & >=3 tight, sharp non-edge tiles).
+    near_ok = (
+        (t_conf > 0.25)
+        & (t_pk >= 0.45)
+        & (t_pkr >= 0.20)
+        & (np.abs(t_mu - t_p80[:, None]) <= 45.0)
+    )
+    near_cnt = near_ok.sum(axis=1)
+    fg_bim = (
+        (t_spread >= 85.0)
+        & (t_spread <= 900.0)
+        & (n_conf_t >= 5.0)
+        & (near_cnt >= 3)
+        & (np.abs(t_p80) <= 650.0)
+    )
     fg_mu = np.where(fg_bim, t_p80, np.where(n_conf_r >= 3.0, r_p50, ac1["mu_um"])).astype(np.float32)
 
     # Row-level summary [N, 9*4=36] + 3x4 tile summary [N, 12*3=36] + quantiles/Wiener.
@@ -886,7 +898,8 @@ def _get_otf_plan(np: Any, h: int, w: int, n_bins: int) -> dict[str, Any]:
         ms = float(m_f[sel].sum())
         m_bin[bi] = max(ms, 1.0)
         f_ctr[bi] = float((fr_f[sel] * m_f[sel]).sum() / ms) if ms > 0.0 else float(0.5 * (edges[bi] + edges[bi + 1]))
-    plan = {"win": win, "w_sum": w_sum, "w2": w2, "bmat": bmat, "f_ctr": f_ctr, "m_bin": m_bin}
+    df = float(edges[1] - edges[0]) if n_bins > 0 else 0.02
+    plan = {"win": win, "w_sum": w_sum, "w2": w2, "bmat": bmat, "f_ctr": f_ctr, "m_bin": m_bin, "df": df}
     _OTF_PLAN_CACHE[key] = plan
     return plan
 
@@ -904,21 +917,30 @@ def _otf_eval_ll_np(
     pitch_um: Any,
     grid: Any,
 ) -> Any:
-    """Complex-Gaussian amplitude-marginalized pillbox-OTF profile log-likelihood ``[C, G]``."""
+    """Capped empirical-Bayes complex-Gaussian pillbox-OTF marginal log-likelihood ``[C, G]``."""
     f_ctr = plan["f_ctr"]  # [B]
     m_bin = plan["m_bin"]  # [B]
     two_pi_f = (2.0 * math.pi) * f_ctr  # [B]
+    two_pi_df = np.float32(2.0 * math.pi * float(plan["df"]))
     denom_r = np.maximum(2.0 * af_f * pitch_um, 0.5)[:, :, None]  # [C, T, 1]
     dz = grid[None, None, :] - z_rel_um[:, :, None]  # [C, T, G]
     r0 = np.minimum(np.abs(dz) / denom_r, np.float32(DFD_OTF_MAX_PSF_RADIUS_PX))
-    h = _jinc_fast_np(np, r0[:, :, None, :] * two_pi_f[None, None, :, None])  # [C, T, B, G]
+    # 3-point binomial smoothing over the radial bin / Hann-window frequency width.
+    x0 = r0[:, :, None, :] * two_pi_f[None, None, :, None]
+    dx = r0[:, :, None, :] * two_pi_df
+    h = (
+        _jinc_fast_np(np, x0 - dx)
+        + np.float32(2.0) * _jinc_fast_np(np, x0)
+        + _jinc_fast_np(np, x0 + dx)
+    ) * np.float32(0.25)  # [C, T, B, G]
     if np.any(blur_um > 3.0):
         db = np.where(blur_um > 3.0, 0.35 * blur_um, 0.0)[:, :, None]
         rm = np.minimum(np.abs(dz - db) / denom_r, np.float32(DFD_OTF_MAX_PSF_RADIUS_PX))
         rp = np.minimum(np.abs(dz + db) / denom_r, np.float32(DFD_OTF_MAX_PSF_RADIUS_PX))
         hm = _jinc_fast_np(np, rm[:, :, None, :] * two_pi_f[None, None, :, None])
         hp = _jinc_fast_np(np, rp[:, :, None, :] * two_pi_f[None, None, :, None])
-        h = (hm + h + hp) * np.float32(1.0 / 3.0)
+        h_blur = (hm + h + hp) * np.float32(1.0 / 3.0)
+        h = np.where((blur_um > 3.0)[:, :, None, None], h_blur, h)
     g_sys = np.exp(-2.0 * (math.pi ** 2) * (sig_sys[:, :, None] * f_ctr[None, None, :]) ** 2)
     h = h * g_sys[:, :, :, None]
 
@@ -932,12 +954,19 @@ def _otf_eval_ll_np(
         q_num = q_num + (wh[:, t] * wh[:, t]) * c_mat[:, t, t, :][:, :, None]
         for u in range(t + 1, t_len):
             q_num = q_num + 2.0 * (wh[:, t] * wh[:, u]) * c_mat[:, t, u, :][:, :, None]
-    q_den = (wh * h).sum(axis=1) + 1.0 / np.maximum(s_cap_b, 1e-12)[:, :, None]
-    resid = np.maximum(q_tot[:, :, None] - np.maximum(q_num, 0.0) / np.maximum(q_den, 1e-18), 0.0)
+    # Exact rank-1 complex-Gaussian marginal LL with per-bin empirical-Bayes S_hat in [0, s_cap]:
+    # lam = 1 + S_hat * a = clip(r, 1, 1 + s_cap * a). The -log(lam) Occam term cancels
+    # noise absorption at |h|=1 (pure-noise bins r <= 1 give gain == 0 for every dz).
+    a = (wh * h).sum(axis=1)
+    mb = m_bin[None, :, None]
+    r_stat = np.maximum(q_num, 0.0) / np.maximum(mb * a, 1e-24)
+    lam_max = np.float32(1.0) + np.maximum(s_cap_b, 1e-12)[:, :, None] * a
+    lam = np.clip(r_stat, np.float32(1.0), lam_max)
+    gain = r_stat * (np.float32(1.0) - np.float32(1.0) / lam) - np.log(lam)
+    res_m = np.maximum(q_tot[:, :, None] / mb - gain, 0.0)
     # Robust Student-t-like per-bin damping (M_eff = 0.5*M_b for Hann correlation).
     nu = np.float32(4.0)
-    mb = m_bin[None, :, None]
-    ll_b = -0.25 * nu * mb * np.log1p(resid / (nu * mb))
+    ll_b = -0.5 * nu * mb * np.log1p(res_m / nu)
     return ll_b.sum(axis=1)
 
 
@@ -970,8 +999,9 @@ def _otf_patch_spectra_np(
     diag = np.stack([c_mat[:, t, t, :] for t in range(t_len)], axis=1) / m_bin[None, None, :]
     nv0 = np.maximum(var_u[:, :, None] * w2, 1e-16)
     p_sig = np.maximum(diag - nv0, 0.0)
-    # 6% relative floor absorbs Hann-window leakage, discrete-disc AA, and f16 rounding.
-    nv_b = nv0 + np.float32(0.06 * 0.06) * p_sig
+    # 12% cross-frame relative floor absorbs Hann leakage near J_1 zeros, disc AA, and f16 rounding.
+    p_max = p_sig.max(axis=1, keepdims=True)
+    nv_b = nv0 + np.float32(0.12 * 0.12) * p_max
     var_obs = np.maximum((xw * xw).sum(axis=(2, 3)).max(axis=1) / max(float(w2), 1e-6), 0.0)
     s_cap_b = w2 * np.maximum(0.05, 4.0 * var_obs)[:, None] / (f_ctr[None, :] ** 2 + np.float32(0.002))
     snr = (p_sig / nv0).max(axis=(1, 2))
@@ -1029,10 +1059,10 @@ def _compute_pillbox_otf_dfd_v2_np(
 
     def _post_stats(ll: Any) -> tuple[Any, Any, Any, Any]:
         llr = ll - ll.max(axis=1, keepdims=True)
-        lp = llr - 0.5 * (grid[None, :] / 900.0) ** 2
+        # Temper across ~2000 correlated FFT modes so sigma stays calibrated under PSF/depth mismatch.
+        lp = llr * np.float32(0.05) - 0.5 * (grid[None, :] / 900.0) ** 2
         lp = lp - lp.max(axis=1, keepdims=True)
-        # Temper slightly (0.35) so model-mismatch doesn't collapse sigma to 0.
-        pt = np.exp(np.clip(lp * np.float32(0.35), -50.0, 0.0))
+        pt = np.exp(np.clip(lp, -50.0, 0.0))
         pt = pt / np.maximum(pt.sum(axis=1, keepdims=True), 1e-12)
         pm = (pt * grid[None, :]).sum(axis=1)
         ps = np.sqrt(np.maximum((pt * (grid[None, :] - pm[:, None]) ** 2).sum(axis=1), 0.0) + 16.0)
@@ -1339,7 +1369,7 @@ def extract_afds_physics_v2_batch(
         # Start from multi-scale ZNCC anchor; upgrade with FG-selective nearest-plane on bimodal ROIs.
         anc_mu = base["anchor_mu_um"].copy()
         anc_sig = base["anchor_sig_um"].copy()
-        wx_ok = (~mr["wx_edge"]) & (mr["wx_pk"] >= 0.30) & (mr["wx_pkr"] >= 0.20)
+        wx_ok = (~mr["wx_edge"]) & (mr["wx_pk"] >= 0.45) & (mr["wx_pkr"] >= 0.30)
         anc_mu = np.where(mr["fg_bim"], mr["fg_mu_um"], np.where((anc_sig > 250.0) & wx_ok, mr["wx_mu_um"], anc_mu))
         anc_sig = np.where(mr["fg_bim"], np.minimum(anc_sig, 180.0), anc_sig)
 
@@ -1670,16 +1700,20 @@ def extract_afds_physics_v2_batch(
                     ], axis=1).astype(np.float32)
 
             # Observable per-tile defocus (prefer confident propagated phase, else DfD sub-tile).
-            obs_tile_mu = np.where(ph_tile_ok > 0.25, ph_tile_mu, sub["tile_mu_um"]).astype(np.float32)
-            obs_tile_w = np.where(ph_tile_ok > 0.25, ph_tile_ok * 2.0, sub["tile_conf"] * 5.0)
+            ph_hi = ph_tile_ok > 0.45
+            obs_tile_mu = np.where(ph_hi, ph_tile_mu, sub["tile_mu_um"]).astype(np.float32)
+            obs_tile_w = np.where(ph_hi, ph_tile_ok * 2.0, sub["tile_conf"] * 5.0)
             oq20, oq50, oq80 = _weighted_quantiles_np(np, obs_tile_mu, obs_tile_w, fallback=sub["anchor_mu_um"])
+            ph_strong = (has_ph_row > 0.5) & (ph_hi.sum(axis=1) >= 4)
+            ph_near_cnt = (ph_hi & (np.abs(ph_tile_mu - oq80[:, None]) <= 45.0)).sum(axis=1)
+            ph_bim = ((oq80 - oq20) >= 85.0) & ((oq80 - oq20) <= 900.0) & (ph_near_cnt >= 3) & (np.abs(oq80) <= 650.0)
             anc_mu = np.where(
-                (has_ph_row > 0.5) & ((ph_tile_ok > 0.25).sum(axis=1) >= 2),
-                np.where((oq80 - oq20) >= 85.0, oq80, oq50),
+                ph_strong,
+                np.where(ph_bim, oq80, oq50),
                 np.where(otf["ok"], otf["anchor_mu_um"], sub["anchor_mu_um"]),
             ).astype(np.float32)
             anc_sig = np.where(
-                (has_ph_row > 0.5) & ((ph_tile_ok > 0.25).sum(axis=1) >= 2),
+                ph_strong,
                 np.clip(np.maximum(0.5 * (oq80 - oq20), 40.0), 20.0, 600.0),
                 np.where(otf["ok"], otf["anchor_sig_um"], sub["anchor_sig_um"]),
             ).astype(np.float32)
