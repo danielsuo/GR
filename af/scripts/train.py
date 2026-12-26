@@ -31,7 +31,7 @@ License: MIT OR Apache-2.0.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import functools
 import hashlib
 import json
@@ -44,8 +44,10 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from af_common import (  # noqa: E402
+    AFDS_KINDS,
     AFQW_BIAS_SCALE,
     DEFAULT_SEED,
+    ECE_QUANTILES,
     I32_MAX_SYM,
     I32_MIN_SYM,
     LOG_SIGMA_MAX,
@@ -53,27 +55,44 @@ from af_common import (  # noqa: E402
     MOE_MIN_EXAMPLES_PER_EXPERT,
     OUT_DIM,
     AfSample,
+    ArchKind,
     CameraProfile,
     ContainerError,
+    DepthKind,
+    DepthPolicy,
     LinearLayer,
+    LossKind,
     ModelArch,
     ModelFamily,
+    MoeInitMode,
     OracleLeakageError,
     ProfileError,
     QuantMode,
+    SigmaCalMode,
+    SigmaCalibration,
     ValidMask,
+    assert_not_holdout_path,
     atomic_write_bytes,
     atomic_write_json,
     atomic_write_text,
     bits_for_layer,
+    default_afds_kind_for_family,
+    depth_kind_masks_np,
     encode_afqw,
+    fit_sigma_calibration,
     forward_reference,
+    has_afds_shards,
     input_shape_descriptor,
+    iter_afds_batches,
     layer_names_for,
     load_afqw,
     load_camera_profile,
     load_shards,
+    physics_res_dims,
+    physics_res_encoder_spec,
     size_model_arch,
+    student_t_log_norm,
+    student_t_mad_factor,
 )
 
 SCHEMA_VERSION = "af-train-report/v1"
@@ -188,6 +207,457 @@ def make_ste_quantizers(jax: Any, jnp: Any) -> tuple[Any, Any]:
     return ste_fake_quant_weight, ste_fake_quant_bias
 
 
+def heteroscedastic_nll_jax(
+    jnp: Any,
+    mu: Any,
+    ls: Any,
+    target: Any,
+    *,
+    loss_kind: LossKind | str = LossKind.LAPLACE,
+    student_t_df: float = 4.0,
+) -> Any:
+    """Per-sample Laplace or Student-t NLL where ``exp(ls)`` is MAD-equivalent scale ``b``."""
+    lk = LossKind(loss_kind)
+    diff = mu - target
+    if lk == LossKind.LAPLACE:
+        r = jnp.sqrt(diff * diff + LAPLACE_EPS)
+        return r / jnp.exp(ls) + ls
+    df = float(student_t_df)
+    mad_f = student_t_mad_factor(df)
+    log_c = student_t_log_norm(df)
+    s = jnp.exp(ls) / mad_f
+    return (
+        log_c
+        + (ls - math.log(mad_f))
+        + 0.5 * (df + 1.0) * jnp.log1p((diff * diff) / (df * s * s + 1e-12))
+    )
+
+
+def scale_shift_aligned_loss_jax(
+    jnp: Any,
+    pred_ext: Any,
+    tgt_ext: Any,
+    mask: Any,
+    *,
+    beta: float = 0.25,
+    min_count: float = 4.0,
+) -> Any:
+    """Positive-scale-and-shift-invariant auxiliary loss for ``dk2 RelativeOnly`` samples.
+
+    Aligns both predicted and target subject extensions (``mu + nom_opt``) over
+    the masked subset to zero mean and unit variance, preventing arbitrary
+    relative-depth scale/offset from distorting metric regression while still
+    penalizing constant collapse and sign inversion.
+    """
+    m = mask.astype(jnp.float32)
+    cnt = jnp.sum(m)
+    inv = 1.0 / jnp.maximum(cnt, 1.0)
+    pm = jnp.sum(pred_ext * m) * inv
+    tm = jnp.sum(tgt_ext * m) * inv
+    pc = (pred_ext - pm) * m
+    tc = (tgt_ext - tm) * m
+    p_var = jnp.sum(pc * pc) * inv
+    t_var = jnp.sum(tc * tc) * inv
+    p_hat = pc / jnp.sqrt(p_var + 1e-6)
+    t_hat = tc / jnp.sqrt(t_var + 1e-6)
+    ad = jnp.abs(p_hat - t_hat)
+    sl1 = jnp.where(ad < beta, 0.5 * ad * ad / beta, ad - 0.5 * beta)
+    active = (cnt >= min_count) & (t_var > 1e-6)
+    return jnp.where(active, jnp.sum(sl1 * m) * inv, jnp.float32(0.0))
+
+
+def moe_anchor_l2_jax(
+    jnp: Any,
+    e1w: Any,
+    e1b: Any,
+    e2w: Any,
+    e2b: Any,
+    anchor: Mapping[str, Any],
+    weight: Any,
+) -> Any:
+    """Mean-over-experts residual L2 penalty anchoring upcycled experts to dense init."""
+    k_exp = float(e1w.shape[0])
+    sq = (
+        jnp.sum((e1w - anchor["e1w"][None, ...]) ** 2)
+        + jnp.sum((e1b - anchor["e1b"][None, ...]) ** 2)
+        + jnp.sum((e2w - anchor["e2w"][None, ...]) ** 2)
+        + jnp.sum((e2b - anchor["e2b"][None, ...]) ** 2)
+    )
+    return 0.5 * weight * (sq / max(k_exp, 1.0))
+
+
+def upcycle_dense_to_moe_jax(
+    jax: Any,
+    jnp: Any,
+    e1w: Any,
+    e1b: Any,
+    e2w: Any,
+    e2b: Any,
+    *,
+    num_experts: int,
+    key: Any | None = None,
+    noise_std: float = 0.0,
+) -> tuple[tuple[Any, Any, Any, Any], dict[str, Any]]:
+    """Clone dense expert 0 into all ``K`` experts and return its frozen anchor."""
+    anchor = {
+        "e1w": jax.lax.stop_gradient(e1w[0]),
+        "e1b": jax.lax.stop_gradient(e1b[0]),
+        "e2w": jax.lax.stop_gradient(e2w[0]),
+        "e2b": jax.lax.stop_gradient(e2b[0]),
+    }
+    n1w = jnp.broadcast_to(anchor["e1w"][None, ...], (num_experts, *anchor["e1w"].shape)).copy()
+    n1b = jnp.broadcast_to(anchor["e1b"][None, ...], (num_experts, *anchor["e1b"].shape)).copy()
+    n2w = jnp.broadcast_to(anchor["e2w"][None, ...], (num_experts, *anchor["e2w"].shape)).copy()
+    n2b = jnp.broadcast_to(anchor["e2b"][None, ...], (num_experts, *anchor["e2b"].shape)).copy()
+    if noise_std > 0.0 and key is not None:
+        k1, k2 = jax.random.split(key)
+        n1w = n1w + noise_std * jax.random.normal(k1, n1w.shape, dtype=n1w.dtype)
+        n2w = n2w + noise_std * jax.random.normal(k2, n2w.shape, dtype=n2w.dtype)
+    return (n1w, n1b, n2w, n2b), anchor
+
+
+def init_physics_res_params_jax(
+    jax: Any,
+    jnp: Any,
+    dims: Mapping[str, Any],
+    key: Any,
+) -> tuple[dict[str, Any], dict[str, bool]]:
+    """Initialize flat ``physics_res`` params with exact zero-residual output head."""
+    kind = str(dims["kind"])
+    sp = tuple(int(v) for v in dims["spatial_shape"])
+    base_c = int(dims["base_c"])
+    cond_dim = int(dims["cond_dim"])
+    enc_shapes, enc_out, _, _ = physics_res_encoder_spec(kind, sp, base_c, cond_dim)
+    trunk_in = int(dims["in_dim"]) + enc_out
+    h = int(dims["hidden"])
+    d_ff = int(dims["d_ff"])
+    k_exp = int(dims["num_experts"])
+    out_dim = int(dims["out_dim"])
+
+    def _glorot(k: Any, shape: tuple[int, ...], fo: int, fi: int, scale: float = 1.0) -> Any:
+        lim = scale * math.sqrt(6.0 / max(1, fo + fi))
+        return jax.random.uniform(k, shape, dtype=jnp.float32, minval=-lim, maxval=lim)
+
+    n_keys = len(enc_shapes) + 5
+    keys = iter(jax.random.split(key, n_keys))
+    params: dict[str, Any] = {}
+    decay: dict[str, bool] = {}
+    for name, (rows, cols) in enc_shapes.items():
+        kk = next(keys)
+        if name.startswith("enc_ln"):
+            params[f"{name}_w"] = jnp.ones((rows, cols), dtype=jnp.float32)
+            decay[f"{name}_w"] = False
+        elif name.startswith("enc_film"):
+            params[f"{name}_w"] = jnp.zeros((rows, cols), dtype=jnp.float32)
+            decay[f"{name}_w"] = True
+        else:
+            params[f"{name}_w"] = _glorot(kk, (rows, cols), rows, cols)
+            decay[f"{name}_w"] = True
+        params[f"{name}_b"] = jnp.zeros((rows,), dtype=jnp.float32)
+        decay[f"{name}_b"] = False
+
+    params["stem_w"] = _glorot(next(keys), (h, trunk_in), h, trunk_in)
+    params["stem_b"] = jnp.zeros((h,), dtype=jnp.float32)
+    decay["stem_w"], decay["stem_b"] = True, False
+    k_rtr = next(keys)
+    if k_exp > 1:
+        params["router_w"] = _glorot(k_rtr, (k_exp, h), k_exp, h, scale=0.25)
+        params["router_b"] = jnp.zeros((k_exp,), dtype=jnp.float32)
+        decay["router_w"], decay["router_b"] = True, False
+    params["e1_w"] = _glorot(next(keys), (k_exp, d_ff, h), d_ff, h)
+    params["e1_b"] = jnp.zeros((k_exp, d_ff), dtype=jnp.float32)
+    params["e2_w"] = _glorot(next(keys), (k_exp, h, d_ff), h, d_ff)
+    params["e2_b"] = jnp.zeros((k_exp, h), dtype=jnp.float32)
+    decay["e1_w"], decay["e1_b"] = True, False
+    decay["e2_w"], decay["e2_b"] = True, False
+    # Exact zero-residual init: at step 0, (mu, log_sigma) == (anchor_mu, anchor_ls).
+    params["head_w"] = jnp.zeros((out_dim + 1, h), dtype=jnp.float32)
+    params["head_b"] = jnp.zeros((out_dim + 1,), dtype=jnp.float32)
+    decay["head_w"], decay["head_b"] = True, False
+    return params, decay
+
+
+def physics_res_params_to_layers(
+    np: Any, arch: ModelArch, params: Mapping[str, Any]
+) -> dict[str, LinearLayer]:
+    """Convert flat ``physics_res`` JAX/NumPy params into ``AFQW v1`` ``LinearLayer``s."""
+    enc_shapes, _, _, _ = physics_res_encoder_spec(
+        arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim
+    )
+
+    def _lin(w: Any, b: Any) -> LinearLayer:
+        return LinearLayer(
+            np.asarray(w, dtype=np.float32).tolist(),
+            np.asarray(b, dtype=np.float32).tolist(),
+        )
+
+    layers: dict[str, LinearLayer] = {}
+    for name in enc_shapes:
+        layers[name] = _lin(params[f"{name}_w"], params[f"{name}_b"])
+    layers["stem"] = _lin(params["stem_w"], params["stem_b"])
+    if arch.num_experts > 1:
+        layers["router"] = _lin(params["router_w"], params["router_b"])
+    e1w, e1b = np.asarray(params["e1_w"], np.float32), np.asarray(params["e1_b"], np.float32)
+    e2w, e2b = np.asarray(params["e2_w"], np.float32), np.asarray(params["e2_b"], np.float32)
+    for e in range(arch.num_experts):
+        layers[f"expert_{e}_fc1"] = LinearLayer(e1w[e].tolist(), e1b[e].tolist())
+        layers[f"expert_{e}_fc2"] = LinearLayer(e2w[e].tolist(), e2b[e].tolist())
+    layers["head"] = _lin(params["head_w"], params["head_b"])
+    return layers
+
+
+def layers_to_physics_res_params(
+    np: Any, arch: ModelArch, layers: Mapping[str, LinearLayer]
+) -> dict[str, Any]:
+    """Reconstruct flat ``physics_res`` float32 arrays from ``AFQW v1`` ``LinearLayer``s."""
+    enc_shapes, _, _, _ = physics_res_encoder_spec(
+        arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim
+    )
+    params: dict[str, Any] = {}
+    for name in enc_shapes:
+        params[f"{name}_w"] = np.asarray(layers[name].w, dtype=np.float32)
+        params[f"{name}_b"] = np.asarray(layers[name].b, dtype=np.float32)
+    params["stem_w"] = np.asarray(layers["stem"].w, dtype=np.float32)
+    params["stem_b"] = np.asarray(layers["stem"].b, dtype=np.float32)
+    if arch.num_experts > 1:
+        params["router_w"] = np.asarray(layers["router"].w, dtype=np.float32)
+        params["router_b"] = np.asarray(layers["router"].b, dtype=np.float32)
+    params["e1_w"] = np.stack([np.asarray(layers[f"expert_{e}_fc1"].w, np.float32) for e in range(arch.num_experts)])
+    params["e1_b"] = np.stack([np.asarray(layers[f"expert_{e}_fc1"].b, np.float32) for e in range(arch.num_experts)])
+    params["e2_w"] = np.stack([np.asarray(layers[f"expert_{e}_fc2"].w, np.float32) for e in range(arch.num_experts)])
+    params["e2_b"] = np.stack([np.asarray(layers[f"expert_{e}_fc2"].b, np.float32) for e in range(arch.num_experts)])
+    params["head_w"] = np.asarray(layers["head"].w, dtype=np.float32)
+    params["head_b"] = np.asarray(layers["head"].b, dtype=np.float32)
+    return params
+
+
+def _edge_grad_lap_jax(jnp: Any, z: Any) -> tuple[Any, Any]:
+    """Edge-padded ``(g2, lap2)`` over spatial axes (1, 2) of an NHWC tensor."""
+    p = jnp.pad(z, ((0, 0), (1, 1), (1, 1), (0, 0)), mode="edge")
+    gx = 0.5 * (p[:, 1:-1, 2:, :] - p[:, 1:-1, :-2, :])
+    gy = 0.5 * (p[:, 2:, 1:-1, :] - p[:, :-2, 1:-1, :])
+    lap = p[:, :-2, 1:-1, :] + p[:, 2:, 1:-1, :] + p[:, 1:-1, :-2, :] + p[:, 1:-1, 2:, :] - 4.0 * z
+    return gx * gx + gy * gy, lap * lap
+
+
+def forward_physics_res_jax(
+    jax: Any,
+    jnp: Any,
+    lax: Any,
+    params: Mapping[str, Any],
+    dims: Mapping[str, Any],
+    x: Any,
+    img: Any,
+    cond: Any,
+    anchor_mu_norm: Any,
+    anchor_ls: Any,
+    *,
+    use_qat: bool = False,
+    quant_mode: QuantMode = QuantMode.INT8,
+    fq_w: Any = None,
+    fq_b: Any = None,
+    moe_aux_weight: Any = 0.02,
+    sample_valid: Any = None,
+    dense_warmup: bool = False,
+    unit_gate_top1: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Pure-JAX forward pass for ``physics_res`` (returns ``(out, aux_loss, top_i)``).
+
+    ``top_i`` has shape ``[B, top_k]`` (int32) so callers can mask padded tail
+    rows exactly. At zero-initialized ``head_w``/``head_b``, ``out[:, 0]`` equals
+    ``anchor_mu_norm`` and ``out[:, 1]`` equals clipped ``anchor_ls`` identically.
+    """
+    kind = str(dims["kind"])
+    c0 = int(dims["base_c"])
+    chs = (c0, 2 * c0, 2 * c0)
+    k_exp = int(dims["num_experts"])
+    top_k = int(dims.get("top_k", 1))
+    out_dim = int(dims["out_dim"])
+    bsz = x.shape[0]
+    sv = jnp.ones((bsz,), dtype=jnp.float32) if sample_valid is None else sample_valid.astype(jnp.float32)
+
+    def _wb(name: str, q_name: str | None = None) -> tuple[Any, Any]:
+        w, b = params[f"{name}_w"], params[f"{name}_b"]
+        if not use_qat:
+            return w, b
+        qmax = 127.0 if bits_for_layer(q_name or name, quant_mode) == 8 else 7.0
+        return fq_w(w, qmax), fq_b(b)
+
+    def _pw(z: Any, w: Any, b: Any) -> Any:
+        sh = z.shape
+        return (z.reshape(-1, sh[-1]) @ w.T + b).reshape(*sh[:-1], w.shape[0])
+
+    def _dw1d(z: Any, w: Any, b: Any, stride: int) -> Any:
+        # Exact SAME-padded depthwise 1D conv via shifted slices (avoids slow
+        # grouped-conv lowering on XLA:CPU while matching conv_general_dilated).
+        zw = z.shape[1]
+        kw_len = w.shape[1]
+        ((px0, px1),) = lax.padtype_to_pads((zw,), (kw_len,), (stride,), "SAME")
+        zp = jnp.pad(z, ((0, 0), (px0, px1), (0, 0))) if (px0 or px1) else z
+        ow = (zw + stride - 1) // stride
+        acc = zp[:, 0 : ow * stride : stride, :] * w[:, 0]
+        for kx in range(1, kw_len):
+            acc = acc + zp[:, kx : kx + ow * stride : stride, :] * w[:, kx]
+        return acc + b
+
+    def _dw2d(z: Any, w: Any, b: Any, kh: int, stride: int) -> Any:
+        # Exact SAME-padded depthwise 2D conv via shifted slices (matches
+        # NHWC/HWIO conv_general_dilated with feature_group_count=ci).
+        zh, zw, ci = z.shape[1], z.shape[2], z.shape[3]
+        (py0, py1), (px0, px1) = lax.padtype_to_pads((zh, zw), (kh, kh), (stride, stride), "SAME")
+        zp = jnp.pad(z, ((0, 0), (py0, py1), (px0, px1), (0, 0))) if (py0 or py1 or px0 or px1) else z
+        oh, ow = (zh + stride - 1) // stride, (zw + stride - 1) // stride
+        kw = w.reshape(ci, kh, kh)
+        acc = None
+        for ky in range(kh):
+            for kx in range(kh):
+                term = zp[:, ky : ky + oh * stride : stride, kx : kx + ow * stride : stride, :] * kw[:, ky, kx]
+                acc = term if acc is None else acc + term
+        return acc + b
+
+    if kind == "split_pupil":
+        z = img.astype(jnp.float32)
+        for i in range(3):
+            dw, db = _wb(f"enc_dw{i}")
+            pw, pb = _wb(f"enc_pw{i}")
+            z = jax.nn.relu(_dw1d(z, dw, db, 2))
+            z = jax.nn.relu(_pw(z, pw, pb))
+        enc = jnp.concatenate([jnp.mean(z, axis=1), jnp.max(z, axis=1)], axis=-1)
+    elif kind in ("defocus2", "defocus3"):
+        zf = img.astype(jnp.float32) / 255.0 if img.dtype == jnp.uint8 else img.astype(jnp.float32)
+        g2, l2 = _edge_grad_lap_jax(jnp, zf)
+        h2, w2, t_len = zf.shape[1] // 2, zf.shape[2] // 2, zf.shape[3]
+        zp = zf[:, : 2 * h2, : 2 * w2, :].reshape(bsz, h2, 2, w2, 2, t_len).mean(axis=(2, 4))
+        lg = jnp.log(g2[:, : 2 * h2, : 2 * w2, :].reshape(bsz, h2, 2, w2, 2, t_len).mean(axis=(2, 4)) + 1e-6)
+        ll = jnp.log(l2[:, : 2 * h2, : 2 * w2, :].reshape(bsz, h2, 2, w2, 2, t_len).mean(axis=(2, 4)) + 1e-6)
+        dlg = (lg[..., 1:] - lg[..., :-1]) / 3.0
+        dll = (ll[..., 1:] - ll[..., :-1]) / 3.0
+        br = (ll[..., -1:] - lg[..., -1:]) / 4.0
+        yy = jnp.broadcast_to(jnp.linspace(-1.0, 1.0, h2, dtype=jnp.float32)[None, :, None, None], (bsz, h2, w2, 1))
+        xx = jnp.broadcast_to(jnp.linspace(-1.0, 1.0, w2, dtype=jnp.float32)[None, None, :, None], (bsz, h2, w2, 1))
+        z = jnp.concatenate([zp[..., -1:] - 0.5, lg / 6.0, dlg, dll, br, xx, yy], axis=-1)
+        for i, st in enumerate((2, 2, 1)):
+            dw, db = _wb(f"enc_dw{i}")
+            pw, pb = _wb(f"enc_pw{i}")
+            z = jax.nn.relu(_dw2d(z, dw, db, 3, st))
+            z = jax.nn.relu(_pw(z, pw, pb))
+        enc = jnp.concatenate([jnp.mean(z, axis=(1, 2)), jnp.max(z, axis=(1, 2))], axis=-1)
+    else:  # scenenet: multi-scale 2D DW-sep ConvNeXt-lite + optics FiLM + ROI pool
+        zf = img.astype(jnp.float32) / 255.0 if img.dtype == jnp.uint8 else img.astype(jnp.float32)
+        hi, wi = zf.shape[1], zf.shape[2]
+        g2, l2 = _edge_grad_lap_jax(jnp, zf[..., :1])
+        lg = jnp.log(g2 + 1e-6) / 6.0
+        ll = jnp.log(l2 + 1e-6) / 6.0
+        y01 = (jnp.arange(hi, dtype=jnp.float32) + 0.5) / float(hi)
+        x01 = (jnp.arange(wi, dtype=jnp.float32) + 0.5) / float(wi)
+        yy = jnp.broadcast_to((2.0 * y01 - 1.0)[None, :, None, None], (bsz, hi, wi, 1))
+        xx = jnp.broadcast_to((2.0 * x01 - 1.0)[None, None, :, None], (bsz, hi, wi, 1))
+        rx = cond[:, 0][:, None, None, None]
+        ry = cond[:, 1][:, None, None, None]
+        dx = jnp.broadcast_to(x01[None, None, :, None], (bsz, hi, wi, 1)) - rx
+        dy = jnp.broadcast_to(y01[None, :, None, None], (bsz, hi, wi, 1)) - ry
+        rg = jnp.exp(-(dx * dx + dy * dy) / (2.0 * 0.12 * 0.12))
+        z = jnp.concatenate([zf - 0.5, lg, ll, xx, yy, dx, dy, rg], axis=-1)
+        ci = z.shape[-1]
+        c1 = chs[0]
+        stw, stb = _wb("enc_stem")
+        if hi % 4 == 0 and wi % 4 == 0:
+            # Exact patchify GEMM (matches 4x4 stride-4 SAME conv without CPU conv overhead).
+            ho, wo = hi // 4, wi // 4
+            zp = jnp.transpose(z.reshape(bsz, ho, 4, wo, 4, ci), (0, 1, 3, 2, 4, 5)).reshape(bsz * ho * wo, 16 * ci)
+            z = (zp @ stw.T + stb).reshape(bsz, ho, wo, c1)
+        else:
+            st_ker = jnp.transpose(stw.reshape(c1, 4, 4, ci), (1, 2, 3, 0))
+            z = lax.conv_general_dilated(
+                z, st_ker, window_strides=(4, 4), padding="SAME",
+                dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            ) + stb
+
+        def _roi_pool(fm: Any) -> Any:
+            fh, fw = fm.shape[1], fm.shape[2]
+            fy = (jnp.arange(fh, dtype=jnp.float32) + 0.5) / float(fh)
+            fx = (jnp.arange(fw, dtype=jnp.float32) + 0.5) / float(fw)
+            d2 = (fx[None, None, :, None] - rx) ** 2 + (fy[None, :, None, None] - ry) ** 2
+            wt = jnp.exp(-d2 / (2.0 * 0.18 * 0.18))
+            wt = wt / jnp.maximum(jnp.sum(wt, axis=(1, 2), keepdims=True), 1e-8)
+            return jnp.sum(fm * wt, axis=(1, 2))
+
+        pooled: list[Any] = []
+        for si, co in enumerate(chs):
+            if si > 0:
+                ddw, ddb = _wb(f"enc_ds_dw{si}")
+                dpw, dpb = _wb(f"enc_ds_pw{si}")
+                z = _pw(_dw2d(z, ddw, ddb, 2, 2), dpw, dpb)
+            dw, db = _wb(f"enc_dw{si}")
+            lnw, lnb = _wb(f"enc_ln{si}")
+            p1w, p1b = _wb(f"enc_pw1_{si}")
+            p2w, p2b = _wb(f"enc_pw2_{si}")
+            fw_m, fb_m = _wb(f"enc_film{si}")
+            u = _dw2d(z, dw, db, 5, 1)
+            um = jnp.mean(u, axis=-1, keepdims=True)
+            uv = jnp.mean((u - um) ** 2, axis=-1, keepdims=True)
+            u = (u - um) * lax.rsqrt(uv + 1e-5) * lnw[:, 0] + lnb
+            ush = u.shape
+            uf = jax.nn.gelu(u.reshape(-1, co) @ p1w.T + p1b)
+            u = (uf @ p2w.T + p2b).reshape(ush)
+            film = cond @ fw_m.T + fb_m
+            gam = film[:, :co][:, None, None, :]
+            bet = film[:, co:][:, None, None, :]
+            z = z + u * (1.0 + gam) + bet
+            if si >= 1:
+                pooled.append(jnp.mean(z, axis=(1, 2)))
+                pooled.append(_roi_pool(z))
+        enc = jnp.concatenate(pooled, axis=-1)
+
+    sw, sb = _wb("stem")
+    h1 = jax.nn.relu(jnp.concatenate([x, enc], axis=-1) @ sw.T + sb)
+    e1w, e1b = _wb("e1", "expert_0_fc1")
+    e2w, e2b = _wb("e2", "expert_0_fc2")
+    if k_exp == 1 or dense_warmup:
+        mid = jax.nn.relu(h1 @ e1w[0].T + e1b[0])
+        h2 = h1 + (mid @ e2w[0].T + e2b[0])
+        aux = jnp.float32(0.0)
+        top_i = jnp.zeros((bsz, top_k), dtype=jnp.int32)
+    else:
+        rw, rb = _wb("router")
+        probs = jax.nn.softmax(h1 @ rw.T + rb, axis=-1)
+        top_v, top_i = lax.top_k(probs, top_k)
+        if top_k == 1:
+            gates = (1.0 + (top_v - lax.stop_gradient(top_v))) if unit_gate_top1 else top_v
+        else:
+            gates = top_v / jnp.maximum(jnp.sum(top_v, axis=-1, keepdims=True), 1e-12)
+        oh = jax.nn.one_hot(top_i, k_exp, dtype=jnp.float32)
+        if k_exp <= 16:
+            # Exact top-k sparse output & zero gradient to unselected experts,
+            # avoiding B x H x H gather/scatter copies on CPU BLAS.
+            eh = jax.nn.relu(jnp.einsum("bh,kdh->bkd", h1, e1w) + e1b[None, :, :])
+            eo = jnp.einsum("bkd,khd->bkh", eh, e2w) + e2b[None, :, :]
+            w_mat = jnp.sum(oh * gates[:, :, None], axis=1)
+            h2 = h1 + jnp.einsum("bkh,bk->bh", eo, w_mat)
+        else:
+            mid = jax.nn.relu(jnp.einsum("bh,bkeh->bke", h1, e1w[top_i]) + e1b[top_i])
+            eo = jnp.einsum("bke,bkhe->bkh", mid, e2w[top_i]) + e2b[top_i]
+            h2 = h1 + jnp.einsum("bk,bkh->bh", gates, eo)
+        slot_counts = jnp.sum(oh * sv[:, None, None], axis=(0, 1))
+        valid_n = jnp.maximum(jnp.sum(sv), 1.0)
+        f_frac = lax.stop_gradient(slot_counts / (valid_n * float(top_k)))
+        p_mean = jnp.sum(probs * sv[:, None], axis=0) / valid_n
+        aux = moe_aux_weight * float(k_exp) * jnp.sum(f_frac * p_mean)
+
+    hw, hb = _wb("head")
+    raw = h2 @ hw.T + hb
+    d_mu = raw[:, 0]
+    d_ls = raw[:, 1]
+    g_raw = raw[:, out_dim]
+    mu_norm = anchor_mu_norm * (1.0 - jnp.tanh(g_raw)) + d_mu
+    ls = jnp.clip(anchor_ls + d_ls, LOG_SIGMA_MIN, LOG_SIGMA_MAX)
+    if out_dim == 2:
+        out = jnp.stack([mu_norm, ls], axis=-1)
+    else:
+        out = jnp.concatenate([mu_norm[:, None], ls[:, None], raw[:, 2:out_dim]], axis=-1)
+    return out, aux, top_i
+
+
 def _init_params_jax(rt: JaxRuntime, arch: ModelArch, key: Any) -> tuple[dict[str, Any], dict[str, Any]]:
     """Initialize pure-JAX parameter pytree and matching weight-decay mask."""
     jax, jnp = rt.jax, rt.jnp
@@ -219,19 +689,30 @@ def _init_params_jax(rt: JaxRuntime, arch: ModelArch, key: Any) -> tuple[dict[st
     return params, decay_mask
 
 
-def _pack_dataset_np(np: Any, samples: Sequence[AfSample], in_dim: int) -> dict[str, Any]:
+def _pack_dataset_np(
+    np: Any,
+    samples: Sequence[AfSample],
+    in_dim: int,
+    *,
+    depth_policy: DepthPolicy | str = DepthPolicy.METRIC_ONLY,
+) -> dict[str, Any]:
     n = len(samples)
     masks = np.array([int(s.valid_mask) for s in samples], dtype=np.int32)
+    dks = np.array([int(s.depth_kind) for s in samples], dtype=np.int32)
+    dk_met, dk_rel = depth_kind_masks_np(np, dks, depth_policy)
+    has_def = (masks & int(ValidMask.DEFOCUS)) != 0
     return {
         "x": np.array([s.features for s in samples], dtype=np.float32).reshape(n, in_dim),
         "sample_valid": np.ones((n,), dtype=np.float32),
-        "m_def": ((masks & int(ValidMask.DEFOCUS)) != 0).astype(np.float32),
-        "m_tch": ((masks & int(ValidMask.TEACHER_PRIOR)) != 0).astype(np.float32),
-        "m_dep": ((masks & int(ValidMask.DEPTH_METRIC)) != 0).astype(np.float32),
+        "m_def": (has_def & dk_met).astype(np.float32),
+        "m_rel": (has_def & dk_rel).astype(np.float32),
+        "m_tch": (((masks & int(ValidMask.TEACHER_PRIOR)) != 0) & dk_met).astype(np.float32),
+        "m_dep": (((masks & int(ValidMask.DEPTH_METRIC)) != 0) & dk_met).astype(np.float32),
         "m_fg": ((masks & int(ValidMask.FG_MASK)) != 0).astype(np.float32),
         "m_cnf": ((masks & int(ValidMask.CONFIDENCE)) != 0).astype(np.float32),
         "m_box": ((masks & int(ValidMask.SUBJECT_BOX)) != 0).astype(np.float32),
         "t_def": np.array([s.defocus_norm for s in samples], dtype=np.float32),
+        "nom_opt": np.array([s.nom_opt_norm for s in samples], dtype=np.float32),
         "t_tch_mu": np.array([s.teacher_defocus_norm for s in samples], dtype=np.float32),
         "t_tch_sig": np.array([s.teacher_sigma_norm for s in samples], dtype=np.float32),
         "t_dep": np.array([s.inv_depth_m for s in samples], dtype=np.float32),
@@ -285,9 +766,15 @@ def _get_train_step(
     quant_mode: QuantMode,
     decay_mask: Mapping[str, Any],
     replicated: Any,
+    loss_kind: LossKind = LossKind.LAPLACE,
+    student_t_df: float = 4.0,
+    unit_gate_top1: bool = False,
 ) -> Any:
     """Return a cached `jax.jit` training step for a given topology, quant mode, and device set."""
-    cache_key = (is_moe, num_experts, top_k, quant_mode, tuple(rt.devices))
+    cache_key = (
+        is_moe, num_experts, top_k, quant_mode, str(loss_kind),
+        float(student_t_df), bool(unit_gate_top1), tuple(rt.devices),
+    )
     cached = _TRAIN_STEP_CACHE.get(cache_key)
     if cached is not None:
         return cached
@@ -316,7 +803,14 @@ def _get_train_step(
         return jnp.where(cnt > 0.0, jnp.sum(vals * mask) / jnp.maximum(cnt, 1.0), 0.0)
 
     def forward_and_loss(
-        p: Mapping[str, Any], batch: Mapping[str, Any], moe_aux_w: Any, use_qat: bool
+        p: Mapping[str, Any],
+        batch: Mapping[str, Any],
+        anchor: Mapping[str, Any],
+        moe_aux_w: Any,
+        rel_aux_w: Any,
+        anchor_l2_w: Any,
+        use_qat: bool,
+        dense_warmup: bool,
     ) -> tuple[Any, Any]:
         sw, sb = maybe_fq(p["stem"], "stem", use_qat)
         h1 = jax.nn.relu(batch["x"] @ sw.T + sb)
@@ -326,16 +820,22 @@ def _get_train_step(
             h2 = jax.nn.relu(h1 @ bw.T + bb)
             aux = jnp.array(0.0, dtype=jnp.float32)
             slot_counts = jnp.array([jnp.sum(sv)], dtype=jnp.float32)
+        elif dense_warmup:
+            e1w, e1b = maybe_fq(p["experts_fc1"], "expert_0_fc1", use_qat)
+            e2w, e2b = maybe_fq(p["experts_fc2"], "expert_0_fc2", use_qat)
+            mid = jax.nn.relu(h1 @ e1w[0].T + e1b[0])
+            h2 = h1 + (mid @ e2w[0].T + e2b[0])
+            aux = jnp.array(0.0, dtype=jnp.float32)
+            slot_counts = jnp.zeros((num_experts,), dtype=jnp.float32).at[0].set(jnp.sum(sv))
         else:
             rw, rb = maybe_fq(p["router"], "router", use_qat)
             probs = jax.nn.softmax(h1 @ rw.T + rb, axis=-1)
             top_v, top_i = lax.top_k(probs, top_k)
-            # Keep Switch-Transformer unnormalized gate at top_k=1 so d(gates)/d(router) != 0.
-            gates = (
-                top_v
-                if top_k == 1
-                else top_v / jnp.maximum(jnp.sum(top_v, axis=-1, keepdims=True), 1e-12)
-            )
+            # Keep top_k=1 router differentiable (unit-preserving STE for warm-upcycled MoE).
+            if top_k == 1:
+                gates = (1.0 + (top_v - lax.stop_gradient(top_v))) if unit_gate_top1 else top_v
+            else:
+                gates = top_v / jnp.maximum(jnp.sum(top_v, axis=-1, keepdims=True), 1e-12)
             e1w, e1b = maybe_fq(p["experts_fc1"], "expert_0_fc1", use_qat)
             e2w, e2b = maybe_fq(p["experts_fc2"], "expert_0_fc2", use_qat)
             # Sparse dispatch: execute only the selected top-k experts per sample.
@@ -348,13 +848,25 @@ def _get_train_step(
             f_frac = lax.stop_gradient(slot_counts / (valid_n * float(top_k)))
             p_mean = jnp.sum(probs * sv[:, None], axis=0) / valid_n
             aux = moe_aux_w * float(num_experts) * jnp.sum(f_frac * p_mean)
+            aux = aux + moe_anchor_l2_jax(
+                jnp,
+                p["experts_fc1"]["w"], p["experts_fc1"]["b"],
+                p["experts_fc2"]["w"], p["experts_fc2"]["b"],
+                anchor, anchor_l2_w,
+            )
 
         hw, hb = maybe_fq(p["head"], "head", use_qat)
         y = h2 @ hw.T + hb
         ls = jnp.clip(y[:, 1], LOG_SIGMA_MIN, LOG_SIGMA_MAX)
 
-        r_def = jnp.sqrt((y[:, 0] - batch["t_def"]) ** 2 + LAPLACE_EPS)
-        l_def = masked_mean(r_def / jnp.exp(ls) + ls, batch["m_def"])
+        nll_def = heteroscedastic_nll_jax(
+            jnp, y[:, 0], ls, batch["t_def"],
+            loss_kind=loss_kind, student_t_df=student_t_df,
+        )
+        l_def = masked_mean(nll_def, batch["m_def"])
+        l_rel = rel_aux_w * scale_shift_aligned_loss_jax(
+            jnp, y[:, 0] + batch["nom_opt"], batch["t_def"] + batch["nom_opt"], batch["m_rel"],
+        )
 
         t_sig = jnp.maximum(batch["t_tch_sig"], 0.05)
         t_ls = jnp.clip(jnp.log(t_sig), LOG_SIGMA_MIN, LOG_SIGMA_MAX)
@@ -368,6 +880,7 @@ def _get_train_step(
 
         loss = (
             LOSS_WEIGHTS["defocus"] * l_def
+            + l_rel
             + LOSS_WEIGHTS["teacher"] * l_tch
             + LOSS_WEIGHTS["depth"] * l_dep
             + LOSS_WEIGHTS["fg"] * l_fg
@@ -380,7 +893,7 @@ def _get_train_step(
     def adamw_step(
         p: Any, grads: Any, state: tuple[Any, Any, Any], hparams: tuple[Any, ...]
     ) -> tuple[Any, tuple[Any, Any, Any]]:
-        lr_max, lr_min, wd_val, g_clip, _aux_w, step_denom = hparams
+        lr_max, lr_min, wd_val, g_clip, _aux_w, step_denom, _rel_w, _anc_w = hparams
         step, m, v = state
         b1, b2, eps = 0.9, 0.999, 1e-8
         sq_norm = sum(jnp.sum(g * g) for g in jax.tree.leaves(grads))
@@ -401,12 +914,18 @@ def _get_train_step(
         )
         return p_new, (t, m_new, v_new)
 
-    @functools.partial(jax.jit, static_argnames=("use_qat",), out_shardings=replicated)
+    @functools.partial(jax.jit, static_argnames=("use_qat", "dense_warmup"), out_shardings=replicated)
     def train_step(
-        p: Any, state: Any, batch: Any, hparams: tuple[Any, ...], use_qat: bool
+        p: Any,
+        state: Any,
+        batch: Any,
+        anchor: Any,
+        hparams: tuple[Any, ...],
+        use_qat: bool,
+        dense_warmup: bool,
     ) -> tuple[Any, Any, Any, Any]:
         (loss, counts), grads = jax.value_and_grad(forward_and_loss, has_aux=True)(
-            p, batch, hparams[4], use_qat
+            p, batch, anchor, hparams[4], hparams[6], hparams[7], use_qat, dense_warmup
         )
         p_new, state_new = adamw_step(p, grads, state, hparams)
         return p_new, state_new, loss, counts
@@ -430,11 +949,21 @@ def train_jax(
     quant_mode: QuantMode,
     moe_aux_weight: float,
     seed: int,
+    depth_policy: DepthPolicy | str = DepthPolicy.METRIC_ONLY,
+    rel_aux_weight: float = 0.25,
+    loss_kind: LossKind | str = LossKind.LAPLACE,
+    student_t_df: float = 4.0,
+    moe_init: MoeInitMode | str = MoeInitMode.COLD,
+    moe_warmup_frac: float = 0.5,
+    moe_anchor_l2: float = 1e-2,
 ) -> tuple[dict[str, LinearLayer], list[float], list[int], int]:
     """Run deterministic `jax.jit` + `jax.sharding` data-parallel QAT training."""
     jax, jnp, np = rt.jax, rt.jnp, rt.np
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
+    lk = LossKind(loss_kind)
+    mi = MoeInitMode(moe_init)
+    use_warm = arch.is_moe and arch.num_experts > 1 and mi == MoeInitMode.WARM_RESIDUAL
     n_dev = len(rt.devices)
     mesh = Mesh(np.asarray(rt.devices), axis_names=("data",))
     replicated = NamedSharding(mesh, P())
@@ -443,21 +972,40 @@ def train_jax(
     steps_per_epoch = (len(train_data) + padded_bs - 1) // padded_bs
     total_steps = max(1, epochs * steps_per_epoch)
     min_lr = lr * min_lr_ratio
+    warmup_epochs = (
+        max(1, min(epochs - 1, int(round(epochs * moe_warmup_frac))))
+        if (use_warm and epochs >= 2 and moe_warmup_frac > 0.0)
+        else 0
+    )
 
     root_key = jax.random.key(seed)
     init_key, shuffle_key = jax.random.split(root_key)
     params, decay_mask = _init_params_jax(rt, arch, init_key)
+    if arch.is_moe:
+        anchor: dict[str, Any] = {
+            "e1w": jnp.zeros_like(params["experts_fc1"]["w"][0]),
+            "e1b": jnp.zeros_like(params["experts_fc1"]["b"][0]),
+            "e2w": jnp.zeros_like(params["experts_fc2"]["w"][0]),
+            "e2b": jnp.zeros_like(params["experts_fc2"]["b"][0]),
+        }
+    else:
+        anchor = {}
     opt_state = (
         jnp.array(0, dtype=jnp.int32),
         jax.tree.map(jnp.zeros_like, params),
         jax.tree.map(jnp.zeros_like, params),
     )
     params = jax.device_put(params, replicated)
+    anchor = jax.device_put(anchor, replicated)
     opt_state = jax.device_put(opt_state, replicated)
+    eff_anc_l2 = float(moe_anchor_l2) if use_warm else 0.0
     hparams = jax.device_put(
         tuple(
             np.float32(v)
-            for v in (lr, min_lr, weight_decay, grad_clip, moe_aux_weight, float(max(total_steps - 1, 1)))
+            for v in (
+                lr, min_lr, weight_decay, grad_clip, moe_aux_weight,
+                float(max(total_steps - 1, 1)), rel_aux_weight, eff_anc_l2,
+            )
         ),
         replicated,
     )
@@ -469,23 +1017,52 @@ def train_jax(
         quant_mode=quant_mode,
         decay_mask=decay_mask,
         replicated=replicated,
+        loss_kind=lk,
+        student_t_df=student_t_df,
+        unit_gate_top1=arch.unit_gate_top1,
     )
 
-    packed = _pack_dataset_np(np, train_data, arch.in_dim)
-    n_train = len(train_data)
+    packed = _pack_dataset_np(np, train_data, arch.in_dim, depth_policy=depth_policy)
     history: list[float] = []
     expert_counts = [0] * arch.num_experts
+    upcycled = False
 
     for ep in range(epochs):
+        dense_warmup = use_warm and ep < warmup_epochs
+        if use_warm and not dense_warmup and not upcycled:
+            (n1w, n1b, n2w, n2b), anchor = upcycle_dense_to_moe_jax(
+                jax, jnp,
+                params["experts_fc1"]["w"], params["experts_fc1"]["b"],
+                params["experts_fc2"]["w"], params["experts_fc2"]["b"],
+                num_experts=arch.num_experts,
+            )
+            params = dict(params)
+            params["experts_fc1"] = {"w": n1w, "b": n1b}
+            params["experts_fc2"] = {"w": n2w, "b": n2b}
+            st_i, om, ov = opt_state
+            om, ov = dict(om), dict(ov)
+            for ek in ("experts_fc1", "experts_fc2"):
+                om[ek] = {k: jnp.zeros_like(v) for k, v in om[ek].items()}
+                ov[ek] = {
+                    k: jnp.broadcast_to(v[0:1], v.shape).copy() for k, v in ov[ek].items()
+                }
+            om["router"] = {k: jnp.zeros_like(v) for k, v in om["router"].items()}
+            ov["router"] = {k: jnp.zeros_like(v) for k, v in ov["router"].items()}
+            params = jax.device_put(params, replicated)
+            anchor = jax.device_put(anchor, replicated)
+            opt_state = jax.device_put((st_i, om, ov), replicated)
+            upcycled = True
         use_qat = ep >= qat_start_epoch
         shuffle_key, ep_key = jax.random.split(shuffle_key)
-        order = np.asarray(jax.random.permutation(ep_key, n_train))
+        order = np.asarray(jax.random.permutation(ep_key, len(train_data)))
         ep_loss = 0.0
         for b_idx in range(steps_per_epoch):
             sl = order[b_idx * padded_bs : (b_idx + 1) * padded_bs]
             batch_np = _slice_padded_batch(np, packed, sl, padded_bs)
             batch_dev = jax.tree.map(lambda a: jax.device_put(a, data_sharding), batch_np)
-            params, opt_state, loss_val, counts_val = train_step(params, opt_state, batch_dev, hparams, use_qat)
+            params, opt_state, loss_val, counts_val = train_step(
+                params, opt_state, batch_dev, anchor, hparams, use_qat, dense_warmup
+            )
             ep_loss += float(loss_val)
             if ep == epochs - 1:
                 for e, c in enumerate(np.asarray(counts_val).tolist()):
@@ -533,30 +1110,589 @@ def _eval_masked_loss(preds: Sequence[Sequence[float]], samples: Sequence[AfSamp
     return sum(LOSS_WEIGHTS[k] * (sums[k] / cnts[k]) for k in LOSS_WEIGHTS if cnts[k] > 0)
 
 
+def _laplace_ece_scalar(errs: Sequence[float], sigs: Sequence[float]) -> float | None:
+    if not errs:
+        return None
+    zs = [e / max(s, 1e-3) for e, s in zip(errs, sigs)]
+    n = float(len(zs))
+    return round(
+        sum(abs(sum(1 for z in zs if z <= -math.log(1.0 - q)) / n - q) for q in ECE_QUANTILES)
+        / len(ECE_QUANTILES),
+        6,
+    )
+
+
+def _median_scalar(xs: Sequence[float]) -> float | None:
+    if not xs:
+        return None
+    s = sorted(xs)
+    m = len(s) // 2
+    return round(s[m] if len(s) % 2 == 1 else 0.5 * (s[m - 1] + s[m]), 4)
+
+
+def split_val_by_group(
+    samples: Sequence[AfSample],
+) -> tuple[list[AfSample], list[AfSample]]:
+    """Deterministically partition validation samples into group-disjoint ``(val_sel, val_eval)``."""
+    groups = sorted({int(s.group_hash) for s in samples})
+    if len(groups) < 2:
+        return [], list(samples)
+    sel_groups = set(groups[: len(groups) // 2])
+    val_sel = [s for s in samples if int(s.group_hash) in sel_groups]
+    val_eval = [s for s in samples if int(s.group_hash) not in sel_groups]
+    return val_sel, val_eval
+
+
 def evaluate_layers(
     arch: ModelArch,
     layers: Mapping[str, LinearLayer],
     samples: Sequence[AfSample],
+    *,
+    calibration: SigmaCalibration | None = None,
 ) -> tuple[dict[str, Any], list[list[float]]]:
     if not samples:
-        return {"n_samples": 0, "loss": None, "defocus_mae_um": None, "defocus_nll": None, "mean_sigma_um": None}, []
+        return {
+            "n_samples": 0, "loss": None, "defocus_mae_um": None,
+            "defocus_medae_um": None, "defocus_nll": None,
+            "defocus_ece": None, "mean_sigma_um": None,
+        }, []
     preds = [forward_reference(arch, layers, s.features)[0] for s in samples]
     errs, nlls, sigs = [], [], []
     for y, s in zip(preds, samples):
         if s.valid_mask & ValidMask.DEFOCUS:
             ls = max(LOG_SIGMA_MIN, min(LOG_SIGMA_MAX, y[1]))
-            b = math.exp(ls)
+            b_um = math.exp(ls) * arch.defocus_scale_um
+            if calibration is not None:
+                b_um = calibration.apply_scalar(b_um)
+            b = max(b_um / arch.defocus_scale_um, 1e-6)
             e = abs(y[0] - s.defocus_norm)
             errs.append(e * arch.defocus_scale_um)
-            nlls.append(e / b + ls)
-            sigs.append(b * arch.defocus_scale_um)
+            nlls.append(e / b + math.log(b))
+            sigs.append(b_um)
     return {
         "n_samples": len(samples),
         "loss": round(_eval_masked_loss(preds, samples), 6),
         "defocus_mae_um": round(sum(errs) / len(errs), 4) if errs else None,
+        "defocus_medae_um": _median_scalar(errs),
         "defocus_nll": round(sum(nlls) / len(nlls), 6) if nlls else None,
+        "defocus_ece": _laplace_ece_scalar(errs, sigs),
         "mean_sigma_um": round(sum(sigs) / len(sigs), 4) if sigs else None,
     }, preds
+
+
+def _eval_pred_arrays_np(
+    np: Any,
+    mu_um: Any,
+    b_um: Any,
+    y_um: Any,
+    *,
+    defocus_scale_um: float,
+    fl_def_um: float,
+    calibration: SigmaCalibration | None = None,
+) -> dict[str, Any]:
+    n = int(y_um.shape[0])
+    if n == 0:
+        return {
+            "n_samples": 0, "loss": None, "defocus_mae_um": None,
+            "defocus_medae_um": None, "defocus_nll": None,
+            "defocus_ece": None, "outlier_rate": None,
+            "confident_outlier_rate": None, "mean_sigma_um": None,
+        }
+    err = np.abs(np.asarray(mu_um, np.float64) - np.asarray(y_um, np.float64))
+    b = calibration.apply_np(np, b_um) if calibration is not None else np.maximum(np.asarray(b_um, np.float64), 1e-3)
+    bn = np.maximum(b / float(defocus_scale_um), 1e-6)
+    rn = np.sqrt((err / float(defocus_scale_um)) ** 2 + LAPLACE_EPS)
+    nll = float(np.mean(rn / bn + np.log(bn)))
+    z = err / b
+    ece = float(sum(abs(float(np.mean(z <= -math.log(1.0 - q))) - q) for q in ECE_QUANTILES) / len(ECE_QUANTILES))
+    out_m = err > float(fl_def_um)
+    return {
+        "n_samples": n,
+        "loss": round(nll, 6),
+        "defocus_mae_um": round(float(np.mean(err)), 4),
+        "defocus_medae_um": round(float(np.median(err)), 4),
+        "defocus_nll": round(nll, 6),
+        "defocus_ece": round(ece, 6),
+        "outlier_rate": round(float(np.mean(out_m)), 6),
+        "confident_outlier_rate": round(float(np.mean(out_m & (z > 3.0))), 6),
+        "mean_sigma_um": round(float(np.mean(b)), 4),
+    }
+
+
+def _run_physics_res_streaming(
+    *,
+    args: argparse.Namespace,
+    profile: CameraProfile,
+    family: ModelFamily,
+    quant_mode: QuantMode,
+    afds_kind: str,
+    json_out: Path,
+    md_out: Path,
+) -> int:
+    """Stream ``AFDSHD01`` shards natively to train, calibrate, and export ``physics_res``."""
+    assert_not_holdout_path(args.data_dir, split="corpus_train")
+    val_root = args.val_dir if args.val_dir is not None else args.data_dir
+    assert_not_holdout_path(val_root, split="corpus_val")
+    if not has_afds_shards(args.data_dir):
+        msg = f"--arch physics_res requires AFDSHD01 shards in {args.data_dir}"
+        if args.allow_empty:
+            _write_skipped_report(profile, family, quant_mode, args.device, args.seed, msg, {}, json_out, md_out, args.quiet)
+            return 0
+        raise ValueError(msg)
+
+    rt = _import_jax_runtime(args.device, args.num_devices)
+    jax, jnp, lax, np = rt.jax, rt.jnp, rt.lax, rt.np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    scale = float(profile.defocus_scale_um())
+    coc_fl_um = max(30.0, 2.5 * float(profile.sensor.coc_crit_um))
+    fl_def_um = float(profile.half_dof_um(coc_um=coc_fl_um))
+    depth_pol = DepthPolicy(args.depth_policy)
+    lk = LossKind(args.loss)
+    mi = MoeInitMode(args.moe_init)
+    cal_mode = SigmaCalMode(args.sigma_cal)
+    k_exp = int(args.experts) if family == ModelFamily.MOE else 1
+    top_k = int(args.top_k) if family == ModelFamily.MOE else 1
+    use_warm = k_exp > 1 and mi == MoeInitMode.WARM_RESIDUAL
+
+    # Pass 1: streaming Welford mean/var + sample/DepthKind audit (bounded RAM).
+    n_train = 0
+    n_metric_tr = 0
+    n_rel_tr = 0
+    n_batches_est = 0
+    dk_counts_tr: dict[str, int] = {}
+    tr_groups: set[int] = set()
+    x_mean: Any = None
+    x_m2: Any = None
+    spatial_shape: tuple[int, ...] | None = None
+    cond_dim = 6
+    fallback_batches: list[dict[str, Any]] = []
+    for b in iter_afds_batches(
+        args.data_dir, profile, kind=afds_kind, split="corpus_train",
+        batch_size=args.batch_size, defocus_scale_um=scale,
+        include_spatial=True, depth_policy=depth_pol,
+        shuffle=False, seed=args.seed, max_samples=args.max_train_samples,
+        strict=args.strict, allow_empty=True,
+    ):
+        xb = b["x"].astype(np.float64)
+        nb = int(xb.shape[0])
+        if x_mean is None:
+            x_mean = np.zeros((xb.shape[1],), dtype=np.float64)
+            x_m2 = np.zeros((xb.shape[1],), dtype=np.float64)
+            spatial_shape = tuple(int(v) for v in b["img"].shape[1:])
+            cond_dim = int(b["cond"].shape[1])
+        bm = xb.mean(axis=0)
+        bm2 = ((xb - bm) ** 2).sum(axis=0)
+        delta = bm - x_mean
+        tot = n_train + nb
+        x_mean = x_mean + delta * (nb / tot)
+        x_m2 = x_m2 + bm2 + delta * delta * (n_train * nb / tot)
+        n_train = tot
+        n_batches_est += 1
+        n_metric_tr += int(b["metric_mask"].sum())
+        n_rel_tr += int(b["rel_aux_mask"].sum())
+        for dkv, cnt in zip(*np.unique(b["depth_kind"], return_counts=True)):
+            ks = str(int(dkv))
+            dk_counts_tr[ks] = dk_counts_tr.get(ks, 0) + int(cnt)
+        tr_groups.update(int(g) for g in np.unique(b["group_hash"]))
+        if sum(int(fb["x"].shape[0]) for fb in fallback_batches) < 256:
+            fallback_batches.append(b)
+
+    if n_train == 0 or n_metric_tr == 0 or x_mean is None or spatial_shape is None:
+        msg = (
+            f"0 usable metric training samples in {args.data_dir} "
+            f"(kind={afds_kind}, depth_policy={depth_pol}, n_total={n_train}, dk={dk_counts_tr})"
+        )
+        if args.allow_empty:
+            _write_skipped_report(profile, family, quant_mode, args.device, args.seed, msg, {}, json_out, md_out, args.quiet)
+            return 0
+        raise ValueError(msg)
+
+    x_std = np.sqrt(np.maximum(x_m2 / max(1, n_train), 0.0))
+    x_std = np.where(x_std > 1e-5, x_std, 1.0).astype(np.float32)
+    x_mu = x_mean.astype(np.float32)
+
+    dims = physics_res_dims(
+        afds_kind, int(x_mu.shape[0]), spatial_shape, int(args.active_params),
+        num_experts=k_exp, top_k=top_k, out_dim=2, cond_dim=cond_dim,
+    )
+    arch = ModelArch(
+        family=family,
+        in_dim=int(x_mu.shape[0]),
+        hidden_dim=int(dims["hidden"]),
+        expert_dim=int(dims["d_ff"]),
+        out_dim=2,
+        num_experts=k_exp,
+        top_k=top_k,
+        defocus_scale_um=scale,
+        arch_kind=ArchKind.PHYSICS_RES,
+        afds_kind=afds_kind,
+        spatial_shape=spatial_shape,
+        cond_dim=cond_dim,
+        base_c=int(dims["base_c"]),
+        loss_kind=str(lk),
+        student_t_df=float(args.student_t_df),
+        residual_anchor=True,
+        moe_init=str(mi) if k_exp > 1 else "cold",
+        unit_gate_top1=bool(use_warm and top_k == 1),
+    )
+
+    n_dev = len(rt.devices)
+    mesh = Mesh(np.asarray(rt.devices), axis_names=("data",))
+    replicated = NamedSharding(mesh, P())
+    data_sharding = NamedSharding(mesh, P("data"))
+    padded_bs = ((args.batch_size + n_dev - 1) // n_dev) * n_dev
+    total_steps = max(1, args.epochs * max(1, n_batches_est))
+    qat_start = (args.epochs // 2) if args.qat_start_epoch < 0 else args.qat_start_epoch
+    warmup_epochs = (
+        max(1, min(args.epochs - 1, int(round(args.epochs * args.moe_warmup_frac))))
+        if (use_warm and args.epochs >= 2 and args.moe_warmup_frac > 0.0)
+        else 0
+    )
+
+    fq_w, fq_b = make_ste_quantizers(jax, jnp)
+    params, decay = init_physics_res_params_jax(jax, jnp, dims, jax.random.key(args.seed))
+    anchor = {
+        "e1w": jnp.zeros_like(params["e1_w"][0]),
+        "e1b": jnp.zeros_like(params["e1_b"][0]),
+        "e2w": jnp.zeros_like(params["e2_w"][0]),
+        "e2b": jnp.zeros_like(params["e2_b"][0]),
+    }
+    opt_state = (
+        jnp.int32(0),
+        {k: jnp.zeros_like(v) for k, v in params.items()},
+        {k: jnp.zeros_like(v) for k, v in params.items()},
+    )
+    params = jax.device_put(params, replicated)
+    anchor = jax.device_put(anchor, replicated)
+    opt_state = jax.device_put(opt_state, replicated)
+    eff_anc_l2 = float(args.moe_anchor_l2) if use_warm else 0.0
+    step_denom = float(max(total_steps - 1, 1))
+    min_lr = float(args.lr * args.min_lr_ratio)
+
+    def _pad_batch(b: Mapping[str, Any]) -> dict[str, Any]:
+        nb = int(b["x"].shape[0])
+        pad = padded_bs - nb
+        xn = np.clip((b["x"] - x_mu) / x_std, -10.0, 10.0).astype(np.float32)
+        d = {
+            "x": xn,
+            "img": b["img"],
+            "cond": b["cond"].astype(np.float32),
+            "anc_mu": (b["anchor_mu_um"] / scale).astype(np.float32),
+            "anc_ls": np.clip(
+                np.log(np.maximum(b["anchor_sig_um"], 1e-3) / scale),
+                LOG_SIGMA_MIN, LOG_SIGMA_MAX,
+            ).astype(np.float32),
+            "y": (b["y_um"] / scale).astype(np.float32),
+            "nom_opt": (b["nom_opt_um"] / scale).astype(np.float32),
+            "m_met": b["metric_mask"].astype(np.float32),
+            "m_rel": b["rel_aux_mask"].astype(np.float32),
+            "sv": np.ones((nb,), dtype=np.float32),
+        }
+        if pad > 0:
+            for k, arr in list(d.items()):
+                d[k] = np.concatenate([arr, np.zeros((pad, *arr.shape[1:]), dtype=arr.dtype)], axis=0)
+        return d
+
+    @functools.partial(jax.jit, static_argnames=("use_qat", "dense_warmup"), out_shardings=replicated)
+    def _step(p: Any, st: Any, bd: Any, anc: Any, use_qat: bool, dense_warmup: bool) -> Any:
+        def _loss_fn(pp: Any) -> tuple[Any, Any]:
+            out, aux, top_i = forward_physics_res_jax(
+                jax, jnp, lax, pp, dims,
+                bd["x"], bd["img"], bd["cond"], bd["anc_mu"], bd["anc_ls"],
+                use_qat=use_qat, quant_mode=quant_mode, fq_w=fq_w, fq_b=fq_b,
+                moe_aux_weight=float(args.moe_aux_weight), sample_valid=bd["sv"],
+                dense_warmup=dense_warmup, unit_gate_top1=arch.unit_gate_top1,
+            )
+            nll_v = heteroscedastic_nll_jax(
+                jnp, out[:, 0], out[:, 1], bd["y"],
+                loss_kind=lk, student_t_df=float(args.student_t_df),
+            )
+            mc = jnp.sum(bd["m_met"])
+            l_met = jnp.where(mc > 0.0, jnp.sum(nll_v * bd["m_met"]) / jnp.maximum(mc, 1.0), 0.0)
+            l_rel = float(args.rel_aux_weight) * scale_shift_aligned_loss_jax(
+                jnp, out[:, 0] + bd["nom_opt"], bd["y"] + bd["nom_opt"], bd["m_rel"],
+            )
+            l_anc = (
+                moe_anchor_l2_jax(jnp, pp["e1_w"], pp["e1_b"], pp["e2_w"], pp["e2_b"], anc, eff_anc_l2)
+                if (k_exp > 1 and not dense_warmup and eff_anc_l2 > 0.0)
+                else jnp.float32(0.0)
+            )
+            oh = jax.nn.one_hot(top_i, k_exp, dtype=jnp.float32)
+            cnts = jnp.sum(oh * bd["sv"][:, None, None], axis=(0, 1))
+            return l_met + l_rel + aux + l_anc, cnts
+
+        (lv, cnts), grads = jax.value_and_grad(_loss_fn, has_aux=True)(p)
+        si, om, ov = st
+        sq = sum(jnp.sum(g * g) for g in grads.values())
+        clip = jnp.minimum(1.0, float(args.grad_clip) / jnp.sqrt(sq + 1e-12))
+        t = si + 1
+        tf = t.astype(jnp.float32)
+        prog = jnp.clip(si.astype(jnp.float32) / step_denom, 0.0, 1.0)
+        lr_t = min_lr + 0.5 * (float(args.lr) - min_lr) * (1.0 + jnp.cos(math.pi * prog))
+        bc1, bc2 = 1.0 - 0.9 ** tf, 1.0 - 0.999 ** tf
+        nm = {k: 0.9 * om[k] + 0.1 * (grads[k] * clip) for k in p}
+        nv = {k: 0.999 * ov[k] + 0.001 * (grads[k] * clip) ** 2 for k in p}
+        np_d = {
+            k: p[k] - lr_t * (
+                (nm[k] / bc1) / (jnp.sqrt(nv[k] / bc2) + 1e-8)
+                + (float(args.weight_decay) * p[k] if decay[k] else 0.0)
+            )
+            for k in p
+        }
+        return np_d, (t, nm, nv), lv, cnts
+
+    @jax.jit
+    def _pred(p: Any, bd: Any) -> Any:
+        out, _, _ = forward_physics_res_jax(
+            jax, jnp, lax, p, dims,
+            bd["x"], bd["img"], bd["cond"], bd["anc_mu"], bd["anc_ls"],
+            use_qat=False, dense_warmup=False, unit_gate_top1=arch.unit_gate_top1,
+        )
+        return out
+
+    history: list[float] = []
+    exp_counts = [0] * k_exp
+    upcycled = False
+    for ep in range(args.epochs):
+        dw = use_warm and ep < warmup_epochs
+        if use_warm and not dw and not upcycled:
+            (n1w, n1b, n2w, n2b), anchor = upcycle_dense_to_moe_jax(
+                jax, jnp, params["e1_w"], params["e1_b"], params["e2_w"], params["e2_b"],
+                num_experts=k_exp,
+            )
+            params = {**params, "e1_w": n1w, "e1_b": n1b, "e2_w": n2w, "e2_b": n2b}
+            si, om, ov = opt_state
+            om, ov = dict(om), dict(ov)
+            for ek in ("e1_w", "e1_b", "e2_w", "e2_b"):
+                om[ek] = jnp.zeros_like(om[ek])
+                ov[ek] = jnp.broadcast_to(ov[ek][0:1], ov[ek].shape).copy()
+            for rk in ("router_w", "router_b"):
+                om[rk] = jnp.zeros_like(om[rk])
+                ov[rk] = jnp.zeros_like(ov[rk])
+            params = jax.device_put(params, replicated)
+            anchor = jax.device_put(anchor, replicated)
+            opt_state = jax.device_put((si, om, ov), replicated)
+            upcycled = True
+        use_qat = ep >= qat_start
+        ep_loss = 0.0
+        ep_steps = 0
+        for b in iter_afds_batches(
+            args.data_dir, profile, kind=afds_kind, split="corpus_train",
+            batch_size=args.batch_size, defocus_scale_um=scale,
+            include_spatial=True, depth_policy=depth_pol,
+            shuffle=True, seed=args.seed + ep + 1, max_samples=args.max_train_samples,
+            strict=args.strict, allow_empty=True,
+        ):
+            bd = jax.tree.map(lambda a: jax.device_put(a, data_sharding), _pad_batch(b))
+            params, opt_state, lv, cnts = _step(params, opt_state, bd, anchor, use_qat, dw)
+            ep_loss += float(lv)
+            ep_steps += 1
+            if ep == args.epochs - 1:
+                for e, c in enumerate(np.asarray(cnts).tolist()):
+                    exp_counts[e] += int(round(c))
+        history.append(round(ep_loss / max(1, ep_steps), 6))
+
+    host_p = jax.device_get(params)
+    fp_layers = physics_res_params_to_layers(np, arch, host_p)
+    feat_norm = {"mean": x_mu.tolist(), "std": x_std.tolist()}
+    _, qlayers_pre = encode_afqw(profile, arch, quant_mode, fp_layers, feat_norm=feat_norm)
+    q_layers_mem = {k: v.dequantize() for k, v in qlayers_pre.items()}
+    qp_mem = {k: jnp.asarray(v) for k, v in layers_to_physics_res_params(np, arch, q_layers_mem).items()}
+    fp_j = {k: jnp.asarray(v) for k, v in host_p.items()}
+
+    # Stream corpus_val once (bounded RAM) to collect predictions for val_sel/val_eval.
+    val_batches = list(iter_afds_batches(
+        val_root, profile, kind=afds_kind, split="corpus_val",
+        batch_size=args.batch_size, defocus_scale_um=scale,
+        include_spatial=True, depth_policy=depth_pol,
+        shuffle=False, seed=args.seed, max_samples=args.max_val_samples,
+        strict=args.strict, allow_empty=True,
+    ))
+    warnings: list[str] = []
+    if not profile.has_phase:
+        warnings.append(f"phase channel absent on '{profile.camera_id}' (CDAF-only); trained on LV/CDAF/telemetry only")
+    if val_batches:
+        eval_batches = val_batches
+        eval_split = "val"
+    else:
+        eval_batches = fallback_batches
+        eval_split = "train_fallback"
+        warnings.append("no corpus_val shards found; reporting train_fallback metrics (calibration disabled)")
+
+    def _collect_preds(pj: Mapping[str, Any], batches: Sequence[Mapping[str, Any]]) -> Any:
+        outs = []
+        for b in batches:
+            nb = int(b["x"].shape[0])
+            bd = {k: jnp.asarray(v) for k, v in _pad_batch(b).items()}
+            outs.append(np.asarray(_pred(pj, bd))[:nb])
+        return np.concatenate(outs, axis=0)
+
+    fp_out = _collect_preds(fp_j, eval_batches)
+    q_out = _collect_preds(qp_mem, eval_batches)
+    y_all = np.concatenate([b["y_um"] for b in eval_batches], axis=0)
+    dk_all = np.concatenate([b["depth_kind"] for b in eval_batches], axis=0)
+    gh_all = np.concatenate([b["group_hash"] for b in eval_batches], axis=0)
+    n_val = int(y_all.shape[0]) if val_batches else 0
+    if val_batches:
+        ov_g = len(tr_groups & {int(g) for g in np.unique(gh_all)})
+        if ov_g > 0:
+            raise OracleLeakageError(f"train/val group_hash overlap detected: {ov_g} groups")
+
+    # Group-disjoint val_sel / val_eval split when calibrating on corpus_val.
+    cal = SigmaCalibration(
+        mode=SigmaCalMode.NONE,
+        loss_kind=str(lk),
+        student_t_df=float(args.student_t_df),
+        mad_factor=student_t_mad_factor(float(args.student_t_df)) if lk == LossKind.STUDENT_T else 1.0,
+    )
+    ev_mask = np.ones((y_all.shape[0],), dtype=bool)
+    if val_batches and cal_mode != SigmaCalMode.NONE:
+        ug = np.sort(np.unique(gh_all))
+        if ug.size >= 2:
+            sel_g = ug[: ug.size // 2]
+            sel_mask = np.isin(gh_all, sel_g)
+            ev_mask = ~sel_mask
+            fit_mask = sel_mask
+            if depth_pol != DepthPolicy.ALL:
+                met_sel = sel_mask & np.isin(dk_all, [int(DepthKind.METRIC_NATIVE), int(DepthKind.TEACHER_METRIC)])
+                if int(met_sel.sum()) >= 8:
+                    fit_mask = met_sel
+            q_mu_s = q_out[fit_mask, 0] * scale
+            q_b_s = np.exp(np.clip(q_out[fit_mask, 1], LOG_SIGMA_MIN, LOG_SIGMA_MAX)) * scale
+            cal = fit_sigma_calibration(
+                np.abs(q_mu_s - y_all[fit_mask]).tolist(), q_b_s.tolist(),
+                mode=cal_mode, loss_kind=lk, student_t_df=float(args.student_t_df),
+                fit_split="val_sel",
+            )
+            eval_split = "val_eval"
+        else:
+            warnings.append("fewer than 2 val groups; skipping sigma calibration to keep val_eval untouched")
+
+    raw_afqw, _ = encode_afqw(
+        profile, arch, quant_mode, fp_layers, calibration=cal, feat_norm=feat_norm,
+    )
+    weights_path = args.out_dir / "model.afqw"
+    atomic_write_bytes(weights_path, raw_afqw)
+    weights_sha = hashlib.sha256(raw_afqw).hexdigest()
+    reloaded = load_afqw(weights_path)
+    if reloaded.sha256 != weights_sha:
+        raise ContainerError("reloaded AFQW SHA-256 mismatch")
+    q_layers_disk = reloaded.dequantized_layers()
+    qp_disk = {k: jnp.asarray(v) for k, v in layers_to_physics_res_params(np, arch, q_layers_disk).items()}
+    disk_out = _collect_preds(qp_disk, eval_batches[:1])
+    parity_max = float(np.max(np.abs(q_out[: disk_out.shape[0]] - disk_out))) if disk_out.size else 0.0
+    if parity_max != 0.0:
+        raise ContainerError(f"AFQW reload parity check failed: max_abs_diff={parity_max}")
+
+    fp_mu = fp_out[ev_mask, 0] * scale
+    fp_b = np.exp(np.clip(fp_out[ev_mask, 1], LOG_SIGMA_MIN, LOG_SIGMA_MAX)) * scale
+    q_mu = q_out[ev_mask, 0] * scale
+    q_b = np.exp(np.clip(q_out[ev_mask, 1], LOG_SIGMA_MIN, LOG_SIGMA_MAX)) * scale
+    y_ev = y_all[ev_mask]
+    met_ev = dk_all[ev_mask] == int(DepthKind.METRIC_NATIVE)
+    metrics_fp = _eval_pred_arrays_np(np, fp_mu, fp_b, y_ev, defocus_scale_um=scale, fl_def_um=fl_def_um)
+    metrics_q = _eval_pred_arrays_np(np, q_mu, q_b, y_ev, defocus_scale_um=scale, fl_def_um=fl_def_um)
+    metrics_q_cal = _eval_pred_arrays_np(np, q_mu, q_b, y_ev, defocus_scale_um=scale, fl_def_um=fl_def_um, calibration=reloaded.calibration)
+    metrics_fp_dk1 = _eval_pred_arrays_np(np, fp_mu[met_ev], fp_b[met_ev], y_ev[met_ev], defocus_scale_um=scale, fl_def_um=fl_def_um)
+    metrics_q_dk1 = _eval_pred_arrays_np(np, q_mu[met_ev], q_b[met_ev], y_ev[met_ev], defocus_scale_um=scale, fl_def_um=fl_def_um, calibration=reloaded.calibration)
+
+    q_err = compute_quant_error(fp_layers, q_layers_disk, fp_out[ev_mask].tolist(), q_out[ev_mask].tolist())
+    active_p, total_p = arch.param_counts()
+    active_m, total_m = arch.mac_counts()
+    ex_per_exp = (n_metric_tr * top_k) / k_exp if k_exp > 1 else float(n_metric_tr)
+    if k_exp > 1 and ex_per_exp < MOE_MIN_EXAMPLES_PER_EXPERT:
+        warnings.append(
+            f"MoE data-per-expert floor warning: {ex_per_exp:.1f} examples/expert "
+            f"< {MOE_MIN_EXAMPLES_PER_EXPERT} (experts may underfit vs active-param-matched dense)"
+        )
+    ckpt: dict[str, Any] = {
+        "schema_version": "af-checkpoint/v1",
+        "camera_id": profile.camera_id,
+        "lens_id": profile.lens.lens_id,
+        "family": str(family),
+        "quant_mode": str(quant_mode),
+        "backend": "jax",
+        "seed": args.seed,
+        "arch": arch.to_dict(),
+        "input_shape": input_shape_descriptor(profile, family),
+        "calibration": cal.to_dict(),
+        "feat_norm": feat_norm,
+        "weights_sha256": weights_sha,
+        "quant_error": q_err,
+    }
+    if total_p <= MAX_FP32_JSON_PARAMS or args.save_fp32_json:
+        ckpt["fp32_layers"] = {n: {"w": fp_layers[n].w, "b": fp_layers[n].b} for n in layer_names_for(arch)}
+    ckpt_path = args.out_dir / "checkpoint.json"
+    atomic_write_json(ckpt_path, ckpt)
+    tot_slots = max(1, sum(exp_counts))
+    rep = {
+        "schema_version": SCHEMA_VERSION,
+        "status": "ok",
+        "camera_id": profile.camera_id,
+        "lens_id": profile.lens.lens_id,
+        "profile_source": profile.source,
+        "cfa_pattern": str(profile.sensor.cfa_pattern),
+        "stabilization": str(profile.stabilization),
+        "phase_channel_present": profile.has_phase and afds_kind == "split_pupil",
+        "family": str(family),
+        "arch_kind": str(ArchKind.PHYSICS_RES),
+        "afds_kind": afds_kind,
+        "depth_policy": str(depth_pol),
+        "loss_kind": str(lk),
+        "student_t_df": float(args.student_t_df),
+        "moe_init": str(mi) if k_exp > 1 else "dense",
+        "quant_mode": str(quant_mode),
+        "backend": "jax",
+        "jax_version": rt.jax_version,
+        "device": rt.platform,
+        "num_devices": len(rt.devices),
+        "sharding": {"mesh_axis": "data", "num_devices": len(rt.devices), "padded_batch_size": padded_bs},
+        "seed": args.seed,
+        "epochs": args.epochs,
+        "batch_size": args.batch_size,
+        "lr": args.lr,
+        "min_lr_ratio": args.min_lr_ratio,
+        "weight_decay": args.weight_decay,
+        "grad_clip": args.grad_clip,
+        "qat_start_epoch": qat_start,
+        "input_shape": input_shape_descriptor(profile, family),
+        "arch": arch.to_dict(),
+        "active_params": active_p,
+        "total_params": total_p,
+        "active_macs": active_m,
+        "total_macs": total_m,
+        "examples_per_expert": round(ex_per_exp, 2),
+        "expert_utilization": [round(c / tot_slots, 4) for c in exp_counts],
+        "train_samples": n_train,
+        "train_metric_samples": n_metric_tr,
+        "train_rel_aux_samples": n_rel_tr,
+        "train_depth_kind_counts": dk_counts_tr,
+        "val_samples": n_val,
+        "eval_split": eval_split,
+        "obs_leakage_checked": n_train + n_val,
+        "holdout_accessed": False,
+        "calibration": cal.to_dict(),
+        "loss_history": history,
+        "metrics_fp32": metrics_fp,
+        "metrics_quant": metrics_q,
+        "metrics_quant_cal": metrics_q_cal,
+        "metrics_fp32_metric_dk1": metrics_fp_dk1,
+        "metrics_quant_cal_metric_dk1": metrics_q_dk1,
+        "quant_error": q_err,
+        "reload_parity_max_abs_diff": parity_max,
+        "weights_path": str(weights_path),
+        "checkpoint_path": str(ckpt_path),
+        "weights_bytes": len(raw_afqw),
+        "weights_sha256": weights_sha,
+        "warnings": warnings,
+    }
+    atomic_write_json(json_out, rep)
+    md = format_train_markdown(rep)
+    atomic_write_text(md_out, md)
+    if not args.quiet:
+        print(md, end="")
+    return 0
 
 
 def compute_quant_error(
@@ -713,6 +1849,48 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--experts", type=int, default=4, help="Number of experts for --family moe.")
     ap.add_argument("--top-k", type=int, default=1, help="Active experts per sample for --family moe.")
     ap.add_argument("--moe-aux-weight", type=float, default=0.02, help="Switch load-balancing loss weight.")
+    ap.add_argument(
+        "--arch",
+        choices=[a.value for a in ArchKind],
+        default="mlp",
+        help="Architecture family: mlp (default, legacy AFQW v1) or physics_res (streaming AFDSHD01).",
+    )
+    ap.add_argument(
+        "--afds-kind",
+        choices=["auto", *AFDS_KINDS],
+        default="auto",
+        help="AFDSHD01 shard kind when reading .afds shards (auto maps from --family).",
+    )
+    ap.add_argument(
+        "--depth-policy",
+        choices=[p.value for p in DepthPolicy],
+        default="metric_only",
+        help="Training DepthKind supervision policy (default: metric_only; excludes dk0 from metric loss).",
+    )
+    ap.add_argument("--rel-aux-weight", type=float, default=0.25, help="Weight on scale-shift-aligned dk2 aux loss.")
+    ap.add_argument(
+        "--loss",
+        choices=[lk.value for lk in LossKind],
+        default="laplace",
+        help="Heteroscedastic defocus NLL family (laplace or student_t).",
+    )
+    ap.add_argument("--student-t-df", type=float, default=4.0, help="Degrees of freedom (> 1) for --loss student_t.")
+    ap.add_argument(
+        "--sigma-cal",
+        choices=[c.value for c in SigmaCalMode],
+        default="none",
+        help="Post-hoc uncertainty calibration fit strictly on group-disjoint val_sel.",
+    )
+    ap.add_argument(
+        "--moe-init",
+        choices=[m.value for m in MoeInitMode],
+        default="cold",
+        help="Sparse-MoE init: cold or warm_residual (dense warm-start -> anchor-L2 upcycling).",
+    )
+    ap.add_argument("--moe-warmup-frac", type=float, default=0.5, help="Dense warm-start fraction for warm_residual MoE.")
+    ap.add_argument("--moe-anchor-l2", type=float, default=1e-2, help="Residual anchor-L2 weight for warm_residual MoE.")
+    ap.add_argument("--max-train-samples", type=int, default=None, help="Optional cap on streamed/loaded train samples.")
+    ap.add_argument("--max-val-samples", type=int, default=None, help="Optional cap on streamed/loaded val samples.")
     ap.add_argument("--backend", choices=["jax"], default="jax", help="Canonical training backend (jax).")
     ap.add_argument("--device", choices=["auto", "cpu", "gpu", "cuda", "tpu"], default="auto", help="JAX device platform.")
     ap.add_argument("--num-devices", type=int, default=0, help="Devices for data-parallel Mesh (0 = all visible).")
@@ -749,13 +1927,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--data-dir and --out-dir are required unless --verify-export is set")
         if not all(
             math.isfinite(v)
-            for v in (args.lr, args.min_lr_ratio, args.weight_decay, args.grad_clip, args.moe_aux_weight)
+            for v in (
+                args.lr, args.min_lr_ratio, args.weight_decay, args.grad_clip,
+                args.moe_aux_weight, args.rel_aux_weight, args.student_t_df,
+                args.moe_warmup_frac, args.moe_anchor_l2,
+            )
         ):
-            raise ValueError("--lr, --min-lr-ratio, --weight-decay, --grad-clip, --moe-aux-weight must be finite")
+            raise ValueError("all numeric optimization/loss/MoE hyperparameters must be finite")
         if args.epochs < 1 or args.batch_size < 1 or args.lr <= 0.0 or args.weight_decay < 0.0:
             raise ValueError("--epochs >= 1, --batch-size >= 1, --lr > 0, --weight-decay >= 0 required")
         if not (0.0 <= args.min_lr_ratio <= 1.0) or args.grad_clip <= 0.0 or args.moe_aux_weight < 0.0:
             raise ValueError("--min-lr-ratio in [0, 1], --grad-clip > 0, --moe-aux-weight >= 0 required")
+        if args.rel_aux_weight < 0.0 or args.student_t_df <= 1.0:
+            raise ValueError("--rel-aux-weight >= 0 and --student-t-df > 1 required")
+        if not (0.0 <= args.moe_warmup_frac < 1.0) or args.moe_anchor_l2 < 0.0:
+            raise ValueError("--moe-warmup-frac in [0, 1) and --moe-anchor-l2 >= 0 required")
+        if args.max_train_samples is not None and args.max_train_samples < 1:
+            raise ValueError("--max-train-samples must be >= 1")
+        if args.max_val_samples is not None and args.max_val_samples < 1:
+            raise ValueError("--max-val-samples must be >= 1")
 
         family = (
             (ModelFamily.SPLIT_PUPIL if profile.has_phase else ModelFamily.DEFOCUS)
@@ -763,10 +1953,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             else ModelFamily(args.family)
         )
         quant_mode = QuantMode(args.quant)
+        arch_kind = ArchKind(args.arch)
+        afds_kind = (
+            default_afds_kind_for_family(family, profile)
+            if args.afds_kind == "auto"
+            else str(args.afds_kind)
+        )
         json_out = args.json_out or (args.out_dir / "train_report.json")
         md_out = args.md_out or (args.out_dir / "train_report.md")
 
-        if family == ModelFamily.SPLIT_PUPIL and not profile.has_phase:
+        if (family == ModelFamily.SPLIT_PUPIL or (arch_kind == ArchKind.PHYSICS_RES and afds_kind == "split_pupil")) and not profile.has_phase:
             msg = (
                 f"camera '{profile.camera_id}' has phase_detect.kind='none' (no split-pupil channel); "
                 "use --family defocus, scene, moe, or auto (or pass --allow-empty to skip)"
@@ -776,13 +1972,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             raise ValueError(msg)
 
+        if arch_kind == ArchKind.PHYSICS_RES:
+            return _run_physics_res_streaming(
+                args=args, profile=profile, family=family, quant_mode=quant_mode,
+                afds_kind=afds_kind, json_out=json_out, md_out=md_out,
+            )
+
+        lk = LossKind(args.loss)
+        mi = MoeInitMode(args.moe_init)
+        cal_mode = SigmaCalMode(args.sigma_cal)
+        depth_pol = DepthPolicy(args.depth_policy)
         arch = size_model_arch(
             profile, family,
             active_params=args.active_params,
             experts=args.experts,
             top_k=args.top_k,
         )
-        ds = load_shards(args.data_dir, profile, family, allow_holdout=False, strict=args.strict)
+        use_warm = arch.is_moe and arch.num_experts > 1 and mi == MoeInitMode.WARM_RESIDUAL
+        if lk != LossKind.LAPLACE or use_warm:
+            arch = replace(
+                arch,
+                loss_kind=str(lk),
+                student_t_df=float(args.student_t_df),
+                moe_init=str(mi) if use_warm else "cold",
+                unit_gate_top1=bool(use_warm and arch.top_k == 1),
+            )
+        ds = load_shards(
+            args.data_dir, profile, family, allow_holdout=False, strict=args.strict,
+            afds_kind=afds_kind, max_samples=args.max_train_samples,
+        )
         val_samples = list(ds.val)
         skip_counts = dict(ds.skip_counts)
         coverage = dict(ds.valid_mask_coverage)
@@ -795,6 +2013,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             vds = load_shards(
                 args.val_dir, profile, family,
                 allow_holdout=False, strict=args.strict, force_split="val",
+                afds_kind=afds_kind, max_samples=args.max_val_samples,
             )
             val_samples.extend(vds.val)
             for k, v in vds.skip_counts.items():
@@ -840,9 +2059,53 @@ def main(argv: Sequence[str] | None = None) -> int:
             quant_mode=quant_mode,
             moe_aux_weight=args.moe_aux_weight,
             seed=args.seed,
+            depth_policy=depth_pol,
+            rel_aux_weight=args.rel_aux_weight,
+            loss_kind=lk,
+            student_t_df=args.student_t_df,
+            moe_init=mi,
+            moe_warmup_frac=args.moe_warmup_frac,
+            moe_anchor_l2=args.moe_anchor_l2,
         )
 
-        raw_afqw, qlayers = encode_afqw(profile, arch, quant_mode, fp_layers)
+        cal = SigmaCalibration(
+        mode=SigmaCalMode.NONE,
+        loss_kind=str(lk),
+        student_t_df=float(args.student_t_df),
+        mad_factor=student_t_mad_factor(float(args.student_t_df)) if lk == LossKind.STUDENT_T else 1.0,
+    )
+        eval_set = val_samples if val_samples else ds.train
+        eval_split = "val" if val_samples else "train_fallback"
+        if val_samples and cal_mode != SigmaCalMode.NONE:
+            val_sel, val_eval = split_val_by_group(val_samples)
+            if val_sel and val_eval:
+                _, ql_pre = encode_afqw(profile, arch, quant_mode, fp_layers)
+                q_pre = {k: v.dequantize() for k, v in ql_pre.items()}
+                fit_pool = val_sel
+                if depth_pol != DepthPolicy.ALL:
+                    met_pool = [
+                        s for s in val_sel
+                        if s.depth_kind in (int(DepthKind.METRIC_NATIVE), int(DepthKind.TEACHER_METRIC))
+                    ]
+                    if len(met_pool) >= 8:
+                        fit_pool = met_pool
+                sel_errs, sel_bs = [], []
+                for s in fit_pool:
+                    if s.valid_mask & ValidMask.DEFOCUS:
+                        yp = forward_reference(arch, q_pre, s.features)[0]
+                        ls = max(LOG_SIGMA_MIN, min(LOG_SIGMA_MAX, yp[1]))
+                        sel_errs.append(abs(yp[0] - s.defocus_norm) * arch.defocus_scale_um)
+                        sel_bs.append(math.exp(ls) * arch.defocus_scale_um)
+                cal = fit_sigma_calibration(
+                    sel_errs, sel_bs, mode=cal_mode, loss_kind=lk,
+                    student_t_df=args.student_t_df, fit_split="val_sel",
+                )
+                eval_set = val_eval
+                eval_split = "val_eval"
+            else:
+                warnings.append("fewer than 2 val groups; skipping sigma calibration to keep val_eval untouched")
+
+        raw_afqw, qlayers = encode_afqw(profile, arch, quant_mode, fp_layers, calibration=cal)
         weights_path = args.out_dir / "model.afqw"
         atomic_write_bytes(weights_path, raw_afqw)
         weights_sha = hashlib.sha256(raw_afqw).hexdigest()
@@ -853,10 +2116,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         q_layers_mem = {k: v.dequantize() for k, v in qlayers.items()}
         q_layers_disk = reloaded.dequantized_layers()
 
-        eval_set = val_samples if val_samples else ds.train
-        eval_split = "val" if val_samples else "train_fallback"
         metrics_fp, fp_preds = evaluate_layers(arch, fp_layers, eval_set)
         metrics_q, q_preds = evaluate_layers(arch, q_layers_mem, eval_set)
+        metrics_q_cal, _ = evaluate_layers(arch, q_layers_mem, eval_set, calibration=reloaded.calibration)
+        eval_dk1 = [s for s in eval_set if s.depth_kind == int(DepthKind.METRIC_NATIVE)]
+        metrics_fp_dk1, _ = evaluate_layers(arch, fp_layers, eval_dk1)
+        metrics_q_dk1, _ = evaluate_layers(arch, q_layers_mem, eval_dk1, calibration=reloaded.calibration)
         _, disk_preds = evaluate_layers(arch, q_layers_disk, eval_set[: min(16, len(eval_set))])
         parity_max = max(
             (abs(a - b) for pa, pb in zip(q_preds[: len(disk_preds)], disk_preds) for a, b in zip(pa, pb)),
@@ -878,6 +2143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "seed": args.seed,
             "arch": arch.to_dict(),
             "input_shape": input_shape_descriptor(profile, family),
+            "calibration": cal.to_dict(),
             "weights_sha256": weights_sha,
             "quant_error": q_err,
         }
@@ -931,8 +2197,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "obs_leakage_checked": checked,
             "holdout_accessed": False,
             "loss_history": history,
+            "depth_policy": str(depth_pol),
+            "loss_kind": str(lk),
+            "moe_init": str(mi) if arch.is_moe else "dense",
+            "calibration": cal.to_dict(),
             "metrics_fp32": metrics_fp,
             "metrics_quant": metrics_q,
+            "metrics_quant_cal": metrics_q_cal,
+            "metrics_fp32_metric_dk1": metrics_fp_dk1,
+            "metrics_quant_cal_metric_dk1": metrics_q_dk1,
             "quant_error": q_err,
             "reload_parity_max_abs_diff": parity_max,
             "weights_path": str(weights_path),

@@ -26,8 +26,8 @@ License: MIT OR Apache-2.0.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass, replace
-from enum import IntFlag, StrEnum
+from dataclasses import asdict, dataclass, field, replace
+from enum import IntEnum, IntFlag, StrEnum
 import hashlib
 import json
 import math
@@ -38,7 +38,7 @@ import re
 import struct
 import sys
 import tomllib
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 import zlib
 
 sys.dont_write_bytecode = True
@@ -183,6 +183,390 @@ class SkipReason(StrEnum):
     SHAPE_MISMATCH = "shape_mismatch"
 
 
+class DepthKind(IntEnum):
+    """Per-sample depth provenance matching ``af/data/src/types.rs::DepthKind``."""
+
+    NONE = 0
+    METRIC_NATIVE = 1
+    RELATIVE_ONLY = 2
+    TEACHER_METRIC = 3
+
+
+class DepthPolicy(StrEnum):
+    """Training-time ``DepthKind`` supervision policy (never drops eval slices)."""
+
+    ALL = "all"
+    METRIC_ONLY = "metric_only"
+    METRIC_PLUS_REL_AUX = "metric_plus_rel_aux"
+
+
+class LossKind(StrEnum):
+    """Heteroscedastic defocus regression loss family."""
+
+    LAPLACE = "laplace"
+    STUDENT_T = "student_t"
+
+
+class SigmaCalMode(StrEnum):
+    """Post-hoc ``val_sel`` uncertainty calibration mode."""
+
+    NONE = "none"
+    TEMP = "temp"
+    ISOTONIC = "isotonic"
+
+
+class MoeInitMode(StrEnum):
+    """Sparse-MoE initialization and training schedule."""
+
+    COLD = "cold"
+    WARM_RESIDUAL = "warm_residual"
+
+
+class ArchKind(StrEnum):
+    """Model architecture family for ``train.py`` and ``AFQW v1``."""
+
+    MLP = "mlp"
+    PHYSICS_RES = "physics_res"
+
+
+# Non-phase columns of AFDSHD01 scalar[0..26]; strictly drops pdaf_enabled=17,
+# lag_step_um=21, tap_noise_sigma=22, lr_asymmetry=23, sat_fraction=24,
+# valid_ring_slots=25.
+AFDS_NON_PHASE_SCALAR_COLS: tuple[int, ...] = (
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 19, 20,
+)
+AFDS_PHASE_SCALAR_COLS: tuple[int, ...] = (17, 21, 22, 23, 24, 25)
+AFDS_KINDS: tuple[str, ...] = ("split_pupil", "defocus2", "defocus3", "scenenet")
+ECE_QUANTILES: tuple[float, ...] = tuple(i / 20.0 for i in range(1, 20))
+SIGMA_CAL_MIN_SCALE = 0.1
+SIGMA_CAL_MAX_SCALE = 10.0
+
+
+def depth_kind_masks_scalar(
+    depth_kind: int,
+    policy: DepthPolicy | str,
+    *,
+    include_teacher: bool = True,
+) -> tuple[bool, bool]:
+    """Return ``(metric_ok, rel_aux_ok)`` for one sample's ``DepthKind``."""
+    pol = DepthPolicy(policy)
+    if pol == DepthPolicy.ALL:
+        return True, False
+    is_metric = depth_kind == int(DepthKind.METRIC_NATIVE) or (
+        include_teacher and depth_kind == int(DepthKind.TEACHER_METRIC)
+    )
+    if pol == DepthPolicy.METRIC_ONLY:
+        return is_metric, False
+    return is_metric, depth_kind == int(DepthKind.RELATIVE_ONLY)
+
+
+def depth_kind_masks_np(
+    np: Any,
+    depth_kind: Any,
+    policy: DepthPolicy | str,
+    *,
+    include_teacher: bool = True,
+) -> tuple[Any, Any]:
+    """Vectorized ``(metric_mask, rel_aux_mask)`` boolean arrays for ``DepthKind``."""
+    pol = DepthPolicy(policy)
+    dk = np.asarray(depth_kind, dtype=np.int32)
+    if pol == DepthPolicy.ALL:
+        return np.ones(dk.shape, dtype=bool), np.zeros(dk.shape, dtype=bool)
+    is_metric = dk == int(DepthKind.METRIC_NATIVE)
+    if include_teacher:
+        is_metric = is_metric | (dk == int(DepthKind.TEACHER_METRIC))
+    if pol == DepthPolicy.METRIC_ONLY:
+        return is_metric, np.zeros(dk.shape, dtype=bool)
+    return is_metric, dk == int(DepthKind.RELATIVE_ONLY)
+
+
+def student_t_log_norm(df: float) -> float:
+    """Exact additive normalizing constant ``-log C(df)`` of Student-t(df, 0, 1)."""
+    if not math.isfinite(df) or df <= 1.0:
+        raise ValueError(f"student_t df must be finite and > 1.0 (got {df})")
+    return (
+        math.lgamma(0.5 * df)
+        - math.lgamma(0.5 * (df + 1.0))
+        + 0.5 * math.log(df * math.pi)
+    )
+
+
+def student_t_mad_factor(df: float) -> float:
+    """Exact ``E[|T|]`` for ``T ~ Student-t(df, 0, 1)`` (``df > 1``; equals 1 at ``df=4``)."""
+    if not math.isfinite(df) or df <= 1.0:
+        raise ValueError(f"student_t df must be finite and > 1.0 (got {df})")
+    log_f = (
+        math.log(2.0)
+        + 0.5 * math.log(df / math.pi)
+        + math.lgamma(0.5 * (df + 1.0))
+        - math.log(df - 1.0)
+        - math.lgamma(0.5 * df)
+    )
+    return math.exp(log_f)
+
+
+def pava_isotonic(values: Sequence[float], weights: Sequence[float] | None = None) -> list[float]:
+    """Exact weighted Pool-Adjacent-Violators non-decreasing regression (stdlib)."""
+    n = len(values)
+    if n == 0:
+        return []
+    ws = [1.0] * n if weights is None else [max(float(w), 1e-12) for w in weights]
+    if len(ws) != n:
+        raise ValueError(f"weights len {len(ws)} != values len {n}")
+    blocks: list[list[float]] = []  # [weighted_sum, weight_sum, count]
+    for v, w in zip(values, ws):
+        fv = float(v)
+        if not math.isfinite(fv) or not math.isfinite(w):
+            raise ValueError("pava_isotonic requires finite values and weights")
+        blocks.append([fv * w, w, 1.0])
+        while len(blocks) >= 2 and (blocks[-2][0] / blocks[-2][1]) > (blocks[-1][0] / blocks[-1][1]):
+            b = blocks.pop()
+            blocks[-1][0] += b[0]
+            blocks[-1][1] += b[1]
+            blocks[-1][2] += b[2]
+    out: list[float] = []
+    for sw, w, cnt in blocks:
+        out.extend([sw / w] * int(cnt))
+    return out
+
+
+@dataclass(frozen=True)
+class SigmaCalibration:
+    """Monotone post-hoc uncertainty calibrator fit strictly on ``val_sel``."""
+
+    mode: SigmaCalMode = SigmaCalMode.NONE
+    temp: float = 1.0
+    log_b_knots: tuple[float, ...] = ()
+    log_b_cal_knots: tuple[float, ...] = ()
+    n_fit: int = 0
+    loss_kind: str = "laplace"
+    student_t_df: float = 4.0
+    mad_factor: float = 1.0
+    fit_split: str = "val_sel"
+
+    def validate(self) -> None:
+        if not isinstance(self.mode, SigmaCalMode):
+            raise ValueError(f"invalid calibration mode: {self.mode!r}")
+        LossKind(self.loss_kind)
+        low_sp = self.fit_split.strip().lower()
+        if "holdout" in low_sp or low_sp in ("test", "val_eval", "corpus_holdout"):
+            raise OracleLeakageError(f"calibration must not be fit on split {self.fit_split!r}")
+        if not math.isfinite(self.temp) or self.temp <= 0.0:
+            raise ValueError(f"calibration temp must be finite and > 0 (got {self.temp})")
+        if not math.isfinite(self.mad_factor) or self.mad_factor <= 0.0:
+            raise ValueError(f"calibration mad_factor must be finite and > 0 (got {self.mad_factor})")
+        if not math.isfinite(self.student_t_df) or self.student_t_df <= 1.0:
+            raise ValueError(f"calibration student_t_df must be > 1 (got {self.student_t_df})")
+        if self.n_fit < 0:
+            raise ValueError(f"calibration n_fit must be >= 0 (got {self.n_fit})")
+        if len(self.log_b_knots) != len(self.log_b_cal_knots):
+            raise ValueError("calibration knot arrays must have equal length")
+        if self.mode == SigmaCalMode.ISOTONIC and self.log_b_knots:
+            if len(self.log_b_knots) < 2:
+                raise ValueError("isotonic calibration requires >= 2 knots when present")
+            for i in range(len(self.log_b_knots)):
+                if not (math.isfinite(self.log_b_knots[i]) and math.isfinite(self.log_b_cal_knots[i])):
+                    raise ValueError("isotonic calibration knots must be finite")
+                if i > 0 and self.log_b_knots[i] <= self.log_b_knots[i - 1]:
+                    raise ValueError("isotonic log_b_knots must be strictly increasing")
+                if i > 0 and self.log_b_cal_knots[i] + 1e-12 < self.log_b_cal_knots[i - 1]:
+                    raise ValueError("isotonic log_b_cal_knots must be non-decreasing")
+
+    def apply_scalar(self, b_um: float) -> float:
+        """Map a positive Laplace-MAD-equivalent scale ``b_um`` to calibrated ``b_cal_um``."""
+        b = max(float(b_um), 1e-3)
+        if self.mode == SigmaCalMode.NONE:
+            return b
+        if self.mode == SigmaCalMode.TEMP or len(self.log_b_knots) < 2:
+            return max(b * self.temp, 1e-3)
+        x = math.log(b)
+        xs, ys = self.log_b_knots, self.log_b_cal_knots
+        if x <= xs[0]:
+            y = ys[0] + (x - xs[0])
+        elif x >= xs[-1]:
+            y = ys[-1] + (x - xs[-1])
+        else:
+            lo, hi = 0, len(xs) - 1
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if xs[mid] <= x:
+                    lo = mid
+                else:
+                    hi = mid
+            t = (x - xs[lo]) / (xs[hi] - xs[lo])
+            y = ys[lo] + t * (ys[hi] - ys[lo])
+        return max(math.exp(y), 1e-3)
+
+    def apply_np(self, np: Any, b_um: Any) -> Any:
+        """Vectorized monotone calibration of ``b_um`` (matches ``apply_scalar``)."""
+        b = np.maximum(np.asarray(b_um, dtype=np.float64), 1e-3)
+        if self.mode == SigmaCalMode.NONE:
+            return b
+        if self.mode == SigmaCalMode.TEMP or len(self.log_b_knots) < 2:
+            return np.maximum(b * float(self.temp), 1e-3)
+        x = np.log(b)
+        xs = np.asarray(self.log_b_knots, dtype=np.float64)
+        ys = np.asarray(self.log_b_cal_knots, dtype=np.float64)
+        y = np.interp(x, xs, ys)
+        y = np.where(x < xs[0], ys[0] + (x - xs[0]), y)
+        y = np.where(x > xs[-1], ys[-1] + (x - xs[-1]), y)
+        return np.maximum(np.exp(y), 1e-3)
+
+    def to_dict(self) -> dict[str, Any]:
+        self.validate()
+        return {
+            "mode": str(self.mode),
+            "temp": float(self.temp),
+            "log_b_knots": [float(v) for v in self.log_b_knots],
+            "log_b_cal_knots": [float(v) for v in self.log_b_cal_knots],
+            "n_fit": int(self.n_fit),
+            "loss_kind": str(self.loss_kind),
+            "student_t_df": float(self.student_t_df),
+            "mad_factor": float(self.mad_factor),
+            "fit_split": str(self.fit_split),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SigmaCalibration:
+        if not isinstance(data, Mapping):
+            raise ValueError("calibration metadata must be a JSON object")
+        cal = cls(
+            mode=SigmaCalMode(str(data.get("mode", "none"))),
+            temp=float(data.get("temp", 1.0)),
+            log_b_knots=tuple(float(v) for v in data.get("log_b_knots", ())),
+            log_b_cal_knots=tuple(float(v) for v in data.get("log_b_cal_knots", ())),
+            n_fit=int(data.get("n_fit", 0)),
+            loss_kind=str(data.get("loss_kind", "laplace")),
+            student_t_df=float(data.get("student_t_df", 4.0)),
+            mad_factor=float(data.get("mad_factor", 1.0)),
+            fit_split=str(data.get("fit_split", "val_sel")),
+        )
+        cal.validate()
+        return cal
+
+
+def fit_sigma_calibration(
+    abs_err_um: Sequence[float],
+    b_raw_um: Sequence[float],
+    *,
+    mode: SigmaCalMode | str = SigmaCalMode.TEMP,
+    loss_kind: LossKind | str = LossKind.LAPLACE,
+    student_t_df: float = 4.0,
+    max_bins: int = 16,
+    prior_weight: float = 16.0,
+    fit_split: str = "val_sel",
+) -> SigmaCalibration:
+    """Fit 1-param Laplace temperature or PAVA-isotonic ``b_cal(b_raw)`` on ``val_sel``."""
+    cmode = SigmaCalMode(mode)
+    lk = str(LossKind(loss_kind))
+    mad_f = student_t_mad_factor(student_t_df) if lk == str(LossKind.STUDENT_T) else 1.0
+    pairs = [
+        (max(float(b), 1e-3), max(float(e), 0.0))
+        for e, b in zip(abs_err_um, b_raw_um)
+        if math.isfinite(float(e)) and math.isfinite(float(b))
+    ]
+    n = len(pairs)
+    if cmode == SigmaCalMode.NONE or n == 0:
+        cal = SigmaCalibration(
+            mode=cmode if n > 0 else SigmaCalMode.NONE,
+            temp=1.0,
+            n_fit=n,
+            loss_kind=lk,
+            student_t_df=float(student_t_df),
+            mad_factor=mad_f,
+            fit_split=fit_split,
+        )
+        cal.validate()
+        return cal
+
+    mean_z = math.fsum(e / b for b, e in pairs) / n
+    temp = max(SIGMA_CAL_MIN_SCALE, min(SIGMA_CAL_MAX_SCALE, mean_z))
+    if cmode == SigmaCalMode.TEMP or n < 32:
+        cal = SigmaCalibration(
+            mode=cmode,
+            temp=temp,
+            n_fit=n,
+            loss_kind=lk,
+            student_t_df=float(student_t_df),
+            mad_factor=mad_f,
+            fit_split=fit_split,
+        )
+        cal.validate()
+        return cal
+
+    pairs.sort(key=lambda be: be[0])
+    n_bins = min(max(2, int(max_bins)), max(4, n // 64))
+    xs_raw: list[float] = []
+    ys_raw: list[float] = []
+    ws_raw: list[float] = []
+    for bi in range(n_bins):
+        s0 = (bi * n) // n_bins
+        s1 = ((bi + 1) * n) // n_bins
+        if s1 <= s0:
+            continue
+        chunk = pairs[s0:s1]
+        cnt = float(len(chunk))
+        mean_lb = math.fsum(math.log(b) for b, _ in chunk) / cnt
+        mean_b = math.exp(mean_lb)
+        # Empirical-Bayes shrinkage toward global Laplace MLE temp * b_bin.
+        sum_e = math.fsum(e for _, e in chunk)
+        shrunk_b = (sum_e + prior_weight * temp * mean_b) / (cnt + prior_weight)
+        xs_raw.append(mean_lb)
+        ys_raw.append(max(shrunk_b, 1e-3))
+        ws_raw.append(cnt)
+
+    # Merge near-duplicate log_b centers so knots are strictly increasing.
+    xs: list[float] = []
+    ys: list[float] = []
+    ws: list[float] = []
+    for x, y, w in zip(xs_raw, ys_raw, ws_raw):
+        if xs and x - xs[-1] < 1e-4:
+            tw = ws[-1] + w
+            xs[-1] = (xs[-1] * ws[-1] + x * w) / tw
+            ys[-1] = (ys[-1] * ws[-1] + y * w) / tw
+            ws[-1] = tw
+        else:
+            xs.append(x)
+            ys.append(y)
+            ws.append(w)
+
+    if len(xs) < 2:
+        cal = SigmaCalibration(
+            mode=SigmaCalMode.ISOTONIC,
+            temp=temp,
+            n_fit=n,
+            loss_kind=lk,
+            student_t_df=float(student_t_df),
+            mad_factor=mad_f,
+            fit_split=fit_split,
+        )
+        cal.validate()
+        return cal
+
+    lo_d = math.log(SIGMA_CAL_MIN_SCALE)
+    hi_d = math.log(SIGMA_CAL_MAX_SCALE)
+    iso_b = pava_isotonic(ys, ws)
+    clamped_ly = [max(x + lo_d, min(x + hi_d, math.log(max(yb, 1e-3)))) for x, yb in zip(xs, iso_b)]
+    iso_ly = pava_isotonic(clamped_ly, ws)
+    # Enforce exact non-decreasing float64 monotonicity (guard 1-ULP division rounding).
+    for i in range(1, len(iso_ly)):
+        if iso_ly[i] < iso_ly[i - 1]:
+            iso_ly[i] = iso_ly[i - 1]
+    cal = SigmaCalibration(
+        mode=SigmaCalMode.ISOTONIC,
+        temp=temp,
+        log_b_knots=tuple(xs),
+        log_b_cal_knots=tuple(iso_ly),
+        n_fit=n,
+        loss_kind=lk,
+        student_t_df=float(student_t_df),
+        mad_factor=mad_f,
+        fit_split=fit_split,
+    )
+    cal.validate()
+    return cal
+
+
 ALLOWED_OBS_KEYS = frozenset({
     "phase_l",
     "phase_r",
@@ -219,7 +603,7 @@ FORBIDDEN_ORACLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-HOLDOUT_SPLIT_NAMES = frozenset({"holdout", "locked_holdout", "test_holdout"})
+HOLDOUT_SPLIT_NAMES = frozenset({"holdout", "corpus_holdout", "locked_holdout", "test_holdout"})
 TRAIN_SPLIT_NAMES = frozenset({"train", "corpus_train"})
 VAL_SPLIT_NAMES = frozenset({"val", "corpus_val", "validation"})
 
@@ -1517,6 +1901,9 @@ class AfSample:
     subj_box: tuple[float, float, float, float]
     teacher_defocus_norm: float
     teacher_sigma_norm: float
+    depth_kind: int = int(DepthKind.METRIC_NATIVE)
+    group_hash: int = 0
+    nom_opt_norm: float = 0.0
 
 
 @dataclass
@@ -1663,8 +2050,23 @@ def _parse_record(
         return SkipReason.MISSING_REQUIRED_LABEL
 
     norm_split = "train" if split in TRAIN_SPLIT_NAMES else ("val" if split in VAL_SPLIT_NAMES else split)
+    meta_obj = rec.get("meta") if isinstance(rec.get("meta"), dict) else {}
+    raw_dk = rec.get("depth_kind", meta_obj.get("depth_kind", int(DepthKind.METRIC_NATIVE)))
+    if isinstance(raw_dk, bool) or not isinstance(raw_dk, int) or raw_dk not in (0, 1, 2, 3):
+        return SkipReason.INVALID_SCHEMA
+    sid = str(rec.get("sample_id", ""))
+    raw_gh = rec.get("group_hash", meta_obj.get("group_hash"))
+    if isinstance(raw_gh, int) and not isinstance(raw_gh, bool) and raw_gh >= 0:
+        gh = raw_gh & ((1 << 64) - 1)
+    else:
+        gid = str(rec.get("group_id", meta_obj.get("group_id", sid)))
+        gh = int.from_bytes(hashlib.sha256(gid.encode("utf-8")).digest()[:8], "little")
+    cmd_v = _finite_float(obs.get("commanded_step", obs.get("commanded_pulse", 0.0))) or 0.0
+    mdir_v = _finite_float(obs.get("motor_dir", 1.0))
+    lash_off = 0.0 if (mdir_v is None or mdir_v >= 0.0) else float(profile.lens.actuator.backlash_steps)
+    nom_opt_norm = ((cmd_v + lash_off) * profile.lens.um_per_step) / scale
     return AfSample(
-        sample_id=str(rec.get("sample_id", "")),
+        sample_id=sid,
         split=norm_split,
         valid_mask=mask,
         features=feats,
@@ -1675,6 +2077,9 @@ def _parse_record(
         subj_box=subj_box,
         teacher_defocus_norm=t_def,
         teacher_sigma_norm=t_sig,
+        depth_kind=int(raw_dk),
+        group_hash=gh,
+        nom_opt_norm=float(nom_opt_norm),
     )
 
 
@@ -1717,8 +2122,10 @@ def load_shards(
     allow_holdout: bool = False,
     strict: bool = False,
     force_split: str | None = None,
+    afds_kind: str | None = None,
+    max_samples: int | None = None,
 ) -> LoadedDataset:
-    """Load `.jsonl` (and optional `.npz`) shards with typed `SkipReason` logging."""
+    """Load ``.jsonl``, ``.npz``, and ``AFDSHD01`` (``.afds``) shards with typed ``SkipReason`` logging."""
     if not data_dir.is_dir():
         raise FileNotFoundError(f"data directory not found: {data_dir}")
 
@@ -1749,7 +2156,11 @@ def load_shards(
         if not isinstance(entries, list):
             raise ValueError("corpus_manifest.json 'shards' must be a list")
         for entry in entries:
-            rel = entry.get("path") or entry.get("file") if isinstance(entry, dict) else entry
+            rel = (
+                (entry.get("path") or entry.get("file") or entry.get("rel_path"))
+                if isinstance(entry, dict)
+                else entry
+            )
             if not isinstance(rel, str):
                 skips[SkipReason.INVALID_SCHEMA.value] += 1
                 continue
@@ -1770,7 +2181,7 @@ def load_shards(
     else:
         shard_paths = sorted(
             p for p in data_dir.rglob("*")
-            if p.is_file() and p.suffix in (".jsonl", ".npz")
+            if p.is_file() and p.suffix in (".jsonl", ".npz", ".afds")
         )
 
     train: list[AfSample] = []
@@ -1778,11 +2189,14 @@ def load_shards(
     shards_read = 0
     checked = 0
 
-    def ingest(rec: Any) -> None:
+    def ingest(rec: Any, *, rec_bit_map: Mapping[str, int] | None = None) -> None:
         nonlocal checked
         if isinstance(rec, dict) and isinstance(rec.get("obs"), dict):
             checked += 1
-        res = _parse_record(rec, profile, family, bit_map, allow_holdout=allow_holdout)
+        res = _parse_record(
+            rec, profile, family, rec_bit_map if rec_bit_map is not None else bit_map,
+            allow_holdout=allow_holdout,
+        )
         if isinstance(res, SkipReason):
             skips[res.value] += 1
             return
@@ -1795,7 +2209,36 @@ def load_shards(
         else:
             train.append(res)
 
+    want_afds_kind = afds_kind or default_afds_kind_for_family(family, profile)
     for sp in shard_paths:
+        if max_samples is not None and (len(train) + len(val)) >= max_samples:
+            break
+        if sp.suffix == ".afds":
+            if not allow_holdout:
+                assert_not_holdout_path(sp)
+            try:
+                rem = None if max_samples is None else max(0, max_samples - (len(train) + len(val)))
+                recs, matched = _iter_afds_records(
+                    sp, profile, family, want_kind=want_afds_kind,
+                    allow_holdout=allow_holdout, max_records=rem,
+                )
+            except OracleLeakageError:
+                raise
+            except ImportError:
+                skips[SkipReason.CORRUPT_SHARD.value] += 1
+                warnings.append(f"skipped .afds shard {sp.name}: optional dependency 'numpy' not installed")
+                continue
+            except (OSError, ValueError, KeyError, struct.error, json.JSONDecodeError) as exc:
+                skips[SkipReason.CORRUPT_SHARD.value] += 1
+                warnings.append(f"skipped corrupt .afds shard {sp.name}: {exc}")
+                continue
+            if not matched:
+                continue
+            shards_read += 1
+            for rec in recs:
+                ingest(rec, rec_bit_map=DEFAULT_VALID_MASK_BITS)
+            continue
+
         if sp.suffix == ".npz":
             try:
                 recs = _iter_npz_records(sp)
@@ -1852,8 +2295,1622 @@ def load_shards(
 
 
 # ---------------------------------------------------------------------------
+# Native AFDSHD01 streaming & physics-informed residual feature extraction
+# ---------------------------------------------------------------------------
+
+# 33-node symmetric non-uniform defocus grid (um) for amplitude-marginalized
+# dual-band Lorentzian DfD profile likelihood (dense near 0, wide to +-1200 um).
+DFD_LORENTZ_GRID_UM: tuple[float, ...] = (
+    -1200.0, -900.0, -680.0, -520.0, -400.0, -310.0, -240.0, -185.0,
+    -140.0, -105.0, -75.0, -52.0, -34.0, -20.0, -10.0, -4.0, 0.0,
+    4.0, 10.0, 20.0, 34.0, 52.0, 75.0, 105.0, 140.0, 185.0,
+    240.0, 310.0, 400.0, 520.0, 680.0, 900.0, 1200.0,
+)
+SCENE_DEFAULT_PRIOR_DEPTH_M = 2.0
+
+
+def import_af_dataset() -> Any:
+    """Lazily import ``af/data/python/af_dataset.py`` (requires ``numpy`` only)."""
+    py_dir = str(REPO_ROOT / "af" / "data" / "python")
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    import af_dataset  # type: ignore[import-not-found]
+    return af_dataset
+
+
+def assert_not_holdout_path(path: str | Path, *, split: str | None = None) -> None:
+    """Fail closed if a split name or raw/resolved path touches sealed holdout."""
+    if split is not None:
+        low = split.strip().lower()
+        if low in HOLDOUT_SPLIT_NAMES or "holdout" in low:
+            raise OracleLeakageError(f"refusing to access sealed split {split!r}")
+    p = Path(path)
+    for part in (*p.parts, *p.resolve(strict=False).parts):
+        lp = part.lower()
+        if lp in HOLDOUT_SPLIT_NAMES or "holdout" in lp:
+            raise OracleLeakageError(f"refusing to access sealed holdout path: {path}")
+
+
+def default_afds_kind_for_family(family: ModelFamily, profile: CameraProfile) -> str:
+    """Map a canonical ``ModelFamily`` to its default ``AFDSHD01`` shard kind."""
+    if family == ModelFamily.SPLIT_PUPIL:
+        return "split_pupil"
+    if family == ModelFamily.DEFOCUS:
+        return "defocus3"
+    if family == ModelFamily.SCENE:
+        return "scenenet"
+    return "split_pupil" if profile.has_phase else "defocus3"
+
+
+def has_afds_shards(data_dir: Path) -> bool:
+    """Return True if ``data_dir`` contains an ``AFDSHD01`` manifest or ``.afds`` shard."""
+    if not data_dir.is_dir():
+        return False
+    mp = data_dir / "corpus_manifest.json"
+    if mp.is_file():
+        try:
+            doc = json.loads(mp.read_text("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        if isinstance(doc, dict):
+            if doc.get("schema") == "af_data_corpus_manifest_v1":
+                return True
+            for e in doc.get("shards", ()) if isinstance(doc.get("shards"), list) else ():
+                rel = (e.get("rel_path") or e.get("path") or e.get("file")) if isinstance(e, dict) else e
+                if isinstance(rel, str) and rel.endswith(".afds"):
+                    return True
+            return False
+    return next(data_dir.rglob("*.afds"), None) is not None
+
+
+def _iter_afds_records(
+    shard_path: Path,
+    profile: CameraProfile,
+    family: ModelFamily,
+    *,
+    want_kind: str,
+    allow_holdout: bool,
+    max_records: int | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Adapt one ``AFDSHD01`` shard into canonical ``_parse_record`` dicts for ``load_shards``."""
+    import numpy as np
+    ad = import_af_dataset()
+    reader = ad.AfShardReader(shard_path)
+    try:
+        sp_name = str(reader.split).strip().lower()
+        if not allow_holdout:
+            assert_not_holdout_path(shard_path, split=sp_name)
+        for obs_name in reader.header.get("obs_tensors", {}):
+            low = obs_name.lower()
+            if any(tok in low for tok in ad.FORBIDDEN_OBS_TOKENS):
+                raise OracleLeakageError(f"forbidden obs tensor {obs_name!r} in {shard_path}")
+        kind = str(reader.header.get("kind", ""))
+        if kind != want_kind:
+            return [], False
+        cam_id = str(reader.header.get("camera_id", profile.camera_id))
+        vm = np.array(reader.tensor("meta", "valid_mask"), copy=True)
+        dk = np.array(reader.tensor("meta", "depth_kind"), copy=True)
+        sh = np.array(reader.tensor("meta", "sample_hash"), copy=True)
+        gh = np.array(reader.tensor("meta", "group_hash"), copy=True)
+        n = int(vm.shape[0])
+        if max_records is not None:
+            n = min(n, max_records)
+        if n <= 0:
+            return [], True
+
+        recs: list[dict[str, Any]] = []
+        if kind == "split_pupil":
+            sc = np.array(reader.tensor("obs", "scalar")[:n], copy=True)
+            ls = np.array(reader.tensor("obs", "left_sum")[:n], copy=True)
+            rs = np.array(reader.tensor("obs", "right_sum")[:n], copy=True)
+            sm = np.array(reader.tensor("obs", "strip_meta")[:n], copy=True)
+            cd = np.array(reader.tensor("obs", "cdaf")[:n], copy=True)
+            gt = np.array(reader.tensor("gt", "target")[:n], copy=True)
+            for i in range(n):
+                vmi = int(vm[i])
+                if not (vmi & int(ad.ValidMask.DEFOCUS_TARGET)):
+                    continue
+                has_ph = bool(vmi & int(ad.ValidMask.PHASE_STRIPS))
+                stk = max(float(sm[i, 10]), 1.0)
+                clip_v = max(float(sm[i, 1]), 1.0)
+                inv = 1.0 / (stk * clip_v)
+                cmask = int(ValidMask.DEFOCUS)
+                if has_ph:
+                    cmask |= int(ValidMask.PHASE_OBS)
+                if vmi & int(ad.ValidMask.METRIC_DEPTH):
+                    cmask |= int(ValidMask.DEPTH_METRIC)
+                obs: dict[str, Any] = {
+                    "ev": float(sc[i, 0]),
+                    "iso": float(2.0 ** max(-4.0, min(20.0, float(sc[i, 1])))),
+                    "exposure_us": float(sc[i, 2]),
+                    "aperture_f": float(sc[i, 5]),
+                    "commanded_step": float(sc[i, 8]),
+                    "motor_dir": float(sc[i, 9]),
+                    "roi_norm": [float(sc[i, 10]), float(sc[i, 11])],
+                    "gyro_rad_s": float(math.hypot(float(sc[i, 12]), float(sc[i, 13]))),
+                    "coadded_frames": float(sc[i, 16]),
+                }
+                if has_ph:
+                    obs["phase_l"] = (ls[i].astype(np.float32).mean(axis=0) * inv).tolist()
+                    obs["phase_r"] = (rs[i].astype(np.float32).mean(axis=0) * inv).tolist()
+                if family == ModelFamily.MOE:
+                    obs["lv_luma"] = [[float(cd[i, 2])] * 4 for _ in range(4)]
+                    obs["cdaf_fv_hi"] = float(cd[i, 0])
+                    obs["cdaf_fv_lo"] = float(cd[i, 1])
+                    obs["cdaf_luma"] = float(cd[i, 2])
+                    obs["cdaf_noise_floor"] = float(cd[i, 3])
+                gt_d: dict[str, Any] = {"defocus_um": float(gt[i, 1])}
+                if cmask & int(ValidMask.DEPTH_METRIC):
+                    gt_d["depth_m"] = float(gt[i, 3])
+                recs.append({
+                    "sample_id": str(int(sh[i])), "split": sp_name, "camera_id": cam_id,
+                    "valid_mask": cmask, "depth_kind": int(dk[i]), "group_hash": int(gh[i]),
+                    "obs": obs, "gt": gt_d,
+                })
+        elif kind in ("defocus2", "defocus3"):
+            sc = np.array(reader.tensor("obs", "scalar_seq")[:n], copy=True)
+            cd = np.array(reader.tensor("obs", "cdaf_seq")[:n], copy=True)
+            lu = np.array(reader.tensor("obs", "roi_luma_seq")[:n], copy=True)
+            gt = np.array(reader.tensor("gt", "target")[:n], copy=True)
+            for i in range(n):
+                vmi = int(vm[i])
+                if not (vmi & int(ad.ValidMask.DEFOCUS_TARGET)):
+                    continue
+                cmask = int(ValidMask.DEFOCUS | ValidMask.DFD_PAIR)
+                if vmi & int(ad.ValidMask.METRIC_DEPTH):
+                    cmask |= int(ValidMask.DEPTH_METRIC)
+                frames = [(lu[i, t, ::4, ::6].astype(np.float32) / 255.0).tolist() for t in range(lu.shape[1])]
+                obs = {
+                    "lv_frames": frames,
+                    "cdaf_fv_hi": float(cd[i, -1, 0]),
+                    "cdaf_fv_lo": float(cd[i, -1, 1]),
+                    "cdaf_luma": float(cd[i, -1, 2]),
+                    "cdaf_noise_floor": float(cd[i, -1, 3]),
+                    "delta_step": float(sc[i, -1, 8] - sc[i, 0, 8]),
+                    "ev": float(sc[i, -1, 0]),
+                    "iso": float(2.0 ** max(-4.0, min(20.0, float(sc[i, -1, 1])))),
+                    "exposure_us": float(sc[i, -1, 2]),
+                    "aperture_f": float(sc[i, -1, 5]),
+                    "commanded_step": float(sc[i, -1, 8]),
+                    "motor_dir": float(sc[i, -1, 9]),
+                    "roi_norm": [float(sc[i, -1, 10]), float(sc[i, -1, 11])],
+                    "gyro_rad_s": float(math.hypot(float(sc[i, -1, 12]), float(sc[i, -1, 13]))),
+                    "coadded_frames": float(sc[i, -1, 16]),
+                }
+                gt_d = {"defocus_um": float(gt[i, 1])}
+                if cmask & int(ValidMask.DEPTH_METRIC):
+                    gt_d["depth_m"] = float(gt[i, 3])
+                recs.append({
+                    "sample_id": str(int(sh[i])), "split": sp_name, "camera_id": cam_id,
+                    "valid_mask": cmask, "depth_kind": int(dk[i]), "group_hash": int(gh[i]),
+                    "obs": obs, "gt": gt_d,
+                })
+        elif kind == "scenenet":
+            sc = np.array(reader.tensor("obs", "scalar")[:n], copy=True)
+            ycc = np.array(reader.tensor("obs", "ycc_128x96")[:n], copy=True)
+            rt = np.array(reader.tensor("gt", "roi_target")[:n], copy=True)
+            for i in range(n):
+                vmi = int(vm[i])
+                if not (vmi & int(ad.ValidMask.DEFOCUS_TARGET)):
+                    continue
+                cmask = int(ValidMask.DEFOCUS)
+                if vmi & int(ad.ValidMask.METRIC_DEPTH):
+                    cmask |= int(ValidMask.DEPTH_METRIC)
+                obs = {
+                    "lv_luma": (ycc[i, 0, ::12, ::16].astype(np.float32) / 255.0).tolist(),
+                    "ev": float(sc[i, 0]),
+                    "iso": float(2.0 ** max(-4.0, min(20.0, float(sc[i, 1])))),
+                    "exposure_us": float(sc[i, 2]) * 1000.0,
+                    "aperture_f": float(sc[i, 3]),
+                    "commanded_step": float(sc[i, 6]),
+                    "motor_dir": float(sc[i, 7]),
+                    "roi_norm": [float(sc[i, 8]), float(sc[i, 9])],
+                    "gyro_rad_s": float(math.hypot(float(sc[i, 10]), float(sc[i, 11]))),
+                    "coadded_frames": 1.0,
+                }
+                gt_d = {"defocus_um": float(rt[i, 3]) * float(profile.lens.um_per_step)}
+                if cmask & int(ValidMask.DEPTH_METRIC):
+                    gt_d["depth_m"] = float(rt[i, 0])
+                recs.append({
+                    "sample_id": str(int(sh[i])), "split": sp_name, "camera_id": cam_id,
+                    "valid_mask": cmask, "depth_kind": int(dk[i]), "group_hash": int(gh[i]),
+                    "obs": obs, "gt": gt_d,
+                })
+        return recs, True
+    finally:
+        reader.close()
+
+
+def _scale_afds_scalar26(np: Any, s: Any, *, phase_ok: bool) -> Any:
+    """Normalize ``AFDSHD01`` ``scalar[0..26]``; drops phase cols when ``not phase_ok``."""
+    sf = np.nan_to_num(s.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+    out = np.empty_like(sf)
+    out[..., 0] = sf[..., 0] / 10.0
+    out[..., 1] = sf[..., 1] / 10.0
+    out[..., 2] = np.log1p(np.maximum(sf[..., 2], 0.0)) / 10.0
+    out[..., 3] = np.log1p(np.maximum(sf[..., 3], 0.0)) / 5.0
+    out[..., 4] = np.log1p(np.maximum(sf[..., 4], 0.0)) / 5.0
+    out[..., 5] = sf[..., 5] / 8.0
+    out[..., 6] = sf[..., 6] / 8.0
+    out[..., 7] = sf[..., 7] / 50.0
+    out[..., 8] = sf[..., 8] / 200.0
+    out[..., 9] = sf[..., 9]
+    out[..., 10] = sf[..., 10] - 0.5
+    out[..., 11] = sf[..., 11] - 0.5
+    out[..., 12] = np.clip(sf[..., 12], -5.0, 5.0)
+    out[..., 13] = np.clip(sf[..., 13], -5.0, 5.0)
+    out[..., 14] = sf[..., 14] / 30.0
+    out[..., 15] = np.log1p(np.maximum(sf[..., 15], 0.0)) / 3.0
+    out[..., 16] = sf[..., 16] / 8.0
+    out[..., 17] = sf[..., 17]
+    out[..., 18] = sf[..., 18]
+    out[..., 19] = np.log1p(np.maximum(sf[..., 19], 0.0)) / 5.0
+    out[..., 20] = sf[..., 20] / 2500.0
+    out[..., 21] = sf[..., 21] / 50.0
+    out[..., 22] = np.log1p(np.maximum(sf[..., 22], 0.0))
+    out[..., 23] = np.clip(sf[..., 23], -2.0, 2.0)
+    out[..., 24] = np.clip(sf[..., 24], 0.0, 1.0)
+    out[..., 25] = sf[..., 25] / 8.0
+    if phase_ok:
+        return out
+    return out[..., list(AFDS_NON_PHASE_SCALAR_COLS)]
+
+
+def nominal_opt_rel_um_np(
+    np: Any,
+    cmd_rel_p: Any,
+    motor_dir: Any,
+    *,
+    um_per_step: float,
+    backlash_steps: float,
+) -> Any:
+    """Nominal optical extension (um) from causal ``(cmd, dir)`` + public profile lash.
+
+    Matches ``MotorDir::Near (+1) -> cmd``, ``MotorDir::Far (-1) -> cmd + lash``,
+    and applies exact leadscrew deadband ``clip(opt_{t-1}, cmd_t, cmd_t + lash)``
+    across ``[N, T]`` sequences (never reads per-sample plant tolerance).
+    """
+    cmd = cmd_rel_p.astype(np.float32, copy=False)
+    mdir = motor_dir.astype(np.float32, copy=False)
+    lash = max(0.0, float(backlash_steps))
+    if cmd.ndim == 1:
+        opt = cmd + np.where(mdir < 0.0, lash, 0.0).astype(np.float32)
+        return opt * np.float32(um_per_step)
+    out = np.empty_like(cmd, dtype=np.float32)
+    out[:, 0] = cmd[:, 0] + np.where(mdir[:, 0] < 0.0, lash, 0.0).astype(np.float32)
+    for t in range(1, cmd.shape[1]):
+        out[:, t] = np.clip(out[:, t - 1], cmd[:, t], cmd[:, t] + lash)
+    return out * np.float32(um_per_step)
+
+
+def _edge_grad_lap_sq_np(np: Any, img: Any) -> tuple[Any, Any, Any, Any]:
+    """Edge-padded (zero wraparound) ``(gx2, gy2, g2, lap2)`` over last two axes."""
+    pad_w = [(0, 0)] * (img.ndim - 2) + [(1, 1), (1, 1)]
+    p = np.pad(img, pad_w, mode="edge")
+    gx = 0.5 * (p[..., 1:-1, 2:] - p[..., 1:-1, :-2])
+    gy = 0.5 * (p[..., 2:, 1:-1] - p[..., :-2, 1:-1])
+    lap = p[..., :-2, 1:-1] + p[..., 2:, 1:-1] + p[..., 1:-1, :-2] + p[..., 1:-1, 2:] - 4.0 * img
+    gx2 = gx * gx
+    gy2 = gy * gy
+    return gx2, gy2, gx2 + gy2, lap * lap
+
+
+def _row_zncc_curve_np(
+    np: Any,
+    left: Any,
+    right: Any,
+    vl: Any,
+    vr: Any,
+    *,
+    max_lag: int,
+    var_n: Any,
+    sym_pad: int | None = None,
+) -> Any:
+    """Per-row zero-mean, clip-masked, noise-regularized ZNCC (``L[x-dl]`` vs ``R[x+dr]``).
+
+    Positive lag ``d`` means ``R`` is shifted right of ``L`` (``R[x+d] ~ L[x]``),
+    matching ``sim/camera/src/stats2d.rs`` and ``af/core/src/frontier.rs``.
+    """
+    n, _, width = left.shape
+    use_sym = sym_pad is not None and width >= 2 * sym_pad + 8 and max_lag <= 2 * sym_pad
+    out = np.zeros((n, 2 * max_lag + 1), dtype=np.float32)
+    for li, d in enumerate(range(-max_lag, max_lag + 1)):
+        if use_sym and sym_pad is not None:
+            dl = d // 2
+            dr = d - dl
+            zw = width - 2 * sym_pad
+            ls, rs = sym_pad - dl, sym_pad + dr
+            a, b = left[:, :, ls : ls + zw], right[:, :, rs : rs + zw]
+            w = vl[:, :, ls : ls + zw] * vr[:, :, rs : rs + zw]
+        else:
+            if d >= 0:
+                cnt = width - d
+                if cnt < 4:
+                    continue
+                a, b = left[:, :, :cnt], right[:, :, d:]
+                w = vl[:, :, :cnt] * vr[:, :, d:]
+            else:
+                cnt = width + d
+                if cnt < 4:
+                    continue
+                a, b = left[:, :, -d:], right[:, :, :cnt]
+                w = vl[:, :, -d:] * vr[:, :, :cnt]
+        ws = w.sum(axis=2, keepdims=True)
+        inv = 1.0 / np.maximum(ws, 1.0)
+        am = (a - (a * w).sum(axis=2, keepdims=True) * inv) * w
+        bm = (b - (b * w).sum(axis=2, keepdims=True) * inv) * w
+        num = (am * bm).sum(axis=(1, 2))
+        den_l = (am * am).sum(axis=(1, 2))
+        den_r = (bm * bm).sum(axis=(1, 2))
+        dof = np.maximum(ws.sum(axis=(1, 2)) - (ws[:, :, 0] > 0.5).sum(axis=1), 1.0)
+        reg = 0.5 * dof * var_n
+        denom = np.sqrt(np.maximum((den_l + reg) * (den_r + reg), 1e-20))
+        out[:, li] = np.clip(num / denom, -1.0, 1.0)
+    return out
+
+
+def _analyze_corr_curve_np(
+    np: Any,
+    curve: Any,
+    *,
+    lag_step_px: float,
+    k_pd: Any,
+    defocus_scale_um: float,
+    valid_mask: Any | None = None,
+) -> dict[str, Any]:
+    """Sub-pixel parabolic peak, curvature, PKR, periodicity, and soft-argmax cues."""
+    n, n_lags = curve.shape
+    center = (n_lags - 1) // 2
+    ar = np.arange(n)
+    vm = np.ones_like(curve, dtype=bool) if valid_mask is None else (valid_mask > 0.5)
+    any_v = vm.any(axis=1)
+    c_hi = np.where(vm, curve, -1e9)
+    c_lo = np.where(vm, curve, 1e9)
+    pk_i = np.argmax(c_hi, axis=1)
+    y0 = np.where(any_v, curve[ar, pk_i], 0.0).astype(np.float32)
+    min_y = np.where(any_v, c_lo.min(axis=1), 0.0).astype(np.float32)
+    im = np.maximum(pk_i - 1, 0)
+    ip = np.minimum(pk_i + 1, n_lags - 1)
+    at_edge = (pk_i == 0) | (pk_i == n_lags - 1) | (~vm[ar, im]) | (~vm[ar, ip])
+    ym = curve[ar, im]
+    yp = curve[ar, ip]
+    denom = ym - 2.0 * y0 + yp
+    ok_par = any_v & (~at_edge) & (denom < -1e-6)
+    sub = np.where(ok_par, np.clip(0.5 * (ym - yp) / np.where(ok_par, denom, -1.0), -0.5, 0.5), 0.0)
+    curv = np.where(ok_par, np.maximum(-denom, 0.0), 0.0).astype(np.float32)
+    disp_px = np.where(any_v, (pk_i.astype(np.float32) - float(center) + sub) * float(lag_step_px), 0.0)
+    mu_um = (disp_px * k_pd).astype(np.float32)
+
+    idx_grid = np.arange(n_lags)[None, :]
+    sup = np.where((np.abs(idx_grid - pk_i[:, None]) <= 2) | (~vm), -1e9, curve)
+    pk2_i = np.argmax(sup, axis=1)
+    pk2_raw = sup[ar, pk2_i]
+    has_pk2 = pk2_raw > -1e8
+    pk2_val = np.where(has_pk2, pk2_raw, min_y).astype(np.float32)
+    pk2_mu_um = np.where(
+        has_pk2, (pk2_i.astype(np.float32) - float(center)) * float(lag_step_px) * k_pd, mu_um
+    ).astype(np.float32)
+    span = np.maximum(y0 - min_y, 0.25)
+    pkr = np.where(any_v, np.clip((y0 - pk2_val) / span, 0.0, 1.0), 0.0).astype(np.float32)
+    pk2_ratio = np.clip(np.maximum(pk2_val, 0.0) / np.maximum(y0, 0.05), 0.0, 1.0).astype(np.float32)
+
+    if n_lags >= 3:
+        mid = curve[:, 1:-1]
+        thr = (min_y + 0.35 * np.maximum(y0 - min_y, 0.15))[:, None]
+        is_loc = (
+            vm[:, 1:-1]
+            & (mid >= curve[:, :-2])
+            & (mid >= curve[:, 2:])
+            & ((mid > curve[:, :-2]) | (mid > curve[:, 2:]))
+            & (mid > thr)
+        )
+        n_peaks = is_loc.sum(axis=1).astype(np.float32)
+    else:
+        n_peaks = np.zeros((n,), dtype=np.float32)
+
+    # Soft-argmax summary (beta = 10 on ZNCC in [-1, 1]).
+    logits = np.where(vm, 10.0 * (curve - y0[:, None]), -1e9)
+    ex = np.exp(np.clip(logits, -60.0, 0.0)) * vm.astype(np.float32)
+    probs = ex / np.maximum(ex.sum(axis=1, keepdims=True), 1e-12)
+    lags_px = (np.arange(n_lags, dtype=np.float32) - float(center)) * float(lag_step_px)
+    soft_px = (probs * lags_px[None, :]).sum(axis=1)
+    soft_var = np.maximum((probs * (lags_px[None, :] - soft_px[:, None]) ** 2).sum(axis=1), 0.0)
+    soft_mu_um = (soft_px * k_pd).astype(np.float32)
+    soft_std_um = (np.sqrt(soft_var) * k_pd).astype(np.float32)
+
+    cues = np.stack([
+        np.clip(mu_um / defocus_scale_um, -12.0, 12.0),
+        np.clip(y0, -1.0, 1.0),
+        np.clip(pk2_val, -1.0, 1.0),
+        np.clip(pk2_mu_um / defocus_scale_um, -12.0, 12.0),
+        pkr,
+        pk2_ratio,
+        np.clip(n_peaks / 8.0, 0.0, 2.0),
+        np.clip(curv, 0.0, 4.0),
+        at_edge.astype(np.float32),
+        np.clip(soft_mu_um / defocus_scale_um, -12.0, 12.0),
+        np.log1p(np.maximum(soft_std_um, 0.0)) / 6.0,
+        np.clip(sub, -0.5, 0.5),
+    ], axis=1).astype(np.float32)
+    return {
+        "mu_um": mu_um, "disp_px": disp_px, "pk_val": y0, "pkr": pkr,
+        "curv": curv, "at_edge": at_edge, "soft_std_um": soft_std_um,
+        "n_peaks": n_peaks, "cues": cues,
+    }
+
+
+def compute_multiscale_zncc_np(
+    np: Any,
+    left_sum: Any,
+    right_sum: Any,
+    left_clip: Any,
+    right_clip: Any,
+    strip_meta: Any,
+    *,
+    fallback_k_pd: Any,
+    defocus_scale_um: float,
+    include_spatial: bool = False,
+) -> dict[str, Any]:
+    """Multi-scale (B=1,2,4,8) per-row ZNCC cost volume, sub-tile cues, and anchor."""
+    ls_raw = np.nan_to_num(left_sum.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+    rs_raw = np.nan_to_num(right_sum.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+    n, n_rows, width = ls_raw.shape
+    sm = strip_meta.astype(np.int32, copy=False)
+    fb = np.broadcast_to(np.asarray(fallback_k_pd, dtype=np.float32), (n,))
+    k_pd = np.where(sm[:, 0] > 0, sm[:, 0].astype(np.float32) / 64.0, np.maximum(fb, 1.0))
+    stack_n = np.maximum(sm[:, 10].astype(np.float32), 1.0)
+    ls = ls_raw / stack_n[:, None, None]
+    rs = rs_raw / stack_n[:, None, None]
+
+    # Unpack little-endian u32 clip bitmasks [N, R, words] -> [N, R, W].
+    lc_bits = np.unpackbits(
+        np.ascontiguousarray(left_clip, dtype="<u4").view(np.uint8), axis=-1, bitorder="little"
+    )[..., :width].astype(np.float32)
+    rc_bits = np.unpackbits(
+        np.ascontiguousarray(right_clip, dtype="<u4").view(np.uint8), axis=-1, bitorder="little"
+    )[..., :width].astype(np.float32)
+
+    rpt_full = np.where(sm[:, 8] > 0, np.clip(sm[:, 8], 1, max(1, n_rows)), max(1, n_rows // 3))
+    rpt_act = np.where(sm[:, 9] > 0, np.minimum(sm[:, 9], rpt_full), rpt_full)
+    r_idx = np.arange(n_rows, dtype=np.int32)[None, :]
+    row_ok = (r_idx < 3 * rpt_full[:, None]) & ((r_idx % rpt_full[:, None]) < rpt_act[:, None])
+    in_box = sm[:, 3]
+    ty = np.minimum(r_idx // rpt_full[:, None], 2)
+    ty_ok = np.where(in_box[:, None] > 0, ((in_box[:, None] >> (3 * ty)) & 7) != 0, True)
+    sw = np.where(sm[:, 4] > 0, np.minimum(sm[:, 4], width), width)
+    col_ok = np.arange(width, dtype=np.int32)[None, :] < sw[:, None]
+    geom_ok = (row_ok & ty_ok)[:, :, None] & col_ok[:, None, :]
+    geom_f = geom_ok.astype(np.float32)
+    vl = (1.0 - lc_bits) * geom_f
+    vr = (1.0 - rc_bits) * geom_f
+
+    # Robust obs-only white-noise variance estimate from 2nd horizontal difference.
+    if width >= 5:
+        d2_l = ls[:, :, 2:] - 2.0 * ls[:, :, 1:-1] + ls[:, :, :-2]
+        d2_r = rs[:, :, 2:] - 2.0 * rs[:, :, 1:-1] + rs[:, :, :-2]
+        v2 = (vl[:, :, 2:] * vl[:, :, 1:-1] * vl[:, :, :-2] * vr[:, :, 2:] * vr[:, :, 1:-1] * vr[:, :, :-2]) > 0.5
+        d2_sq = 0.5 * (d2_l * d2_l + d2_r * d2_r)
+        # Median of chi2(2)/2 = ln(2) ~= 0.6931; Var(d2) = 6 * var_n.
+        d2_masked = np.where(v2, d2_sq, np.nan)
+        any_v2 = v2.any(axis=(1, 2))
+        med = np.zeros((n,), dtype=np.float32)
+        if np.any(any_v2):
+            med[any_v2] = np.nanmedian(d2_masked[any_v2], axis=(1, 2)).astype(np.float32)
+        var_n = np.maximum(med / (6.0 * 0.6931472), 1e-10).astype(np.float32)
+        gx = 0.5 * (ls[:, :, 2:] - ls[:, :, :-2])
+        gx_cnt = np.maximum(v2.sum(axis=(1, 2)).astype(np.float32), 1.0)
+        net_gx2 = np.maximum((gx * gx * v2).sum(axis=(1, 2)) - 0.5 * var_n * gx_cnt, 0.0)
+    else:
+        var_n = np.full((n,), 1e-6, dtype=np.float32)
+        net_gx2 = np.zeros((n,), dtype=np.float32)
+
+    def _box(arr: Any, mask: Any, bw: int) -> tuple[Any, Any]:
+        if bw == 1:
+            return arr, mask
+        m = width // bw
+        a = arr[:, :, : m * bw].reshape(n, n_rows, m, bw)
+        mk = mask[:, :, : m * bw].reshape(n, n_rows, m, bw)
+        ms = mk.sum(axis=3)
+        return (a * mk).sum(axis=3) / np.maximum(ms, 1.0), (ms >= max(1, bw // 2)).astype(np.float32)
+
+    # 4-scale cost volume: B=1 (+-24 px), B=2 (+-32 px), B=4 (+-48 px), B=8 (+-64 px).
+    l1, vl1, r1, vr1 = ls, vl, rs, vr
+    c1 = _row_zncc_curve_np(np, l1, r1, vl1, vr1, max_lag=24, var_n=var_n, sym_pad=12)
+    l2, vl2 = _box(ls, vl, 2)
+    r2, vr2 = _box(rs, vr, 2)
+    c2 = _row_zncc_curve_np(np, l2, r2, vl2, vr2, max_lag=16, var_n=var_n * 0.5)
+    l4, vl4 = _box(ls, vl, 4)
+    r4, vr4 = _box(rs, vr, 4)
+    c4 = _row_zncc_curve_np(np, l4, r4, vl4, vr4, max_lag=12, var_n=var_n * 0.25)
+    l8, vl8 = _box(ls, vl, 8)
+    r8, vr8 = _box(rs, vr, 8)
+    c8 = _row_zncc_curve_np(np, l8, r8, vl8, vr8, max_lag=8, var_n=var_n * 0.125)
+
+    a1 = _analyze_corr_curve_np(np, c1, lag_step_px=1.0, k_pd=k_pd, defocus_scale_um=defocus_scale_um)
+    a2 = _analyze_corr_curve_np(np, c2, lag_step_px=2.0, k_pd=k_pd, defocus_scale_um=defocus_scale_um)
+    a4 = _analyze_corr_curve_np(np, c4, lag_step_px=4.0, k_pd=k_pd, defocus_scale_um=defocus_scale_um)
+    a8 = _analyze_corr_curve_np(np, c8, lag_step_px=8.0, k_pd=k_pd, defocus_scale_um=defocus_scale_um)
+
+    # 3 horizontal & 3 vertical sub-tile B=2 ZNCC peaks (2-layer FG/BG disambiguation).
+    sub_feats: list[Any] = []
+    m2 = l2.shape[2]
+    for tx in range(3):
+        x0 = max(0, (tx * m2) // 3 - 4)
+        x1 = min(m2, ((tx + 1) * m2) // 3 + 4)
+        ct = _row_zncc_curve_np(np, l2[:, :, x0:x1], r2[:, :, x0:x1], vl2[:, :, x0:x1], vr2[:, :, x0:x1], max_lag=8, var_n=var_n * 0.5)
+        at = _analyze_corr_curve_np(np, ct, lag_step_px=2.0, k_pd=k_pd, defocus_scale_um=defocus_scale_um)
+        sub_feats.extend([np.clip(at["mu_um"] / defocus_scale_um, -10.0, 10.0), at["pk_val"], at["pkr"]])
+    for ty_i in range(3):
+        r0 = (ty_i * n_rows) // 3
+        r1_i = max(r0 + 1, ((ty_i + 1) * n_rows) // 3)
+        ct = _row_zncc_curve_np(np, l2[:, r0:r1_i, :], r2[:, r0:r1_i, :], vl2[:, r0:r1_i, :], vr2[:, r0:r1_i, :], max_lag=10, var_n=var_n * 0.5)
+        at = _analyze_corr_curve_np(np, ct, lag_step_px=2.0, k_pd=k_pd, defocus_scale_um=defocus_scale_um)
+        sub_feats.extend([np.clip(at["mu_um"] / defocus_scale_um, -10.0, 10.0), at["pk_val"], at["pkr"]])
+    sub_arr = np.stack(sub_feats, axis=1).astype(np.float32)  # [N, 18]
+
+    # Cramer-Rao lower bound + asymmetry floor for B=1 and multi-scale anchor.
+    crb_px = np.where(net_gx2 > 1e-9, np.sqrt(2.0 * var_n / np.maximum(net_gx2, 1e-9)), 40.0)
+    crb_px = np.minimum(crb_px, 40.0).astype(np.float32)
+
+    def _scale_sig(an: Mapping[str, Any], bw: float) -> Any:
+        mis = np.clip(1.0 - an["pk_val"], 0.0, 1.5)
+        base_px = np.hypot(crb_px, 0.14 * bw + 0.06 * np.abs(an["disp_px"]) + 0.5 * bw * mis)
+        sig = base_px * k_pd
+        amb = np.where(an["pkr"] < 0.25, 1.0 + 3.0 * (0.25 - an["pkr"]), 1.0)
+        sig = np.where(an["at_edge"], np.maximum(sig * 2.5, 250.0), sig * amb)
+        return np.clip(sig, 4.0, 1500.0).astype(np.float32)
+
+    sig1 = _scale_sig(a1, 1.0)
+    sig2 = _scale_sig(a2, 2.0)
+    sig4 = _scale_sig(a4, 4.0)
+    sig8 = _scale_sig(a8, 8.0)
+
+    # Classical multi-scale ZNCC anchor: fine B=1 when confident & interior,
+    # otherwise highest-score interior coarse scale (B=2/4/8), else B=1 if any peak.
+    ok1 = (a1["pk_val"] >= 0.25) & (~a1["at_edge"]) & (a1["pkr"] >= 0.15)
+    sc_stack = np.stack([
+        np.where(~an["at_edge"], np.maximum(an["pk_val"], 0.0) * (0.3 + an["pkr"]) * wt, -0.1)
+        for an, wt in ((a1, 1.15), (a2, 1.05), (a4, 0.95), (a8, 0.85))
+    ], axis=1)
+    mu_stack = np.stack([a1["mu_um"], a2["mu_um"], a4["mu_um"], a8["mu_um"]], axis=1)
+    sig_stack = np.stack([sig1, sig2, sig4, sig8], axis=1)
+    bi = np.argmax(sc_stack, axis=1)
+    ar = np.arange(n)
+    best_sc = sc_stack[ar, bi]
+    anc_mu = np.where(ok1, a1["mu_um"], np.where(best_sc > 0.08, mu_stack[ar, bi], 0.0)).astype(np.float32)
+    anc_sig = np.where(ok1, sig1, np.where(best_sc > 0.08, sig_stack[ar, bi], 500.0)).astype(np.float32)
+    anc_scale = np.where(ok1, 0.0, np.where(best_sc > 0.08, bi.astype(np.float32) / 3.0, -1.0)).astype(np.float32)
+
+    g_cnt = np.maximum(geom_f.sum(axis=(1, 2)), 1.0)
+    lc_frac = (lc_bits * geom_f).sum(axis=(1, 2)) / g_cnt
+    rc_frac = (rc_bits * geom_f).sum(axis=(1, 2)) / g_cnt
+    l_cnt = np.maximum(vl.sum(axis=(1, 2)), 1.0)
+    r_cnt = np.maximum(vr.sum(axis=(1, 2)), 1.0)
+    l_mean = (ls * vl).sum(axis=(1, 2)) / l_cnt
+    r_mean = (rs * vr).sum(axis=(1, 2)) / r_cnt
+    l_var = (((ls - l_mean[:, None, None]) ** 2) * vl).sum(axis=(1, 2)) / l_cnt
+    r_var = (((rs - r_mean[:, None, None]) ** 2) * vr).sum(axis=(1, 2)) / r_cnt
+    snr_l = np.log1p(np.maximum(l_var / var_n - 1.0, 0.0)) / 5.0
+    snr_r = np.log1p(np.maximum(r_var / var_n - 1.0, 0.0)) / 5.0
+    asym = (l_mean - r_mean) / (np.abs(l_mean) + np.abs(r_mean) + 1e-3)
+    # Cross-scale agreement cues (fine vs coarse).
+    stats = np.stack([
+        lc_frac, rc_frac, asym, snr_l, snr_r,
+        np.log1p(np.sqrt(np.maximum(l_var, 0.0))) / 10.0,
+        np.log1p(np.sqrt(np.maximum(r_var, 0.0))) / 10.0,
+        np.log1p(np.sqrt(var_n)) / 10.0,
+        np.log1p(crb_px * k_pd) / 6.0,
+        k_pd / 30.0,
+        np.clip(anc_mu / defocus_scale_um, -12.0, 12.0),
+        np.log1p(anc_sig) / 6.0,
+        anc_scale,
+        np.clip((a1["mu_um"] - a2["mu_um"]) / defocus_scale_um, -8.0, 8.0),
+        np.clip((a2["mu_um"] - a4["mu_um"]) / defocus_scale_um, -8.0, 8.0),
+        np.clip((a4["mu_um"] - a8["mu_um"]) / defocus_scale_um, -8.0, 8.0),
+    ], axis=1).astype(np.float32)
+
+    feat = np.concatenate([
+        c1, c2, c4, c8,
+        a1["cues"], a2["cues"], a4["cues"], a8["cues"],
+        sub_arr, stats,
+    ], axis=1).astype(np.float32)
+
+    spatial = None
+    if include_spatial:
+        # Per-row zero-mean normalized by shared L/R std (preserves contrast asymmetry).
+        wlr = vl + vr
+        lm_r = (ls * vl).sum(axis=2, keepdims=True) / np.maximum(vl.sum(axis=2, keepdims=True), 1.0)
+        rm_r = (rs * vr).sum(axis=2, keepdims=True) / np.maximum(vr.sum(axis=2, keepdims=True), 1.0)
+        lc_r = (ls - lm_r) * vl
+        rc_r = (rs - rm_r) * vr
+        s_var = (lc_r * lc_r + rc_r * rc_r).sum(axis=2, keepdims=True) / np.maximum(wlr.sum(axis=2, keepdims=True), 1.0)
+        s_std = np.sqrt(s_var + var_n[:, None, None] + 1e-6)
+        ln = np.clip(lc_r / s_std, -6.0, 6.0)
+        rn = np.clip(rc_r / s_std, -6.0, 6.0)
+        cl_col = (lc_bits * geom_f).mean(axis=1, keepdims=True)
+        cr_col = (rc_bits * geom_f).mean(axis=1, keepdims=True)
+        # NWC [N, W, 2*R + 2] float16 (for R=9, W=116 -> [N, 116, 20]).
+        spatial = np.transpose(np.concatenate([ln, rn, cl_col, cr_col], axis=1), (0, 2, 1)).astype(np.float16)
+
+    return {
+        "feat": feat,
+        "k_pd": k_pd,
+        "anchor_mu_um": anc_mu,
+        "anchor_sig_um": anc_sig,
+        "zncc_b1_mu_um": a1["mu_um"],
+        "zncc_b1_sig_um": sig1,
+        "spatial": spatial,
+    }
+
+
+def _lorentz_pair_solve_np(
+    np: Any,
+    z0: Any,
+    z1: Any,
+    f0: Any,
+    f1: Any,
+    sd0: Any,
+    sd1: Any,
+    w: Any,
+    defocus_scale_um: float,
+) -> Any:
+    """Closed-form 2-frame Lorentzian (both roots + disc) & Gaussian log-ratio solve."""
+    dz = z1 - z0
+    mid = 0.5 * (z0 + z1)
+    fp0 = np.maximum(f0, np.maximum(0.5 * sd0, 1e-9))
+    fp1 = np.maximum(f1, np.maximum(0.5 * sd1, 1e-9))
+    log_r = np.clip(np.log(fp1 / fp0), -6.0, 6.0)
+    r = np.exp(log_r)
+    valid_dz = np.abs(dz) >= 2.0
+    valid_snr = (f0 > 1.5 * sd0) & (f1 > 1.5 * sd1)
+    valid = valid_dz & valid_snr
+    dz_safe = np.where(valid_dz, dz, 1.0)
+    slope = np.where(valid_dz, log_r / dz_safe, 0.0)
+    # Exact 2-frame Gaussian (log-parabola) solution: z* = mid + (w^2 / dz) * log(F1/F0).
+    z_gauss = np.where(valid_dz, mid + (w * w) * slope, mid)
+    # Exact 2-frame Lorentzian quadratic: (1-r) z^2 - 2(z0 - r z1) z + ... = 0.
+    a = 1.0 - r
+    hb = z0 - r * z1
+    disc = r * dz * dz - a * a * w * w
+    disc_norm = np.clip(disc / np.maximum(dz * dz + w * w, 1.0), -4.0, 4.0)
+    near_eq = np.abs(a) < 1e-3
+    a_safe = np.where(near_eq, 1.0, a)
+    sq = np.sqrt(np.maximum(disc, 0.0))
+    r_p = np.where(near_eq, mid, (hb + sq) / a_safe)
+    r_m = np.where(near_eq, mid, (hb - sq) / a_safe)
+    pick_p = np.abs(r_p - mid) <= np.abs(r_m - mid)
+    z_near = np.where(valid, np.where(pick_p, r_p, r_m), 0.0)
+    z_far = np.where(valid, np.where(pick_p, r_m, r_p), 0.0)
+    z_gauss = np.where(valid, z_gauss, 0.0)
+    # Propagated slope uncertainty (delta method on log(F1/F0)).
+    sig_lr = np.sqrt((sd0 / fp0) ** 2 + (sd1 / fp1) ** 2)
+    sig_z = np.where(valid, np.clip((w * w / np.abs(dz_safe)) * sig_lr, 4.0, 2000.0), 1000.0)
+    return np.stack([
+        log_r / 3.0,
+        np.clip(slope * 100.0, -8.0, 8.0),
+        np.clip(z_near / defocus_scale_um, -10.0, 10.0),
+        np.clip(z_far / defocus_scale_um, -10.0, 10.0),
+        np.clip(z_gauss / defocus_scale_um, -10.0, 10.0),
+        disc_norm,
+        (valid & (disc >= 0.0)).astype(np.float32),
+        np.log1p(sig_z) / 6.0,
+    ], axis=1).astype(np.float32)
+
+
+def _lorentz_triple_solve_np(
+    np: Any,
+    z: Any,
+    f: Any,
+    sd: Any,
+    defocus_scale_um: float,
+) -> Any:
+    """Exact 3-frame ``1/F`` Lorentzian & ``log F`` parabola vertex, curvature, width."""
+    z0, z1, z2 = z[:, 0], z[:, 1], z[:, 2]
+    fp = np.maximum(f, np.maximum(0.5 * sd, 1e-9))
+    d01, d12, d02 = z1 - z0, z2 - z1, z2 - z0
+    ok_z = (np.abs(d01) >= 2.0) & (np.abs(d12) >= 2.0) & (np.abs(d02) >= 2.0)
+    ok_s = (f[:, 0] > 1.5 * sd[:, 0]) & (f[:, 1] > 1.5 * sd[:, 1]) & (f[:, 2] > 1.5 * sd[:, 2])
+    ok = ok_z & ok_s
+    s01 = np.where(ok_z, d01, 1.0)
+    s12 = np.where(ok_z, d12, 1.0)
+    s02 = np.where(ok_z, d02, 1.0)
+
+    # Normalize F by max so 1/F is O(1) and well-conditioned.
+    fmax = np.maximum(fp.max(axis=1, keepdims=True), 1e-9)
+    u = fmax / fp
+    m01 = (u[:, 1] - u[:, 0]) / s01
+    m12 = (u[:, 2] - u[:, 1]) / s12
+    a_inv = (m12 - m01) / s02
+    b_inv = m01 - a_inv * (z0 + z1)
+    c_inv = u[:, 0] - a_inv * z0 * z0 - b_inv * z0
+    ok_inv = ok & (a_inv > 1e-7)
+    ai_s = np.where(ok_inv, a_inv, 1.0)
+    v_inv = np.where(ok_inv, -0.5 * b_inv / ai_s, 0.0)
+    u_min = c_inv - 0.25 * b_inv * b_inv / ai_s
+    w_hat = np.where(ok_inv & (u_min > 0.0), np.sqrt(np.maximum(u_min, 0.0) / ai_s), 0.0)
+
+    lf = np.log(fp / fmax)
+    lm01 = (lf[:, 1] - lf[:, 0]) / s01
+    lm12 = (lf[:, 2] - lf[:, 1]) / s12
+    a_log = (lm12 - lm01) / s02
+    b_log = lm01 - a_log * (z0 + z1)
+    ok_log = ok & (a_log < -1e-7)
+    al_s = np.where(ok_log, a_log, -1.0)
+    v_log = np.where(ok_log, -0.5 * b_log / al_s, 0.0)
+
+    # Bracketed peak indicator after sorting the 3 poses by z.
+    order = np.argsort(z, axis=1)
+    fs = np.take_along_axis(f, order, axis=1)
+    bracket = (ok_z & (fs[:, 1] > fs[:, 0]) & (fs[:, 1] > fs[:, 2])).astype(np.float32)
+    return np.stack([
+        np.clip(v_inv / defocus_scale_um, -10.0, 10.0),
+        np.clip(np.arcsinh(a_inv * 1e4), -8.0, 8.0),
+        np.log1p(np.clip(w_hat, 0.0, 2000.0)) / 6.0,
+        ok_inv.astype(np.float32),
+        np.clip(v_log / defocus_scale_um, -10.0, 10.0),
+        np.clip(np.arcsinh(-a_log * 1e4), -8.0, 8.0),
+        ok_log.astype(np.float32),
+        bracket,
+    ], axis=1).astype(np.float32)
+
+
+def solve_lorentzian_dfd_np(
+    np: Any,
+    z_rel_um: Any,
+    net_hi: Any,
+    sd_hi: Any,
+    net_lo: Any,
+    sd_lo: Any,
+    w_hi_um: Any,
+    w_lo_um: Any,
+    *,
+    defocus_scale_um: float,
+) -> dict[str, Any]:
+    """Closed-form 2/3-frame Lorentzian DfD pre-solve + dual-band profile likelihood."""
+    n, t_len = z_rel_um.shape
+    z = z_rel_um.astype(np.float64)
+    fh = net_hi.astype(np.float64)
+    fl = net_lo.astype(np.float64)
+    sh = np.maximum(np.hypot(sd_hi.astype(np.float64), 0.02 * np.abs(fh)), 1e-12)
+    sl = np.maximum(np.hypot(sd_lo.astype(np.float64), 0.02 * np.abs(fl)), 1e-12)
+    wh = np.maximum(w_hi_um.astype(np.float64), 8.0)
+    wl = np.maximum(w_lo_um.astype(np.float64), 20.0)
+
+    parts: list[Any] = []
+    if t_len >= 2:
+        parts.append(_lorentz_pair_solve_np(np, z[:, -2], z[:, -1], fh[:, -2], fh[:, -1], sh[:, -2], sh[:, -1], 0.5 * (wh[:, -2] + wh[:, -1]), defocus_scale_um))
+        parts.append(_lorentz_pair_solve_np(np, z[:, -2], z[:, -1], fl[:, -2], fl[:, -1], sl[:, -2], sl[:, -1], 0.5 * (wl[:, -2] + wl[:, -1]), defocus_scale_um))
+    if t_len >= 3:
+        parts.append(_lorentz_pair_solve_np(np, z[:, 0], z[:, 1], fh[:, 0], fh[:, 1], sh[:, 0], sh[:, 1], 0.5 * (wh[:, 0] + wh[:, 1]), defocus_scale_um))
+        parts.append(_lorentz_pair_solve_np(np, z[:, 0], z[:, 1], fl[:, 0], fl[:, 1], sl[:, 0], sl[:, 1], 0.5 * (wl[:, 0] + wl[:, 1]), defocus_scale_um))
+        parts.append(_lorentz_pair_solve_np(np, z[:, 0], z[:, 2], fh[:, 0], fh[:, 2], sh[:, 0], sh[:, 2], 0.5 * (wh[:, 0] + wh[:, 2]), defocus_scale_um))
+        parts.append(_lorentz_pair_solve_np(np, z[:, 0], z[:, 2], fl[:, 0], fl[:, 2], sl[:, 0], sl[:, 2], 0.5 * (wl[:, 0] + wl[:, 2]), defocus_scale_um))
+        parts.append(_lorentz_triple_solve_np(np, z[:, :3], fh[:, :3], sh[:, :3], defocus_scale_um))
+        parts.append(_lorentz_triple_solve_np(np, z[:, :3], fl[:, :3], sl[:, :3], defocus_scale_um))
+
+    # 33-node amplitude-marginalized dual-band Lorentzian profile likelihood.
+    grid = np.asarray(DFD_LORENTZ_GRID_UM, dtype=np.float64)  # [G]
+    nu = 12.0
+
+    def _band_ll(fv: Any, sd: Any, wv: Any) -> Any:
+        # Scale by per-sample max sd to avoid float64 overflow in 1/sd^2.
+        sc = np.maximum(sd.max(axis=1, keepdims=True), 1e-12)
+        fn = fv / sc
+        iv = 1.0 / np.maximum((sd / sc) ** 2, 1e-6)
+        k = 1.0 / (1.0 + ((z[:, :, None] - grid[None, None, :]) / wv[:, :, None]) ** 2)
+        num = (iv[:, :, None] * fn[:, :, None] * k).sum(axis=1)
+        den = np.maximum((iv[:, :, None] * k * k).sum(axis=1), 1e-18)
+        a_hat = np.maximum(num / den, 0.0)
+        resid = fn[:, :, None] - a_hat[:, None, :] * k
+        chi2 = (iv[:, :, None] * resid * resid).sum(axis=1)
+        return -0.5 * (nu + 1.0) * np.log1p(chi2 / nu)
+
+    ll = _band_ll(fh, sh, wh) + _band_ll(fl, sl, wl)
+    ll_rel = ll - ll.max(axis=1, keepdims=True)
+    # Weak wide prior (sigma = 900 um) prevents flat zero-SNR likelihoods drifting to edges.
+    lp = ll_rel - 0.5 * (grid[None, :] / 900.0) ** 2
+    lp = lp - lp.max(axis=1, keepdims=True)
+    post = np.exp(np.clip(lp, -60.0, 0.0))
+    post = post / np.maximum(post.sum(axis=1, keepdims=True), 1e-12)
+    post_mu = (post * grid[None, :]).sum(axis=1)
+    post_std = np.sqrt(np.maximum((post * (grid[None, :] - post_mu[:, None]) ** 2).sum(axis=1), 0.0) + 144.0)
+    pk_i = np.argmax(lp, axis=1)
+    map_mu = grid[pk_i]
+    # Use posterior mean when informative (distinct poses & SNR > 2), else 0 with wide sigma.
+    span_z = z.max(axis=1) - z.min(axis=1)
+    max_snr = np.maximum((fh / sh).max(axis=1), (fl / sl).max(axis=1))
+    info_ok = (span_z >= 4.0) & (max_snr > 2.0)
+    anc_mu = np.where(info_ok, post_mu, 0.0).astype(np.float32)
+    anc_sig = np.clip(np.where(info_ok, post_std, 500.0), 8.0, 1500.0).astype(np.float32)
+    ll_span = np.clip(-ll_rel.min(axis=1) / 20.0, 0.0, 5.0)
+    parts.append(np.clip(ll_rel / 10.0, -4.0, 0.0).astype(np.float32))
+    parts.append(np.stack([
+        np.clip(anc_mu / defocus_scale_um, -10.0, 10.0),
+        np.clip(map_mu / defocus_scale_um, -10.0, 10.0),
+        np.log1p(anc_sig) / 6.0,
+        ll_span,
+        info_ok.astype(np.float32),
+        np.clip(span_z / defocus_scale_um, 0.0, 10.0),
+    ], axis=1).astype(np.float32))
+    return {
+        "feat": np.concatenate(parts, axis=1).astype(np.float32),
+        "anchor_mu_um": anc_mu,
+        "anchor_sig_um": anc_sig,
+        "map_mu_um": map_mu.astype(np.float32),
+    }
+
+
+def _cdaf_physics_cols_np(np: Any, cd: Any) -> dict[str, Any]:
+    """Noise-floor-subtracted, exposure-normalized log-contrast CDAF features."""
+    nf_hi = np.maximum(cd[..., 3], 0.0)
+    nf_lo = np.where(cd[..., 8] > 0.0, cd[..., 8], nf_hi)
+    sd_hi = np.maximum(cd[..., 9], 1e-9)
+    sd_lo = np.maximum(cd[..., 10], 1e-9)
+    net_hi = cd[..., 0] - nf_hi
+    net_lo = cd[..., 1] - nf_lo
+    net_hh = cd[..., 4] - nf_hi
+    net_hv = cd[..., 5] - nf_hi
+    net_lh = cd[..., 6] - nf_lo
+    net_lv = cd[..., 7] - nf_lo
+    luma = np.maximum(cd[..., 2], 1e-4)
+    luma_sq = luma * luma
+    log_hi = np.log(np.maximum(net_hi, np.maximum(0.5 * sd_hi, 1e-9)))
+    log_lo = np.log(np.maximum(net_lo, np.maximum(0.5 * sd_lo, 1e-9)))
+    log_hh = np.log(np.maximum(net_hh, np.maximum(0.5 * sd_hi, 1e-9)))
+    log_hv = np.log(np.maximum(net_hv, np.maximum(0.5 * sd_hi, 1e-9)))
+    log_lh = np.log(np.maximum(net_lh, np.maximum(0.5 * sd_lo, 1e-9)))
+    log_lv = np.log(np.maximum(net_lv, np.maximum(0.5 * sd_lo, 1e-9)))
+    log_luma = np.log(luma)
+    cols = np.stack([
+        log_hi / 10.0,
+        log_lo / 10.0,
+        np.clip((log_hi - log_lo) / 4.0, -4.0, 4.0),
+        (log_hi - 2.0 * log_luma) / 10.0,
+        (log_lo - 2.0 * log_luma) / 10.0,
+        np.clip(np.arcsinh(net_hi / sd_hi) / 5.0, -4.0, 4.0),
+        np.clip(np.arcsinh(net_lo / sd_lo) / 5.0, -4.0, 4.0),
+        np.clip((log_hh - log_hv) / 4.0, -4.0, 4.0),
+        np.clip((log_lh - log_lv) / 4.0, -4.0, 4.0),
+        log_luma / 5.0,
+        np.log(np.maximum(nf_hi, 1e-10)) / 10.0,
+        np.log(np.maximum(sd_hi, 1e-10)) / 10.0,
+        np.log(np.maximum(cd[..., 11], 1e-4)) / 5.0,
+        np.clip(cd[..., 13], 0.0, 1.0),
+    ], axis=-1).astype(np.float32)
+    return {
+        "cols": cols, "net_hi": net_hi / luma_sq, "net_lo": net_lo / luma_sq,
+        "sd_hi": sd_hi / luma_sq, "sd_lo": sd_lo / luma_sq,
+        "log_hi": log_hi, "log_lo": log_lo,
+    }
+
+
+def extract_afds_physics_batch(
+    raw_obs: Mapping[str, Any],
+    raw_gt: Mapping[str, Any] | None,
+    raw_meta: Mapping[str, Any],
+    *,
+    profile: CameraProfile,
+    kind: str,
+    defocus_scale_um: float,
+    include_spatial: bool = True,
+    np: Any = None,
+) -> dict[str, Any] | None:
+    """Extract physics-informed residual features, anchors, and spatial tensors.
+
+    Strictly observation-only for ``x``, ``anchor_*``, ``nom_opt_um``, ``cond``,
+    and ``img``. ``defocus2``/``defocus3`` and ``scenenet`` never access any
+    phase tensor or phase scalar column (``AFDS_PHASE_SCALAR_COLS``).
+    """
+    if np is None:
+        import numpy as np  # type: ignore[no-redef]
+    ad = import_af_dataset()
+    for obs_name in raw_obs:
+        low = str(obs_name).lower()
+        if any(tok in low for tok in ad.FORBIDDEN_OBS_TOKENS):
+            raise OracleLeakageError(f"forbidden obs tensor {obs_name!r}")
+    if defocus_scale_um <= 0.0 or not math.isfinite(defocus_scale_um):
+        raise ValueError(f"defocus_scale_um must be positive finite (got {defocus_scale_um})")
+
+    um_step = float(profile.lens.um_per_step)
+    lash = float(profile.lens.actuator.backlash_steps)
+    pitch_um = float(profile.sensor.pixel_pitch_um)
+    vm = np.asarray(raw_meta["valid_mask"], dtype=np.uint32)
+    n = int(vm.shape[0])
+    if n == 0:
+        return None
+
+    img_out = None
+    extra: dict[str, Any] = {}
+
+    if kind == "split_pupil":
+        sc_raw = np.nan_to_num(np.asarray(raw_obs["scalar"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        sc = _scale_afds_scalar26(np, sc_raw, phase_ok=True)
+        fb_kpd = np.where(sc_raw[:, 21] > 0.0, sc_raw[:, 21], max(float(profile.k_pd_um_per_px()), 1.0))
+        zn = compute_multiscale_zncc_np(
+            np,
+            np.asarray(raw_obs["left_sum"]),
+            np.asarray(raw_obs["right_sum"]),
+            np.asarray(raw_obs["left_clip"]),
+            np.asarray(raw_obs["right_clip"]),
+            np.asarray(raw_obs["strip_meta"]),
+            fallback_k_pd=fb_kpd,
+            defocus_scale_um=defocus_scale_um,
+            include_spatial=include_spatial,
+        )
+        taps = np.nan_to_num(np.asarray(raw_obs["zaf_taps49"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        zvm = np.asarray(raw_obs["zaf_valid_mask"], dtype=np.uint64)
+        mask64 = zvm[:, 0] | (zvm[:, 1] << np.uint64(32))
+        bits = ((mask64[:, None] >> np.arange(49, dtype=np.uint64)[None, :]) & np.uint64(1)).astype(np.float32)
+        taps_m = taps * bits
+        lag_um = np.where(sc_raw[:, 21] > 0.0, sc_raw[:, 21], zn["k_pd"])
+        at_zaf = _analyze_corr_curve_np(np, taps_m, lag_step_px=1.0, k_pd=lag_um, defocus_scale_um=defocus_scale_um, valid_mask=bits)
+        valid_frac = bits.mean(axis=1, keepdims=True)
+
+        zones = np.nan_to_num(np.asarray(raw_obs["zones"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        in_pd = zones[:, :, 0] > 0.5
+        z_conf = np.where(in_pd, zones[:, :, 2], -1.0)
+        bz = np.argmax(z_conf, axis=1)
+        ar = np.arange(n)
+        cls_mu = np.where(z_conf[ar, bz] > 0.0, zones[ar, bz, 1], 0.0).astype(np.float32)
+        cls_sig = np.where(z_conf[ar, bz] > 0.0, np.maximum(zones[ar, bz, 5], 1.0), 500.0).astype(np.float32)
+        # Nearest-plane (largest positive defocus) & precision-weighted zone summary.
+        zw = np.where(in_pd & (zones[:, :, 2] > 0.1), zones[:, :, 2] / np.maximum(zones[:, :, 5], 5.0) ** 2, 0.0)
+        zw_sum = zw.sum(axis=1)
+        z_wmu = np.where(zw_sum > 0.0, (zw * zones[:, :, 1]).sum(axis=1) / np.maximum(zw_sum, 1e-12), 0.0)
+        z_near = np.where(in_pd & (zones[:, :, 2] > 0.2), zones[:, :, 1], -1e9).max(axis=1)
+        z_near = np.where(z_near > -1e8, z_near, cls_mu)
+        z_s = np.stack([
+            zones[:, :, 0],
+            np.clip(zones[:, :, 1] / defocus_scale_um, -12.0, 12.0),
+            np.clip(zones[:, :, 2], -1.0, 2.0),
+            np.log1p(np.maximum(zones[:, :, 3], 0.0)) / 5.0,
+            np.log1p(np.maximum(zones[:, :, 5], 0.0)) / 6.0,
+            np.clip(zones[:, :, 6], 0.0, 5.0) / 5.0,
+            np.clip(zones[:, :, 8], 0.0, 1.0),
+            np.clip(zones[:, :, 9], 0.0, 1.0),
+        ], axis=2).reshape(n, 72)
+
+        cd_raw = np.nan_to_num(np.asarray(raw_obs["cdaf"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        cdp = _cdaf_physics_cols_np(np, cd_raw)
+        cmd_um = sc_raw[:, 8] * np.float32(um_step)
+        nom_opt_um = nominal_opt_rel_um_np(np, sc_raw[:, 8], sc_raw[:, 9], um_per_step=um_step, backlash_steps=lash)
+
+        # Causal multi-frame phase-shifted propagation: def_now ~= def_prev - d_opt_nom.
+        ps = np.nan_to_num(np.asarray(raw_obs["prev_scalar"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        prev_feats = []
+        for pi, bit in ((0, int(ad.ValidMask.HAS_STEP_PREV1)), (1, int(ad.ValidMask.HAS_STEP_PREV2))):
+            has_p = ((vm & np.uint32(bit)) != 0).astype(np.float32)
+            dp_cmd = ps[:, pi, 0]
+            prev_cmd = sc_raw[:, 8] - dp_cmd
+            prev_opt = nominal_opt_rel_um_np(np, prev_cmd, ps[:, pi, 1], um_per_step=um_step, backlash_steps=lash)
+            d_opt_um = nom_opt_um - prev_opt
+            prop_um = np.where(has_p > 0.5, ps[:, pi, 2] - d_opt_um, 0.0)
+            p_net_hi = np.maximum(ps[:, pi, 4] - np.maximum(ps[:, pi, 6], 0.0), 1e-9)
+            p_net_lo = np.maximum(ps[:, pi, 5] - np.maximum(ps[:, pi, 6], 0.0), 1e-9)
+            dl_hi = np.where(has_p > 0.5, np.clip((cdp["log_hi"] - np.log(p_net_hi)) / 4.0, -4.0, 4.0), 0.0)
+            dl_lo = np.where(has_p > 0.5, np.clip((cdp["log_lo"] - np.log(p_net_lo)) / 4.0, -4.0, 4.0), 0.0)
+            prev_feats.append(np.stack([
+                has_p,
+                np.clip(dp_cmd * um_step / defocus_scale_um, -10.0, 10.0),
+                np.clip(d_opt_um / defocus_scale_um, -10.0, 10.0),
+                ps[:, pi, 1],
+                np.clip(prop_um / defocus_scale_um, -12.0, 12.0),
+                np.clip(ps[:, pi, 3], 0.0, 1.0),
+                dl_hi, dl_lo,
+                np.log1p(np.maximum(ps[:, pi, 7], 0.0)) / 5.0,
+                ps[:, pi, 9] / 8.0,
+            ], axis=1))
+        pt1 = np.nan_to_num(np.asarray(raw_obs["prev_taps49"], dtype=np.float32)[:, 0, :], nan=0.0, posinf=0.0, neginf=0.0)
+        fl_mm = np.maximum(sc_raw[:, 7], 1.0)
+        af_f = np.maximum(sc_raw[:, 5], 0.5)
+        focus_diop = np.clip(nom_opt_um / (fl_mm * fl_mm), -2.0, 20.0)
+        opt_cues = np.stack([
+            np.clip(nom_opt_um / defocus_scale_um, -15.0, 15.0),
+            np.clip((nom_opt_um + zn["anchor_mu_um"]) / defocus_scale_um, -15.0, 15.0),
+            np.clip(cls_mu / defocus_scale_um, -12.0, 12.0),
+            np.log1p(cls_sig) / 6.0,
+            np.clip(z_wmu / defocus_scale_um, -12.0, 12.0),
+            np.clip(z_near / defocus_scale_um, -12.0, 12.0),
+            np.clip(1.0 / af_f, 0.0, 2.0),
+            np.log1p(np.maximum(focus_diop, 0.0)) / 3.0,
+        ], axis=1).astype(np.float32)
+        sm_f = np.log1p(np.asarray(raw_obs["strip_meta"], dtype=np.float32)) / 10.0
+        feat = np.concatenate([
+            zn["feat"], taps_m, valid_frac, at_zaf["cues"], pt1,
+            *prev_feats, z_s, sc, cdp["cols"], opt_cues, sm_f,
+        ], axis=1)
+        anchor_mu_um = zn["anchor_mu_um"]
+        anchor_sig_um = zn["anchor_sig_um"]
+        cond = np.stack([sc_raw[:, 10], sc_raw[:, 11], sc[:, 0], sc[:, 5], sc[:, 7], zn["k_pd"] / 30.0], axis=1).astype(np.float32)
+        ev = sc_raw[:, 0]
+        img_out = zn["spatial"]
+        extra = {
+            "cls_mu_um": cls_mu, "cls_sig_um": cls_sig,
+            "zncc_b1_mu_um": zn["zncc_b1_mu_um"], "zncc_b1_sig_um": zn["zncc_b1_sig_um"],
+        }
+        y_um = np.asarray(raw_gt["target"], dtype=np.float32)[:, 1] if raw_gt is not None else np.zeros((n,), np.float32)
+
+    elif kind in ("defocus2", "defocus3"):
+        # Strict phase isolation: read ONLY cdaf_seq, roi_luma_seq, and non-phase scalar cols.
+        cd_seq = np.nan_to_num(np.asarray(raw_obs["cdaf_seq"], dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+        sc_full = np.asarray(raw_obs["scalar_seq"], dtype=np.float32)
+        sc_np = np.nan_to_num(sc_full[..., list(AFDS_NON_PHASE_SCALAR_COLS)], nan=0.0, posinf=0.0, neginf=0.0)
+        # Re-index safely via a zeroed-phase buffer so phase cols can never leak.
+        sc_zero = np.zeros((*sc_np.shape[:-1], 26), dtype=np.float32)
+        sc_zero[..., list(AFDS_NON_PHASE_SCALAR_COLS)] = sc_np
+        sc_seq = _scale_afds_scalar26(np, sc_zero, phase_ok=False)  # [N, T, 20]
+        luma_u8 = np.asarray(raw_obs["roi_luma_seq"], dtype=np.uint8)
+        luma = luma_u8.astype(np.float32) / 255.0  # [N, T, 32, 48]
+        _, t_len, h_l, w_l = luma.shape
+
+        cdp = _cdaf_physics_cols_np(np, cd_seq)
+        cmd_seq_p = sc_zero[:, :, 8]
+        dir_seq = sc_zero[:, :, 9]
+        opt_seq_um = nominal_opt_rel_um_np(np, cmd_seq_p, dir_seq, um_per_step=um_step, backlash_steps=lash)
+        z_rel_um = opt_seq_um - opt_seq_um[:, -1:]
+        cmd_um = cmd_seq_p[:, -1] * np.float32(um_step)
+        nom_opt_um = opt_seq_um[:, -1]
+
+        af_f = np.maximum(sc_zero[:, :, 5], 0.5)
+        ap_scale = np.clip(af_f / 2.8, 0.25, 8.0) * (pitch_um / 3.76)
+        blur_um = np.maximum(sc_zero[:, :, 19], 0.0)
+        w_hi_um = np.maximum(np.hypot(50.0 * ap_scale, 0.45 * blur_um), 12.0)
+        w_lo_um = np.maximum(2.7 * w_hi_um, 40.0)
+
+        dfd = solve_lorentzian_dfd_np(
+            np, z_rel_um, cdp["net_hi"], cdp["sd_hi"], cdp["net_lo"], cdp["sd_lo"],
+            w_hi_um, w_lo_um, defocus_scale_um=defocus_scale_um,
+        )
+
+        # 3x3 tile noise-subtracted log-contrast & per-tile 2-frame Gaussian DfD.
+        t_nf = np.maximum(cd_seq[:, :, 32:41], 0.0)
+        t_sd_hi = np.maximum(cd_seq[:, :, 9:10] * 3.0, 1e-9)
+        t_sd_lo = np.maximum(cd_seq[:, :, 10:11] * 3.0, 1e-9)
+        t_nh = cd_seq[:, :, 14:23] - t_nf
+        t_nl = cd_seq[:, :, 23:32] - t_nf
+        t_lhi = np.log(np.maximum(t_nh, np.maximum(0.5 * t_sd_hi, 1e-9)))
+        t_llo = np.log(np.maximum(t_nl, np.maximum(0.5 * t_sd_lo, 1e-9)))
+        t_clip = np.clip(cd_seq[:, -1, 41:50], 0.0, 1.0)
+        dz_last = z_rel_um[:, -1:] - z_rel_um[:, -2:-1]
+        ok_dz = np.abs(dz_last) >= 2.0
+        dz_s = np.where(ok_dz, dz_last, 1.0)
+        t_dl_hi = np.clip(t_lhi[:, -1] - t_lhi[:, -2], -6.0, 6.0)
+        t_dl_lo = np.clip(t_llo[:, -1] - t_llo[:, -2], -6.0, 6.0)
+        t_zg_hi = np.where(
+            ok_dz & (t_nh[:, -1] > 1.5 * t_sd_hi[:, -1]) & (t_nh[:, -2] > 1.5 * t_sd_hi[:, -2]),
+            -0.5 * dz_last + (w_hi_um[:, -1:] ** 2) * (t_dl_hi / dz_s),
+            0.0,
+        )
+
+        # Edge-padded (zero-wraparound) 3-scale spatial gradient & Laplacian on 4x6 tiles.
+        _, _, g2, l1 = _edge_grad_lap_sq_np(np, luma)
+        luma2 = luma.reshape(n, t_len, h_l // 2, 2, w_l // 2, 2).mean(axis=(3, 5))
+        _, _, _, l2 = _edge_grad_lap_sq_np(np, luma2)
+        luma4 = luma2.reshape(n, t_len, h_l // 4, 2, w_l // 4, 2).mean(axis=(3, 5))
+        _, _, _, l4 = _edge_grad_lap_sq_np(np, luma4)
+        tg = np.log(g2.reshape(n, t_len, 4, h_l // 4, 6, w_l // 6).mean(axis=(3, 5)) + 1e-6).reshape(n, t_len, 24)
+        tl1 = np.log(l1.reshape(n, t_len, 4, h_l // 4, 6, w_l // 6).mean(axis=(3, 5)) + 1e-6).reshape(n, t_len, 24)
+        tl2 = np.log(l2.reshape(n, t_len, 4, h_l // 8, 6, w_l // 12).mean(axis=(3, 5)) + 1e-6).reshape(n, t_len, 24)
+        tl4 = np.log(l4.reshape(n, t_len, 2, h_l // 8, 3, w_l // 12).mean(axis=(3, 5)) + 1e-6).reshape(n, t_len, 6)
+        tm = luma[:, -1].reshape(n, 4, h_l // 4, 6, w_l // 6).mean(axis=(2, 4)).reshape(n, 24)
+
+        step_cues = []
+        for t in range(1, t_len):
+            dp_c = (cmd_seq_p[:, t] - cmd_seq_p[:, t - 1]) * um_step
+            dp_o = opt_seq_um[:, t] - opt_seq_um[:, t - 1]
+            rev = (dir_seq[:, t] * dir_seq[:, t - 1] < 0.0).astype(np.float32)
+            step_cues.append(np.stack([
+                np.clip(dp_c / defocus_scale_um, -10.0, 10.0),
+                np.clip(dp_o / defocus_scale_um, -10.0, 10.0),
+                np.sign(dp_o),
+                rev,
+            ], axis=1))
+        fl_mm = np.maximum(sc_zero[:, -1, 7], 1.0)
+        focus_diop = np.clip(nom_opt_um / (fl_mm * fl_mm), -2.0, 20.0)
+        opt_cues = np.stack([
+            np.clip(nom_opt_um / defocus_scale_um, -15.0, 15.0),
+            np.clip((nom_opt_um + dfd["anchor_mu_um"]) / defocus_scale_um, -15.0, 15.0),
+            w_hi_um[:, -1] / 100.0,
+            w_lo_um[:, -1] / 200.0,
+            np.clip(1.0 / af_f[:, -1], 0.0, 2.0),
+            np.log1p(np.maximum(focus_diop, 0.0)) / 3.0,
+        ], axis=1).astype(np.float32)
+
+        parts = [
+            dfd["feat"],
+            cdp["cols"].reshape(n, t_len * 14),
+            t_dl_hi / 3.0, t_dl_lo / 3.0,
+            np.clip((t_lhi[:, -1] - t_llo[:, -1]) / 4.0, -4.0, 4.0),
+            np.clip(t_zg_hi / defocus_scale_um, -10.0, 10.0),
+            t_clip,
+            sc_seq.reshape(n, t_len * 20),
+            *step_cues, opt_cues,
+            tm, tg[:, -1] / 6.0, (tl1[:, -1] - tl2[:, -1]) / 4.0,
+        ]
+        if t_len >= 3:
+            parts.append(np.clip(t_lhi[:, 1] - t_lhi[:, 0], -6.0, 6.0) / 3.0)
+            parts.append(np.clip(t_llo[:, 1] - t_llo[:, 0], -6.0, 6.0) / 3.0)
+        for t in range(1, t_len):
+            parts.extend([
+                (tg[:, t] - tg[:, t - 1]) / 3.0,
+                (tl1[:, t] - tl1[:, t - 1]) / 3.0,
+                (tl2[:, t] - tl2[:, t - 1]) / 3.0,
+                (tl4[:, t] - tl4[:, t - 1]) / 3.0,
+            ])
+        feat = np.concatenate(parts, axis=1)
+        anchor_mu_um = dfd["anchor_mu_um"]
+        anchor_sig_um = dfd["anchor_sig_um"]
+        cond = np.stack([
+            sc_zero[:, -1, 10], sc_zero[:, -1, 11],
+            sc_zero[:, -1, 0] / 10.0, af_f[:, -1] / 8.0,
+            np.clip((opt_seq_um[:, -1] - opt_seq_um[:, -2]) / defocus_scale_um, -5.0, 5.0),
+            w_hi_um[:, -1] / 100.0,
+        ], axis=1).astype(np.float32)
+        ev = sc_zero[:, -1, 0]
+        if include_spatial:
+            img_out = np.transpose(luma_u8, (0, 2, 3, 1)).copy()  # NHWC uint8 [N, 32, 48, T]
+        y_um = np.asarray(raw_gt["target"], dtype=np.float32)[:, 1] if raw_gt is not None else np.zeros((n,), np.float32)
+
+    elif kind == "scenenet":
+        # Strict phase isolation: read ONLY ycc_128x96 and scalar[0..12].
+        sc_raw = np.nan_to_num(np.asarray(raw_obs["scalar"], dtype=np.float32)[:, :12], nan=0.0, posinf=0.0, neginf=0.0)
+        af_f = np.maximum(sc_raw[:, 3], 0.5)
+        fl_mm = np.maximum(sc_raw[:, 5], 1.0)
+        cmd_um = sc_raw[:, 6] * np.float32(um_step)
+        nom_opt_um = nominal_opt_rel_um_np(np, sc_raw[:, 6], sc_raw[:, 7], um_per_step=um_step, backlash_steps=lash)
+        # Thin-lens 2.0 m prior extension (um): f^2 / (d - f) with f in mm, d in mm -> *1000.
+        ext_2m_um = (fl_mm * fl_mm * 1000.0) / np.maximum(SCENE_DEFAULT_PRIOR_DEPTH_M * 1000.0 - fl_mm, 100.0)
+        focus_diop = np.clip(nom_opt_um / (fl_mm * fl_mm), -2.0, 20.0)
+        roi_nx = np.clip(sc_raw[:, 8], 0.0, 1.0)
+        roi_ny = np.clip(sc_raw[:, 9], 0.0, 1.0)
+        sc = np.stack([
+            sc_raw[:, 0] / 10.0, sc_raw[:, 1] / 10.0,
+            np.log1p(np.maximum(sc_raw[:, 2], 0.0)) / 5.0,
+            sc_raw[:, 3] / 8.0, sc_raw[:, 4] / 8.0, sc_raw[:, 5] / 50.0,
+            sc_raw[:, 6] / 200.0, sc_raw[:, 7],
+            roi_nx - 0.5, roi_ny - 0.5,
+            np.clip(sc_raw[:, 10], -5.0, 5.0), np.clip(sc_raw[:, 11], -5.0, 5.0),
+            np.clip(nom_opt_um / defocus_scale_um, -15.0, 15.0),
+            np.log1p(np.maximum(focus_diop, 0.0)) / 3.0,
+            np.clip(1.0 / af_f, 0.0, 2.0),
+            np.clip(ext_2m_um / defocus_scale_um, 0.0, 10.0),
+            np.hypot(roi_nx - 0.5, roi_ny - 0.5),
+            (roi_ny - 0.5) ** 2,
+        ], axis=1).astype(np.float32)
+
+        ycc_u8 = np.asarray(raw_obs["ycc_128x96"], dtype=np.uint8)  # [N, 3, 96, 128]
+        ycc = ycc_u8.astype(np.float32) / 255.0
+        yy, cb, cr = ycc[:, 0], ycc[:, 1] - 0.5, ycc[:, 2] - 0.5
+        gx2, gy2, g2, l1 = _edge_grad_lap_sq_np(np, yy)
+        y2 = yy.reshape(n, 48, 2, 64, 2).mean(axis=(2, 4))
+        _, _, _, l2 = _edge_grad_lap_sq_np(np, y2)
+        y4 = y2.reshape(n, 24, 2, 32, 2).mean(axis=(2, 4))
+        _, _, _, l4 = _edge_grad_lap_sq_np(np, y4)
+
+        ym = yy.reshape(n, 6, 16, 8, 16).mean(axis=(2, 4)).reshape(n, 48)
+        yg = np.log(g2.reshape(n, 6, 16, 8, 16).mean(axis=(2, 4)) + 1e-6).reshape(n, 48)
+        yl1 = np.log(l1.reshape(n, 6, 16, 8, 16).mean(axis=(2, 4)) + 1e-6).reshape(n, 48)
+        yl2 = np.log(l2.reshape(n, 6, 8, 8, 8).mean(axis=(2, 4)) + 1e-6).reshape(n, 48)
+        yl4 = np.log(l4.reshape(n, 6, 4, 8, 4).mean(axis=(2, 4)) + 1e-6).reshape(n, 48)
+        br12 = (yl1 - yl2) / 4.0
+        br24 = (yl2 - yl4) / 4.0
+        cbm = cb[:, :, :126].reshape(n, 4, 24, 6, 21).mean(axis=(2, 4)).reshape(n, 24)
+        crm = cr[:, :, :126].reshape(n, 4, 24, 6, 21).mean(axis=(2, 4)).reshape(n, 24)
+        # Vertical horizon profiles (luma, grad, blur-ratio across 8 elevation bands).
+        v_y = yy.reshape(n, 8, 12, 128).mean(axis=(2, 3))
+        v_g = np.log(g2.reshape(n, 8, 12, 128).mean(axis=(2, 3)) + 1e-6) / 6.0
+        v_br = (
+            np.log(l1.reshape(n, 8, 12, 128).mean(axis=(2, 3)) + 1e-6)
+            - np.log(l2.reshape(n, 8, 6, 64).mean(axis=(2, 3)) + 1e-6)
+        ) / 4.0
+        g_l1 = np.log(l1.mean(axis=(1, 2)) + 1e-6)
+        g_l2 = np.log(l2.mean(axis=(1, 2)) + 1e-6)
+
+        # ROI-centered 32x32, 16x16, and 8x8 multi-scale defocus-blur & chroma stats.
+        roi_feats = np.empty((n, 80), dtype=np.float32)
+        cx = np.clip((roi_nx * 128.0).astype(np.int32), 16, 112)
+        cy = np.clip((roi_ny * 96.0).astype(np.int32), 16, 80)
+        for i in range(n):
+            x0, y0 = int(cx[i]) - 16, int(cy[i]) - 16
+            py = yy[i, y0 : y0 + 32, x0 : x0 + 32]
+            pg = g2[i, y0 : y0 + 32, x0 : x0 + 32]
+            pl1 = l1[i, y0 : y0 + 32, x0 : x0 + 32]
+            pl2 = l2[i, y0 // 2 : y0 // 2 + 16, x0 // 2 : x0 // 2 + 16]
+            roi_feats[i, 0:16] = py.reshape(4, 8, 4, 8).mean(axis=(1, 3)).ravel()
+            rg = np.log(pg.reshape(4, 8, 4, 8).mean(axis=(1, 3)) + 1e-6).ravel()
+            rl1 = np.log(pl1.reshape(4, 8, 4, 8).mean(axis=(1, 3)) + 1e-6).ravel()
+            rl2 = np.log(pl2.reshape(4, 4, 4, 4).mean(axis=(1, 3)) + 1e-6).ravel()
+            roi_feats[i, 16:32] = rg / 6.0
+            roi_feats[i, 32:48] = (rl1 - rl2) / 4.0
+            roi_feats[i, 48:64] = (rl1 - float(g_l1[i])) / 4.0
+            iy = py[8:24, 8:24]
+            cy8 = py[12:20, 12:20]
+            il1 = math.log(float(pl1[8:24, 8:24].mean()) + 1e-6)
+            il2 = math.log(float(pl2[4:12, 4:12].mean()) + 1e-6)
+            cl1 = math.log(float(pl1[12:20, 12:20].mean()) + 1e-6)
+            igx = math.log(float(gx2[i, y0 + 8 : y0 + 24, x0 + 8 : x0 + 24].mean()) + 1e-6)
+            igy = math.log(float(gy2[i, y0 + 8 : y0 + 24, x0 + 8 : x0 + 24].mean()) + 1e-6)
+            icb = cb[i, y0 + 8 : y0 + 24, x0 + 8 : x0 + 24]
+            icr = cr[i, y0 + 8 : y0 + 24, x0 + 8 : x0 + 24]
+            roi_feats[i, 64:80] = (
+                float(iy.mean()), float(iy.std()),
+                float(cy8.mean()), float(cy8.std()),
+                il1 / 6.0, (il1 - il2) / 4.0,
+                (il1 - float(g_l1[i])) / 4.0, (il2 - float(g_l2[i])) / 4.0,
+                (cl1 - il1) / 4.0, (igx - igy) / 4.0,
+                float((iy > 0.95).mean()), float((iy < 0.05).mean()),
+                float(icb.mean()), float(icr.mean()),
+                float(icb.std()), float(icr.std()),
+            )
+        feat = np.concatenate([sc, ym, yg / 6.0, br12, br24, cbm, crm, v_y, v_g, v_br, roi_feats], axis=1)
+        anchor_mu_um = (ext_2m_um - nom_opt_um).astype(np.float32)
+        anchor_sig_um = np.full((n,), float(defocus_scale_um), dtype=np.float32)
+        cond = np.stack([
+            roi_nx, roi_ny,
+            sc_raw[:, 0] / 10.0, af_f / 8.0,
+            np.log1p(np.maximum(focus_diop, 0.0)) / 3.0,
+            fl_mm / 50.0,
+        ], axis=1).astype(np.float32)
+        ev = sc_raw[:, 0]
+        if include_spatial:
+            # 48x64 NHWC uint8: [Y, Cb, Cr, full-res 96x128 log-Laplacian sharpness].
+            ds = ycc_u8.reshape(n, 3, 48, 2, 64, 2).mean(axis=(3, 5)).astype(np.uint8)
+            hi_l = np.log(l1.reshape(n, 48, 2, 64, 2).mean(axis=(2, 4)) + 1e-6)
+            hi_u8 = np.clip((hi_l + 13.8) * (255.0 / 15.0), 0.0, 255.0).astype(np.uint8)
+            img_out = np.concatenate([np.transpose(ds, (0, 2, 3, 1)), hi_u8[:, :, :, None]], axis=3)
+        y_um = (
+            np.asarray(raw_gt["roi_target"], dtype=np.float32)[:, 3] * np.float32(um_step)
+            if raw_gt is not None
+            else np.zeros((n,), np.float32)
+        )
+    else:
+        raise ValueError(f"unsupported AFDSHD01 kind {kind!r}")
+
+    feat = np.nan_to_num(feat.astype(np.float32, copy=False), nan=0.0, posinf=0.0, neginf=0.0)
+    ok = np.isfinite(y_um)
+    if not np.any(ok):
+        return None
+    res: dict[str, Any] = {
+        "x": feat[ok],
+        "y_um": y_um[ok].astype(np.float32),
+        "cmd_um": cmd_um[ok].astype(np.float32),
+        "nom_opt_um": nom_opt_um[ok].astype(np.float32),
+        "anchor_mu_um": anchor_mu_um[ok].astype(np.float32),
+        "anchor_sig_um": anchor_sig_um[ok].astype(np.float32),
+        "cond": cond[ok].astype(np.float32),
+        "ev": ev[ok].astype(np.float32),
+        "valid_mask": vm[ok].copy(),
+        "sample_hash": np.asarray(raw_meta["sample_hash"], dtype=np.uint64)[ok].copy(),
+        "group_hash": np.asarray(raw_meta["group_hash"], dtype=np.uint64)[ok].copy(),
+        "depth_kind": np.asarray(raw_meta["depth_kind"], dtype=np.uint8)[ok].copy(),
+    }
+    for k, v in extra.items():
+        res[k] = v[ok]
+    if img_out is not None:
+        res["img"] = img_out[ok]
+    return res
+
+
+def iter_afds_batches(
+    roots: str | Path | Sequence[str | Path],
+    profile: CameraProfile,
+    *,
+    kind: str,
+    split: str = "corpus_train",
+    batch_size: int = 256,
+    defocus_scale_um: float | None = None,
+    include_spatial: bool = True,
+    depth_policy: DepthPolicy | str = DepthPolicy.ALL,
+    shuffle: bool = False,
+    seed: int = DEFAULT_SEED,
+    max_samples: int | None = None,
+    strict: bool = False,
+    allow_empty: bool = False,
+    drop_last: bool = False,
+) -> Iterator[dict[str, Any]]:
+    """Stream physics-residual mini-batches directly from ``AFDSHD01`` shards via ``af_dataset``."""
+    root_list = [Path(roots)] if isinstance(roots, (str, Path)) else [Path(r) for r in roots]
+    for r in root_list:
+        assert_not_holdout_path(r, split=split)
+    if kind not in AFDS_KINDS:
+        raise ValueError(f"unsupported AFDSHD01 kind {kind!r}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1 (got {batch_size})")
+    import numpy as np
+    ad = import_af_dataset()
+    req = int(ad.ValidMask.DEFOCUS_TARGET)
+    if kind == "split_pupil":
+        req |= int(ad.ValidMask.PHASE_STRIPS)
+    ds = ad.AfShardDataset(
+        roots=root_list,
+        kind=kind,
+        split=split,
+        camera_id=profile.camera_id,
+        obs_only=False,
+        strict=strict,
+        required_valid_bits=req,
+    )
+    for ref in ds._shards:  # noqa: SLF001
+        assert_not_holdout_path(ref.path, split=split)
+    scale = float(defocus_scale_um) if defocus_scale_um is not None else float(profile.defocus_scale_um())
+    pol = DepthPolicy(depth_policy)
+    if max_samples is not None and max_samples <= 0:
+        return
+    if not ds._shards:  # noqa: SLF001
+        if allow_empty:
+            return
+        raise RuntimeError(
+            f"no usable shards for kind={kind!r} split={split!r} "
+            f"(skipped={len(ds.skipped_shards)})"
+        )
+
+    def _emit_raw(raw: Mapping[str, Any], emitted_so_far: int) -> dict[str, Any] | None:
+        bm = np.asarray(raw["batch_mask"], dtype=bool)
+        vm = np.asarray(raw["meta"]["valid_mask"], dtype=np.uint32)
+        keep = np.flatnonzero(bm & ((vm & np.uint32(req)) == np.uint32(req)))
+        if keep.size == 0:
+            return None
+        if max_samples is not None:
+            rem = max_samples - emitted_so_far
+            if rem <= 0:
+                return None
+            if keep.size > rem:
+                keep = keep[:rem]
+        obs_s = {k: np.asarray(v)[keep] for k, v in raw["obs"].items()}
+        gt_s = {k: np.asarray(v)[keep] for k, v in raw["gt"].items()}
+        meta_s = {k: np.asarray(v)[keep] for k, v in raw["meta"].items()}
+        out = extract_afds_physics_batch(
+            obs_s, gt_s, meta_s,
+            profile=profile, kind=kind,
+            defocus_scale_um=scale, include_spatial=include_spatial, np=np,
+        )
+        if out is None:
+            return None
+        m_met, m_rel = depth_kind_masks_np(np, out["depth_kind"], pol)
+        out["metric_mask"] = m_met.astype(np.float32)
+        out["rel_aux_mask"] = m_rel.astype(np.float32)
+        return out
+
+    # Stream via AfShardDataset's validated shard list + AfShardReader, clearing
+    # mmap-backed tensor views inside `finally` before `reader.close()` so early
+    # `break` / `GeneratorExit` (e.g. `max_samples` or step-capped training)
+    # never triggers `BufferError: cannot close exported pointers exist`.
+    rng = np.random.default_rng(seed)
+    order = np.arange(len(ds._shards))  # noqa: SLF001
+    if shuffle:
+        rng.shuffle(order)
+    groups = tuple(ds.schema.keys())
+    cur = ds._alloc_batch(batch_size)  # noqa: SLF001
+    fill = 0
+    emitted = 0
+    yielded_batches = 0
+    for si in order:
+        ref = ds._shards[int(si)]  # noqa: SLF001
+        try:
+            reader = ad.AfShardReader(ref.path)
+        except Exception as exc:  # noqa: BLE001
+            ds._record_skip(ref.path, "open_failed", str(exc))  # noqa: SLF001
+            continue
+        views: dict[str, dict[str, Any]] = {}
+        g_src: Any = None
+        src_arr: Any = None
+        vm_view: Any = None
+        try:
+            if req and reader.has_tensor("meta", "valid_mask"):
+                vm_view = reader.tensor("meta", "valid_mask")
+                req_u32 = np.uint32(req)
+                idx = np.flatnonzero((vm_view & req_u32) == req_u32)
+                vm_view = None
+            else:
+                idx = np.arange(reader.num_samples, dtype=np.int64)
+            if idx.size == 0:
+                continue
+            if shuffle:
+                rng.shuffle(idx)
+            views = {
+                g: {
+                    name: reader.tensor(g, name)
+                    for name in ds.schema[g]
+                    if reader.has_tensor(g, name)
+                }
+                for g in groups
+            }
+            pos = 0
+            while pos < idx.size:
+                take = min(batch_size - fill, int(idx.size) - pos)
+                sel = idx[pos : pos + take]
+                for g in groups:
+                    g_dst = cur[g]
+                    g_src = views[g]
+                    for name, src_arr in g_src.items():
+                        g_dst[name][fill : fill + take] = src_arr[sel]
+                src_arr = None
+                g_src = None
+                cur["batch_mask"][fill : fill + take] = True
+                fill += take
+                pos += take
+                if fill == batch_size:
+                    out = _emit_raw(cur, emitted)
+                    cur = ds._alloc_batch(batch_size)  # noqa: SLF001
+                    fill = 0
+                    if out is not None:
+                        emitted += int(out["x"].shape[0])
+                        yielded_batches += 1
+                        yield out
+                        if max_samples is not None and emitted >= max_samples:
+                            return
+        finally:
+            vm_view = None
+            src_arr = None
+            g_src = None
+            views.clear()
+            reader.close()
+    if fill > 0 and not drop_last:
+        out = _emit_raw(cur, emitted)
+        if out is not None:
+            yielded_batches += 1
+            yield out
+    if yielded_batches == 0 and not allow_empty:
+        raise RuntimeError(f"0 batches yielded for kind={kind!r} split={split!r}")
+
+
+def physics_res_dims(
+    kind: str,
+    in_dim: int,
+    spatial_shape: tuple[int, ...],
+    target_active: int,
+    num_experts: int = 1,
+    *,
+    top_k: int = 1,
+    out_dim: int = 2,
+    cond_dim: int = 6,
+) -> dict[str, Any]:
+    """Exact active/total param & MAC sizing for ``physics_res`` architectures.
+
+    Keeps the spatial DW-sep encoder compact and matched across ``K`` so
+    ``K in {1, 4, 8}`` Sparse-MoE shares the exact same spatial encoder and
+    matches ``target_active`` honestly (including router & residual gate).
+    """
+    if kind not in AFDS_KINDS:
+        raise ValueError(f"unsupported kind {kind!r}")
+    if num_experts < 1 or not (1 <= top_k <= num_experts):
+        raise ValueError(f"invalid (num_experts={num_experts}, top_k={top_k})")
+    if target_active <= 12_000:
+        c0 = 6 if kind == "scenenet" else 8
+    elif target_active <= 48_000:
+        c0 = 12
+    elif target_active <= 200_000:
+        c0 = 16
+    else:
+        c0 = 24
+
+    chs = (c0, 2 * c0, 2 * c0)
+    _, enc_out, enc_p, enc_m = physics_res_encoder_spec(kind, spatial_shape, c0, cond_dim)
+
+    trunk_in = in_dim + enc_out
+    head_rows = out_dim + 1  # out_dim + 1 residual gate scalar
+
+    def _counts(h: int, d_ff: int) -> tuple[int, int, int]:
+        stem_p = h * trunk_in + h
+        stem_m = h * trunk_in
+        rtr_p = (num_experts * h + num_experts) if num_experts > 1 else 0
+        rtr_m = (num_experts * h) if num_experts > 1 else 0
+        exp_p = (d_ff * h + d_ff) + (h * d_ff + h)
+        exp_m = 2 * h * d_ff
+        hd_p = head_rows * h + head_rows
+        hd_m = head_rows * h
+        act_p = enc_p + stem_p + rtr_p + top_k * exp_p + hd_p
+        tot_p = enc_p + stem_p + rtr_p + num_experts * exp_p + hd_p
+        act_m = enc_m + stem_m + rtr_m + top_k * exp_m + hd_m
+        return act_p, tot_p, act_m
+
+    # Solve for h with d_ff ~= h, then fine-tune d_ff to hit target_active closely.
+    budget = max(256, target_active - enc_p)
+    a = float(2 * top_k)
+    b = float(trunk_in + head_rows + 1 + 2 * top_k + (num_experts if num_experts > 1 else 0))
+    h = max(8, int(round((-b + math.sqrt(b * b + 4.0 * a * budget)) / (2.0 * a))))
+    # Keep h identical to K=1 when possible and adjust d_ff for exact router offset.
+    b_k1 = float(trunk_in + head_rows + 3)
+    if top_k == 1:
+        h = max(8, int(round((-b_k1 + math.sqrt(b_k1 * b_k1 + 8.0 * budget)) / 4.0)))
+    fixed = _counts(h, 0)[0]
+    per_d = top_k * (2 * h + 1)
+    d_ff = max(8, int(round((target_active - fixed) / max(1, per_d))))
+    act_p, tot_p, act_m = _counts(h, d_ff)
+    return {
+        "kind": kind,
+        "in_dim": in_dim,
+        "spatial_shape": [int(v) for v in spatial_shape],
+        "cond_dim": cond_dim,
+        "base_c": c0,
+        "channels": list(chs),
+        "enc_out": enc_out,
+        "trunk_in": trunk_in,
+        "hidden": h,
+        "d_ff": d_ff,
+        "out_dim": out_dim,
+        "num_experts": num_experts,
+        "top_k": top_k,
+        "enc_params": enc_p,
+        "enc_macs": enc_m,
+        "active_params": act_p,
+        "total_params": tot_p,
+        "active_macs": act_m,
+        "total_macs": act_m + (num_experts - top_k) * 2 * h * d_ff,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Model architecture sizing, quantization, AFQW v1 container & forward pass
 # ---------------------------------------------------------------------------
+
+
+def physics_res_encoder_spec(
+    kind: str,
+    spatial_shape: Sequence[int],
+    base_c: int,
+    cond_dim: int = 6,
+) -> tuple[dict[str, tuple[int, int]], int, int, int]:
+    """Return ``(enc_layer_shapes, enc_out, enc_params, enc_macs)`` for ``physics_res``."""
+    if kind not in AFDS_KINDS:
+        raise ValueError(f"unsupported kind {kind!r}")
+    if base_c < 1 or cond_dim < 1:
+        raise ValueError(f"invalid base_c={base_c} or cond_dim={cond_dim}")
+    c0 = int(base_c)
+    chs = (c0, 2 * c0, 2 * c0)
+    shapes: dict[str, tuple[int, int]] = {}
+    enc_m = 0
+    if kind == "split_pupil":
+        if len(spatial_shape) != 2 or min(spatial_shape) < 1:
+            raise ValueError(f"split_pupil spatial_shape must be (W, C), got {spatial_shape!r}")
+        w_cur, ci = int(spatial_shape[0]), int(spatial_shape[1])
+        for i, co in enumerate(chs):
+            w_out = (w_cur + 1) // 2
+            shapes[f"enc_dw{i}"] = (ci, 5)
+            shapes[f"enc_pw{i}"] = (co, ci)
+            enc_m += w_out * (ci * 5 + co * ci)
+            w_cur, ci = w_out, co
+        enc_out = 2 * ci
+    elif kind in ("defocus2", "defocus3"):
+        if len(spatial_shape) != 3 or spatial_shape[0] < 2 or spatial_shape[1] < 2 or spatial_shape[2] < 2:
+            raise ValueError(f"{kind} spatial_shape must be (H, W, T>=2), got {spatial_shape!r}")
+        h_cur, w_cur = int(spatial_shape[0]) // 2, int(spatial_shape[1]) // 2
+        t_len = int(spatial_shape[2])
+        ci = 1 + t_len + 2 * (t_len - 1) + 1 + 2
+        for i, (co, st) in enumerate(zip(chs, (2, 2, 1))):
+            h_out = (h_cur + st - 1) // st
+            w_out = (w_cur + st - 1) // st
+            shapes[f"enc_dw{i}"] = (ci, 9)
+            shapes[f"enc_pw{i}"] = (co, ci)
+            enc_m += h_out * w_out * (ci * 9 + co * ci)
+            h_cur, w_cur, ci = h_out, w_out, co
+        enc_out = 2 * ci
+    else:
+        if len(spatial_shape) != 3 or spatial_shape[0] < 4 or spatial_shape[1] < 4 or spatial_shape[2] < 1:
+            raise ValueError(f"scenenet spatial_shape must be (H, W, C), got {spatial_shape!r}")
+        h_in, w_in, c_raw = int(spatial_shape[0]), int(spatial_shape[1]), int(spatial_shape[2])
+        ci = c_raw + 7
+        c1, c2, c3 = chs
+        h_cur, w_cur = (h_in + 3) // 4, (w_in + 3) // 4
+        shapes["enc_stem"] = (c1, 16 * ci)
+        enc_m += h_cur * w_cur * c1 * 16 * ci
+        for si, co in enumerate(chs):
+            if si > 0:
+                prev_c = chs[si - 1]
+                h_cur, w_cur = (h_cur + 1) // 2, (w_cur + 1) // 2
+                shapes[f"enc_ds_dw{si}"] = (prev_c, 4)
+                shapes[f"enc_ds_pw{si}"] = (co, prev_c)
+                enc_m += h_cur * w_cur * (prev_c * 4 + co * prev_c)
+            mid = 2 * co
+            shapes[f"enc_dw{si}"] = (co, 25)
+            shapes[f"enc_ln{si}"] = (co, 1)
+            shapes[f"enc_pw1_{si}"] = (mid, co)
+            shapes[f"enc_pw2_{si}"] = (co, mid)
+            shapes[f"enc_film{si}"] = (2 * co, cond_dim)
+            enc_m += h_cur * w_cur * (co * 25 + 2 * co * mid + 2 * co) + 2 * co * cond_dim
+        enc_out = 2 * c2 + 2 * c3
+    enc_p = sum(r * c + r for r, c in shapes.values())
+    return shapes, enc_out, enc_p, enc_m
 
 
 @dataclass(frozen=True)
@@ -1866,13 +3923,41 @@ class ModelArch:
     num_experts: int
     top_k: int
     defocus_scale_um: float
+    arch_kind: ArchKind = ArchKind.MLP
+    afds_kind: str = ""
+    spatial_shape: tuple[int, ...] = ()
+    cond_dim: int = 6
+    base_c: int = 0
+    loss_kind: str = "laplace"
+    student_t_df: float = 4.0
+    residual_anchor: bool = False
+    moe_init: str = "cold"
+    unit_gate_top1: bool = False
 
     @property
     def is_moe(self) -> bool:
+        if self.arch_kind == ArchKind.PHYSICS_RES:
+            return self.num_experts > 1
         return self.family == ModelFamily.MOE
 
     def param_counts(self) -> tuple[int, int]:
         """Return (active_params, total_params)."""
+        if self.arch_kind == ArchKind.PHYSICS_RES:
+            _, enc_out, enc_p, _ = physics_res_encoder_spec(
+                self.afds_kind, self.spatial_shape, self.base_c, self.cond_dim
+            )
+            trunk_in = self.in_dim + enc_out
+            head_rows = self.out_dim + 1
+            stem = trunk_in * self.hidden_dim + self.hidden_dim
+            router = (self.hidden_dim * self.num_experts + self.num_experts) if self.num_experts > 1 else 0
+            per_exp = (self.hidden_dim * self.expert_dim + self.expert_dim) + (
+                self.expert_dim * self.hidden_dim + self.hidden_dim
+            )
+            head = self.hidden_dim * head_rows + head_rows
+            return (
+                enc_p + stem + router + self.top_k * per_exp + head,
+                enc_p + stem + router + self.num_experts * per_exp + head,
+            )
         stem = self.in_dim * self.hidden_dim + self.hidden_dim
         head = self.hidden_dim * self.out_dim + self.out_dim
         if not self.is_moe:
@@ -1887,6 +3972,20 @@ class ModelArch:
 
     def mac_counts(self) -> tuple[int, int]:
         """Return (active_macs, total_macs) per single sample."""
+        if self.arch_kind == ArchKind.PHYSICS_RES:
+            _, enc_out, _, enc_m = physics_res_encoder_spec(
+                self.afds_kind, self.spatial_shape, self.base_c, self.cond_dim
+            )
+            trunk_in = self.in_dim + enc_out
+            head_rows = self.out_dim + 1
+            stem = trunk_in * self.hidden_dim
+            router = (self.hidden_dim * self.num_experts) if self.num_experts > 1 else 0
+            per_exp = 2 * self.hidden_dim * self.expert_dim
+            head = self.hidden_dim * head_rows
+            return (
+                enc_m + stem + router + self.top_k * per_exp + head,
+                enc_m + stem + router + self.num_experts * per_exp + head,
+            )
         stem = self.in_dim * self.hidden_dim
         head = self.hidden_dim * self.out_dim
         if not self.is_moe:
@@ -1899,12 +3998,17 @@ class ModelArch:
     def arena_bytes_est(self) -> int:
         """Peak INT8/INT32 single-sample activation scratch arena estimate."""
         slots = self.in_dim + 2 * self.hidden_dim + self.expert_dim + self.num_experts + self.out_dim
+        if self.arch_kind == ArchKind.PHYSICS_RES and self.spatial_shape:
+            sp_elems = 1
+            for d in self.spatial_shape:
+                sp_elems *= int(d)
+            slots += sp_elems + 4 * max(1, self.base_c) * 192
         return align_up8(slots * 4)
 
     def to_dict(self) -> dict[str, Any]:
         ap, tp = self.param_counts()
         am, tm = self.mac_counts()
-        return {
+        d: dict[str, Any] = {
             "in_dim": self.in_dim,
             "hidden_dim": self.hidden_dim,
             "expert_dim": self.expert_dim,
@@ -1917,6 +4021,24 @@ class ModelArch:
             "active_macs": am,
             "total_macs": tm,
         }
+        # Omit optional extension keys for default MLP to keep legacy AFQW v1 byte-identical.
+        if self.arch_kind != ArchKind.MLP:
+            d.update({
+                "arch_kind": str(self.arch_kind),
+                "afds_kind": self.afds_kind,
+                "spatial_shape": [int(v) for v in self.spatial_shape],
+                "cond_dim": self.cond_dim,
+                "base_c": self.base_c,
+                "residual_anchor": bool(self.residual_anchor),
+            })
+        if self.loss_kind != "laplace":
+            d["loss_kind"] = self.loss_kind
+            d["student_t_df"] = float(self.student_t_df)
+        if self.moe_init != "cold":
+            d["moe_init"] = self.moe_init
+        if self.unit_gate_top1:
+            d["unit_gate_top1"] = True
+        return d
 
 
 def size_model_arch(
@@ -1952,13 +4074,26 @@ def size_model_arch(
 
 
 def layer_shapes_for(arch: ModelArch) -> dict[str, tuple[int, int]]:
+    if arch.arch_kind == ArchKind.PHYSICS_RES:
+        enc_shapes, enc_out, _, _ = physics_res_encoder_spec(
+            arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim
+        )
+        shapes = dict(enc_shapes)
+        shapes["stem"] = (arch.hidden_dim, arch.in_dim + enc_out)
+        if arch.num_experts > 1:
+            shapes["router"] = (arch.num_experts, arch.hidden_dim)
+        for e in range(arch.num_experts):
+            shapes[f"expert_{e}_fc1"] = (arch.expert_dim, arch.hidden_dim)
+            shapes[f"expert_{e}_fc2"] = (arch.hidden_dim, arch.expert_dim)
+        shapes["head"] = (arch.out_dim + 1, arch.hidden_dim)
+        return shapes
     if not arch.is_moe:
         return {
             "stem": (arch.hidden_dim, arch.in_dim),
             "body": (arch.hidden_dim, arch.hidden_dim),
             "head": (arch.out_dim, arch.hidden_dim),
         }
-    shapes: dict[str, tuple[int, int]] = {
+    shapes = {
         "stem": (arch.hidden_dim, arch.in_dim),
         "router": (arch.num_experts, arch.hidden_dim),
     }
@@ -1978,8 +4113,8 @@ def bits_for_layer(name: str, quant_mode: QuantMode) -> int:
         return 8
     if quant_mode == QuantMode.INT4:
         return 4
-    # Mixed precision keeps stem, router, and output head in signed INT8.
-    return 8 if name in ("stem", "router", "head") else 4
+    # Mixed precision keeps stem, router, output head, and compact spatial encoder in signed INT8.
+    return 8 if (name in ("stem", "router", "head") or name.startswith("enc_")) else 4
 
 
 @dataclass(frozen=True)
@@ -2018,6 +4153,8 @@ class AfqwModel:
     quant_layers: dict[str, QuantLinear]
     raw_bytes_len: int
     sha256: str
+    calibration: SigmaCalibration = field(default_factory=SigmaCalibration)
+    feat_norm: dict[str, list[float]] | None = None
 
     def dequantized_layers(self) -> dict[str, LinearLayer]:
         return {k: v.dequantize() for k, v in self.quant_layers.items()}
@@ -2107,7 +4244,19 @@ def encode_afqw(
     arch: ModelArch,
     quant_mode: QuantMode,
     layers: Mapping[str, LinearLayer],
+    *,
+    calibration: SigmaCalibration | None = None,
+    feat_norm: Mapping[str, Sequence[float]] | None = None,
 ) -> tuple[bytes, dict[str, QuantLinear]]:
+    if calibration is not None:
+        calibration.validate()
+    if feat_norm is not None:
+        fm = [float(v) for v in feat_norm.get("mean", ())]
+        fs = [float(v) for v in feat_norm.get("std", ())]
+        if len(fm) != arch.in_dim or len(fs) != arch.in_dim:
+            raise ContainerError(f"feat_norm length must match arch.in_dim={arch.in_dim}")
+        if any(not math.isfinite(v) for v in fm) or any(not math.isfinite(v) or v <= 0.0 for v in fs):
+            raise ContainerError("feat_norm requires finite mean and strictly positive finite std")
     payload = bytearray()
     descs: list[dict[str, Any]] = []
     qlayers: dict[str, QuantLinear] = {}
@@ -2139,7 +4288,7 @@ def encode_afqw(
             "b_bytes": b_len,
         })
 
-    meta = {
+    meta: dict[str, Any] = {
         "schema": "afqw/v1",
         "camera_id": profile.camera_id,
         "lens_id": profile.lens.lens_id,
@@ -2149,6 +4298,15 @@ def encode_afqw(
         "arch": arch.to_dict(),
         "tensors": descs,
     }
+    if calibration is not None and (
+        calibration.mode != SigmaCalMode.NONE or calibration.loss_kind != "laplace"
+    ):
+        meta["calibration"] = calibration.to_dict()
+    if feat_norm is not None:
+        meta["feat_norm"] = {
+            "mean": [float(v) for v in feat_norm["mean"]],
+            "std": [float(v) for v in feat_norm["std"]],
+        }
     meta_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
     payload_offset = align_up8(AFQW_HEADER_BYTES + len(meta_bytes))
     meta_pad = b"\x00" * (payload_offset - (AFQW_HEADER_BYTES + len(meta_bytes)))
@@ -2206,6 +4364,9 @@ def load_afqw(path: Path) -> AfqwModel:
         family = ModelFamily(meta["model_family"])
         quant_mode = QuantMode(meta["quant_mode"])
         ad = meta["arch"]
+        arch_kind = ArchKind(str(ad.get("arch_kind", "mlp")))
+        loss_kind = str(LossKind(str(ad.get("loss_kind", "laplace"))))
+        moe_init = str(MoeInitMode(str(ad.get("moe_init", "cold"))))
         arch = ModelArch(
             family=family,
             in_dim=int(ad["in_dim"]),
@@ -2215,18 +4376,34 @@ def load_afqw(path: Path) -> AfqwModel:
             num_experts=int(ad["num_experts"]),
             top_k=int(ad["top_k"]),
             defocus_scale_um=float(ad["defocus_scale_um"]),
+            arch_kind=arch_kind,
+            afds_kind=str(ad.get("afds_kind", "")),
+            spatial_shape=tuple(int(v) for v in ad.get("spatial_shape", ())),
+            cond_dim=int(ad.get("cond_dim", 6)),
+            base_c=int(ad.get("base_c", 0)),
+            loss_kind=loss_kind,
+            student_t_df=float(ad.get("student_t_df", 4.0)),
+            residual_anchor=bool(ad.get("residual_anchor", False)),
+            moe_init=moe_init,
+            unit_gate_top1=bool(ad.get("unit_gate_top1", False)),
         )
+        if arch.arch_kind == ArchKind.PHYSICS_RES:
+            physics_res_encoder_spec(arch.afds_kind, arch.spatial_shape, arch.base_c, arch.cond_dim)
     except (KeyError, TypeError, ValueError) as exc:
         raise ContainerError(f"{path}: malformed arch metadata: {exc}") from exc
+    out_ok = (arch.out_dim == OUT_DIM) if arch.arch_kind == ArchKind.MLP else (arch.out_dim in (2, OUT_DIM))
+    exp_ok = arch.expert_dim > 0 if (arch.is_moe or arch.arch_kind == ArchKind.PHYSICS_RES) else True
     if (
         arch.in_dim <= 0
         or arch.hidden_dim <= 0
-        or arch.out_dim != OUT_DIM
+        or not out_ok
         or arch.num_experts < 1
         or not (1 <= arch.top_k <= arch.num_experts)
-        or (arch.is_moe and arch.expert_dim <= 0)
+        or not exp_ok
         or not math.isfinite(arch.defocus_scale_um)
         or arch.defocus_scale_um <= 0.0
+        or not math.isfinite(arch.student_t_df)
+        or arch.student_t_df <= 1.0
     ):
         raise ContainerError(f"{path}: invalid arch dimensions {arch!r}")
     if bool(flags & AFQW_FLAG_HAS_MOE_ROUTER) != arch.is_moe:
@@ -2281,6 +4458,32 @@ def load_afqw(path: Path) -> AfqwModel:
             )
     if not isinstance(meta.get("camera_id"), str) or not isinstance(meta.get("input_shape"), dict):
         raise ContainerError(f"{path}: missing camera_id or input_shape in metadata")
+    cal = SigmaCalibration()
+    if "calibration" in meta:
+        try:
+            cal = SigmaCalibration.from_dict(meta["calibration"])
+        except OracleLeakageError:
+            raise
+        except (TypeError, ValueError) as exc:
+            raise ContainerError(f"{path}: malformed calibration metadata: {exc}") from exc
+    fnorm: dict[str, list[float]] | None = None
+    if "feat_norm" in meta:
+        raw_fn = meta["feat_norm"]
+        if not isinstance(raw_fn, dict):
+            raise ContainerError(f"{path}: feat_norm must be a JSON object")
+        try:
+            fm = [float(v) for v in raw_fn["mean"]]
+            fs = [float(v) for v in raw_fn["std"]]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ContainerError(f"{path}: malformed feat_norm: {exc}") from exc
+        if (
+            len(fm) != arch.in_dim
+            or len(fs) != arch.in_dim
+            or any(not math.isfinite(v) for v in fm)
+            or any(not math.isfinite(v) or v <= 0.0 for v in fs)
+        ):
+            raise ContainerError(f"{path}: invalid feat_norm values/length")
+        fnorm = {"mean": fm, "std": fs}
     return AfqwModel(
         camera_id=str(meta["camera_id"]),
         lens_id=str(meta.get("lens_id", "")),
@@ -2290,6 +4493,8 @@ def load_afqw(path: Path) -> AfqwModel:
         quant_layers=qlayers,
         raw_bytes_len=len(raw),
         sha256=hashlib.sha256(raw).hexdigest(),
+        calibration=cal,
+        feat_norm=fnorm,
     )
 
 
@@ -2314,6 +4519,11 @@ def forward_reference(
     x: Sequence[float],
 ) -> tuple[list[float], list[int]]:
     """Deterministic reference forward pass returning (outputs, active_experts)."""
+    if arch.arch_kind != ArchKind.MLP:
+        raise ValueError(
+            f"forward_reference expects arch_kind='mlp' (got '{arch.arch_kind}'); "
+            "use train.forward_physics_res_jax for spatial physics-residual models"
+        )
     if len(x) != arch.in_dim:
         raise ValueError(f"input length {len(x)} != arch.in_dim {arch.in_dim}")
     h1 = _matvec(layers["stem"], x, relu=True)
@@ -2323,14 +4533,14 @@ def forward_reference(
     probs = softmax(_matvec(layers["router"], h1, relu=False))
     ranked = sorted(range(arch.num_experts), key=lambda i: (-probs[i], i))[: arch.top_k]
     if arch.top_k == 1:
-        # Switch-Transformer unnormalized gate keeps top-1 router differentiable.
+        # Switch-Transformer unnormalized gate (or unit gate for warm-upcycled MoE).
         inv_w = 1.0
     else:
         w_sum = sum(probs[i] for i in ranked)
         inv_w = 1.0 / w_sum if w_sum > 1e-12 else 1.0 / len(ranked)
     h2 = list(h1)  # residual skip stabilizes sparse expert routing
     for e in ranked:
-        gate = probs[e] * inv_w
+        gate = 1.0 if (arch.top_k == 1 and arch.unit_gate_top1) else (probs[e] * inv_w)
         mid = _matvec(layers[f"expert_{e}_fc1"], h1, relu=True)
         e_out = _matvec(layers[f"expert_{e}_fc2"], mid, relu=False)
         for j in range(arch.hidden_dim):

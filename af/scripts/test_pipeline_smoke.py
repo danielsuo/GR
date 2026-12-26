@@ -41,6 +41,7 @@ import os
 import random
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1178,6 +1179,113 @@ class TestMotivateTraining(unittest.TestCase):
         self.assertEqual(g_ut["verdicts"]["H1_split_pupil"]["verdict"], "NO-GO")
         self.assertEqual(g_ut["verdicts"]["H1_split_pupil"]["gates"]["G4_scaling_slope"]["status"], "FAIL")
 
+        # G3 filters QAT pairs by num_experts == pr_k & recipe, and prefers delta_hv50_drop_cal.
+        self.assertEqual(g_go["verdicts"]["H1_split_pupil"]["disposition"], "MOTIVATED_FOR_OWNER_REVIEW")
+        self.assertEqual(g_ut["verdicts"]["H1_split_pupil"]["disposition"], "LOCAL_WIN_SCALING_SATURATED")
+        scal_k4_bad = json.loads(json.dumps(scal))
+        scal_k4_bad["qat_gaps"].append({
+            **scal_k4_bad["qat_gaps"][0],
+            "num_experts": 4, "moe_init": "cold", "rel_mae_gap": 0.45,
+            "delta_hv50_drop": 0.08, "delta_hv50_drop_cal": 0.08,
+        })
+        g_k1_ok = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal_k4_bad, prereg=prereg)
+        self.assertEqual(g_k1_ok["verdicts"]["H1_split_pupil"]["gates"]["G3_latency_and_qat"]["status"], "PASS")
+        pr_k4 = json.loads(json.dumps(prereg))
+        pr_k4["H1_split_pupil"]["num_experts"] = 4
+        g_k4_miss = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal, prereg=pr_k4)
+        self.assertEqual(g_k4_miss["verdicts"]["H1_split_pupil"]["gates"]["G3_latency_and_qat"]["status"], "FAIL")
+        scal_cal_ok = json.loads(json.dumps(scal))
+        scal_cal_ok["qat_gaps"][0]["delta_hv50_drop"] = 0.05
+        scal_cal_ok["qat_gaps"][0]["delta_hv50_drop_cal"] = 0.001
+        g_cal_ok = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal_cal_ok, prereg=prereg)
+        self.assertEqual(g_cal_ok["verdicts"]["H1_split_pupil"]["gates"]["G3_latency_and_qat"]["status"], "PASS")
+        self.assertIn("dhv50_drop_cal", g_cal_ok["verdicts"]["H1_split_pupil"]["gates"]["G3_latency_and_qat"]["detail"])
+        scal_cal_ok["qat_gaps"][0]["delta_hv50_drop"] = 0.001
+        scal_cal_ok["qat_gaps"][0]["delta_hv50_drop_cal"] = 0.05
+        g_cal_bad = mt.evaluate_six_gates(profile=prof, sensitivity=sens, scaling=scal_cal_ok, prereg=prereg)
+        self.assertEqual(g_cal_bad["verdicts"]["H1_split_pupil"]["gates"]["G3_latency_and_qat"]["status"], "FAIL")
+
+        # eval_slice='metric_dk1', recipe-keyed fits, and cold vs warm_residual MoE coexistence.
+        with self.assertRaises(ValueError):
+            mt.analyze_scaling_runs(
+                profile=prof, runs=runs, sensitivity=sens, closed_loop_overrides=None,
+                n_bootstrap=0, seed=1, target_n=None, target_p=None, eval_slice="metric_dk1",
+            )
+        runs_ext = [
+            {
+                **r,
+                "recipe": "metric_only+student_t+isotonic",
+                "val_metric_dk1": {
+                    "val_mae_um": r["val_mae_um"] * 0.5,
+                    "val_nll": r["val_nll"] - 0.5,
+                    "val_ece": 0.05, "val_ece_cal": 0.01,
+                    "val_outlier_rate": 0.10,
+                    "val_confident_outlier_rate": 0.01,
+                    "val_confident_outlier_rate_cal": 0.01,
+                },
+            }
+            for r in runs
+        ]
+        b_ext = [r for r in runs_ext if r["run_id"] == best_fp["run_id"]][0]
+        runs_ext.append({**b_ext, "run_id": "sp_k4_cold", "num_experts": 4, "moe_init": "cold", "total_params": 400_000})
+        runs_ext.append({**b_ext, "run_id": "sp_k4_warm", "num_experts": 4, "moe_init": "warm_residual", "total_params": 400_000})
+        scal_dk1 = mt.analyze_scaling_runs(
+            profile=prof, runs=runs_ext, sensitivity=sens, closed_loop_overrides=None,
+            n_bootstrap=0, seed=1, target_n=None, target_p=None, eval_slice="metric_dk1",
+        )
+        self.assertEqual(scal_dk1["eval_slice"], "metric_dk1")
+        fk_ext = "split_pupil:mlp:rich:metric_only+student_t+isotonic"
+        self.assertIn(fk_ext, scal_dk1["fits"])
+        self.assertAlmostEqual(
+            scal_dk1["fits"][fk_ext]["best_val_mae_um"], best_fp["val_mae_um"] * 0.5, places=6
+        )
+        self.assertEqual(
+            sorted((m["num_experts"], m["moe_init"]) for m in scal_dk1["moe_comparisons"]),
+            [(4, "cold"), (4, "warm_residual")],
+        )
+
+    def test_sigma_calibration_and_afqw_v1_compat(self) -> None:
+        self.assertGreater(ac.student_t_mad_factor(4.0), 1.0)
+        with self.assertRaises(ValueError):
+            ac.student_t_mad_factor(1.0)
+        # Non-monotone empirical errors -> PAVA isotonic knots must be non-decreasing.
+        b_raw = [5.0 + 0.5 * i for i in range(160)]
+        errs = [2.0 * b if (i // 20) % 2 == 0 else 0.8 * b for i, b in enumerate(b_raw)]
+        cal_t = ac.fit_sigma_calibration(errs, b_raw, mode="temp", fit_split="val_sel")
+        self.assertGreater(cal_t.temp, 1.0)
+        self.assertLess(cal_t.temp, 2.0)
+        cal_i = ac.fit_sigma_calibration(
+            errs, b_raw, mode="isotonic", loss_kind="student_t", student_t_df=4.0, fit_split="val_sel"
+        )
+        self.assertGreaterEqual(len(cal_i.log_b_knots), 2)
+        for a, b in zip(cal_i.log_b_cal_knots, cal_i.log_b_cal_knots[1:]):
+            self.assertLessEqual(a, b + 1e-12)
+        self.assertEqual(ac.SigmaCalibration.from_dict(cal_i.to_dict()).to_dict(), cal_i.to_dict())
+
+        prof = ac.load_camera_profile("ricoh_gr4")
+        arch = ac.size_model_arch(prof, ac.ModelFamily.SPLIT_PUPIL, active_params=1024)
+        layers = _make_random_layers(arch, seed=19)
+        raw_legacy, _ = ac.encode_afqw(prof, arch, ac.QuantMode.INT8, layers)
+        raw_default, _ = ac.encode_afqw(prof, arch, ac.QuantMode.INT8, layers, calibration=ac.SigmaCalibration())
+        self.assertEqual(raw_legacy, raw_default)
+        with self.assertRaises(ac.ContainerError):
+            ac.encode_afqw(prof, arch, ac.QuantMode.INT8, layers, feat_norm={"mean": [0.0], "std": [1.0]})
+        with self.assertRaises(ac.ContainerError):
+            ac.encode_afqw(
+                prof, arch, ac.QuantMode.INT8, layers,
+                feat_norm={"mean": [0.0] * arch.in_dim, "std": [0.0] * arch.in_dim},
+            )
+        fnorm = {"mean": [0.1 * i for i in range(arch.in_dim)], "std": [1.0 + 0.01 * i for i in range(arch.in_dim)]}
+        raw_cal, _ = ac.encode_afqw(prof, arch, ac.QuantMode.INT8, layers, calibration=cal_i, feat_norm=fnorm)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cal.afqw"
+            p.write_bytes(raw_cal)
+            loaded = ac.load_afqw(p)
+            self.assertEqual(loaded.calibration.to_dict(), cal_i.to_dict())
+            self.assertEqual(loaded.feat_norm, fnorm)
+            rc, _, err = _call_main(train.main, ["--verify-export", str(p), "--quiet"])
+            self.assertEqual(rc, 0, err)
+
     def test_cli_smoke_gr4_and_cdaf_and_skill_gate(self) -> None:
         skill = (REPO_ROOT / "af" / "skills" / "train-models" / "SKILL.md").read_text("utf-8")
         self.assertIn("## Pre-Scale Saturation & Motivation Gate", skill)
@@ -1280,6 +1388,290 @@ class TestMotivateTraining(unittest.TestCase):
             self.assertTrue(math.isfinite(rec["val_nll"]))
             self.assertEqual(rec["quant"], quant)
             self.assertEqual(rec["num_experts"], k_exp)
+            self.assertEqual(sum(rec["expert_counts"]), 16)
+
+        # Padded-tail exact expert mask (n_ev=17 != 2048) + warm_residual MoE + val_metric_dk1.
+        x_ev17 = rng.normal(size=(17, d_in)).astype(np.float32)
+        y_ev17 = (80.0 * x_ev17[:, 0] - 40.0 * x_ev17[:, 1]).astype(np.float32)
+        dk_tr = np.array([i % 3 for i in range(n_tr)], dtype=np.int32)
+        rec_w = mt._train_one_jax(
+            jax=jax, jnp=jnp, np=np, profile=prof,
+            kind="split_pupil", features="rich", arch="mlp",
+            x_tr=x_tr, y_tr_um=y_tr,
+            x_sel=x_va[:16], y_sel_um=y_va[:16],
+            x_ev=x_ev17, y_ev_um=y_ev17,
+            ev_ev=np.zeros(17, dtype=np.float32),
+            dk_ev=np.ones(17, dtype=np.int32),
+            img_tr=None, img_sel=None, img_ev=None,
+            target_active=1024, num_experts=4, quant="fp32",
+            seed=7, batch_size=16, total_steps=16,
+            defocus_scale_um=100.0, fl_def_um=84.0,
+            dk_tr=dk_tr, dk_sel=np.ones(16, dtype=np.int32),
+            depth_policy="metric_plus_rel_aux", loss_kind="student_t",
+            sigma_cal="isotonic", moe_init="warm_residual",
+        )
+        self.assertEqual(sum(rec_w["expert_counts"]), 17)
+        self.assertEqual(rec_w["n_train_metric"], int((dk_tr == 1).sum()))
+        self.assertEqual(rec_w["n_train_rel_aux"], int((dk_tr == 2).sum()))
+        self.assertIsNotNone(rec_w["val_metric_dk1"])
+        self.assertEqual(rec_w["val_metric_dk1"]["n_samples"], 17)
+
+    def test_jax_physics_res_and_afds_streaming(self) -> None:
+        if not HAS_JAX:
+            if REQUIRE_JAX:
+                self.fail("JAX required but not installed")
+            self.skipTest("JAX/NumPy not installed")
+        import jax
+        import jax.numpy as jnp
+        import numpy as np
+
+        ad = ac.import_af_dataset()
+        prof = ac.load_camera_profile("ricoh_gr4")
+        rng = np.random.default_rng(123)
+
+        # 1. DepthKind masks + scale-shift-aligned dk2 loss + Student-t outlier robustness.
+        dk = np.array([0, 1, 2, 3, 0], dtype=np.int32)
+        mm, mr = ac.depth_kind_masks_np(np, dk, "metric_only")
+        self.assertEqual(mm.tolist(), [False, True, False, True, False])
+        self.assertEqual(mr.tolist(), [False, False, False, False, False])
+        mm2, mr2 = ac.depth_kind_masks_np(np, dk, "metric_plus_rel_aux")
+        self.assertEqual(mm2.tolist(), [False, True, False, True, False])
+        self.assertEqual(mr2.tolist(), [False, False, True, False, False])
+
+        yt = jnp.array([-2.0, -0.5, 0.3, 1.4, 2.8], dtype=jnp.float32)
+        pr_aff = 3.5 * yt - 2.0
+        l_aff = float(train.scale_shift_aligned_loss_jax(jnp, pr_aff, yt, jnp.ones_like(yt)))
+        self.assertLess(l_aff, 1e-2)
+        l_one, g_one = jax.value_and_grad(
+            lambda p: train.scale_shift_aligned_loss_jax(jnp, p, yt, jnp.array([1.0, 0.0, 0.0, 0.0, 0.0]))
+        )(pr_aff)
+        self.assertEqual(float(l_one), 0.0)
+        self.assertTrue(bool(jnp.all(jnp.isfinite(g_one))))
+
+        g_lap = abs(float(jax.grad(
+            lambda m: train.heteroscedastic_nll_jax(jnp, m, jnp.float32(0.0), jnp.float32(0.0), loss_kind="laplace")
+        )(jnp.float32(50.0))))
+        g_st = abs(float(jax.grad(
+            lambda m: train.heteroscedastic_nll_jax(
+                jnp, m, jnp.float32(0.0), jnp.float32(0.0), loss_kind="student_t", student_t_df=4.0
+            )
+        )(jnp.float32(50.0))))
+        self.assertLess(g_st, 0.25 * g_lap)
+
+        # 2. Multi-scale ZNCC recovers known sub-pixel shift (R[x+d] ~ L[x]).
+        w = 116
+        xs = np.arange(w, dtype=np.float64)
+        base_sig = lambda t: 500.0 + 180.0 * np.sin(0.23 * t) + 120.0 * np.cos(0.51 * t + 0.7) + 90.0 * np.sin(0.11 * t)
+        k_pd = 32.0
+        for d_true in (3.25, -2.5):
+            ls = np.broadcast_to(base_sig(xs)[None, None, :], (1, 9, w)).astype(np.uint32)
+            rs = np.broadcast_to(base_sig(xs - d_true)[None, None, :], (1, 9, w)).astype(np.uint32)
+            sm = np.array([[int(k_pd * 64), 1023, 0, 0x1FF, w, 96, 10, 20, 3, 3, 1, 1]], dtype=np.uint16)
+            zn = ac.compute_multiscale_zncc_np(
+                np, ls, rs, np.zeros((1, 9, 4), np.uint32), np.zeros((1, 9, 4), np.uint32), sm,
+                fallback_k_pd=k_pd, defocus_scale_um=100.0, include_spatial=True,
+            )
+            self.assertLess(abs(float(zn["zncc_b1_mu_um"][0]) - d_true * k_pd), 0.35 * k_pd)
+            self.assertEqual(zn["spatial"].shape, (1, w, 20))
+
+        # 3. Closed-form 3-frame Lorentzian DfD recovers synthetic peak.
+        for z_star in (45.0, -60.0):
+            zr = np.array([[-80.0, -40.0, 0.0]], dtype=np.float64)
+            wh = np.full((1, 3), 40.0)
+            wl = np.full((1, 3), 100.0)
+            fh = 1.0 / (1.0 + ((zr - z_star) / wh) ** 2)
+            fl = 1.0 / (1.0 + ((zr - z_star) / wl) ** 2)
+            dfd = ac.solve_lorentzian_dfd_np(
+                np, zr, fh, np.full((1, 3), 1e-4), fl, np.full((1, 3), 1e-4), wh, wl,
+                defocus_scale_um=100.0,
+            )
+            self.assertLess(abs(float(dfd["anchor_mu_um"][0]) - z_star), 15.0)
+
+        # 4. Strict phase-zeroing invariance for defocus2, defocus3, scenenet + zero-init parity.
+        n = 6
+        meta_n = {
+            "valid_mask": np.full(n, int(ad.ValidMask.DEFOCUS_TARGET | ad.ValidMask.PHASE_STRIPS), np.uint32),
+            "sample_hash": np.arange(1, n + 1, dtype=np.uint64),
+            "group_hash": np.arange(1, n + 1, dtype=np.uint64),
+            "depth_kind": np.array([1, 0, 2, 1, 1, 2], dtype=np.uint8),
+        }
+        fq_w, fq_b = train.make_ste_quantizers(jax, jnp)
+        batches_for_init: list[tuple[str, dict[str, Any]]] = []
+        for t_len, kind in ((2, "defocus2"), (3, "defocus3")):
+            sc0 = rng.uniform(0.5, 4.0, size=(n, t_len, 26)).astype(np.float32)
+            sc0[..., list(ac.AFDS_PHASE_SCALAR_COLS)] = 0.0
+            sc1 = sc0.copy()
+            sc1[..., list(ac.AFDS_PHASE_SCALAR_COLS)] = rng.normal(scale=1e6, size=(n, t_len, len(ac.AFDS_PHASE_SCALAR_COLS)))
+            sc1[0, 0, ac.AFDS_PHASE_SCALAR_COLS[0]] = np.nan
+            cd = rng.uniform(0.1, 2.0, size=(n, t_len, 50)).astype(np.float32)
+            lu = rng.integers(0, 256, size=(n, t_len, 32, 48), dtype=np.uint8)
+            gt = {"target": rng.normal(scale=50.0, size=(n, 8)).astype(np.float32)}
+            b0 = ac.extract_afds_physics_batch(
+                {"cdaf_seq": cd, "scalar_seq": sc0, "roi_luma_seq": lu},
+                gt, meta_n, profile=prof, kind=kind, defocus_scale_um=100.0, include_spatial=True, np=np,
+            )
+            b1 = ac.extract_afds_physics_batch(
+                {
+                    "cdaf_seq": cd, "scalar_seq": sc1, "roi_luma_seq": lu,
+                    "zaf_taps49_seq": rng.normal(size=(n, t_len, 49)).astype(np.float16),
+                    "zones_seq": rng.normal(size=(n, t_len, 9, 10)).astype(np.float16),
+                    "left_sum": rng.integers(0, 999, size=(n, 9, w), dtype=np.uint32),
+                },
+                gt, meta_n, profile=prof, kind=kind, defocus_scale_um=100.0, include_spatial=True, np=np,
+            )
+            assert b0 is not None and b1 is not None
+            for k in ("x", "anchor_mu_um", "anchor_sig_um", "nom_opt_um", "cond", "img"):
+                self.assertTrue(np.array_equal(b0[k], b1[k]), f"{kind} leaked phase into {k}")
+            batches_for_init.append((kind, b0))
+
+        sc_s = rng.uniform(0.5, 4.0, size=(n, 12)).astype(np.float32)
+        ycc = rng.integers(0, 256, size=(n, 3, 96, 128), dtype=np.uint8)
+        gt_s = {"roi_target": rng.uniform(0.5, 5.0, size=(n, 4)).astype(np.float32)}
+        bs0 = ac.extract_afds_physics_batch(
+            {"scalar": sc_s, "ycc_128x96": ycc},
+            gt_s, meta_n, profile=prof, kind="scenenet", defocus_scale_um=100.0, include_spatial=True, np=np,
+        )
+        bs1 = ac.extract_afds_physics_batch(
+            {"scalar": sc_s, "ycc_128x96": ycc, "left_sum": rng.integers(0, 999, size=(n, 9, w), dtype=np.uint32),
+             "zones": rng.normal(size=(n, 9, 10)).astype(np.float16)},
+            gt_s, meta_n, profile=prof, kind="scenenet", defocus_scale_um=100.0, include_spatial=True, np=np,
+        )
+        assert bs0 is not None and bs1 is not None
+        for k in ("x", "anchor_mu_um", "anchor_sig_um", "nom_opt_um", "cond", "img"):
+            self.assertTrue(np.array_equal(bs0[k], bs1[k]), f"scenenet leaked phase into {k}")
+        batches_for_init.append(("scenenet", bs0))
+
+        def _make_sp(cnt: int, g_off: int, dks: Any) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            obs = {
+                "left_sum": rng.integers(100, 900, size=(cnt, 9, w), dtype=np.uint32),
+                "right_sum": rng.integers(100, 900, size=(cnt, 9, w), dtype=np.uint32),
+                "left_clip": np.zeros((cnt, 9, 4), dtype=np.uint32),
+                "right_clip": np.zeros((cnt, 9, 4), dtype=np.uint32),
+                "strip_meta": np.tile(np.array([[2048, 1023, 0, 0x1FF, w, 96, 10, 20, 3, 3, 1, 1]], np.uint16), (cnt, 1)),
+                "zaf_taps49": rng.normal(size=(cnt, 49)).astype(np.float16),
+                "zaf_valid_mask": np.tile(np.array([[0xFFFFFFFF, 0x1FFFF]], np.uint32), (cnt, 1)),
+                "zones": rng.uniform(0.0, 1.0, size=(cnt, 9, 10)).astype(np.float16),
+                "cdaf": rng.uniform(0.1, 2.0, size=(cnt, 50)).astype(np.float32),
+                "scalar": rng.uniform(0.5, 4.0, size=(cnt, 26)).astype(np.float32),
+                "prev_taps49": rng.normal(size=(cnt, 2, 49)).astype(np.float16),
+                "prev_scalar": rng.normal(size=(cnt, 2, 10)).astype(np.float32),
+            }
+            gt_d = {"target": rng.normal(scale=60.0, size=(cnt, 8)).astype(np.float32)}
+            mt_d = {
+                "valid_mask": np.full(cnt, int(ad.ValidMask.DEFOCUS_TARGET | ad.ValidMask.PHASE_STRIPS), np.uint32),
+                "sample_hash": np.arange(g_off, g_off + cnt, dtype=np.uint64),
+                "group_hash": np.arange(g_off, g_off + cnt, dtype=np.uint64),
+                "depth_kind": np.asarray(dks, dtype=np.uint8),
+            }
+            return obs, gt_d, mt_d
+
+        o_sp, g_sp, m_sp = _make_sp(n, 1, meta_n["depth_kind"])
+        bsp = ac.extract_afds_physics_batch(
+            o_sp, g_sp, m_sp, profile=prof, kind="split_pupil", defocus_scale_um=100.0, include_spatial=True, np=np,
+        )
+        assert bsp is not None
+        batches_for_init.append(("split_pupil", bsp))
+
+        for kind, bb in batches_for_init:
+            k_e = 4 if kind == "split_pupil" else 1
+            dims = ac.physics_res_dims(
+                kind, int(bb["x"].shape[1]), tuple(int(d) for d in bb["img"].shape[1:]),
+                2048, num_experts=k_e, top_k=1, out_dim=2, cond_dim=int(bb["cond"].shape[1]),
+            )
+            ps, _ = train.init_physics_res_params_jax(jax, jnp, dims, jax.random.key(5))
+            am = jnp.asarray(bb["anchor_mu_um"] / 100.0, dtype=jnp.float32)
+            al = jnp.clip(jnp.log(jnp.maximum(jnp.asarray(bb["anchor_sig_um"]), 1e-3) / 100.0), ac.LOG_SIGMA_MIN, ac.LOG_SIGMA_MAX)
+            out0, _, _ = train.forward_physics_res_jax(
+                jax, jnp, jax.lax, ps, dims, jnp.asarray(bb["x"]), jnp.asarray(bb["img"]),
+                jnp.asarray(bb["cond"]), am, al, use_qat=False, quant_mode=ac.QuantMode.INT8,
+                fq_w=fq_w, fq_b=fq_b, moe_aux_weight=0.02, dense_warmup=(k_e > 1), unit_gate_top1=(k_e > 1),
+            )
+            np.testing.assert_allclose(np.asarray(out0[:, 0]), np.asarray(am), atol=1e-5, rtol=1e-5)
+            if k_e > 1:
+                # Non-zero head to verify exact dense -> upcycled MoE output equivalence.
+                ps_nz = {**ps, "head_w": ps["head_w"] + 0.05}
+                od, _, _ = train.forward_physics_res_jax(
+                    jax, jnp, jax.lax, ps_nz, dims, jnp.asarray(bb["x"]), jnp.asarray(bb["img"]),
+                    jnp.asarray(bb["cond"]), am, al, use_qat=False, quant_mode=ac.QuantMode.INT8,
+                    fq_w=fq_w, fq_b=fq_b, moe_aux_weight=0.02, dense_warmup=True, unit_gate_top1=True,
+                )
+                (n1w, n1b, n2w, n2b), anc = train.upcycle_dense_to_moe_jax(
+                    jax, jnp, ps_nz["e1_w"], ps_nz["e1_b"], ps_nz["e2_w"], ps_nz["e2_b"], num_experts=k_e,
+                )
+                ps_up = {**ps_nz, "e1_w": n1w, "e1_b": n1b, "e2_w": n2w, "e2_b": n2b}
+                ou, _, _ = train.forward_physics_res_jax(
+                    jax, jnp, jax.lax, ps_up, dims, jnp.asarray(bb["x"]), jnp.asarray(bb["img"]),
+                    jnp.asarray(bb["cond"]), am, al, use_qat=False, quant_mode=ac.QuantMode.INT8,
+                    fq_w=fq_w, fq_b=fq_b, moe_aux_weight=0.02, dense_warmup=False, unit_gate_top1=True,
+                )
+                np.testing.assert_allclose(np.asarray(ou), np.asarray(od), atol=1e-4, rtol=1e-4)
+                self.assertEqual(float(train.moe_anchor_l2_jax(jnp, n1w, n1b, n2w, n2b, anc, jnp.float32(0.1))), 0.0)
+                self.assertGreater(float(train.moe_anchor_l2_jax(jnp, n1w + 0.1, n1b, n2w, n2b, anc, jnp.float32(0.1))), 0.0)
+
+        # 5. End-to-end streaming AFDSHD01 train.py -> AFQW v1 export + isotonic cal + verify.
+        def _write_afds(path: Path, split: str, obs: dict[str, Any], gt_d: dict[str, Any], mt_d: dict[str, Any]) -> None:
+            rev = {v: k for k, v in ad.DTYPE_MAP.items()}
+            cnt = int(mt_d["valid_mask"].shape[0])
+            descs: dict[str, dict[str, Any]] = {"obs_tensors": {}, "gt_tensors": {}, "meta_tensors": {}}
+            blobs: list[tuple[int, bytes]] = []
+            cur = 0
+            for gk, mp in (("obs_tensors", obs), ("gt_tensors", gt_d), ("meta_tensors", mt_d)):
+                for nm, arr in mp.items():
+                    raw = np.ascontiguousarray(arr).tobytes()
+                    descs[gk][nm] = {"dtype": rev[arr.dtype], "shape": list(arr.shape), "offset": cur, "nbytes": len(raw)}
+                    blobs.append((cur, raw))
+                    cur = (cur + len(raw) + 63) & ~63
+            hdr = {
+                "schema": ad.SHARD_SCHEMA, "shard_id": path.stem, "kind": "split_pupil",
+                "split": split, "camera_id": "ricoh_gr4", "num_samples": cnt,
+                "data_offset": 0, "valid_mask_legend": {}, "feature_names": {}, **descs,
+            }
+            for _ in range(4):
+                hb = json.dumps(hdr).encode("utf-8")
+                hdr["data_offset"] = (16 + len(hb) + 63) & ~63
+            hb = json.dumps(hdr).encode("utf-8")
+            doff = int(hdr["data_offset"])
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("wb") as fh:
+                fh.write(ad.SHARD_MAGIC + struct.pack("<Q", len(hb)) + hb + b"\x00" * (doff - 16 - len(hb)))
+                pos = 0
+                for off, raw in blobs:
+                    if off > pos:
+                        fh.write(b"\x00" * (off - pos))
+                    fh.write(raw)
+                    pos = off + len(raw)
+                if cur > pos:
+                    fh.write(b"\x00" * (cur - pos))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dd = root / "corpus"
+            _write_afds(dd / "shards/tr.afds", "corpus_train", *_make_sp(24, 100, [i % 3 for i in range(24)]))
+            _write_afds(dd / "shards/va.afds", "corpus_val", *_make_sp(25, 1000, [1 if i % 4 else 2 for i in range(25)]))
+            odir = root / "out"
+            rc, _, err = _call_main(train.main, [
+                "--camera", "ricoh_gr4", "--family", "moe", "--arch", "physics_res",
+                "--afds-kind", "split_pupil", "--data-dir", str(dd), "--out-dir", str(odir),
+                "--epochs", "4", "--batch-size", "8", "--active-params", "2048",
+                "--experts", "4", "--top-k", "1", "--moe-init", "warm_residual",
+                "--depth-policy", "metric_plus_rel_aux", "--loss", "student_t",
+                "--sigma-cal", "isotonic", "--quant", "int8", "--seed", "11", "--quiet",
+            ])
+            self.assertEqual(rc, 0, err)
+            rep = json.loads((odir / "train_report.json").read_text("utf-8"))
+            self.assertEqual(rep["train_samples"], 24)
+            self.assertEqual(rep["train_metric_samples"], 8)
+            self.assertEqual(rep["train_rel_aux_samples"], 8)
+            self.assertFalse(rep["holdout_accessed"])
+            self.assertLess(rep["reload_parity_max_abs_diff"], 1e-4)
+            self.assertEqual(rep["calibration"]["mode"], "isotonic")
+            self.assertIsNotNone(rep["metrics_quant_cal_metric_dk1"])
+            wpath = Path(rep["weights_path"])
+            loaded = ac.load_afqw(wpath)
+            self.assertEqual(loaded.calibration.mode, ac.SigmaCalMode.ISOTONIC)
+            self.assertIsNotNone(loaded.feat_norm)
+            rc_v, _, err_v = _call_main(train.main, ["--verify-export", str(wpath), "--quiet"])
+            self.assertEqual(rc_v, 0, err_v)
 
 
 def main(argv: list[str] | None = None) -> int:

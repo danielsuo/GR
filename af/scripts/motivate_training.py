@@ -143,12 +143,16 @@ NON_PHASE_SCALAR_COLS: tuple[int, ...] = (
 FEATURE_OVERHEAD_MS_800MHZ: dict[tuple[str, str], float] = {
     ("split_pupil", "rich"): 0.25,
     ("split_pupil", "canonical"): 0.05,
+    ("split_pupil", "physics"): 0.45,
     ("defocus2", "rich"): 0.30,
     ("defocus2", "canonical"): 0.06,
+    ("defocus2", "physics"): 0.35,
     ("defocus3", "rich"): 0.40,
     ("defocus3", "canonical"): 0.08,
+    ("defocus3", "physics"): 0.45,
     ("scenenet", "rich"): 0.60,
     ("scenenet", "canonical"): 0.08,
+    ("scenenet", "physics"): 0.70,
 }
 
 # Exact bottleneck diagnosis labels.
@@ -1012,6 +1016,12 @@ def analyze_sensitivity_records(
     by_head: dict[str, list[dict[str, Any]]] = {}
     total_safety = 0
     total_undercuts = 0
+    total_o_kin = 0
+    for b_doc in (baseline_s1,) if baseline_pre_s1 is None else (baseline_s1, b_pre):
+        for p in b_doc.get("points", ()):
+            total_safety += int(p.get("safety_violations", 0))
+            total_undercuts += int(p.get("slew_undercuts", 0))
+            total_o_kin += int(p.get("o_kin_undercuts", 0))
     for rec in records:
         hm = str(rec["head_mode"])
         is_pre = bool(rec.get("pre_s1", hm == "H3_scene_pre_s1"))
@@ -1029,10 +1039,14 @@ def analyze_sensitivity_records(
             row["delta_hv50_fl5_union"] = (
                 _union_hv(base["points"], rec["points"], metric="hv50", fl_cap=5.0) - float(base["hv50_fl5"])
             )
+            row["delta_hv50_fl2_union"] = (
+                _union_hv(base["points"], rec["points"], metric="hv50", fl_cap=2.0) - float(base.get("hv50_fl2", 0.0))
+            )
             row["delta_hv95_union"] = _union_hv(base["points"], rec["points"], metric="hv95") - float(base["hv95"])
         for p in rec.get("points", ()):
             total_safety += int(p.get("safety_violations", 0))
             total_undercuts += int(p.get("slew_undercuts", 0))
+            total_o_kin += int(p.get("o_kin_undercuts", 0))
         by_head.setdefault(hm, []).append(row)
 
     head_summaries: dict[str, Any] = {}
@@ -1220,6 +1234,7 @@ def analyze_sensitivity_records(
         for p in c.get("points", ()):
             total_safety += int(p.get("safety_violations", 0))
             total_undercuts += int(p.get("slew_undercuts", 0))
+            total_o_kin += int(p.get("o_kin_undercuts", 0))
     for suite, cmap in sorted(by_suite.items()):
         if len(cmap) == (1 << len(CORE_HEADS)):
             shapley_out[suite] = {
@@ -1249,6 +1264,7 @@ def analyze_sensitivity_records(
         "baseline_pre_s1": {k: v for k, v in b_pre.items() if k != "points"},
         "safety_violations": total_safety,
         "slew_undercuts": total_undercuts,
+        "o_kin_undercuts": total_o_kin,
         "heads": head_summaries,
         "shapley": shapley_out,
     }
@@ -1844,6 +1860,7 @@ def _extract_shard_features(
     include_images: bool,
     ad: Any,
     np: Any,
+    profile: ac.CameraProfile | None = None,
 ) -> dict[str, Any] | None:
     """Read one ``AFDSHD01`` shard read-only and copy all derived arrays before closing mmap."""
     assert_not_holdout(paths=[shard_path])
@@ -1873,7 +1890,7 @@ def _extract_shard_features(
                 "prev_scalar", "cdaf", "scalar", "strip_meta",
             ):
                 raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
-            if features == "rich":
+            if features in ("rich", "physics"):
                 for k in ("left_sum", "right_sum", "left_clip", "right_clip"):
                     raw[k] = np.array(reader.tensor("obs", k)[idx], copy=True)
             raw["gt_target"] = np.array(reader.tensor("gt", "target")[idx], copy=True)
@@ -1897,6 +1914,25 @@ def _extract_shard_features(
         reader.close()
     if raw is None:
         return None
+
+    if features == "physics":
+        if profile is None:
+            raise ValueError("features='physics' requires a CameraProfile")
+        meta_keys = ("valid_mask", "sample_hash", "group_hash", "depth_kind")
+        raw_meta = {k: raw[k] for k in meta_keys}
+        raw_gt = (
+            {"roi_target": raw["gt_roi_target"]}
+            if kind == "scenenet"
+            else {"target": raw["gt_target"]}
+        )
+        raw_obs = {k: v for k, v in raw.items() if k not in meta_keys and not k.startswith("gt_")}
+        return ac.extract_afds_physics_batch(
+            raw_obs, raw_gt, raw_meta,
+            profile=profile, kind=kind,
+            defocus_scale_um=defocus_scale_um,
+            include_spatial=include_images,
+            np=np,
+        )
 
     img_out = None
     if kind == "split_pupil":
@@ -2166,6 +2202,7 @@ def extract_corpus_cache(
     workers: int,
     max_samples: int | None,
     seed: int,
+    profile: ac.CameraProfile | None = None,
 ) -> dict[str, Any]:
     """Stream ``AFDSHD01`` shards read-only and return concatenated feature arrays."""
     assert_not_holdout(split=split, paths=roots)
@@ -2194,6 +2231,7 @@ def extract_corpus_cache(
             include_images=include_images,
             ad=ad,
             np=np,
+            profile=profile,
         )
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -2232,7 +2270,11 @@ def _load_and_merge_caches(paths: Sequence[str | Path], *, expected_split_prefix
             raise bench.SplitHygieneError(f"cache {p} has split {sp!r}, expected {expected_split_prefix!r}")
         parts.append(d)
     arr_keys = [k for k in parts[0] if not k.startswith("meta_")]
-    merged = {k: np.concatenate([d[k] for d in parts], axis=0) for k in arr_keys}
+    if len(parts) == 1:
+        merged = {k: parts[0][k] for k in arr_keys}
+    else:
+        merged = {k: np.concatenate([d[k] for d in parts], axis=0) for k in arr_keys}
+    parts.clear()
     _, uniq_idx = np.unique(merged["sample_hash"], return_index=True)
     uniq_idx.sort()
     n_dups = int(merged["x"].shape[0] - uniq_idx.size)
@@ -2323,7 +2365,7 @@ def default_steps_for_n(n_train: int, *, arch: str = "mlp", step_scale: float = 
         base = 5120
     else:
         base = 10240
-    if arch == "conv":
+    if arch in ("conv", "physics_res"):
         base = max(800, base // 2)
     return max(80, int(round(base * step_scale)))
 
@@ -2388,6 +2430,21 @@ def _compute_laplace_metrics(
     return res
 
 
+def _format_recipe_key(
+    depth_policy: str,
+    loss_kind: str,
+    sigma_cal: str,
+    student_t_df: float = 4.0,
+    recipe_tag: str = "",
+) -> str:
+    if recipe_tag:
+        return recipe_tag
+    if depth_policy == "all" and loss_kind == "laplace" and sigma_cal == "temp":
+        return "default"
+    lk = loss_kind if (loss_kind != "student_t" or abs(student_t_df - 4.0) < 1e-6) else f"student_t{student_t_df:g}"
+    return f"{depth_policy}+{lk}+{sigma_cal}"
+
+
 def _train_one_jax(
     *,
     jax: Any,
@@ -2418,10 +2475,37 @@ def _train_one_jax(
     fl_def_um: float,
     weight_decay: float = 1e-2,
     moe_aux_weight: float = 0.02,
+    dk_tr: Any | None = None,
+    dk_sel: Any | None = None,
+    nom_opt_tr_um: Any | None = None,
+    anc_mu_tr_um: Any | None = None,
+    anc_sig_tr_um: Any | None = None,
+    cond_tr: Any | None = None,
+    anc_mu_sel_um: Any | None = None,
+    anc_sig_sel_um: Any | None = None,
+    cond_sel: Any | None = None,
+    anc_mu_ev_um: Any | None = None,
+    anc_sig_ev_um: Any | None = None,
+    cond_ev: Any | None = None,
+    depth_policy: str = "all",
+    rel_aux_weight: float = 0.25,
+    loss_kind: str = "laplace",
+    student_t_df: float = 4.0,
+    sigma_cal: str = "temp",
+    moe_init: str = "cold",
+    moe_warmup_frac: float = 0.5,
+    moe_anchor_l2: float = 1e-2,
+    recipe_tag: str = "",
 ) -> dict[str, Any]:
     """Train one ``(N, P_active, K, quant)`` model to convergence in pure JAX."""
     t0 = time.perf_counter()
     n_tr = int(x_tr.shape[0])
+    dpol = ac.DepthPolicy(depth_policy)
+    lk = ac.LossKind(loss_kind)
+    cal_mode = ac.SigmaCalMode(sigma_cal)
+    mi = ac.MoeInitMode(moe_init)
+    recipe = _format_recipe_key(str(dpol), str(lk), str(cal_mode), student_t_df, recipe_tag)
+
     # Standardize strictly on this N-subset's training features (zero val leakage).
     mean = x_tr.mean(axis=0, keepdims=True)
     std = np.maximum(x_tr.std(axis=0, keepdims=True), 1e-4)
@@ -2430,14 +2514,31 @@ def _train_one_jax(
     x_ev_n = np.clip((x_ev - mean) / std, -10.0, 10.0).astype(np.float32)
     y_tr_n = (y_tr_um / defocus_scale_um).astype(np.float32)
 
+    dk_tr_arr = np.ones((n_tr,), dtype=np.int32) if dk_tr is None else np.asarray(dk_tr, dtype=np.int32)
+    m_met_b, m_rel_b = ac.depth_kind_masks_np(np, dk_tr_arr, dpol)
+    n_tr_metric = int(m_met_b.sum())
+    n_tr_rel = int(m_rel_b.sum())
+    if n_tr_metric == 0:
+        raise ValueError(f"0 metric training samples under depth_policy={dpol!s} (n_tr={n_tr})")
+    m_met_tr = m_met_b.astype(np.float32)
+    m_rel_tr = m_rel_b.astype(np.float32)
+    nom_opt_tr_n = (
+        np.zeros((n_tr,), dtype=np.float32)
+        if nom_opt_tr_um is None
+        else (np.asarray(nom_opt_tr_um, dtype=np.float32) / defocus_scale_um)
+    )
+
     fq_w, fq_b = af_train.make_ste_quantizers(jax, jnp)
     key = jax.random.key(seed)
+    use_spatial = arch in ("conv", "physics_res")
+    use_warm = arch in ("mlp", "physics_res") and num_experts > 1 and mi == ac.MoeInitMode.WARM_RESIDUAL
+    unit_gate = bool(use_warm)
 
     def _he(k: Any, shape: tuple[int, ...], fan_in: int) -> Any:
         return jax.random.normal(k, shape, dtype=jnp.float32) * math.sqrt(2.0 / max(1, fan_in))
 
     if arch == "mlp":
-        dims = mlp_moe_dims(int(x_tr_n.shape[1]), target_active, num_experts)
+        dims: dict[str, Any] = mlp_moe_dims(int(x_tr_n.shape[1]), target_active, num_experts)
         h, d_ff, k_exp = dims["hidden"], dims["d_ff"], dims["num_experts"]
         ks = jax.random.split(key, 6)
         params: dict[str, Any] = {
@@ -2453,35 +2554,39 @@ def _train_one_jax(
         if k_exp > 1:
             params["router_w"] = _he(ks[4], (k_exp, h), h) * 0.1
             params["router_b"] = jnp.zeros((k_exp,), dtype=jnp.float32)
+        decay_mask = {name: name.endswith("_w") for name in params}
 
-        def _forward(p: Mapping[str, Any], xb: Any, _ib: Any, use_qat: bool) -> tuple[Any, Any, Any]:
+        def _forward(
+            p: Mapping[str, Any], xb: Any, _ib: Any, _cb: Any, _am: Any, _al: Any,
+            use_qat: bool, dense_warmup: bool,
+        ) -> tuple[Any, Any, Any]:
             qw = (lambda w: fq_w(w, 127.0)) if use_qat else (lambda w: w)
             qb = fq_b if use_qat else (lambda b: b)
             h1 = jax.nn.relu(xb @ qw(p["stem_w"]).T + qb(p["stem_b"]))
             e1w, e1b = qw(p["e1_w"]), qb(p["e1_b"])
             e2w, e2b = qw(p["e2_w"]), qb(p["e2_b"])
-            if k_exp == 1:
+            if k_exp == 1 or dense_warmup:
                 eh = jax.nn.relu(h1 @ e1w[0].T + e1b[0])
                 h2 = h1 + (eh @ e2w[0].T + e2b[0])
                 aux = jnp.float32(0.0)
-                counts = jnp.array([xb.shape[0]], dtype=jnp.float32)
+                top_i = jnp.zeros((xb.shape[0], 1), dtype=jnp.int32)
             else:
                 logits = h1 @ qw(p["router_w"]).T + qb(p["router_b"])
                 probs = jax.nn.softmax(logits, axis=-1)
                 top_v, top_i = jax.lax.top_k(probs, 1)
+                gate = (1.0 + (top_v - jax.lax.stop_gradient(top_v))) if unit_gate else top_v
                 oh = jax.nn.one_hot(top_i[:, 0], k_exp, dtype=jnp.float32)
                 # Exact top-1 sparse output & zero gradient to unselected experts,
                 # avoiding B x H x H gather copies on CPU BLAS.
                 eh = jax.nn.relu(jnp.einsum("bh,kdh->bkd", h1, e1w) + e1b[None, :, :])
                 eo = jnp.einsum("bkd,khd->bkh", eh, e2w) + e2b[None, :, :]
                 sel = jnp.einsum("bkh,bk->bh", eo, oh)
-                h2 = h1 + top_v * sel
+                h2 = h1 + gate * sel
                 f_e = jax.lax.stop_gradient(jnp.mean(oh, axis=0))
                 p_e = jnp.mean(probs, axis=0)
                 aux = jnp.float32(moe_aux_weight * k_exp) * jnp.sum(f_e * p_e)
-                counts = jnp.sum(oh, axis=0)
             out = h2 @ qw(p["head_w"]).T + qb(p["head_b"])
-            return out, aux, counts
+            return out, aux, top_i
     elif arch == "conv":
         if img_tr is None or img_sel is None or img_ev is None:
             raise ValueError("--arch conv requires cached images (--include-images)")
@@ -2503,9 +2608,13 @@ def _train_one_jax(
         params["fc_b"] = jnp.zeros((fc_h,), dtype=jnp.float32)
         params["head_w"] = _he(ks[5], (2, fc_h), fc_h) * 0.1
         params["head_b"] = jnp.zeros((2,), dtype=jnp.float32)
+        decay_mask = {name: name.endswith("_w") for name in params}
         k_exp = 1
 
-        def _forward(p: Mapping[str, Any], xb: Any, ib: Any, use_qat: bool) -> tuple[Any, Any, Any]:
+        def _forward(
+            p: Mapping[str, Any], xb: Any, ib: Any, _cb: Any, _am: Any, _al: Any,
+            use_qat: bool, _dense_warmup: bool,
+        ) -> tuple[Any, Any, Any]:
             qb = fq_b if use_qat else (lambda b: b)
             z = ib.astype(jnp.float32) / 255.0 - 0.5
             for si in range(4):
@@ -2523,7 +2632,33 @@ def _train_one_jax(
             hd_w = fq_w(p["head_w"], 127.0) if use_qat else p["head_w"]
             hf = jax.nn.relu(cat @ fc_w.T + qb(p["fc_b"]))
             out = hf @ hd_w.T + qb(p["head_b"])
-            return out, jnp.float32(0.0), jnp.array([xb.shape[0]], dtype=jnp.float32)
+            return out, jnp.float32(0.0), jnp.zeros((xb.shape[0], 1), dtype=jnp.int32)
+    elif arch == "physics_res":
+        if (
+            img_tr is None or img_sel is None or img_ev is None
+            or anc_mu_tr_um is None or anc_sig_tr_um is None or cond_tr is None
+            or anc_mu_sel_um is None or anc_sig_sel_um is None or cond_sel is None
+            or anc_mu_ev_um is None or anc_sig_ev_um is None or cond_ev is None
+        ):
+            raise ValueError("--arch physics_res requires --features physics and cached spatial tensors (--include-images)")
+        dims = ac.physics_res_dims(
+            kind, int(x_tr_n.shape[1]), tuple(int(d) for d in img_tr.shape[1:]),
+            target_active, num_experts=num_experts, top_k=1, out_dim=2,
+            cond_dim=int(cond_tr.shape[1]),
+        )
+        k_exp = int(dims["num_experts"])
+        params, decay_mask = af_train.init_physics_res_params_jax(jax, jnp, dims, key)
+
+        def _forward(
+            p: Mapping[str, Any], xb: Any, ib: Any, cb: Any, am: Any, al: Any,
+            use_qat: bool, dense_warmup: bool,
+        ) -> tuple[Any, Any, Any]:
+            return af_train.forward_physics_res_jax(
+                jax, jnp, jax.lax, p, dims, xb, ib, cb, am, al,
+                use_qat=use_qat, quant_mode=ac.QuantMode.INT8, fq_w=fq_w, fq_b=fq_b,
+                moe_aux_weight=moe_aux_weight, dense_warmup=dense_warmup,
+                unit_gate_top1=unit_gate,
+            )
     else:
         raise ValueError(f"unsupported arch {arch!r}")
 
@@ -2534,32 +2669,108 @@ def _train_one_jax(
     chunk_steps = max(1, total_steps // n_chunks)
     total_steps = chunk_steps * n_chunks
     qat_start = (total_steps // 2) if quant == "int8" else (total_steps + 1)
+    if use_warm and moe_warmup_frac > 0.0:
+        wm_chunks = max(1, min(n_chunks - 2, int(round(n_chunks * moe_warmup_frac))))
+        if quant == "int8":
+            wm_chunks = min(wm_chunks, n_chunks // 2)
+        moe_warmup_steps = wm_chunks * chunk_steps
+    else:
+        moe_warmup_steps = 0
+
+    def _prep_anc(mu_a: Any | None, sig_a: Any | None) -> tuple[Any | None, Any | None]:
+        if mu_a is None or sig_a is None:
+            return None, None
+        return (
+            (np.asarray(mu_a, dtype=np.float32) / defocus_scale_um),
+            np.clip(
+                np.log(np.maximum(np.asarray(sig_a, dtype=np.float32), 1e-3) / defocus_scale_um),
+                ac.LOG_SIGMA_MIN, ac.LOG_SIGMA_MAX,
+            ).astype(np.float32),
+        )
+
+    am_tr_n, al_tr_n = _prep_anc(anc_mu_tr_um, anc_sig_tr_um)
+    am_sel_n, al_sel_n = _prep_anc(anc_mu_sel_um, anc_sig_sel_um)
+    am_ev_n, al_ev_n = _prep_anc(anc_mu_ev_um, anc_sig_ev_um)
+    dummy_f = jnp.zeros((1,), dtype=jnp.float32)
 
     x_tr_j = jnp.asarray(x_tr_n)
     y_tr_j = jnp.asarray(y_tr_n)
-    img_tr_j = jnp.asarray(img_tr) if (arch == "conv" and img_tr is not None) else jnp.zeros((1,), dtype=jnp.uint8)
+    m_met_j = jnp.asarray(m_met_tr)
+    m_rel_j = jnp.asarray(m_rel_tr)
+    nom_opt_j = jnp.asarray(nom_opt_tr_n)
+    img_tr_j = jnp.asarray(img_tr) if (use_spatial and img_tr is not None) else jnp.zeros((1,), dtype=jnp.uint8)
+    cond_tr_j = jnp.asarray(cond_tr, dtype=jnp.float32) if (arch == "physics_res" and cond_tr is not None) else dummy_f
+    am_tr_j = jnp.asarray(am_tr_n) if (arch == "physics_res" and am_tr_n is not None) else dummy_f
+    al_tr_j = jnp.asarray(al_tr_n) if (arch == "physics_res" and al_tr_n is not None) else dummy_f
+    has_rel = n_tr_rel > 0 and rel_aux_weight > 0.0
+    all_metric = n_tr_metric == n_tr
+    active_mask_b = m_met_b | m_rel_b if has_rel else m_met_b
+    active_idx_np = np.flatnonzero(active_mask_b).astype(np.int32)
+    n_active = int(active_idx_np.size)
+    all_active = n_active == n_tr
+    active_idx_j = jnp.asarray(active_idx_np) if not all_active else jnp.zeros((1,), dtype=jnp.int32)
+    eff_anc_l2 = float(moe_anchor_l2) if use_warm else 0.0
+    moe_anchor: dict[str, Any] = (
+        {
+            "e1w": jnp.zeros_like(params["e1_w"][0]),
+            "e1b": jnp.zeros_like(params["e1_b"][0]),
+            "e2w": jnp.zeros_like(params["e2_w"][0]),
+            "e2b": jnp.zeros_like(params["e2_b"][0]),
+        }
+        if (k_exp > 1 and "e1_w" in params)
+        else {}
+    )
 
-    def _make_chunk_fn(use_qat: bool) -> Any:
-        def _loss(p: Mapping[str, Any], xb: Any, ib: Any, yb: Any) -> tuple[Any, Any]:
-            out, aux, _ = _forward(p, xb, ib, use_qat)
+    def _make_chunk_fn(use_qat: bool, dense_warmup: bool) -> Any:
+        def _loss(
+            p: Mapping[str, Any], xb: Any, ib: Any, cb: Any, am: Any, al: Any,
+            yb: Any, mm: Any, mr: Any, no: Any, anc: Mapping[str, Any],
+        ) -> tuple[Any, Any]:
+            out, aux, _ = _forward(p, xb, ib, cb, am, al, use_qat, dense_warmup)
             s = jnp.clip(out[:, 1], ac.LOG_SIGMA_MIN, ac.LOG_SIGMA_MAX)
-            r = jnp.sqrt((out[:, 0] - yb) ** 2 + af_train.LAPLACE_EPS)
-            nll = jnp.mean(r * jnp.exp(-s) + s)
-            return nll + aux, nll
+            nll_v = af_train.heteroscedastic_nll_jax(
+                jnp, out[:, 0], s, yb, loss_kind=lk, student_t_df=student_t_df,
+            )
+            if all_metric:
+                nll = jnp.mean(nll_v)
+            else:
+                mc = jnp.sum(mm)
+                nll = jnp.where(mc > 0.0, jnp.sum(nll_v * mm) / jnp.maximum(mc, 1.0), jnp.float32(0.0))
+            tot = nll + aux
+            if has_rel:
+                tot = tot + jnp.float32(rel_aux_weight) * af_train.scale_shift_aligned_loss_jax(
+                    jnp, out[:, 0] + no, yb + no, mr,
+                )
+            if use_warm and not dense_warmup and eff_anc_l2 > 0.0:
+                tot = tot + af_train.moe_anchor_l2_jax(
+                    jnp, p["e1_w"], p["e1_b"], p["e2_w"], p["e2_b"], anc, jnp.float32(eff_anc_l2),
+                )
+            return tot, nll
 
         vg = jax.value_and_grad(_loss, has_aux=True)
 
         @jax.jit
-        def _run_chunk(p: Any, m: Any, v: Any, step0: Any, rng_k: Any) -> Any:
+        def _run_chunk(p: Any, m: Any, v: Any, step0: Any, rng_k: Any, anc: Any, bufs: Any) -> Any:
+            bx, by, bi, bc, bam, bal, bmm, bmr, bno, baidx = bufs
+
             def _body(i: Any, carry: Any) -> Any:
                 pc, mc, vc, rk, acc = carry
                 st = step0 + i
                 rk, sk = jax.random.split(rk)
-                idx = jax.random.randint(sk, (batch_size,), 0, n_tr)
-                xb = x_tr_j[idx]
-                yb = y_tr_j[idx]
-                ib = img_tr_j[idx] if arch == "conv" else img_tr_j
-                (_, nll), grads = vg(pc, xb, ib, yb)
+                if all_active:
+                    idx = jax.random.randint(sk, (batch_size,), 0, n_tr)
+                else:
+                    idx = baidx[jax.random.randint(sk, (batch_size,), 0, n_active)]
+                xb = bx[idx]
+                yb = by[idx]
+                ib = bi[idx] if use_spatial else bi
+                cb = bc[idx] if arch == "physics_res" else dummy_f
+                am = bam[idx] if arch == "physics_res" else dummy_f
+                al = bal[idx] if arch == "physics_res" else dummy_f
+                mm = dummy_f if all_metric else bmm[idx]
+                mr = bmr[idx] if has_rel else dummy_f
+                no = bno[idx] if has_rel else dummy_f
+                (_, nll), grads = vg(pc, xb, ib, cb, am, al, yb, mm, mr, no, anc)
                 gnorm = jnp.sqrt(sum(jnp.sum(g * g) for g in jax.tree_util.tree_leaves(grads)) + 1e-12)
                 gscale = jnp.minimum(1.0, 2.0 / gnorm)
                 st_f = st.astype(jnp.float32) + 1.0
@@ -2575,7 +2786,7 @@ def _train_one_jax(
                     mn = 0.9 * mc[name] + 0.1 * g
                     vn = 0.999 * vc[name] + 0.001 * (g * g)
                     upd = (mn / bc1) / (jnp.sqrt(vn / bc2) + 1e-8)
-                    wd = weight_decay if name.endswith("_w") else 0.0
+                    wd = weight_decay if decay_mask[name] else 0.0
                     new_p[name] = pc[name] * (1.0 - lr * wd) - lr * upd
                     new_m[name] = mn
                     new_v[name] = vn
@@ -2585,45 +2796,88 @@ def _train_one_jax(
 
         return _run_chunk
 
-    chunk_fp32 = _make_chunk_fn(False)
-    chunk_qat = _make_chunk_fn(True) if quant == "int8" else chunk_fp32
+    chunk_fns: dict[tuple[bool, bool], Any] = {}
     eval_qat = quant == "int8"
 
-    @jax.jit
-    def _pred_batch(p: Any, xb: Any, ib: Any) -> tuple[Any, Any]:
-        out, _, cnt = _forward(p, xb, ib, eval_qat)
-        return out, cnt
+    def _make_pred_fn(dense_warmup: bool) -> Any:
+        @jax.jit
+        def _pred_batch(p: Any, xb: Any, ib: Any, cb: Any, am: Any, al: Any) -> tuple[Any, Any]:
+            out, _, top_i = _forward(p, xb, ib, cb, am, al, eval_qat, dense_warmup)
+            return out, top_i
+        return _pred_batch
 
-    def _predict_all(p: Any, xa: Any, ia: Any | None) -> tuple[Any, Any, Any]:
+    pred_fns: dict[bool, Any] = {}
+
+    def _pad0(arr: Any, pad: int) -> Any:
+        if pad <= 0:
+            return arr
+        return np.pad(arr, [(0, pad)] + [(0, 0)] * (arr.ndim - 1))
+
+    def _predict_all(
+        p: Any, xa: Any, ia: Any | None,
+        ca: Any | None = None, ama: Any | None = None, ala: Any | None = None,
+        *, dense_warmup: bool = False,
+    ) -> tuple[Any, Any, Any]:
+        pfn = pred_fns.get(dense_warmup)
+        if pfn is None:
+            pfn = _make_pred_fn(dense_warmup)
+            pred_fns[dense_warmup] = pfn
         bs = 2048 if arch == "mlp" else 512
         outs = []
         cnt_tot = np.zeros((k_exp,), dtype=np.float64)
         n = int(xa.shape[0])
         for s0 in range(0, n, bs):
             s1 = min(n, s0 + bs)
-            xb = xa[s0:s1]
-            pad = bs - (s1 - s0)
-            if pad > 0:
-                xb = np.pad(xb, ((0, pad), (0, 0)))
-            if arch == "conv" and ia is not None:
-                ib = ia[s0:s1]
-                if pad > 0:
-                    ib = np.pad(ib, ((0, pad), (0, 0), (0, 0), (0, 0)))
-                ib_j = jnp.asarray(ib)
+            nb = s1 - s0
+            pad = bs - nb
+            xb = _pad0(xa[s0:s1], pad)
+            ib_j = jnp.asarray(_pad0(ia[s0:s1], pad)) if (use_spatial and ia is not None) else img_tr_j
+            if arch == "physics_res" and ca is not None and ama is not None and ala is not None:
+                cb_j = jnp.asarray(_pad0(ca[s0:s1], pad), dtype=jnp.float32)
+                am_j = jnp.asarray(_pad0(ama[s0:s1], pad), dtype=jnp.float32)
+                al_j = jnp.asarray(_pad0(ala[s0:s1], pad), dtype=jnp.float32)
             else:
-                ib_j = img_tr_j
-            ob, cb = _pred_batch(p, jnp.asarray(xb), ib_j)
-            ob_np = np.asarray(ob)[: s1 - s0]
-            outs.append(ob_np)
-            if pad == 0:
-                cnt_tot += np.asarray(cb, dtype=np.float64)
-            else:
-                cnt_tot += np.asarray(cb, dtype=np.float64) * ((s1 - s0) / bs)
+                cb_j = am_j = al_j = dummy_f
+            ob, ti = pfn(p, jnp.asarray(xb), ib_j, cb_j, am_j, al_j)
+            outs.append(np.asarray(ob)[:nb])
+            # Mask out padded tail rows before tallying expert counts (exact routing audit).
+            ti_valid = np.asarray(ti[:nb], dtype=np.int64).ravel()
+            cnt_tot += np.bincount(ti_valid, minlength=k_exp)[:k_exp]
         cat = np.concatenate(outs, axis=0)
         mu_um = cat[:, 0] * defocus_scale_um
         ls = np.clip(cat[:, 1], ac.LOG_SIGMA_MIN, ac.LOG_SIGMA_MAX)
         b_um = np.exp(ls) * defocus_scale_um
         return mu_um, b_um, cnt_tot
+
+    zero_init_diff_um: float | None = None
+    if arch == "physics_res" and anc_mu_ev_um is not None:
+        zc = min(int(x_ev_n.shape[0]), 512)
+        mu0, _, _ = _predict_all(
+            params, x_ev_n[:zc], img_ev[:zc] if img_ev is not None else None,
+            cond_ev[:zc] if cond_ev is not None else None,
+            am_ev_n[:zc] if am_ev_n is not None else None,
+            al_ev_n[:zc] if al_ev_n is not None else None,
+            dense_warmup=use_warm,
+        )
+        zero_init_diff_um = float(np.max(np.abs(mu0 - np.asarray(anc_mu_ev_um[:zc], dtype=np.float32))))
+
+    dk_sel_arr = np.ones((y_sel_um.shape[0],), dtype=np.int32) if dk_sel is None else np.asarray(dk_sel, dtype=np.int32)
+    sel_dk1_mask = dk_sel_arr == int(ac.DepthKind.METRIC_NATIVE)
+    sel_met_mask = np.isin(dk_sel_arr, [int(ac.DepthKind.METRIC_NATIVE), int(ac.DepthKind.TEACHER_METRIC)])
+    sel_es_mask = sel_met_mask if (dpol != ac.DepthPolicy.ALL and int(sel_met_mask.sum()) >= 32) else np.ones_like(sel_met_mask, dtype=bool)
+    ev_dk1_mask = np.asarray(dk_ev, dtype=np.int32) == int(ac.DepthKind.METRIC_NATIVE)
+
+    def _sel_objective(mu_s: Any, b_s: Any) -> float:
+        d_s = (mu_s[sel_es_mask] - y_sel_um[sel_es_mask]) / defocus_scale_um
+        bn_s = np.maximum(b_s[sel_es_mask] / defocus_scale_um, 1e-6)
+        if lk == ac.LossKind.LAPLACE:
+            r_s = np.sqrt(d_s * d_s + af_train.LAPLACE_EPS)
+            return float(np.mean(r_s / bn_s + np.log(bn_s)))
+        df = float(student_t_df)
+        mad_f = ac.student_t_mad_factor(df)
+        log_c = ac.student_t_log_norm(df)
+        s_s = bn_s / mad_f
+        return float(np.mean(log_c + np.log(s_s) + 0.5 * (df + 1.0) * np.log1p((d_s * d_s) / (df * s_s * s_s + 1e-12))))
 
     opt_m = {k: jnp.zeros_like(v) for k, v in params.items()}
     opt_v = {k: jnp.zeros_like(v) for k, v in params.items()}
@@ -2633,43 +2887,174 @@ def _train_one_jax(
     best_params = params
     sel_curve: list[float] = []
     tr_curve: list[float] = []
+    upcycled = False
 
     for ci in range(n_chunks):
         st0 = ci * chunk_steps
         use_qat = st0 >= qat_start
-        fn = chunk_qat if use_qat else chunk_fp32
-        params, opt_m, opt_v, rng_k, tr_acc = fn(params, opt_m, opt_v, jnp.int32(st0), rng_k)
+        dw = use_warm and st0 < moe_warmup_steps
+        if use_warm and not dw and not upcycled:
+            (n1w, n1b, n2w, n2b), moe_anchor = af_train.upcycle_dense_to_moe_jax(
+                jax, jnp, params["e1_w"], params["e1_b"], params["e2_w"], params["e2_b"],
+                num_experts=k_exp,
+            )
+            params = {**params, "e1_w": n1w, "e1_b": n1b, "e2_w": n2w, "e2_b": n2b}
+            opt_m = dict(opt_m)
+            opt_v = dict(opt_v)
+            for ek in ("e1_w", "e1_b", "e2_w", "e2_b"):
+                opt_m[ek] = jnp.zeros_like(opt_m[ek])
+                opt_v[ek] = jnp.broadcast_to(opt_v[ek][0:1], opt_v[ek].shape).copy()
+            for rk in ("router_w", "router_b"):
+                opt_m[rk] = jnp.zeros_like(opt_m[rk])
+                opt_v[rk] = jnp.zeros_like(opt_v[rk])
+            upcycled = True
+            if quant != "int8" or use_qat:
+                mu_u, b_u, _ = _predict_all(params, x_sel_n, img_sel, cond_sel, am_sel_n, al_sel_n, dense_warmup=False)
+                u_nll = _sel_objective(mu_u, b_u)
+                if u_nll < best_sel_nll:
+                    best_sel_nll = u_nll
+                    best_step = st0
+                    best_params = {k: np.array(v, copy=True) for k, v in params.items()}
+        fn = chunk_fns.get((use_qat, dw))
+        if fn is None:
+            fn = _make_chunk_fn(use_qat, dw)
+            chunk_fns[(use_qat, dw)] = fn
+        params, opt_m, opt_v, rng_k, tr_acc = fn(
+            params, opt_m, opt_v, jnp.int32(st0), rng_k, moe_anchor,
+            (x_tr_j, y_tr_j, img_tr_j, cond_tr_j, am_tr_j, al_tr_j, m_met_j, m_rel_j, nom_opt_j, active_idx_j),
+        )
         st_end = st0 + chunk_steps
         tr_curve.append(float(tr_acc) / chunk_steps)
-        mu_s, b_s, _ = _predict_all(params, x_sel_n, img_sel)
-        r_s = np.sqrt(((mu_s - y_sel_um) / defocus_scale_um) ** 2 + af_train.LAPLACE_EPS)
-        bn_s = b_s / defocus_scale_um
-        sel_nll = float(np.mean(r_s / bn_s + np.log(bn_s)))
+        mu_s, b_s, _ = _predict_all(params, x_sel_n, img_sel, cond_sel, am_sel_n, al_sel_n, dense_warmup=dw)
+        sel_nll = _sel_objective(mu_s, b_s)
         sel_curve.append(sel_nll)
-        # For INT8 QAT, only checkpoint once QAT has started (unless small-N already overfit,
-        # in which case we still evaluate best quantized checkpoint after QAT start).
-        if (quant != "int8" or use_qat) and sel_nll < best_sel_nll:
+        # Checkpoint only once QAT has started (for INT8) and after MoE upcycling (for warm_residual).
+        if (quant != "int8" or use_qat) and (not dw) and sel_nll < best_sel_nll:
             best_sel_nll = sel_nll
             best_step = st_end
             best_params = {k: np.array(v, copy=True) for k, v in params.items()}
 
     best_p_j = {k: jnp.asarray(v) for k, v in best_params.items()}
-    # Fit 1-parameter Laplace temperature T strictly on val_sel.
-    mu_s, b_s, _ = _predict_all(best_p_j, x_sel_n, img_sel)
-    temp = float(np.clip(np.mean(np.abs(mu_s - y_sel_um) / np.maximum(b_s, 1e-3)), 0.1, 10.0))
+    # Fit post-hoc sigma calibration strictly on val_sel (never touching val_eval).
+    mu_s, b_s, _ = _predict_all(best_p_j, x_sel_n, img_sel, cond_sel, am_sel_n, al_sel_n, dense_warmup=False)
+    sel_err = np.abs(mu_s - y_sel_um)
+    cal_all = ac.fit_sigma_calibration(
+        sel_err.tolist(), b_s.tolist(), mode=cal_mode,
+        loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+    )
+    temp = float(cal_all.temp)
+    cal_temp_all = (
+        cal_all if cal_mode == ac.SigmaCalMode.TEMP
+        else ac.fit_sigma_calibration(
+            sel_err.tolist(), b_s.tolist(), mode=ac.SigmaCalMode.TEMP,
+            loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+        )
+    )
+    cal_iso_all = (
+        cal_all if cal_mode == ac.SigmaCalMode.ISOTONIC
+        else ac.fit_sigma_calibration(
+            sel_err.tolist(), b_s.tolist(), mode=ac.SigmaCalMode.ISOTONIC,
+            loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+        )
+    )
 
-    # Evaluate on unbiased val_eval (raw + temp-calibrated) and a capped train slice.
-    mu_e, b_e, cnt_e = _predict_all(best_p_j, x_ev_n, img_ev)
+    # Evaluate on unbiased val_eval (raw + calibrated) and a capped train slice.
+    mu_e, b_e, cnt_e = _predict_all(best_p_j, x_ev_n, img_ev, cond_ev, am_ev_n, al_ev_n, dense_warmup=False)
     m_raw = _compute_laplace_metrics(
         np, mu_e, b_e, y_ev_um,
         defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um, ev=ev_ev, depth_kind=dk_ev,
     )
     m_cal = _compute_laplace_metrics(
-        np, mu_e, b_e * temp, y_ev_um,
+        np, mu_e, cal_all.apply_np(np, b_e), y_ev_um,
         defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
     )
+    m_cal_temp = (
+        m_cal if cal_mode == ac.SigmaCalMode.TEMP
+        else _compute_laplace_metrics(
+            np, mu_e, cal_temp_all.apply_np(np, b_e), y_ev_um,
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+    )
+    m_cal_iso = (
+        m_cal if cal_mode == ac.SigmaCalMode.ISOTONIC
+        else _compute_laplace_metrics(
+            np, mu_e, cal_iso_all.apply_np(np, b_e), y_ev_um,
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+    )
+
+    # Always report metric-dk1 val_eval slice alongside all-valid val_eval (zero cherry-picking).
+    val_metric_dk1: dict[str, Any] | None = None
+    if int(ev_dk1_mask.sum()) >= 16:
+        dk1_fit_m = sel_dk1_mask if int(sel_dk1_mask.sum()) >= 16 else np.ones_like(sel_dk1_mask, dtype=bool)
+        cal_dk1 = ac.fit_sigma_calibration(
+            sel_err[dk1_fit_m].tolist(), b_s[dk1_fit_m].tolist(), mode=cal_mode,
+            loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+        )
+        cal_dk1_t = (
+            cal_dk1 if cal_mode == ac.SigmaCalMode.TEMP
+            else ac.fit_sigma_calibration(
+                sel_err[dk1_fit_m].tolist(), b_s[dk1_fit_m].tolist(), mode=ac.SigmaCalMode.TEMP,
+                loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+            )
+        )
+        cal_dk1_i = (
+            cal_dk1 if cal_mode == ac.SigmaCalMode.ISOTONIC
+            else ac.fit_sigma_calibration(
+                sel_err[dk1_fit_m].tolist(), b_s[dk1_fit_m].tolist(), mode=ac.SigmaCalMode.ISOTONIC,
+                loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
+            )
+        )
+        md_raw = _compute_laplace_metrics(
+            np, mu_e[ev_dk1_mask], b_e[ev_dk1_mask], y_ev_um[ev_dk1_mask],
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um, ev=ev_ev[ev_dk1_mask],
+        )
+        md_cal = _compute_laplace_metrics(
+            np, mu_e[ev_dk1_mask], cal_dk1.apply_np(np, b_e[ev_dk1_mask]), y_ev_um[ev_dk1_mask],
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+        md_t = md_cal if cal_mode == ac.SigmaCalMode.TEMP else _compute_laplace_metrics(
+            np, mu_e[ev_dk1_mask], cal_dk1_t.apply_np(np, b_e[ev_dk1_mask]), y_ev_um[ev_dk1_mask],
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+        md_i = md_cal if cal_mode == ac.SigmaCalMode.ISOTONIC else _compute_laplace_metrics(
+            np, mu_e[ev_dk1_mask], cal_dk1_i.apply_np(np, b_e[ev_dk1_mask]), y_ev_um[ev_dk1_mask],
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+        val_metric_dk1 = {
+            "n_samples": int(ev_dk1_mask.sum()),
+            "n_cal_fit": int(dk1_fit_m.sum()),
+            "val_nll": md_raw["nll"],
+            "val_mae_um": md_raw["mae_um"],
+            "val_medae_um": md_raw["medae_um"],
+            "val_p90_ae_um": md_raw["p90_ae_um"],
+            "val_ece": md_raw["ece"],
+            "val_ece_dir": md_raw["ece_dir"],
+            "val_outlier_rate": md_raw["outlier_rate"],
+            "val_confident_outlier_rate": md_raw["confident_outlier_rate"],
+            "temp_scale": float(cal_dk1_t.temp),
+            "val_nll_cal": md_cal["nll"],
+            "val_ece_cal": md_cal["ece"],
+            "val_ece_cal_dir": md_cal["ece_dir"],
+            "val_confident_outlier_rate_cal": md_cal["confident_outlier_rate"],
+            "val_ece_cal_temp": md_t["ece"],
+            "val_nll_cal_temp": md_t["nll"],
+            "val_confident_outlier_rate_cal_temp": md_t["confident_outlier_rate"],
+            "val_ece_cal_iso": md_i["ece"],
+            "val_nll_cal_iso": md_i["nll"],
+            "val_confident_outlier_rate_cal_iso": md_i["confident_outlier_rate"],
+            "slice_mae_um": md_raw.get("slice_mae_um", {}),
+        }
+
     tr_cap = min(n_tr, 8192)
-    mu_t, b_t, _ = _predict_all(best_p_j, x_tr_n[:tr_cap], img_tr[:tr_cap] if img_tr is not None else None)
+    mu_t, b_t, _ = _predict_all(
+        best_p_j, x_tr_n[:tr_cap],
+        np.asarray(img_tr[:tr_cap]) if img_tr is not None else None,
+        cond_tr[:tr_cap] if cond_tr is not None else None,
+        am_tr_n[:tr_cap] if am_tr_n is not None else None,
+        al_tr_n[:tr_cap] if al_tr_n is not None else None,
+        dense_warmup=False,
+    )
     m_tr = _compute_laplace_metrics(
         np, mu_t, b_t, y_tr_um[:tr_cap],
         defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
@@ -2680,7 +3065,11 @@ def _train_one_jax(
         if len(sel_curve) >= 3
         else 0.0
     )
-    still_dropping = best_step == total_steps and (sel_curve[-3] - sel_curve[-1]) / max(abs(sel_curve[-1]), 1.0) > THRESH_TAIL_REL_DELTA
+    still_dropping = (
+        len(sel_curve) >= 3
+        and best_step == total_steps
+        and (sel_curve[-3] - sel_curve[-1]) / max(abs(sel_curve[-1]), 1.0) > THRESH_TAIL_REL_DELTA
+    )
     if k_exp > 1 and cnt_e.sum() > 0:
         pf = cnt_e / cnt_e.sum()
         ent = float(-sum(float(p) * math.log(float(p)) for p in pf if p > 0.0) / math.log(k_exp))
@@ -2693,15 +3082,32 @@ def _train_one_jax(
         profile, dims["active_macs"], kind=kind, features=features, arch=arch, quant="int8"
     )
     ram_b = estimate_ram_bytes(dims["total_params"], quant=quant, hidden_dim=dims["hidden"])
-    ex_per_exp = float(n_tr) / float(k_exp)
+    ex_per_exp = float(n_tr_metric) / float(k_exp)
+    chunk_fns.clear()
+    jax.clear_caches()
     elapsed = time.perf_counter() - t0
+    rid_suffix = ""
+    if recipe != "default":
+        rid_suffix += f"_{recipe}"
+    if use_warm:
+        rid_suffix += "_warm"
     return {
-        "run_id": f"{kind}_{arch}_{features}_N{n_tr}_P{target_active}_K{k_exp}_{quant}_s{seed}",
+        "run_id": f"{kind}_{arch}_{features}{rid_suffix}_N{n_tr}_P{target_active}_K{k_exp}_{quant}_s{seed}",
         "kind": kind,
         "head_mode": KIND_TO_HEAD[kind],
         "arch": arch,
         "features": features,
+        "recipe": recipe,
+        "depth_policy": str(dpol),
+        "loss_kind": str(lk),
+        "student_t_df": float(student_t_df),
+        "sigma_cal": str(cal_mode),
+        "moe_init": str(mi) if k_exp > 1 else "dense",
+        "moe_anchor_l2": eff_anc_l2,
         "n_train": n_tr,
+        "n_train_metric": n_tr_metric,
+        "n_train_rel_aux": n_tr_rel,
+        "n_train_dk0": int((dk_tr_arr == 0).sum()),
         "target_active_params": target_active,
         "active_params": dims["active_params"],
         "total_params": dims["total_params"],
@@ -2716,6 +3122,7 @@ def _train_one_jax(
         "epochs_seen": (total_steps * batch_size) / max(1, n_tr),
         "tail_rel_delta": tail_rel,
         "undertrained_flag": bool(still_dropping),
+        "zero_init_anchor_max_diff_um": zero_init_diff_um,
         "train_nll": m_tr["nll"],
         "train_mae_um": m_tr["mae_um"],
         "val_sel_best_nll": best_sel_nll,
@@ -2736,9 +3143,16 @@ def _train_one_jax(
         "val_ece_cal": m_cal["ece"],
         "val_ece_cal_dir": m_cal["ece_dir"],
         "val_confident_outlier_rate_cal": m_cal["confident_outlier_rate"],
+        "val_ece_cal_temp": m_cal_temp["ece"],
+        "val_nll_cal_temp": m_cal_temp["nll"],
+        "val_confident_outlier_rate_cal_temp": m_cal_temp["confident_outlier_rate"],
+        "val_ece_cal_iso": m_cal_iso["ece"],
+        "val_nll_cal_iso": m_cal_iso["nll"],
+        "val_confident_outlier_rate_cal_iso": m_cal_iso["confident_outlier_rate"],
+        "val_metric_dk1": val_metric_dk1,
         "gen_gap_nll": m_raw["nll"] - m_tr["nll"],
         "slice_mae_um": m_raw.get("slice_mae_um", {}),
-        "expert_counts": [round(float(c), 1) for c in cnt_e],
+        "expert_counts": [int(round(float(c))) for c in cnt_e],
         "routing_entropy_norm": ent,
         "examples_per_expert": ex_per_exp,
         "below_10k_floor": k_exp > 1 and ex_per_exp < ac.MOE_MIN_EXAMPLES_PER_EXPERT,
@@ -2762,7 +3176,7 @@ def _compute_zero_ml_baselines(
     y_tr, y_ev = tr["y_um"], ev["y_um"]
     med = float(np.median(y_tr))
     b_med = float(np.mean(np.abs(y_tr - med)))
-    out = {
+    out: dict[str, Any] = {
         "const_median": _compute_laplace_metrics(
             np, np.full_like(y_ev, med), np.full_like(y_ev, b_med), y_ev,
             defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
@@ -2780,6 +3194,35 @@ def _compute_zero_ml_baselines(
             np, ev["cls_mu_um"], ev["cls_sig_um"] / math.sqrt(2.0), y_ev,
             defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
         )
+    if "anchor_mu_um" in ev and "anchor_sig_um" in ev:
+        out["physics_anchor"] = _compute_laplace_metrics(
+            np, ev["anchor_mu_um"], ev["anchor_sig_um"], y_ev,
+            defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+        )
+    if "depth_kind" in ev:
+        dm = np.asarray(ev["depth_kind"], dtype=np.int32) == int(ac.DepthKind.METRIC_NATIVE)
+        if int(dm.sum()) >= 16:
+            dk1: dict[str, Any] = {
+                "const_median": _compute_laplace_metrics(
+                    np, np.full_like(y_ev[dm], med), np.full_like(y_ev[dm], b_med), y_ev[dm],
+                    defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+                ),
+                "cmd_pulse_prior": _compute_laplace_metrics(
+                    np, subj_med - ev["cmd_um"][dm], np.full_like(y_ev[dm], b_cmd), y_ev[dm],
+                    defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+                ),
+            }
+            if "cls_mu_um" in ev and "cls_sig_um" in ev:
+                dk1["classical_best_zone_phase"] = _compute_laplace_metrics(
+                    np, ev["cls_mu_um"][dm], ev["cls_sig_um"][dm] / math.sqrt(2.0), y_ev[dm],
+                    defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+                )
+            if "anchor_mu_um" in ev and "anchor_sig_um" in ev:
+                dk1["physics_anchor"] = _compute_laplace_metrics(
+                    np, ev["anchor_mu_um"][dm], ev["anchor_sig_um"][dm], y_ev[dm],
+                    defocus_scale_um=defocus_scale_um, fl_def_um=fl_def_um,
+                )
+            out["metric_dk1"] = dk1
     return out
 
 
@@ -2797,6 +3240,7 @@ def analyze_scaling_runs(
     data_audit: Mapping[str, Any] | None = None,
     outlier_metric: str = "confident",
     oracle_leakage_violations: int = 0,
+    eval_slice: str = "all",
 ) -> dict[str, Any]:
     """Fit scaling laws, compare MoE & INT8 QAT, map to closed-loop HV, and diagnose.
 
@@ -2804,9 +3248,13 @@ def analyze_scaling_runs(
     (``|e| > fl_def_um`` and ``|e| > 3*b_hat``) to the sensitivity surface's
     silent-outlier axis so the Laplace inlier tail is not double-counted;
     ``'raw'`` maps total ``val_outlier_rate`` as a conservative upper bound.
+    ``eval_slice`` selects ``'all'`` (all-valid ``val_eval``, apples-to-apples)
+    or ``'metric_dk1'`` (``DepthKind.METRIC_NATIVE`` ``val_eval`` subset).
     """
     if outlier_metric not in ("confident", "raw"):
         raise ValueError(f"unknown outlier_metric {outlier_metric!r}; expected 'confident' or 'raw'")
+    if eval_slice not in ("all", "metric_dk1"):
+        raise ValueError(f"unknown eval_slice {eval_slice!r}; expected 'all' or 'metric_dk1'")
     sens_heads = (sensitivity or {}).get("heads", {})
     overrides = closed_loop_overrides or {}
 
@@ -2821,6 +3269,14 @@ def analyze_scaling_runs(
     enriched: list[dict[str, Any]] = []
     for r in runs:
         row = dict(r)
+        if eval_slice == "metric_dk1":
+            md = r.get("val_metric_dk1")
+            if not isinstance(md, Mapping):
+                continue
+            row["val_all_mae_um"] = r.get("val_mae_um")
+            for mk_k, mk_v in md.items():
+                if mk_k.startswith("val_") or mk_k in ("temp_scale", "slice_mae_um"):
+                    row[mk_k] = mk_v
         hm = str(row.get("head_mode") or KIND_TO_HEAD.get(str(row["kind"]), ""))
         row["head_mode"] = hm
         row["val_mapped_outlier_rate"] = _pick_out(row, cal=True)
@@ -2850,18 +3306,28 @@ def analyze_scaling_runs(
                 latency_ms=float(row.get("latency_int8_ms", row["latency_ms"])),
                 ece_dir=str(row.get("val_ece_cal_dir", "over")),
             )
+        if f"{rid}__pre_s1_cal" in overrides:
+            row["closed_loop_pre_s1_cal"] = dict(overrides[f"{rid}__pre_s1_cal"])
+            row["closed_loop_pre_s1_cal"]["source"] = "exact_closed_loop"
         enriched.append(row)
+    if runs and eval_slice == "metric_dk1" and not enriched:
+        raise ValueError("eval_slice='metric_dk1' requested, but no run carries 'val_metric_dk1'")
 
-    # Group dense FP32 (K=1) grids by (kind, arch, features) for scaling-law fits.
-    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    # Group dense FP32 (K=1) grids by (kind, arch, features, recipe) for scaling-law fits.
+    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
     for r in enriched:
         if int(r.get("num_experts", 1)) == 1 and str(r.get("quant", "fp32")) == "fp32":
-            key = (str(r["kind"]), str(r.get("arch", "mlp")), str(r.get("features", "rich")))
+            key = (
+                str(r["kind"]),
+                str(r.get("arch", "mlp")),
+                str(r.get("features", "rich")),
+                str(r.get("recipe", "default")),
+            )
             groups.setdefault(key, []).append(r)
 
     fits_out: dict[str, Any] = {}
-    for (kind, arch, feat), grows in sorted(groups.items()):
-        gkey = f"{kind}:{arch}:{feat}"
+    for (kind, arch, feat, recipe), grows in sorted(groups.items()):
+        gkey = f"{kind}:{arch}:{feat}" if recipe == "default" else f"{kind}:{arch}:{feat}:{recipe}"
         # Average duplicate seeds at identical (n_train, active_params).
         buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
         for r in grows:
@@ -2925,19 +3391,44 @@ def analyze_scaling_runs(
             proj_4x_cl = interpolate_closed_loop(
                 hs, mae_um=mae_fit["proj_4x_p"], outlier_rate=out_r, ece=ece_c, latency_ms=lat_4x, ece_dir=edir_c
             )
-            proj_tgt_cl = interpolate_closed_loop(
-                hs, mae_um=mae_fit["proj_target"], outlier_rate=out_r, ece=ece_c, latency_ms=lat_tgt, ece_dir=edir_c
-            )
+            if f"{gkey}__proj_target" in overrides:
+                proj_tgt_cl = dict(overrides[f"{gkey}__proj_target"])
+                proj_tgt_cl["source"] = "exact_closed_loop"
+            else:
+                proj_tgt_cl = interpolate_closed_loop(
+                    hs, mae_um=mae_fit["proj_target"], outlier_rate=out_r, ece=ece_c, latency_ms=lat_tgt, ece_dir=edir_c
+                )
             ci_m = (mae_fit.get("ci95") or {}).get("proj_target")
             if ci_m:
-                c_lo = interpolate_closed_loop(
-                    hs, mae_um=float(ci_m[1]), outlier_rate=out_r, ece=ece_c, latency_ms=lat_tgt, ece_dir=edir_c
-                )["delta_hv50"]
-                c_hi = interpolate_closed_loop(
-                    hs, mae_um=float(ci_m[0]), outlier_rate=out_r, ece=ece_c, latency_ms=lat_tgt, ece_dir=edir_c
-                )["delta_hv50"]
+                c_lo = (
+                    float(overrides[f"{gkey}__proj_target_ci_lo"]["delta_hv50"])
+                    if f"{gkey}__proj_target_ci_lo" in overrides
+                    else interpolate_closed_loop(
+                        hs, mae_um=float(ci_m[1]), outlier_rate=out_r, ece=ece_c, latency_ms=lat_tgt, ece_dir=edir_c
+                    )["delta_hv50"]
+                )
+                c_hi = (
+                    float(overrides[f"{gkey}__proj_target_ci_hi"]["delta_hv50"])
+                    if f"{gkey}__proj_target_ci_hi" in overrides
+                    else interpolate_closed_loop(
+                        hs, mae_um=float(ci_m[0]), outlier_rate=out_r, ece=ece_c, latency_ms=lat_tgt, ece_dir=edir_c
+                    )["delta_hv50"]
+                )
                 c_mid = float(proj_tgt_cl["delta_hv50"])
                 proj_tgt_ci_dhv50 = [min(c_lo, c_hi, c_mid), max(c_lo, c_hi, c_mid)]
+        proj_tgt_pre_cl = None
+        proj_tgt_pre_ci_dhv50 = None
+        if f"{gkey}__proj_target_pre_s1" in overrides:
+            proj_tgt_pre_cl = dict(overrides[f"{gkey}__proj_target_pre_s1"])
+            proj_tgt_pre_cl["source"] = "exact_closed_loop"
+            if (
+                f"{gkey}__proj_target_pre_s1_ci_lo" in overrides
+                and f"{gkey}__proj_target_pre_s1_ci_hi" in overrides
+            ):
+                p_lo = float(overrides[f"{gkey}__proj_target_pre_s1_ci_lo"]["delta_hv50"])
+                p_hi = float(overrides[f"{gkey}__proj_target_pre_s1_ci_hi"]["delta_hv50"])
+                p_mid = float(proj_tgt_pre_cl["delta_hv50"])
+                proj_tgt_pre_ci_dhv50 = [min(p_lo, p_hi, p_mid), max(p_lo, p_hi, p_mid)]
 
         diag, reasons = diagnose_bottleneck(
             mae_fit=mae_fit,
@@ -2956,6 +3447,7 @@ def analyze_scaling_runs(
             "head_mode": hm,
             "arch": arch,
             "features": feat,
+            "recipe": recipe,
             "mae_fit": mae_fit,
             "nll_fit": nll_fit,
             "best_run_id": best_run["run_id"],
@@ -2972,9 +3464,12 @@ def analyze_scaling_runs(
             "target_latency_int8_ms": lat_tgt,
             "best_closed_loop": best_run.get("closed_loop"),
             "best_closed_loop_cal": best_run.get("closed_loop_cal"),
+            "best_closed_loop_pre_s1_cal": best_run.get("closed_loop_pre_s1_cal"),
             "proj_10x_n_closed_loop": proj_10x_cl,
             "proj_4x_p_closed_loop": proj_4x_cl,
             "proj_target_closed_loop": proj_tgt_cl,
+            "proj_target_closed_loop_pre_s1": proj_tgt_pre_cl,
+            "proj_target_pre_s1_delta_hv50_ci95": proj_tgt_pre_ci_dhv50,
             "proj_target_delta_hv50_ci95": proj_tgt_ci_dhv50,
             "undertrained_runs": undertrained,
             "diagnosis": diag,
@@ -2984,10 +3479,13 @@ def analyze_scaling_runs(
     # Matched INT8 STE-QAT vs FP32 pairs.
     by_cfg: dict[tuple[Any, ...], dict[str, dict[str, Any]]] = {}
     for r in enriched:
+        rk = int(r.get("num_experts", 1))
+        rmi = str(r.get("moe_init", "cold" if rk > 1 else "dense"))
         ck = (
             r["kind"], r.get("arch", "mlp"), r.get("features", "rich"),
+            str(r.get("recipe", "default")),
             int(r["n_train"]), int(r.get("target_active_params", r["active_params"])),
-            int(r.get("num_experts", 1)), int(r.get("seed", 0)),
+            rk, rmi, int(r.get("seed", 0)),
         )
         by_cfg.setdefault(ck, {})[str(r.get("quant", "fp32"))] = r
     qat_gaps: list[dict[str, Any]] = []
@@ -3005,8 +3503,9 @@ def analyze_scaling_runs(
             if "val_nll_cal" in fp and "val_nll_cal" in q8:
                 dnll_cal = float(q8["val_nll_cal"]) - float(fp["val_nll_cal"])
             qat_gaps.append({
-                "kind": ck[0], "arch": ck[1], "features": ck[2],
-                "n_train": ck[3], "target_active_params": ck[4], "num_experts": ck[5], "seed": ck[6],
+                "kind": ck[0], "arch": ck[1], "features": ck[2], "recipe": ck[3],
+                "n_train": ck[4], "target_active_params": ck[5], "num_experts": ck[6],
+                "moe_init": ck[7], "seed": ck[8],
                 "fp32_mae_um": fp["val_mae_um"], "int8_mae_um": q8["val_mae_um"],
                 "rel_mae_gap": rel_gap,
                 "fp32_nll": fp["val_nll"], "int8_nll": q8["val_nll"],
@@ -3019,31 +3518,36 @@ def analyze_scaling_runs(
                 "int8_best_step": q8.get("best_step"),
             })
 
-    # Matched Sparse-MoE K > 1 vs K = 1 comparisons.
-    by_moe: dict[tuple[Any, ...], dict[int, dict[str, Any]]] = {}
+    # Matched Sparse-MoE K > 1 vs K = 1 comparisons (preserving cold vs warm_residual).
+    by_moe: dict[tuple[Any, ...], dict[tuple[int, str], dict[str, Any]]] = {}
     for r in enriched:
+        rk = int(r.get("num_experts", 1))
+        rmi = "dense" if rk == 1 else str(r.get("moe_init", "cold"))
         mk = (
             r["kind"], r.get("arch", "mlp"), r.get("features", "rich"),
+            str(r.get("recipe", "default")),
             int(r["n_train"]), int(r.get("target_active_params", r["active_params"])),
             str(r.get("quant", "fp32")), int(r.get("seed", 0)),
         )
-        by_moe.setdefault(mk, {})[int(r.get("num_experts", 1))] = r
+        by_moe.setdefault(mk, {})[(rk, rmi)] = r
     moe_cmp: list[dict[str, Any]] = []
     for mk, kmap in sorted(by_moe.items()):
-        if 1 not in kmap or len(kmap) < 2:
+        base = kmap.get((1, "dense"))
+        if base is None or len(kmap) < 2:
             continue
-        base = kmap[1]
-        for k in sorted(kmap):
+        for (k, rmi) in sorted(kmap):
             if k == 1:
                 continue
-            mr = kmap[k]
+            mr = kmap[(k, rmi)]
             moe_cmp.append({
-                "kind": mk[0], "arch": mk[1], "features": mk[2],
-                "n_train": mk[3], "target_active_params": mk[4], "quant": mk[5], "seed": mk[6],
+                "kind": mk[0], "arch": mk[1], "features": mk[2], "recipe": mk[3],
+                "n_train": mk[4], "target_active_params": mk[5], "quant": mk[6], "seed": mk[7],
                 "num_experts": k,
+                "moe_init": rmi,
                 "k1_mae_um": base["val_mae_um"], "moe_mae_um": mr["val_mae_um"],
                 "rel_mae_delta": (float(mr["val_mae_um"]) - float(base["val_mae_um"])) / max(float(base["val_mae_um"]), 1e-9),
                 "k1_nll": base["val_nll"], "moe_nll": mr["val_nll"],
+                "k1_nll_cal": base.get("val_nll_cal"), "moe_nll_cal": mr.get("val_nll_cal"),
                 "routing_entropy_norm": mr.get("routing_entropy_norm"),
                 "examples_per_expert": mr.get("examples_per_expert"),
                 "below_10k_floor": mr.get("below_10k_floor"),
@@ -3056,6 +3560,7 @@ def analyze_scaling_runs(
         "schema_version": SCHEMA_VERSION,
         "mode": "scaling",
         "camera_id": profile.camera_id,
+        "eval_slice": eval_slice,
         "outlier_metric": outlier_metric,
         "holdout_accessed": False,
         "oracle_leakage_violations": int(oracle_leakage_violations),
@@ -3099,6 +3604,7 @@ def evaluate_six_gates(
     oracle_viol = int(scaling.get("oracle_leakage_violations", 0)) if scaling else 0
     safety_viol = int(sensitivity.get("safety_violations", 0))
     slew_viol = int(sensitivity.get("slew_undercuts", 0))
+    o_kin_viol = int(sensitivity.get("o_kin_undercuts", 0))
 
     bmeta = sensitivity.get("baseline_meta") or {}
     cls_sat = bool(bmeta.get("saturated", False))
@@ -3175,6 +3681,7 @@ def evaluate_six_gates(
             "detail": f"shapley_hv50={phi50}, loo_hv50={loo50}, loo_hv95={loo95}",
         }
 
+        best_cl: Mapping[str, Any] | None = None
         if fit_entry is None:
             for gid, msg in (
                 ("G3_latency_and_qat", "no local scaling/QAT grid measured for this head"),
@@ -3187,26 +3694,40 @@ def evaluate_six_gates(
             kind = str(fit_entry["kind"])
             arch = str(fit_entry["arch"])
             feat = str(fit_entry["features"])
+            fit_recipe = str(fit_entry.get("recipe", "default"))
             best_lat_ms = float(fit_entry["best_latency_int8_ms"])
             lat_ms = float(fit_entry.get("target_latency_int8_ms", best_lat_ms))
             lat_4x_ms = float(fit_entry.get("proj_4x_p_latency_int8_ms", lat_ms))
-            pr_k = max(1, int((prereg_map.get(hm) or {}).get("num_experts", 1)))
+            pr_h = prereg_map.get(hm) or {}
+            pr_k = max(1, int(pr_h.get("num_experts", 1)))
+            pr_mi = pr_h.get("moe_init")
             ram_est = estimate_ram_bytes(int(mf["target_p"]) * pr_k, quant="int8", hidden_dim=512)
             rel_qats = [
                 q for q in qat_gaps
-                if q["kind"] == kind and q["arch"] == arch and q["features"] == feat
+                if q["kind"] == kind
+                and q["arch"] == arch
+                and q["features"] == feat
+                and str(q.get("recipe", "default")) == fit_recipe
+                and int(q.get("num_experts", 1)) == pr_k
+                and (pr_k == 1 or pr_mi is None or str(q.get("moe_init", "cold")) == str(pr_mi))
             ]
             if rel_qats:
                 max_n_q = max(int(q["n_train"]) for q in rel_qats)
                 top_q = [q for q in rel_qats if int(q["n_train"]) == max_n_q]
                 worst_rel = max(float(q["rel_mae_gap"]) for q in top_q)
-                drops = [float(q["delta_hv50_drop"]) for q in top_q if q["delta_hv50_drop"] is not None]
-                worst_drop = max(drops) if drops else 0.0
+                cal_drops = [float(q["delta_hv50_drop_cal"]) for q in top_q if q.get("delta_hv50_drop_cal") is not None]
+                raw_drops = [float(q["delta_hv50_drop"]) for q in top_q if q.get("delta_hv50_drop") is not None]
+                if cal_drops:
+                    worst_drop = max(cal_drops)
+                    drop_lbl = "dhv50_drop_cal"
+                else:
+                    worst_drop = max(raw_drops) if raw_drops else 0.0
+                    drop_lbl = "dhv50_drop"
                 qat_ok = worst_rel <= THRESH_QAT_REL_MAE_GAP and worst_drop <= THRESH_QAT_DHV50_DROP
-                qat_msg = f"int8_rel_mae_gap={worst_rel:+.3f}, dhv50_drop={worst_drop:+.4f}"
+                qat_msg = f"K={pr_k}, int8_rel_mae_gap={worst_rel:+.3f}, {drop_lbl}={worst_drop:+.4f}"
             else:
                 qat_ok = False
-                qat_msg = "no matched INT8 STE-QAT pair"
+                qat_msg = f"no matched INT8 STE-QAT pair (K={pr_k})"
             lat_ok = lat_star is not None and lat_ms <= float(lat_star)
             ram_ok = ram_est <= int(profile.compute.ram_budget_bytes)
             g3_ok = lat_ok and ram_ok and qat_ok
@@ -3223,7 +3744,7 @@ def evaluate_six_gates(
                     fit_entry.get("best_val_mapped_outlier_rate", fit_entry["best_val_outlier_rate"])
                 )
                 edir_pre = str(fit_entry.get("best_val_ece_cal_dir", "over"))
-                best_cl = interpolate_closed_loop(
+                best_cl = fit_entry.get("best_closed_loop_pre_s1_cal") or interpolate_closed_loop(
                     hs,
                     mae_um=float(fit_entry["best_val_mae_um"]),
                     outlier_rate=mapped_out,
@@ -3247,7 +3768,7 @@ def evaluate_six_gates(
                     latency_ms=lat_4x_ms,
                     ece_dir=edir_pre,
                 )
-                proj_cl = interpolate_closed_loop(
+                proj_cl = fit_entry.get("proj_target_closed_loop_pre_s1") or interpolate_closed_loop(
                     hs,
                     mae_um=float(mf["proj_target"]),
                     outlier_rate=mapped_out,
@@ -3256,7 +3777,9 @@ def evaluate_six_gates(
                     ece_dir=edir_pre,
                 )
                 ci_m = (mf.get("ci95") or {}).get("proj_target")
-                if ci_m:
+                if fit_entry.get("proj_target_pre_s1_delta_hv50_ci95") is not None:
+                    proj_ci = list(fit_entry["proj_target_pre_s1_delta_hv50_ci95"])
+                elif ci_m:
                     v_a = interpolate_closed_loop(
                         hs, mae_um=float(ci_m[1]), outlier_rate=mapped_out,
                         ece=float(fit_entry["best_val_ece_cal"]), latency_ms=lat_ms,
@@ -3357,14 +3880,21 @@ def evaluate_six_gates(
         moe_topk = int(pr.get("top_k", 1))
         moe_n = float(pr.get("target_n", (fit_entry["mae_fit"]["target_n"] if fit_entry else 0.0)))
         moe_ok = moe_k <= 1 or (moe_n * moe_topk / moe_k) >= ac.MOE_MIN_EXAMPLES_PER_EXPERT
-        hyg_ok = (not sens_holdout) and (not scal_holdout) and oracle_viol == 0 and safety_viol == 0 and slew_viol == 0
+        hyg_ok = (
+            (not sens_holdout)
+            and (not scal_holdout)
+            and oracle_viol == 0
+            and safety_viol == 0
+            and slew_viol == 0
+            and o_kin_viol == 0
+        )
         g6_ok = hyg_ok and moe_ok and not missing_pr
         gates["G6_hygiene_and_prereg"] = {
             "pass": g6_ok,
             "status": "PASS" if g6_ok else "FAIL",
             "detail": (
                 f"hygiene_ok={hyg_ok} (holdout={sens_holdout or scal_holdout}, oracle={oracle_viol}, "
-                f"safety={safety_viol}, slew={slew_viol}), moe_floor_ok={moe_ok}, "
+                f"safety={safety_viol}, slew={slew_viol}, o_kin={o_kin_viol}), moe_floor_ok={moe_ok}, "
                 f"missing_prereg={missing_pr}"
             ),
         }
@@ -3372,15 +3902,31 @@ def evaluate_six_gates(
         failing = [gid for gid, g in gates.items() if not g["pass"]]
         if not failing:
             verdict = "GO"
+            disposition = "MOTIVATED_FOR_OWNER_REVIEW"
         elif fit_entry is None:
             verdict = "NO-GO (UNMEASURED)"
+            disposition = "UNMEASURED"
         else:
             verdict = "NO-GO"
+            local_win = (
+                best_cl is not None
+                and hyg_ok
+                and float(best_cl.get("delta_hv50", 0.0)) >= THRESH_DHV50
+                and float(best_cl.get("delta_hv95", 0.0)) >= THRESH_DHV95
+                and float(best_cl.get("delta_hv50_fl5", -1.0)) >= 0.0
+                and gates["G3_latency_and_qat"]["pass"]
+                and not (
+                    gates["G4_scaling_slope"]["pass"]
+                    and gates["G5_closed_loop_translation"]["pass"]
+                )
+            )
+            disposition = "LOCAL_WIN_SCALING_SATURATED" if local_win else "NO_GO"
         verdicts[hm] = {
             "label": HEAD_LABELS[hm],
             "frontier_partition": hs["frontier_partition"],
             "fit_key": fit_key,
             "verdict": verdict,
+            "disposition": disposition,
             "passed_count": 6 - len(failing),
             "failing_gates": failing,
             "gates": gates,
@@ -3695,6 +4241,7 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
             workers=args.workers,
             max_samples=args.max_samples,
             seed=args.seed,
+            profile=profile,
         )
         out_p = Path(args.save_cache)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -3734,11 +4281,20 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                         by_rid[rid] = len(runs)
                     runs.append(rec)
             for k, v in (doc.get("zero_ml_baselines") or {}).items():
-                zero_ml.setdefault(k, v)
+                if k in zero_ml and isinstance(zero_ml[k], dict) and isinstance(v, Mapping):
+                    for sk, sv in v.items():
+                        if sk in zero_ml[k] and isinstance(zero_ml[k][sk], dict) and isinstance(sv, Mapping):
+                            for ssk, ssv in sv.items():
+                                zero_ml[k][sk].setdefault(ssk, ssv)
+                        else:
+                            zero_ml[k].setdefault(sk, sv)
+                else:
+                    zero_ml.setdefault(k, v)
             for k, v in (doc.get("data_audit") or {}).items():
                 data_audit.setdefault(k, v)
     else:
         jax, jnp, np = _import_jax_np()
+        need_spatial = args.arch in ("conv", "physics_res")
         if args.train_cache and args.val_cache:
             tr = _load_and_merge_caches(args.train_cache, expected_split_prefix="train")
             va = _load_and_merge_caches(args.val_cache, expected_split_prefix="val")
@@ -3747,15 +4303,17 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                 args.data_dir, kind=args.kind, split=args.train_split,
                 camera_id=profile.camera_id, features=args.features,
                 um_per_step=profile.lens.um_per_step, defocus_scale_um=args.defocus_scale_um,
-                include_images=(args.arch == "conv"), workers=args.workers,
+                include_images=need_spatial, workers=args.workers,
                 max_samples=args.max_samples, seed=args.seed,
+                profile=profile,
             )
             va = extract_corpus_cache(
                 args.data_dir, kind=args.kind, split=args.val_split,
                 camera_id=profile.camera_id, features=args.features,
                 um_per_step=profile.lens.um_per_step, defocus_scale_um=args.defocus_scale_um,
-                include_images=(args.arch == "conv"), workers=args.workers,
+                include_images=need_spatial, workers=args.workers,
                 max_samples=args.max_val_samples, seed=args.seed + 1,
+                profile=profile,
             )
         else:
             raise ValueError("--mode scaling requires --runs-json, --train-cache/--val-cache, or --data-dir")
@@ -3788,10 +4346,25 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
             sel_idx = np.flatnonzero(sel_mask)
             ev_idx = np.flatnonzero(ev_mask)
 
+        sel_ev_overlap = int(
+            np.intersect1d(np.unique(va["group_hash"][sel_idx]), np.unique(va["group_hash"][ev_idx])).size
+        )
+        if sel_ev_overlap > 0:
+            raise bench.SplitHygieneError(
+                f"detected {sel_ev_overlap} overlapping group_hash entries between val_sel and val_eval"
+            )
+
+        def _dk_counts(arr: Any) -> dict[str, int]:
+            vals, cnts = np.unique(np.asarray(arr, dtype=np.int32), return_counts=True)
+            return {f"dk{int(v)}": int(c) for v, c in zip(vals, cnts)}
+
         ev_sub = {k: va[k][ev_idx] for k in ("y_um", "cmd_um", "ev", "depth_kind")}
         if "cls_mu_um" in va:
             ev_sub["cls_mu_um"] = va["cls_mu_um"][ev_idx]
             ev_sub["cls_sig_um"] = va["cls_sig_um"][ev_idx]
+        if "anchor_mu_um" in va and "anchor_sig_um" in va:
+            ev_sub["anchor_mu_um"] = va["anchor_mu_um"][ev_idx]
+            ev_sub["anchor_sig_um"] = va["anchor_sig_um"][ev_idx]
         zero_ml[args.kind] = _compute_zero_ml_baselines(
             np, tr, ev_sub, defocus_scale_um=args.defocus_scale_um, fl_def_um=fl_def_um
         )
@@ -3802,8 +4375,12 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
             "n_val_eval": int(ev_idx.size),
             "n_val_groups": int(va_groups.size),
             "train_val_group_overlap": overlap,
+            "val_sel_eval_group_overlap": sel_ev_overlap,
             "train_dedup_dropped": int(tr.get("_dedup_dropped", 0)),
             "feat_dim": int(tr["x"].shape[1]),
+            "depth_kind_train": _dk_counts(tr["depth_kind"]),
+            "depth_kind_val_sel": _dk_counts(va["depth_kind"][sel_idx]),
+            "depth_kind_val_eval": _dk_counts(va["depth_kind"][ev_idx]),
             "y_um_p5": float(np.percentile(tr["y_um"], 5.0)),
             "y_um_p50": float(np.percentile(tr["y_um"], 50.0)),
             "y_um_p95": float(np.percentile(tr["y_um"], 95.0)),
@@ -3818,11 +4395,27 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
         experts_list = _parse_csv_ints(args.experts)
         quants = _parse_csv_strs(args.quants)
         seeds = _parse_csv_ints(args.seeds) if args.seeds else [args.seed]
+        is_phys = args.arch == "physics_res"
+        max_n = max(sizes) if sizes else 0
+        if max_n > perm.size:
+            raise ValueError(f"requested N={max_n} exceeds available train pool {perm.size}")
+        # Trim the train pool once to the nested prefix perm[:max_n] (after data_audit/zero_ml)
+        # so subsequent [:n_req] slices are zero-copy views and unused spatial rows are freed.
+        keep = perm[:max_n]
+        tr_nom_opt = (tr["nom_opt_um"] if "nom_opt_um" in tr else tr["cmd_um"])[keep]
+        keep_keys = ("x", "y_um", "depth_kind", "anchor_mu_um", "anchor_sig_um", "cond")
+        tr_trim: dict[str, Any] = {k: tr[k][keep] for k in keep_keys if k in tr}
+        if "img" in tr and need_spatial:
+            img_keep = tr["img"][keep]
+            tr.clear()
+            tr_trim["img"] = jnp.asarray(img_keep) if len(sizes) == 1 else img_keep
+            del img_keep
+        else:
+            tr.clear()
+        tr = tr_trim
 
         for n_req in sizes:
-            if n_req > perm.size:
-                raise ValueError(f"requested N={n_req} exceeds available train pool {perm.size}")
-            sub = perm[:n_req]
+            sub = slice(0, n_req)
             steps = default_steps_for_n(n_req, arch=args.arch, step_scale=args.step_scale)
             for p_req in params_list:
                 for k_exp in experts_list:
@@ -3835,16 +4428,40 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                                 x_sel=va["x"][sel_idx], y_sel_um=va["y_um"][sel_idx],
                                 x_ev=va["x"][ev_idx], y_ev_um=va["y_um"][ev_idx],
                                 ev_ev=va["ev"][ev_idx], dk_ev=va["depth_kind"][ev_idx],
-                                img_tr=tr["img"][sub] if "img" in tr and args.arch == "conv" else None,
-                                img_sel=va["img"][sel_idx] if "img" in va and args.arch == "conv" else None,
-                                img_ev=va["img"][ev_idx] if "img" in va and args.arch == "conv" else None,
+                                img_tr=tr["img"][sub] if "img" in tr and need_spatial else None,
+                                img_sel=va["img"][sel_idx] if "img" in va and need_spatial else None,
+                                img_ev=va["img"][ev_idx] if "img" in va and need_spatial else None,
                                 target_active=p_req, num_experts=k_exp, quant=q,
                                 seed=sd, batch_size=args.batch_size, total_steps=steps,
                                 defocus_scale_um=args.defocus_scale_um, fl_def_um=fl_def_um,
+                                dk_tr=tr["depth_kind"][sub],
+                                dk_sel=va["depth_kind"][sel_idx],
+                                nom_opt_tr_um=tr_nom_opt[sub],
+                                anc_mu_tr_um=tr["anchor_mu_um"][sub] if is_phys and "anchor_mu_um" in tr else None,
+                                anc_sig_tr_um=tr["anchor_sig_um"][sub] if is_phys and "anchor_sig_um" in tr else None,
+                                cond_tr=tr["cond"][sub] if is_phys and "cond" in tr else None,
+                                anc_mu_sel_um=va["anchor_mu_um"][sel_idx] if is_phys and "anchor_mu_um" in va else None,
+                                anc_sig_sel_um=va["anchor_sig_um"][sel_idx] if is_phys and "anchor_sig_um" in va else None,
+                                cond_sel=va["cond"][sel_idx] if is_phys and "cond" in va else None,
+                                anc_mu_ev_um=va["anchor_mu_um"][ev_idx] if is_phys and "anchor_mu_um" in va else None,
+                                anc_sig_ev_um=va["anchor_sig_um"][ev_idx] if is_phys and "anchor_sig_um" in va else None,
+                                cond_ev=va["cond"][ev_idx] if is_phys and "cond" in va else None,
+                                depth_policy=args.depth_policy,
+                                rel_aux_weight=args.rel_aux_weight,
+                                loss_kind=args.loss,
+                                student_t_df=args.student_t_df,
+                                sigma_cal=args.sigma_cal,
+                                moe_init=args.moe_init,
+                                moe_warmup_frac=args.moe_warmup_frac,
+                                moe_anchor_l2=args.moe_anchor_l2,
+                                recipe_tag=args.recipe_tag,
                             )
                             runs.append(rec)
+                            dk1_s = ""
+                            if rec.get("val_metric_dk1"):
+                                dk1_s = f" dk1={rec['val_metric_dk1']['val_mae_um']:.2f}um"
                             print(
-                                f"[run] {rec['run_id']} mae={rec['val_mae_um']:.2f}um "
+                                f"[run] {rec['run_id']} mae={rec['val_mae_um']:.2f}um{dk1_s} "
                                 f"nll={rec['val_nll']:.4f} ece={rec['val_ece']:.3f}->{rec['val_ece_cal']:.3f} "
                                 f"out={100*rec['val_outlier_rate']:.1f}% best={rec['best_step']}/{rec['total_steps']} "
                                 f"ut={rec['undertrained_flag']} {rec['wall_s']:.1f}s",
@@ -3870,13 +4487,16 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
         data_audit=data_audit,
         outlier_metric=args.outlier_metric,
         oracle_leakage_violations=oracle_viol,
+        eval_slice=args.eval_slice,
     )
     _write_outputs(rep, format_scaling_markdown(rep), Path(args.out_json), Path(args.out_md) if args.out_md else None)
     return 0
 
 
 def _run_gate(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
-    assert_not_holdout(paths=[args.sensitivity_json, args.scaling_json, args.prereg_json, args.out_json, args.out_md])
+    assert_not_holdout(
+        paths=[args.sensitivity_json, args.scaling_json, args.prereg_json, args.fit_selection_json, args.out_json, args.out_md]
+    )
     if not args.sensitivity_json:
         raise ValueError("--mode gate requires --sensitivity-json")
     sens = json.loads(Path(args.sensitivity_json).read_text(encoding="utf-8"))
@@ -3885,7 +4505,8 @@ def _run_gate(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
     if scal is not None:
         _check_input_doc(scal, str(args.scaling_json), expected_camera=profile.camera_id)
     prereg = json.loads(Path(args.prereg_json).read_text(encoding="utf-8")) if args.prereg_json else None
-    rep = evaluate_six_gates(profile=profile, sensitivity=sens, scaling=scal, prereg=prereg)
+    fit_sel = json.loads(Path(args.fit_selection_json).read_text(encoding="utf-8")) if args.fit_selection_json else None
+    rep = evaluate_six_gates(profile=profile, sensitivity=sens, scaling=scal, prereg=prereg, fit_selection=fit_sel)
     _write_outputs(rep, format_gate_markdown(rep), Path(args.out_json), Path(args.out_md) if args.out_md else None)
     return 0
 
@@ -3918,8 +4539,28 @@ def build_parser() -> argparse.ArgumentParser:
 
     # Scaling options.
     p.add_argument("--kind", default="split_pupil", choices=("split_pupil", "defocus2", "defocus3", "scenenet"))
-    p.add_argument("--features", default="rich", choices=("rich", "canonical"))
-    p.add_argument("--arch", default="mlp", choices=("mlp", "conv"))
+    p.add_argument("--features", default="rich", choices=("rich", "canonical", "physics"))
+    p.add_argument("--arch", default="mlp", choices=("mlp", "conv", "physics_res"))
+    p.add_argument(
+        "--depth-policy",
+        default="all",
+        choices=tuple(str(x) for x in ac.DepthPolicy),
+        help="Training DepthKind supervision policy (default: all for legacy parity)",
+    )
+    p.add_argument("--rel-aux-weight", type=float, default=0.25, help="Weight on scale-shift-aligned dk2 aux loss")
+    p.add_argument("--loss", default="laplace", choices=tuple(str(x) for x in ac.LossKind))
+    p.add_argument("--student-t-df", type=float, default=4.0, help="Degrees of freedom (>1) for Student-t NLL")
+    p.add_argument("--sigma-cal", default="temp", choices=tuple(str(x) for x in ac.SigmaCalMode))
+    p.add_argument("--moe-init", default="cold", choices=tuple(str(x) for x in ac.MoeInitMode))
+    p.add_argument("--moe-warmup-frac", type=float, default=0.5, help="Dense warm-start fraction before MoE upcycling")
+    p.add_argument("--moe-anchor-l2", type=float, default=1e-2, help="Anchor-L2 penalty to dense parent after upcycling")
+    p.add_argument("--recipe-tag", default="", help="Optional explicit recipe group label")
+    p.add_argument(
+        "--eval-slice",
+        default="all",
+        choices=("all", "metric_dk1"),
+        help="Validation slice used when fitting/mapping scaling runs (all or metric_dk1)",
+    )
     p.add_argument("--data-dir", action="append", default=None, help="AFDSHD01 corpus root (repeatable, read-only)")
     p.add_argument("--train-split", default="corpus_train")
     p.add_argument("--val-split", default="corpus_val")
@@ -3949,6 +4590,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sensitivity-json", default=None)
     p.add_argument("--scaling-json", default=None)
     p.add_argument("--prereg-json", default=None)
+    p.add_argument("--fit-selection-json", default=None, help="Optional JSON mapping head_mode -> fit_key")
     return p
 
 
