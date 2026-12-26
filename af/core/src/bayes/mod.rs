@@ -1126,6 +1126,8 @@ fn interp_tap(taps: &[f32; PHASE_CORR_TAPS], valid_mask: u64, center: isize, lag
 }
 
 mod afqw;
+mod cal;
+mod conj;
 #[cfg(feature = "alloc")]
 mod controller;
 #[cfg(feature = "alloc")]
@@ -1137,6 +1139,16 @@ pub use afqw::{
     AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation, AfqwSceneSignature, BayesBeliefSnapshot,
     HeteroscedasticUpdate, NeuralCommitGuard, NeuralGuardStats, NeuralPolicyHint,
     AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS,
+};
+pub use cal::{
+    ObsCalContext, ObsCalibrator, ObsCalibratorSet, ObsEvBucket, ObsRoiZone, PolicyCalibrator,
+    OBS_CAL_EV_BUCKETS, OBS_CAL_MAX_KNOTS, OBS_CAL_ROI_ZONES,
+};
+pub use conj::{
+    lorentz_peak_um, student_t4_central_prob, student_t4_two_sided_tail, ConjBracketMode,
+    ConjDfdObs, ConjSceneObs, ConjScheduleConfig, ConjSpObs, ConjStats, ConjugatePosterior,
+    DarkStackFlushReason, DarkStackObs, DarkStackWindow, DfdPoseCtx, FrameOcclusionCues,
+    SeparateBeliefChannels, SpPoseCtx, CONJ_FG_TILES, MAX_CONJ_BRACKET_PTS, MAX_DARK_STACK_K,
 };
 #[cfg(feature = "alloc")]
 pub use controller::BayesAfController;

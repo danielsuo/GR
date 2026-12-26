@@ -53,10 +53,10 @@ pub use pareto::{
 pub use profile_eval::{
     benchmark_camera_profile, benchmark_camera_profile_pareto,
     benchmark_camera_profile_pareto_with_afqw, benchmark_camera_profile_pareto_with_afqw_ext,
-    evaluate_profile_controller, phase_detect_tag, run_profile_trial, summarize_profile_trials,
-    ProfileAfqwOptions, ProfileBenchReport, ProfileEvalOptions, ProfileModeRow,
-    ProfileParetoFamily, ProfileParetoReport, ProfileScenarioKind, ProfileScorecard,
-    ProfileTrialOutcome,
+    benchmark_camera_profile_pareto_with_afqw_v3, evaluate_profile_controller, phase_detect_tag,
+    run_profile_trial, summarize_profile_trials, ProfileAfqwOptions, ProfileBenchReport,
+    ProfileClassicalExt, ProfileEvalOptions, ProfileModeRow, ProfileParetoFamily,
+    ProfileParetoReport, ProfileScenarioKind, ProfileScorecard, ProfileTrialOutcome,
 };
 pub use vision_af::{
     format_vision_af_markdown, human_scene_depth_planes, run_vision_af_benchmark,

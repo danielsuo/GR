@@ -568,7 +568,7 @@ pub(super) struct AfqwFusionState {
     pre_s1_prior: Option<SoftPrior>,
     pub(super) pre_s1_moved_by_afqw: bool,
     pub(super) pre_s1_flushed: bool,
-    neural_guide: Option<(f64, f64)>,
+    pub(super) neural_guide: Option<(f64, f64)>,
     neural_hop_used: bool,
     neural_hops_taken: u8,
     pub(super) guard: Option<NeuralCommitGuard>,
@@ -1604,6 +1604,35 @@ impl BayesAfController {
 
     /// Returns a strictly observable snapshot of the current Bayesian belief.
     pub fn belief_snapshot(&self) -> BayesBeliefSnapshot {
+        if let Some(ref cj) = self.conj {
+            if cj.mode == super::conj::ConjBracketMode::Full {
+                if let Some(post) = cj.channels.posterior(self.r_crit_um, self.r_fl_um) {
+                    let sig = if post.sensor_sigma_um.is_finite() {
+                        post.sensor_sigma_um
+                    } else {
+                        post.total_sigma_um
+                    };
+                    let best_fv = cj.best_cdaf_snr.max(1.0);
+                    return BayesBeliefSnapshot {
+                        opt_z_um: self.opt_z_um(),
+                        map_z_um: post.map_z_um,
+                        local_sigma_um: sig,
+                        mass_in_crit: post.p_in_crit,
+                        mass_outside_fl: post.p_false_lock,
+                        r_crit_um: self.r_crit_um,
+                        r_fl_um: self.r_fl_um,
+                        um_per_step: self.um_per_step,
+                        phase_hits: cj.channels.sp_post_s1_poses(),
+                        cdaf_len: cj.bracket.len.max(self.cdaf_len),
+                        first_cdaf_fv: 1.0,
+                        best_cdaf_fv: best_fv,
+                        seated_flank: self.seated_flank,
+                        gain_est: cj.channels.gain_est(),
+                        lash_delta_steps: cj.channels.lash_delta_steps(),
+                    };
+                }
+            }
+        }
         let s = self.posterior_summary();
         let (map_z_um, local_sigma_um) = if self.sub_prec > 0.0 {
             (self.sub_mean_um, (1.0 / self.sub_prec).sqrt())

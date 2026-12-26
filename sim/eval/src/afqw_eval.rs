@@ -282,6 +282,16 @@ fn load_raw_head(
 
 impl AfqwHeadBundle {
     /// Loads and strictly validates all supplied `AFQW v1` checkpoints from disk.
+    /// Creates an empty zero-ML bundle (for auditing zero-ML classical extensions
+    /// across all 8 camera profiles on `train`/`val` without loading neural weights).
+    pub const fn empty() -> Self {
+        Self {
+            scene: None,
+            defocus: None,
+            split_pupil: None,
+        }
+    }
+
     pub fn load(paths: &AfqwPaths) -> Result<Self, AfqwEvalError> {
         if !paths.is_any() {
             return Err(AfqwEvalError::EmptyBundle);
@@ -1956,6 +1966,9 @@ pub struct AfqwHvSummary {
     pub hv_2d_p50_fl_le_1: f64,
     pub hv_2d_p95: f64,
     pub hv_3d_qle: f64,
+    /// `(p50_ms, miss_pct, false_lock_pct)` normalized by `(500 ms, 100%, 50%)`.
+    #[serde(default)]
+    pub hv_3d_qlf: f64,
     /// `hv_3d_qle` evaluated with `AF-GATE-2`'s `max(n_pre_calls, 4)` preview
     /// compute-billing floor on steady-framing pre-S1 trials.
     pub hv_3d_qle_4frame_cadence: f64,
@@ -1988,6 +2001,10 @@ pub(crate) fn compute_hv_summary(coords: &[HvCoord], ref_p95_ms: f64) -> AfqwHvS
         .iter()
         .map(|p| (p.p50_ms, p.miss_pct, p.energy_mj))
         .collect();
+    let c3_qlf: Vec<_> = coords
+        .iter()
+        .map(|p| (p.p50_ms, p.miss_pct, p.fl_pct))
+        .collect();
     let c3_4f: Vec<_> = coords
         .iter()
         .map(|p| (p.p50_ms, p.miss_pct, p.energy_4f_mj))
@@ -2003,6 +2020,7 @@ pub(crate) fn compute_hv_summary(coords: &[HvCoord], ref_p95_ms: f64) -> AfqwHvS
         hv_2d_p50_fl_le_1: cap(1.0),
         hv_2d_p95: hypervolume_2d_normalized(&c95, ref_p95_ms, REF_MISS),
         hv_3d_qle: hypervolume_3d_normalized(&c3, REF_P50, REF_MISS, HV_REF_ENERGY_MJ),
+        hv_3d_qlf: hypervolume_3d_normalized(&c3_qlf, REF_P50, REF_MISS, 50.0),
         hv_3d_qle_4frame_cadence: hypervolume_3d_normalized(
             &c3_4f,
             REF_P50,
@@ -2217,6 +2235,10 @@ pub struct AfqwProfileSuiteReport {
     pub sat_pre_s1_hv: AfqwHvSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sat_pre2_hv: Option<AfqwHvSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sat_s1_v3_hv: Option<AfqwHvSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sat_pre3_hv: Option<AfqwHvSummary>,
     pub variants: Vec<AfqwVariantReport>,
     pub diagnostics: Vec<AfqwHeadDiagnostics>,
     pub total_trials_audited: usize,
@@ -2281,6 +2303,7 @@ pub(crate) struct AfqwVariantSpec {
     pub preset: AfqwFusionPreset,
     pub park_mode: gr_af_core::PreS1ParkMode,
     pub online_dr_cal: bool,
+    pub conj_mode: gr_af_core::ConjBracketMode,
 }
 
 impl AfqwVariantSpec {
@@ -2291,8 +2314,9 @@ impl AfqwVariantSpec {
     pub(crate) fn classical_ext(
         park_modes: &[gr_af_core::PreS1ParkMode],
         online_dr_cal: bool,
+        conj_bracket: bool,
     ) -> Vec<Self> {
-        use gr_af_core::PreS1ParkMode;
+        use gr_af_core::{ConjBracketMode, PreS1ParkMode};
         let mut out = Vec::new();
         if online_dr_cal {
             out.push(Self {
@@ -2305,6 +2329,7 @@ impl AfqwVariantSpec {
                 preset: AfqwFusionPreset::Balanced,
                 park_mode: PreS1ParkMode::Off,
                 online_dr_cal: true,
+                conj_mode: ConjBracketMode::Off,
             });
         }
         for &m in park_modes {
@@ -2324,7 +2349,54 @@ impl AfqwVariantSpec {
                 preset: AfqwFusionPreset::Balanced,
                 park_mode: m,
                 online_dr_cal: false,
+                conj_mode: ConjBracketMode::Off,
             });
+        }
+        if conj_bracket {
+            out.push(Self {
+                id: "sat_s1_v3_conj_endgame",
+                uses_pre_s1: false,
+                use_h3_pre: false,
+                use_h1: false,
+                use_h2: false,
+                use_h3_on_s1: false,
+                preset: AfqwFusionPreset::Balanced,
+                park_mode: PreS1ParkMode::Off,
+                online_dr_cal: false,
+                conj_mode: ConjBracketMode::Endgame,
+            });
+            out.push(Self {
+                id: "sat_pre3_conj_endgame",
+                uses_pre_s1: true,
+                use_h3_pre: false,
+                use_h1: false,
+                use_h2: false,
+                use_h3_on_s1: false,
+                preset: AfqwFusionPreset::Balanced,
+                park_mode: PreS1ParkMode::Off,
+                online_dr_cal: false,
+                conj_mode: ConjBracketMode::Endgame,
+            });
+            for &m in park_modes {
+                let id = match m {
+                    PreS1ParkMode::Off => continue,
+                    PreS1ParkMode::Hyperfocal => "sat_pre3_conj_park_hyperfocal",
+                    PreS1ParkMode::ExpectedTravel => "sat_pre3_conj_park_expected_travel",
+                    PreS1ParkMode::LogDistance => "sat_pre3_conj_park_log_distance",
+                };
+                out.push(Self {
+                    id,
+                    uses_pre_s1: true,
+                    use_h3_pre: false,
+                    use_h1: false,
+                    use_h2: false,
+                    use_h3_on_s1: false,
+                    preset: AfqwFusionPreset::Balanced,
+                    park_mode: m,
+                    online_dr_cal: false,
+                    conj_mode: ConjBracketMode::Endgame,
+                });
+            }
         }
         out
     }
@@ -2356,6 +2428,7 @@ impl AfqwVariantSpec {
                 preset: AfqwFusionPreset::Balanced,
                 park_mode: gr_af_core::PreS1ParkMode::Off,
                 online_dr_cal: false,
+                conj_mode: gr_af_core::ConjBracketMode::Off,
             });
         }
         if h2 {
@@ -2369,6 +2442,7 @@ impl AfqwVariantSpec {
                 preset: AfqwFusionPreset::Balanced,
                 park_mode: gr_af_core::PreS1ParkMode::Off,
                 online_dr_cal: false,
+                conj_mode: gr_af_core::ConjBracketMode::Off,
             });
         }
         if h3 {
@@ -2382,6 +2456,7 @@ impl AfqwVariantSpec {
                 preset: AfqwFusionPreset::Balanced,
                 park_mode: gr_af_core::PreS1ParkMode::Off,
                 online_dr_cal: false,
+                conj_mode: gr_af_core::ConjBracketMode::Off,
             });
         }
         let n_on = usize::from(h1) + usize::from(h2) + usize::from(h3);
@@ -2396,6 +2471,7 @@ impl AfqwVariantSpec {
                 preset: AfqwFusionPreset::Balanced,
                 park_mode: gr_af_core::PreS1ParkMode::Off,
                 online_dr_cal: false,
+                conj_mode: gr_af_core::ConjBracketMode::Off,
             });
         }
         if h3 {
@@ -2418,6 +2494,7 @@ impl AfqwVariantSpec {
                     preset,
                     park_mode: gr_af_core::PreS1ParkMode::Off,
                     online_dr_cal: false,
+                    conj_mode: gr_af_core::ConjBracketMode::Off,
                 });
             }
             if h1 || h2 {
@@ -2431,6 +2508,7 @@ impl AfqwVariantSpec {
                     preset: AfqwFusionPreset::Balanced,
                     park_mode: gr_af_core::PreS1ParkMode::Off,
                     online_dr_cal: false,
+                    conj_mode: gr_af_core::ConjBracketMode::Off,
                 });
             }
         }

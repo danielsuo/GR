@@ -17,8 +17,9 @@ use std::path::{Path, PathBuf};
 use gr_af_core::profiles::ricoh_gr4 as gr4;
 use gr_af_core::{
     AfFrameObs, AfqwFusionConfig, AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation,
-    AfqwSceneSignature, FrameAfCommand, NeuralCommitGuard, NeuralPolicyHint, PreS1ParkMode,
-    SensorModeRequest,
+    AfqwSceneSignature, ConjBracketMode, ConjDfdObs, ConjSceneObs, ConjScheduleConfig, ConjSpObs,
+    DarkStackFlushReason, FrameAfCommand, FrameOcclusionCues, NeuralCommitGuard, NeuralPolicyHint,
+    ObsCalContext, ObsCalibratorSet, PolicyCalibrator, PreS1ParkMode, SensorModeRequest,
 };
 use gr_af_vision::gr4w::{Gr4wDeltaCache, Gr4wModel, Gr4wWorkspace};
 use gr_sim_camera::CalibratedExposure;
@@ -28,12 +29,13 @@ use sha2::Digest;
 
 use crate::afqw_eval::{mwh_to_mj, AfqwEvalError};
 use crate::gr4w_features::{
-    bill_gr4w_on_s1_latency, bill_u5_scene_frame, build_policy_state_28,
-    calibrate_scenenet_sigma_fg, compute_dfd2_features, compute_dfd3_features, compute_f7_cue,
-    compute_sp_features, decode_zaf_raw_strips, make_scenenet_input, observable_hv_ratio,
-    roi_xyxy_to_xywh, Gr4wLvScene, LvOptics, PolicyObsHistory, DB120_CAPACITY_MWH,
-    F7_NEON_FULL9_MS_800, GR4W_DFD2_CH, GR4W_DFD3_CH, GR4W_DFD_H, GR4W_DFD_W, GR4W_LV_C, GR4W_LV_H,
-    GR4W_LV_W, GR4W_SP_CH, GR4W_SP_ROWS, GR4W_SP_TAPS, MJ_TO_MWH,
+    bill_gr4w_on_s1_latency, bill_u5_scene_frame, build_conj_policy_state_28,
+    build_policy_state_28, calibrate_scenenet_sigma_fg, compute_dfd2_features,
+    compute_dfd3_features, compute_f7_cue, compute_sp_features, decode_zaf_raw_strips,
+    make_scenenet_input, observable_hv_ratio, roi_xyxy_to_xywh, ConjPolicyStateInput, F7CueResult,
+    Gr4wLvScene, LvOptics, PolicyObsHistory, DB120_CAPACITY_MWH, F7_NEON_FULL9_MS_800,
+    GR4W_DFD2_CH, GR4W_DFD3_CH, GR4W_DFD_H, GR4W_DFD_W, GR4W_LV_C, GR4W_LV_H, GR4W_LV_W,
+    GR4W_SP_CH, GR4W_SP_ROWS, GR4W_SP_TAPS, MJ_TO_MWH,
 };
 
 use super::*;
@@ -193,6 +195,31 @@ pub struct Gr4wArmSpec {
     pub park_mode: PreS1ParkMode,
     #[serde(default)]
     pub online_dr_cal: bool,
+    /// Opt-in `#![no_std]` conjugate bracket-refine & separated-channel mode (`Off` default).
+    #[serde(default)]
+    pub conj_mode: ConjBracketMode,
+    /// Optional named [`ConjScheduleConfig`] in [`Gr4wSuiteConfig::conj_schedules`].
+    #[serde(default)]
+    pub conj_schedule: Option<String>,
+    /// Optional named scene-grouped OOF [`ObsCalibratorSet`] in [`Gr4wSuiteConfig::obs_cals`].
+    #[serde(default)]
+    pub obs_cal: Option<String>,
+    /// Optional named scene-grouped OOF [`PolicyCalibrator`] in [`Gr4wSuiteConfig::policy_cals`].
+    #[serde(default)]
+    pub policy_cal: Option<String>,
+    /// When true (with `conj_mode = "full"` and `policy_id`), stages a pre-step
+    /// [`NeuralPolicyHint`] via [`BayesAfController::stage_conj_policy`]. Combined
+    /// with `policy_v2 = false`, feeds W3D `PolicyNetS8 v1`'s native 28-D feature
+    /// layout ([`build_policy_state_28`]) and suppresses v2-only `p_prefer_bracket`;
+    /// combined with `policy_v2 = true`, feeds `PolicyNetS8 v2`'s native 28-D layout
+    /// ([`build_conj_policy_state_28`]).
+    #[serde(default)]
+    pub stage_conj_policy: bool,
+    /// When true (with `conj_mode = "full"` and `policy_id`), drives on-policy
+    /// `PolicyNetS8 v2` from [`build_conj_policy_state_28`] + [`PolicyCalibrator`]
+    /// (implies pre-step staging).
+    #[serde(default)]
+    pub policy_v2: bool,
     #[serde(default)]
     pub scene_id: Option<String>,
     #[serde(default)]
@@ -242,6 +269,16 @@ pub struct Gr4wSuiteConfig {
     pub label: String,
     #[serde(default)]
     pub tunes: BTreeMap<String, Gr4wFusionTune>,
+    #[serde(default)]
+    pub conj_schedules: BTreeMap<String, ConjScheduleConfig>,
+    #[serde(default)]
+    pub obs_cals: BTreeMap<String, ObsCalibratorSet>,
+    #[serde(default)]
+    pub policy_cals: BTreeMap<String, PolicyCalibrator>,
+    /// Optional JSONL dump of scene-grouped observation residuals and on-policy
+    /// `PolicyNetS8 v2` counterfactual rollouts (HARD-REFUSED unless `split == Train`).
+    #[serde(default)]
+    pub train_oof_dump: Option<PathBuf>,
     pub arms: Vec<Gr4wArmSpec>,
     #[serde(default)]
     pub include_nominal: bool,
@@ -582,6 +619,9 @@ fn eff_dp_cmd(a: &RoiSnap, b: &RoiSnap) -> f32 {
 struct BoundArm<'a> {
     spec: &'a Gr4wArmSpec,
     tune: Gr4wFusionTune,
+    conj_sched: ConjScheduleConfig,
+    obs_cal: ObsCalibratorSet,
+    policy_cal: PolicyCalibrator,
     scene_prof: Option<&'a W3apProfile>,
     sp: Option<(Gr4wModel<'a>, &'a W3apProfile)>,
     d2: Option<(Gr4wModel<'a>, &'a W3apProfile)>,
@@ -769,6 +809,51 @@ struct DiagErr {
     sig_p: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum TrainOofRec {
+    Obs {
+        arm_id: String,
+        model_id: String,
+        scene_id: String,
+        trial_idx: usize,
+        alpha: f64,
+        step: u32,
+        is_pre: bool,
+        head: &'static str, // "scene" | "sp" | "dfd2" | "dfd3"
+        ev: f64,
+        in_pdaf: bool,
+        p_valid: f64,
+        p_alias: f64,
+        p_bimodal: f64,
+        stack_k: u8,
+        r_crit_p: f64,
+        raw_val_p: f64,
+        raw_sig_p: f64,
+        true_val_p: f64,
+    },
+    Pol {
+        arm_id: String,
+        scene_id: String,
+        trial_idx: usize,
+        alpha: f64,
+        step: u32,
+        ev: f64,
+        in_pdaf: bool,
+        base_locked: bool,
+        base_bracketed: bool,
+        t_step_ms: f64,
+        lock_dt_ms: f64,
+        lock_hit: bool,
+        lock_fl: bool,
+        ep_hit: bool,
+        ep_fl: bool,
+        ep_rem_dt_ms: f64,
+        ep_used_bracket: bool,
+        state28: [f32; 28],
+    },
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize)]
 pub struct Gr4wTel {
     pub scene_calls: u64,
@@ -793,6 +878,28 @@ pub struct Gr4wTel {
     pub u5_kf_frames: u64,
     pub u5_dirty_sum: f64,
     pub u5_dirty_n: u64,
+    #[serde(default)]
+    pub conj_brackets: u64,
+    #[serde(default)]
+    pub conj_bracket_locks: u64,
+    #[serde(default)]
+    pub conj_sp_updates: u64,
+    #[serde(default)]
+    pub conj_sp_stack_repl: u64,
+    #[serde(default)]
+    pub conj_d2_updates: u64,
+    #[serde(default)]
+    pub conj_d3_updates: u64,
+    #[serde(default)]
+    pub conj_d3_repl: u64,
+    #[serde(default)]
+    pub conj_dark_waits: u64,
+    #[serde(default)]
+    pub conj_dark_flushes: u64,
+    #[serde(default)]
+    pub conj_pol_fast: u64,
+    #[serde(default)]
+    pub conj_pol_refines: u64,
 }
 
 impl Gr4wTel {
@@ -821,6 +928,17 @@ impl Gr4wTel {
         self.u5_kf_frames += o.u5_kf_frames;
         self.u5_dirty_sum += o.u5_dirty_sum;
         self.u5_dirty_n += o.u5_dirty_n;
+        self.conj_brackets += o.conj_brackets;
+        self.conj_bracket_locks += o.conj_bracket_locks;
+        self.conj_sp_updates += o.conj_sp_updates;
+        self.conj_sp_stack_repl += o.conj_sp_stack_repl;
+        self.conj_d2_updates += o.conj_d2_updates;
+        self.conj_d3_updates += o.conj_d3_updates;
+        self.conj_d3_repl += o.conj_d3_repl;
+        self.conj_dark_waits += o.conj_dark_waits;
+        self.conj_dark_flushes += o.conj_dark_flushes;
+        self.conj_pol_fast += o.conj_pol_fast;
+        self.conj_pol_refines += o.conj_pol_refines;
     }
 }
 
@@ -849,6 +967,11 @@ struct EpState {
     last_sp_exp: Option<usize>,
     last_d2_exp: Option<usize>,
     last_d3_exp: Option<usize>,
+    /// Last 2-frame `(s0_pose, s1_pose)` fused into `DfdChannel` (sets `supersedes_prev_d2`
+    /// when the following `D3(s0, s1, s2)` shares those two frames; zero double-counting).
+    last_d2_poses: Option<((i32, MotorDir), (i32, MotorDir))>,
+    /// Last terminal `(motor_p, dir)` fused into `DfdChannel` (skips stationary re-fusion).
+    last_dfd_end: Option<(i32, MotorDir)>,
     pol_warm: bool,
     roi_hist: Vec<RoiSnap>,
     sp_on_s1: u8,
@@ -872,6 +995,8 @@ impl EpState {
             last_sp_exp: None,
             last_d2_exp: None,
             last_d3_exp: None,
+            last_d2_poses: None,
+            last_dfd_end: None,
             pol_warm: false,
             roi_hist: Vec::with_capacity(3),
             sp_on_s1: 0,
@@ -900,18 +1025,15 @@ impl EpState {
     }
 
     fn apply_scene_meta(&mut self, sp: &CachedScenePred, use_fg: bool) {
-        let p = &sp.pred;
+        let m = decode_scene_meta(&sp.pred);
         self.hist.has_scene = true;
-        self.hist.scene_fg_rel_p = f64::from(p[0]);
-        self.hist.scene_fg_sig_p =
-            calibrate_scenenet_sigma_fg(f64::from(p[0]), f64::from(p[1]), f64::from(p[17]));
-        self.hist.scene_bimodal = sigmoid(f64::from(p[14]));
-        self.hist.scene_spec_or_lowt = sigmoid(f64::from(p[15])).max(sigmoid(f64::from(p[16])));
-        self.hist.scene_conf = sigmoid(f64::from(p[17]));
+        self.hist.scene_fg_rel_p = m.fg_rel_p;
+        self.hist.scene_fg_sig_p = m.fg_sig_p;
+        self.hist.scene_bimodal = m.p_bimodal;
+        self.hist.scene_spec_or_lowt = m.p_spec_or_lowt;
+        self.hist.scene_conf = m.conf;
         if use_fg {
-            for i in 0..9 {
-                self.fg9[i] = sigmoid(f64::from(p[5 + i])) as f32;
-            }
+            self.fg9 = m.fg9;
         }
         self.pre_sig = sp.sig;
     }
@@ -925,6 +1047,8 @@ impl EpState {
         self.hist.scene_bimodal = 0.0;
         self.hist.scene_spec_or_lowt = 0.0;
         self.sp_prev = None;
+        self.last_d2_poses = None;
+        self.last_dfd_end = None;
         self.roi_hist.clear();
         self.pre_sig = None;
     }
@@ -949,11 +1073,16 @@ impl EpState {
 }
 
 struct SpCallOut {
+    raw_dp_p: f64,
+    raw_sig_p: f64,
     dp_p: f64,
     sig_p: f64,
     g_hat: f64,
     p_valid: f64,
     p_alias: f64,
+    p_bim: f64,
+    stack_k: u8,
+    f7: F7CueResult,
     lat_ms: f64,
     f7_ms: f64,
     e_mwh: f64,
@@ -1035,8 +1164,10 @@ fn call_sp(
         .map_err(|e| e.to_string())?;
     tel.sp_calls += 1;
 
-    let mut dp_p = f64::from(out.pred[0]);
-    let mut sig_p = f64::from(out.pred[1]).exp();
+    let raw_dp_p = f64::from(out.pred[0]);
+    let raw_sig_p = f64::from(out.pred[1]).exp();
+    let mut dp_p = raw_dp_p;
+    let mut sig_p = raw_sig_p;
     let g_hat = f64::from(out.pred[2]);
     // Exact SplitPupilNet-UT layout: [3]=logit_alias, [4]=logit_valid, [5]=logit_bimodal.
     let p_alias = sigmoid(f64::from(out.pred[3]));
@@ -1072,11 +1203,16 @@ fn call_sp(
     ep.hist.last_sp_sig_p = sig_p;
     ep.hist.last_sp_dp_p = dp_p;
     Ok(Some(SpCallOut {
+        raw_dp_p,
+        raw_sig_p,
         dp_p,
         sig_p,
         g_hat,
         p_valid,
         p_alias,
+        p_bim,
+        stack_k: sk.clamp(1, 8),
+        f7,
         lat_ms: ml_ms + f7.billed_ms,
         f7_ms: f7.billed_ms,
         e_mwh,
@@ -1086,6 +1222,9 @@ fn call_sp(
 
 struct DfdCallOut {
     is_3: bool,
+    supersedes_prev_d2: bool,
+    d2_poses: Option<((i32, MotorDir), (i32, MotorDir))>,
+    end_pose: (i32, MotorDir),
     dp_p: f64,
     sig_p: f64,
     lash_hat: f64,
@@ -1160,9 +1299,14 @@ fn call_dfd(
                 prof.e_mj_hot
             };
             let pv = sigmoid(f64::from(out.pred[3]));
+            let p01 = ((s0.motor_p, s0.dir), (s1.motor_p, s1.dir));
+            let supersedes = ep.last_d2_poses == Some(p01);
             ep.hist.last_dfd_valid = pv;
             return Ok(Some(DfdCallOut {
                 is_3: true,
+                supersedes_prev_d2: supersedes,
+                d2_poses: None,
+                end_pose: (s2.motor_p, s2.dir),
                 dp_p: f64::from(out.pred[0]),
                 sig_p: f64::from(out.pred[1]).exp(),
                 lash_hat: f64::from(out.pred[2]),
@@ -1225,6 +1369,9 @@ fn call_dfd(
             ep.hist.last_dfd_valid = pv;
             return Ok(Some(DfdCallOut {
                 is_3: false,
+                supersedes_prev_d2: false,
+                d2_poses: Some(((s0.motor_p, s0.dir), (s1.motor_p, s1.dir))),
+                end_pose: (s1.motor_p, s1.dir),
                 dp_p: f64::from(out.pred[0]),
                 sig_p: f64::from(out.pred[1]).exp(),
                 lash_hat: f64::from(out.pred[2]),
@@ -1236,6 +1383,217 @@ fn call_dfd(
         }
     }
     Ok(None)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DecodedSceneMeta {
+    fg_rel_p: f64,
+    fg_sig_p: f64,
+    bg_rel_p: f64,
+    p_bimodal: f64,
+    p_spec_or_lowt: f64,
+    conf: f64,
+    fg9: [f32; 9],
+}
+
+/// Canonical decoder for `Gr4wSceneOut::pred[0..19]` (`[0..5]` = `p_fg, lsig_fg, p_bg, lsig_bg,
+/// w_fg`, `[5..14]` = 3x3 `tile_fg` logits, `[14..19]` = `bimodal, specular, low_tex, conf, aux`).
+/// Shared by `EpState::apply_scene_meta` and `build_conj_scene` so train OOF logging and live
+/// closed-loop inference can never diverge on output indices.
+fn decode_scene_meta(pred: &[f32; 19]) -> DecodedSceneMeta {
+    let fg_rel_p = f64::from(pred[0]);
+    let fg_sig_p = calibrate_scenenet_sigma_fg(fg_rel_p, f64::from(pred[1]), f64::from(pred[17]));
+    let mut fg9 = [1.0_f32; 9];
+    for (i, slot) in fg9.iter_mut().enumerate() {
+        *slot = sigmoid(f64::from(pred[5 + i])) as f32;
+    }
+    DecodedSceneMeta {
+        fg_rel_p,
+        fg_sig_p,
+        bg_rel_p: f64::from(pred[2]),
+        p_bimodal: sigmoid(f64::from(pred[14])),
+        p_spec_or_lowt: sigmoid(f64::from(pred[15])).max(sigmoid(f64::from(pred[16]))),
+        conf: sigmoid(f64::from(pred[17])),
+        fg9,
+    }
+}
+
+fn build_conj_scene_from_cal(
+    scene_cal: &gr_af_core::ObsCalibrator,
+    scene_sig_floor_p: f64,
+    sp: &CachedScenePred,
+    fg9: [f32; 9],
+    ev: f64,
+    in_pdaf: bool,
+    r_crit_um: f64,
+) -> Option<ConjSceneObs> {
+    let m = decode_scene_meta(&sp.pred);
+    let (z_fg, sig_fg) = scene_cal.apply(
+        m.fg_rel_p * gr4::UM_PER_STEP,
+        (m.fg_sig_p * gr4::UM_PER_STEP).max(1.0),
+        &ObsCalContext {
+            ev,
+            in_pdaf,
+            p_valid: m.conf,
+            p_alias: 0.0,
+            p_bimodal: m.p_bimodal,
+            stack_k: 1,
+            r_crit_um,
+        },
+    )?;
+    let max_z = f64::from(gr4::POS_MAX_STEPS - gr4::INFINITY_POS_STEPS) * gr4::UM_PER_STEP;
+    let z_bg = (m.bg_rel_p * gr4::UM_PER_STEP).clamp(0.0, max_z);
+    Some(ConjSceneObs {
+        z_fg_um: z_fg.clamp(0.0, max_z),
+        sigma_fg_um: sig_fg.max(scene_sig_floor_p * gr4::UM_PER_STEP),
+        z_bg_um: z_bg,
+        p_bimodal: m.p_bimodal,
+        p_spec_lowt: m.p_spec_or_lowt,
+        conf: m.conf,
+        fg9,
+        scene_sig: sp.sig,
+        uses_phase: false,
+    })
+}
+
+fn build_conj_scene(
+    arm: &BoundArm<'_>,
+    sp: &CachedScenePred,
+    ep: &EpState,
+    ev: f64,
+    in_pdaf: bool,
+    r_crit_um: f64,
+) -> Option<ConjSceneObs> {
+    build_conj_scene_from_cal(
+        &arm.obs_cal.scene,
+        arm.tune.scene_sig_floor_p,
+        sp,
+        ep.fg9,
+        ev,
+        in_pdaf,
+        r_crit_um,
+    )
+}
+
+/// Dispatches the exact trained 28-D feature vector for a pre-step staged `PolicyNetS8`:
+/// `use_v2_schema = true` selects on-policy `PolicyNetS8 v2` ([`build_conj_policy_state_28`]);
+/// `use_v2_schema = false` selects W3D `PolicyNetS8 v1` ([`build_policy_state_28`]).
+fn build_staged_policy_features_28(
+    use_v2_schema: bool,
+    inp: &ConjPolicyStateInput<'_>,
+) -> [f32; 28] {
+    if use_v2_schema {
+        build_conj_policy_state_28(inp)
+    } else {
+        build_policy_state_28(
+            inp.snap,
+            inp.hist,
+            inp.ev,
+            inp.elapsed_ms,
+            inp.cur_dir,
+            inp.has_pdaf,
+            inp.hv_ratio,
+        )
+    }
+}
+
+/// Decodes 6 raw `Gr4wPolicyOut` logits for pre-step staging. W3D `PolicyNetS8 v1`'s
+/// `logits[5]` is `p_prefer_dfd` (not `p_prefer_bracket`) and `logits[4]` scales by `220 ms`,
+/// so `use_v2_schema = false` forces `p_prefer_bracket = 0.0` (never triggers v2's `>= 0.58`
+/// bracket cue) and uses `220 ms` `pred_verify_dt_ms` matching `run_policy`.
+fn decode_staged_policy_logits(
+    use_v2_schema: bool,
+    cal: &PolicyCalibrator,
+    logits: &[f32; 6],
+) -> Option<(NeuralPolicyHint, f64)> {
+    if use_v2_schema {
+        cal.calibrate(logits)
+    } else {
+        let mut v1_cal = *cal;
+        if (v1_cal.dt_max_ms - PolicyCalibrator::default().dt_max_ms).abs() < 1e-9 {
+            v1_cal.dt_max_ms = 220.0;
+        }
+        let (hint, _p_prefer_dfd) = v1_cal.calibrate(logits)?;
+        Some((hint, 0.0))
+    }
+}
+
+fn build_conj_sp(arm: &BoundArm<'_>, sr: &SpCallOut, ev: f64, r_crit_um: f64) -> Option<ConjSpObs> {
+    let (dp_um, sig_um) = arm.obs_cal.sp.apply(
+        sr.raw_dp_p * gr4::UM_PER_STEP,
+        (sr.raw_sig_p * gr4::UM_PER_STEP).max(0.5),
+        &ObsCalContext {
+            ev,
+            in_pdaf: true,
+            p_valid: sr.p_valid,
+            p_alias: sr.p_alias,
+            p_bimodal: sr.p_bim,
+            stack_k: sr.stack_k,
+            r_crit_um,
+        },
+    )?;
+    let gain_cue =
+        (sr.can_cal_gain && (0.5..=1.6).contains(&sr.g_hat) && arm.tune.sp_gain_info > 0.0)
+            .then_some((sr.g_hat, arm.tune.sp_gain_info));
+    let f7_cue = (arm.tune.sp_f7_blend && sr.f7.valid && sr.f7.conf >= 0.30 && sr.f7.sig_p > 0.0)
+        .then_some((
+            sr.f7.dp_p * gr4::UM_PER_STEP,
+            (sr.f7.sig_p * gr4::UM_PER_STEP).max(1.0),
+            sr.f7.conf.clamp(0.0, 1.0),
+            sr.f7.fg_pinned,
+        ));
+    Some(ConjSpObs {
+        defocus_um: dp_um,
+        sigma_um: sig_um.max(arm.tune.sp_sig_floor_p * gr4::UM_PER_STEP),
+        gain_cue,
+        p_valid: sr.p_valid,
+        p_alias: sr.p_alias,
+        p_bimodal: sr.p_bim,
+        stack_k: sr.stack_k,
+        f7_cue,
+        in_pdaf_region: true,
+    })
+}
+
+fn build_conj_dfd(
+    arm: &BoundArm<'_>,
+    dr: &DfdCallOut,
+    ev: f64,
+    in_pdaf: bool,
+    p_bim: f64,
+    r_crit_um: f64,
+) -> Option<ConjDfdObs> {
+    let cal = if dr.is_3 {
+        &arm.obs_cal.dfd3
+    } else {
+        &arm.obs_cal.dfd2
+    };
+    let (dp_um, sig_um) = cal.apply(
+        dr.dp_p * gr4::UM_PER_STEP,
+        (dr.sig_p * gr4::UM_PER_STEP).max(0.5),
+        &ObsCalContext {
+            ev,
+            in_pdaf,
+            p_valid: dr.p_valid,
+            p_alias: 0.0,
+            p_bimodal: p_bim,
+            stack_k: 1,
+            r_crit_um,
+        },
+    )?;
+    let lash_cue =
+        (dr.mixed_flank && (-12.0..=12.0).contains(&dr.lash_hat) && arm.tune.dfd_lash_info > 0.0)
+            .then_some((dr.lash_hat, arm.tune.dfd_lash_info));
+    Some(ConjDfdObs {
+        is_3frame: dr.is_3,
+        supersedes_prev_d2: dr.supersedes_prev_d2,
+        mixed_flank: dr.mixed_flank,
+        defocus_um: dp_um,
+        sigma_um: sig_um.max(arm.tune.dfd_sig_floor_p * gr4::UM_PER_STEP),
+        lash_cue,
+        p_valid: dr.p_valid,
+        uses_phase: false,
+    })
 }
 
 fn make_obs(
@@ -1273,10 +1631,12 @@ struct TrialReq<'a> {
     arm: &'a BoundArm<'a>,
     alpha: f64,
     kin_bound: (f64, f64),
+    trial_idx: usize,
     record_diag: bool,
+    record_oof: bool,
 }
 
-fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String> {
+fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>, Vec<TrainOofRec>), String> {
     let Rgbd2dEvalCtx {
         spec, cfg, realism, ..
     } = req.ectx;
@@ -1302,6 +1662,13 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
     }
     if arm.spec.online_dr_cal {
         ctrl.set_online_dr_cal(true);
+    }
+    let conj_full = arm.spec.conj_mode == ConjBracketMode::Full;
+    if arm.spec.conj_mode.is_enabled() {
+        if !ctrl.set_conj_bracket_with_schedule(arm.spec.conj_mode, arm.conj_sched) {
+            return Err("invalid ConjScheduleConfig".into());
+        }
+        ctrl.set_conj_neural_channels(arm.sp.is_some(), arm.d2.is_some() || arm.d3.is_some());
     }
     let mut fcfg = AfqwFusionConfig::balanced();
     if arm.spec.has_ml() {
@@ -1378,7 +1745,10 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
     let mut ep = EpState::new(arm);
     let mut tel = Gr4wTel::default();
     let mut diags = Vec::new();
+    let mut oofs: Vec<TrainOofRec> = Vec::new();
     let mut pre_comp_mwh = 0.0_f64;
+    let r_crit_um = ctrl.belief_snapshot().r_crit_um;
+    let r_crit_p = (r_crit_um / gr4::UM_PER_STEP).max(1.0);
     let true_pre_p = req.pre_scene.subject_z_um / gr4::UM_PER_STEP;
     let true_s1_p = req.scene.subject_z_um / gr4::UM_PER_STEP;
 
@@ -1471,10 +1841,46 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                     };
                     ep.apply_scene_meta(&sp, tune.use_scene_fg_mask);
                     ep.need_sig_check = true;
+                    if req.record_oof {
+                        oofs.push(TrainOofRec::Obs {
+                            arm_id: arm.spec.id.clone(),
+                            model_id: arm.spec.scene_id.as_deref().unwrap_or("").to_owned(),
+                            scene_id: req.pre_scene.id.clone(),
+                            trial_idx: req.trial_idx,
+                            alpha: req.alpha,
+                            step: 0,
+                            is_pre: true,
+                            head: "scene",
+                            ev: setup.ev,
+                            in_pdaf: setup.has_pdaf,
+                            p_valid: ep.hist.scene_conf,
+                            p_alias: 0.0,
+                            p_bimodal: ep.hist.scene_bimodal,
+                            stack_k: 1,
+                            r_crit_p,
+                            raw_val_p: f64::from(sp.pred[0]),
+                            raw_sig_p: ep.hist.scene_fg_sig_p,
+                            true_val_p: true_pre_p,
+                        });
+                    }
+                    if conj_full {
+                        if let Some(cso) =
+                            build_conj_scene(arm, &sp, &ep, setup.ev, setup.has_pdaf, r_crit_um)
+                        {
+                            ep.hist.scene_fg_rel_p = cso.z_fg_um / gr4::UM_PER_STEP;
+                            ep.hist.scene_fg_sig_p = cso.sigma_fg_um / gr4::UM_PER_STEP;
+                            let _ = ctrl.set_conj_scene(cso);
+                        }
+                    }
                     if req.record_diag {
+                        let p_diag = if conj_full {
+                            ep.hist.scene_fg_rel_p
+                        } else {
+                            f64::from(sp.pred[0])
+                        };
                         diags.push(DiagErr {
                             head: 0,
-                            err_p: f64::from(sp.pred[0]) - true_pre_p,
+                            err_p: p_diag - true_pre_p,
                             sig_p: ep.hist.scene_fg_sig_p,
                         });
                     }
@@ -1546,16 +1952,59 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                         pre_comp_mwh += sr.e_mwh;
                         rem_lead = (rem_lead - sr.lat_ms).max(0.0);
                         let after_lat = rem_lead;
+                        let true_dp0 =
+                            true_pre_p - f64::from(plant.optical_pulse() - gr4::INFINITY_POS_STEPS);
+                        if req.record_oof {
+                            oofs.push(TrainOofRec::Obs {
+                                arm_id: arm.spec.id.clone(),
+                                model_id: arm.spec.sp_id.as_deref().unwrap_or("").to_owned(),
+                                scene_id: req.pre_scene.id.clone(),
+                                trial_idx: req.trial_idx,
+                                alpha: req.alpha,
+                                step: 0,
+                                is_pre: true,
+                                head: "sp",
+                                ev: setup.ev,
+                                in_pdaf: true,
+                                p_valid: sr.p_valid,
+                                p_alias: sr.p_alias,
+                                p_bimodal: sr.p_bim,
+                                stack_k: sr.stack_k,
+                                r_crit_p,
+                                raw_val_p: sr.raw_dp_p,
+                                raw_sig_p: sr.raw_sig_p,
+                                true_val_p: true_dp0,
+                            });
+                        }
+                        let cso_sp = if conj_full {
+                            build_conj_sp(arm, &sr, setup.ev, r_crit_um)
+                        } else {
+                            None
+                        };
+                        let (use_dp, use_sig) = cso_sp.map_or(
+                            (
+                                sr.dp_p,
+                                (sr.sig_p * tune.sp_sig_scale).max(tune.sp_sig_floor_p),
+                            ),
+                            |c| {
+                                (
+                                    c.defocus_um / gr4::UM_PER_STEP,
+                                    c.sigma_um / gr4::UM_PER_STEP,
+                                )
+                            },
+                        );
                         if sr.p_valid >= tune.sp_min_valid
                             && sr.p_alias < tune.sp_max_alias
                             && sr.sig_p <= tune.sp_pre_max_sig_p
                             && after_lat >= 12.0
                         {
-                            let sig_c = (sr.sig_p * tune.sp_sig_scale).max(tune.sp_sig_floor_p);
+                            if let Some(ref c) = cso_sp {
+                                ctrl.record_conj_pre_s1_sp(c, m0, d0);
+                            }
                             let obs = make_obs(
                                 AfqwHeadKind::SplitPupil,
-                                sr.dp_p,
-                                sig_c,
+                                use_dp,
+                                use_sig,
                                 tune.student_t_df,
                                 true,
                                 gf0.fobs.obs.timestamp_ms,
@@ -1622,11 +2071,32 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                                                 && sr2.sig_p <= 22.0
                                                 && r2_lead >= 12.0
                                             {
-                                                let sc2 = (sr2.sig_p * tune.sp_sig_scale)
-                                                    .max(tune.sp_sig_floor_p);
+                                                let (dp2, sc2) = if conj_full {
+                                                    if let Some(c2) = build_conj_sp(
+                                                        arm, &sr2, setup.ev, r_crit_um,
+                                                    ) {
+                                                        ctrl.record_conj_pre_s1_sp(&c2, m1, d1);
+                                                        (
+                                                            c2.defocus_um / gr4::UM_PER_STEP,
+                                                            c2.sigma_um / gr4::UM_PER_STEP,
+                                                        )
+                                                    } else {
+                                                        (
+                                                            sr2.dp_p,
+                                                            (sr2.sig_p * tune.sp_sig_scale)
+                                                                .max(tune.sp_sig_floor_p),
+                                                        )
+                                                    }
+                                                } else {
+                                                    (
+                                                        sr2.dp_p,
+                                                        (sr2.sig_p * tune.sp_sig_scale)
+                                                            .max(tune.sp_sig_floor_p),
+                                                    )
+                                                };
                                                 let o2 = make_obs(
                                                     AfqwHeadKind::SplitPupil,
-                                                    sr2.dp_p,
+                                                    dp2,
                                                     sc2,
                                                     tune.student_t_df,
                                                     true,
@@ -1675,12 +2145,22 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                             f64::from(sp.pred[17]),
                         );
                         let sc_conf = sigmoid(f64::from(sp.pred[17]));
+                        let (p_fg, sig_c) = if conj_full {
+                            (
+                                ep.hist.scene_fg_rel_p,
+                                ep.hist.scene_fg_sig_p.max(tune.scene_sig_floor_p),
+                            )
+                        } else {
+                            (
+                                p_fg,
+                                (sig_raw * tune.scene_sig_scale).max(tune.scene_sig_floor_p),
+                            )
+                        };
                         let sc_ok = sc_conf >= tune.scene_min_conf
                             && sig_raw <= tune.scene_max_sig_p
                             && p_fg <= tune.scene_max_p_rel
                             && (p_fg <= 155.0 || sig_raw <= 32.0);
                         let dp_p = p_fg - cur_nom;
-                        let sig_c = (sig_raw * tune.scene_sig_scale).max(tune.scene_sig_floor_p);
                         let obs = make_obs(
                             AfqwHeadKind::Scene,
                             dp_p,
@@ -1747,15 +2227,79 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                                             )? {
                                                 pre_comp_mwh += dr.e_mwh;
                                                 let r2_lead = (t_trim - dr.lat_ms).max(0.0);
+                                                if req.record_oof {
+                                                    let tdp = true_pre_p
+                                                        - f64::from(
+                                                            plant.optical_pulse()
+                                                                - gr4::INFINITY_POS_STEPS,
+                                                        );
+                                                    oofs.push(TrainOofRec::Obs {
+                                                        arm_id: arm.spec.id.clone(),
+                                                        model_id: arm
+                                                            .spec
+                                                            .d2_id
+                                                            .as_deref()
+                                                            .unwrap_or("")
+                                                            .to_owned(),
+                                                        scene_id: req.pre_scene.id.clone(),
+                                                        trial_idx: req.trial_idx,
+                                                        alpha: req.alpha,
+                                                        step: 0,
+                                                        is_pre: true,
+                                                        head: "dfd2",
+                                                        ev: setup.ev,
+                                                        in_pdaf,
+                                                        p_valid: dr.p_valid,
+                                                        p_alias: 0.0,
+                                                        p_bimodal: ep.hist.scene_bimodal,
+                                                        stack_k: 1,
+                                                        r_crit_p,
+                                                        raw_val_p: dr.dp_p,
+                                                        raw_sig_p: dr.sig_p,
+                                                        true_val_p: tdp,
+                                                    });
+                                                }
                                                 if dr.p_valid >= tune.dfd_min_valid
                                                     && dr.sig_p <= tune.dfd_pre_max_sig_p
                                                     && r2_lead >= 12.0
                                                 {
-                                                    let dsc = (dr.sig_p * tune.dfd_sig_scale)
-                                                        .max(tune.dfd_sig_floor_p);
+                                                    let (ddp, dsc) = if conj_full {
+                                                        if let Some(cd) = build_conj_dfd(
+                                                            arm,
+                                                            &dr,
+                                                            setup.ev,
+                                                            in_pdaf,
+                                                            ep.hist.scene_bimodal,
+                                                            r_crit_um,
+                                                        ) {
+                                                            ep.last_d2_poses = dr.d2_poses;
+                                                            ep.last_dfd_end = Some(dr.end_pose);
+                                                            ctrl.record_conj_pre_s1_dfd(
+                                                                &cd,
+                                                                plant.motor_pulse(),
+                                                                plant.dir(),
+                                                            );
+                                                            (
+                                                                cd.defocus_um / gr4::UM_PER_STEP,
+                                                                cd.sigma_um / gr4::UM_PER_STEP,
+                                                            )
+                                                        } else {
+                                                            (
+                                                                dr.dp_p,
+                                                                (dr.sig_p * tune.dfd_sig_scale)
+                                                                    .max(tune.dfd_sig_floor_p),
+                                                            )
+                                                        }
+                                                    } else {
+                                                        (
+                                                            dr.dp_p,
+                                                            (dr.sig_p * tune.dfd_sig_scale)
+                                                                .max(tune.dfd_sig_floor_p),
+                                                        )
+                                                    };
                                                     let o2 = make_obs(
                                                         AfqwHeadKind::Defocus,
-                                                        dr.dp_p,
+                                                        ddp,
                                                         dsc,
                                                         tune.student_t_df,
                                                         false,
@@ -1971,7 +2515,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                           ml_rng: &mut SimRng,
                           is_s1: bool|
      -> Result<(f64, f64, f64), String> {
-        if !arm.spec.has_ml() {
+        if !arm.spec.has_ml() || (conj_full && ctrl.conj_bracket_active()) {
             return Ok((0.0, 0.0, 0.0));
         }
         let mut lat = 0.0_f64;
@@ -2001,7 +2545,18 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
             }
         }
         if panning || jumped {
+            let had_pre = ep.pre_sig.is_some();
             ep.flush_scene_and_hist();
+            if conj_full {
+                ctrl.flush_conj_on_discontinuity(if panning {
+                    DarkStackFlushReason::GyroPan
+                } else {
+                    DarkStackFlushReason::SceneSignatureJump
+                });
+                if jumped || (panning && had_pre) {
+                    tel.pre_flushes += 1;
+                }
+            }
             if panning {
                 return Ok((lat, f7m, emwh));
             }
@@ -2019,18 +2574,30 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                     && ep.hist.scene_fg_sig_p <= tune.scene_max_sig_p
                     && ep.hist.scene_fg_rel_p <= tune.scene_max_p_rel
                 {
-                    let sig_c =
-                        (ep.hist.scene_fg_sig_p * tune.scene_sig_scale).max(tune.scene_sig_floor_p);
-                    let obs = make_obs(
-                        AfqwHeadKind::Scene,
-                        ep.hist.scene_fg_rel_p - cur_nom,
-                        sig_c,
-                        tune.student_t_df,
-                        in_pdaf,
-                        fobs.obs.timestamp_ms,
-                        None,
-                    );
-                    let _ = ctrl.stage_afqw_observation(obs);
+                    if conj_full {
+                        if let Some(ref sp) = req.pre_sc_pred {
+                            if let Some(cso) =
+                                build_conj_scene(arm, sp, ep, fobs.obs.ev, in_pdaf, r_crit_um)
+                            {
+                                ep.hist.scene_fg_rel_p = cso.z_fg_um / gr4::UM_PER_STEP;
+                                ep.hist.scene_fg_sig_p = cso.sigma_fg_um / gr4::UM_PER_STEP;
+                                let _ = ctrl.set_conj_scene(cso);
+                            }
+                        }
+                    } else {
+                        let sig_c = (ep.hist.scene_fg_sig_p * tune.scene_sig_scale)
+                            .max(tune.scene_sig_floor_p);
+                        let obs = make_obs(
+                            AfqwHeadKind::Scene,
+                            ep.hist.scene_fg_rel_p - cur_nom,
+                            sig_c,
+                            tune.student_t_df,
+                            in_pdaf,
+                            fobs.obs.timestamp_ms,
+                            None,
+                        );
+                        let _ = ctrl.stage_afqw_observation(obs);
+                    }
                 }
             } else if arm.spec.scene_sync_s1 {
                 if let Some(sp) = req.s1_sc_pred {
@@ -2039,24 +2606,35 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                     lat += sp.kf_ms;
                     emwh += sp.kf_mj * MJ_TO_MWH;
                     ep.apply_scene_meta(&sp, tune.use_scene_fg_mask);
-                    let sig_c =
-                        (ep.hist.scene_fg_sig_p * tune.scene_sig_scale).max(tune.scene_sig_floor_p);
-                    let obs = make_obs(
-                        AfqwHeadKind::Scene,
-                        ep.hist.scene_fg_rel_p - cur_nom,
-                        sig_c,
-                        tune.student_t_df,
-                        in_pdaf,
-                        fobs.obs.timestamp_ms,
-                        None,
-                    );
-                    let _ = ctrl.stage_afqw_observation(obs);
+                    if conj_full {
+                        if let Some(cso) =
+                            build_conj_scene(arm, &sp, ep, fobs.obs.ev, in_pdaf, r_crit_um)
+                        {
+                            ep.hist.scene_fg_rel_p = cso.z_fg_um / gr4::UM_PER_STEP;
+                            ep.hist.scene_fg_sig_p = cso.sigma_fg_um / gr4::UM_PER_STEP;
+                            let _ = ctrl.set_conj_scene(cso);
+                        }
+                    } else {
+                        let sig_c = (ep.hist.scene_fg_sig_p * tune.scene_sig_scale)
+                            .max(tune.scene_sig_floor_p);
+                        let obs = make_obs(
+                            AfqwHeadKind::Scene,
+                            ep.hist.scene_fg_rel_p - cur_nom,
+                            sig_c,
+                            tune.student_t_df,
+                            in_pdaf,
+                            fobs.obs.timestamp_ms,
+                            None,
+                        );
+                        let _ = ctrl.stage_afqw_observation(obs);
+                    }
                 }
             }
         }
 
         // On-S1 SplitPupilNet-UT (strictly inside PDAF only!).
-        let sp_skip_tight = tune.sp_skip_if_tight_dof > 0.0 && {
+        // In `conj_full`, never skip a fresh post-move pose or increased dark-stack `K`!
+        let sp_skip_tight = !conj_full && tune.sp_skip_if_tight_dof > 0.0 && {
             let sn = ctrl.belief_snapshot();
             sn.phase_hits > 0 && sn.local_sigma_um <= tune.sp_skip_if_tight_dof * sn.r_crit_um
         };
@@ -2071,70 +2649,66 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                 lat += sr.lat_ms;
                 f7m += sr.f7_ms;
                 emwh += sr.e_mwh;
+                let cal_sp_opt = if conj_full {
+                    build_conj_sp(arm, &sr, fobs.obs.ev, r_crit_um)
+                } else {
+                    None
+                };
                 if req.record_diag {
+                    let (edp, esg) = cal_sp_opt.map_or((sr.dp_p, sr.sig_p), |c| {
+                        (
+                            c.defocus_um / gr4::UM_PER_STEP,
+                            c.sigma_um / gr4::UM_PER_STEP,
+                        )
+                    });
                     diags.push(DiagErr {
                         head: 1,
-                        err_p: sr.dp_p - cur_true_dp,
-                        sig_p: sr.sig_p,
+                        err_p: edp - cur_true_dp,
+                        sig_p: esg,
+                    });
+                }
+                if req.record_oof {
+                    oofs.push(TrainOofRec::Obs {
+                        arm_id: arm.spec.id.clone(),
+                        model_id: arm.spec.sp_id.as_deref().unwrap_or("").to_owned(),
+                        scene_id: req.scene.id.clone(),
+                        trial_idx: req.trial_idx,
+                        alpha: req.alpha,
+                        step: ep.hist.step,
+                        is_pre: false,
+                        head: "sp",
+                        ev: fobs.obs.ev,
+                        in_pdaf: true,
+                        p_valid: sr.p_valid,
+                        p_alias: sr.p_alias,
+                        p_bimodal: sr.p_bim,
+                        stack_k: sr.stack_k,
+                        r_crit_p,
+                        raw_val_p: sr.raw_dp_p,
+                        raw_sig_p: sr.raw_sig_p,
+                        true_val_p: cur_true_dp,
                     });
                 }
                 if sr.p_valid >= tune.sp_min_valid && sr.p_alias < tune.sp_max_alias {
                     ep.hist.n_sp_obs += 1;
-                    if sr.can_cal_gain {
-                        ctrl.fuse_external_dr_cal(Some((sr.g_hat, tune.sp_gain_info)), None);
-                    }
                     ep.sp_prev = Some((mp, md, sr.dp_p, sr.sig_p));
-                    let sig_c = (sr.sig_p * tune.sp_sig_scale).max(tune.sp_sig_floor_p);
-                    let obs = make_obs(
-                        AfqwHeadKind::SplitPupil,
-                        sr.dp_p,
-                        sig_c,
-                        tune.student_t_df,
-                        true,
-                        fobs.obs.timestamp_ms,
-                        None,
-                    );
-                    let _ = ctrl.stage_afqw_observation(obs);
-                }
-            }
-        }
-
-        // On-S1 DefocusNet-2 / DefocusNet-3 (strictly phase-free!).
-        if let Some(ref rs) = gf.roi {
-            ep.push_roi(rs.clone());
-            let want_run =
-                !in_pdaf || (tune.dfd_on_pdaf_miss && ctrl.belief_snapshot().phase_hits == 0);
-            if want_run && ep.dfd_on_s1 < tune.dfd_on_s1_max_calls && ep.roi_hist.len() >= 2 {
-                if let Some(dr) = call_dfd(arm, ep, fobs.obs.ev, hw, true, tel)? {
-                    ep.dfd_on_s1 += 1;
-                    lat += dr.lat_ms;
-                    emwh += dr.e_mwh;
-                    if req.record_diag {
-                        diags.push(DiagErr {
-                            head: if dr.is_3 { 3 } else { 2 },
-                            err_p: dr.dp_p - cur_true_dp,
-                            sig_p: dr.sig_p,
-                        });
-                    }
-                    if dr.p_valid >= tune.dfd_min_valid && dr.sig_p <= tune.dfd_on_s1_max_sig_p {
-                        if dr.is_3 {
-                            ep.hist.n_dfd3_obs += 1;
-                        } else {
-                            ep.hist.n_dfd2_obs += 1;
+                    if conj_full {
+                        if let Some(cso) = build_conj_sp(arm, &sr, fobs.obs.ev, r_crit_um) {
+                            ep.hist.last_sp_dp_p = cso.defocus_um / gr4::UM_PER_STEP;
+                            ep.hist.last_sp_sig_p = cso.sigma_um / gr4::UM_PER_STEP;
+                            let _ = ctrl.stage_conj_sp(cso);
                         }
-                        if dr.mixed_flank {
-                            ctrl.fuse_external_dr_cal(
-                                None,
-                                Some((dr.lash_hat, tune.dfd_lash_info)),
-                            );
+                    } else {
+                        if sr.can_cal_gain {
+                            ctrl.fuse_external_dr_cal(Some((sr.g_hat, tune.sp_gain_info)), None);
                         }
-                        let sig_c = (dr.sig_p * tune.dfd_sig_scale).max(tune.dfd_sig_floor_p);
+                        let sig_c = (sr.sig_p * tune.sp_sig_scale).max(tune.sp_sig_floor_p);
                         let obs = make_obs(
-                            AfqwHeadKind::Defocus,
-                            dr.dp_p,
+                            AfqwHeadKind::SplitPupil,
+                            sr.dp_p,
                             sig_c,
                             tune.student_t_df,
-                            false,
+                            true,
                             fobs.obs.timestamp_ms,
                             None,
                         );
@@ -2143,7 +2717,248 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                 }
             }
         }
+
+        // On-S1 DefocusNet-2 / DefocusNet-3 (strictly phase-free!).
+        if let Some(ref rs) = gf.roi {
+            ep.push_roi(rs.clone());
+            let sp_empty = if conj_full {
+                ctrl.conj_channels().is_none_or(|c| c.sp_obs_count() == 0)
+            } else {
+                ctrl.belief_snapshot().phase_hits == 0
+            };
+            let new_pose = !conj_full
+                || ep
+                    .roi_hist
+                    .last()
+                    .is_some_and(|s| ep.last_dfd_end != Some((s.motor_p, s.dir)));
+            let want_run = (!in_pdaf || (tune.dfd_on_pdaf_miss && sp_empty)) && new_pose;
+            if want_run && ep.dfd_on_s1 < tune.dfd_on_s1_max_calls && ep.roi_hist.len() >= 2 {
+                if let Some(dr) = call_dfd(arm, ep, fobs.obs.ev, hw, true, tel)? {
+                    ep.dfd_on_s1 += 1;
+                    lat += dr.lat_ms;
+                    emwh += dr.e_mwh;
+                    let cal_dfd_opt = if conj_full {
+                        build_conj_dfd(
+                            arm,
+                            &dr,
+                            fobs.obs.ev,
+                            in_pdaf,
+                            ep.hist.scene_bimodal,
+                            r_crit_um,
+                        )
+                    } else {
+                        None
+                    };
+                    if req.record_diag {
+                        let (edp, esg) = cal_dfd_opt.map_or((dr.dp_p, dr.sig_p), |c| {
+                            (
+                                c.defocus_um / gr4::UM_PER_STEP,
+                                c.sigma_um / gr4::UM_PER_STEP,
+                            )
+                        });
+                        diags.push(DiagErr {
+                            head: if dr.is_3 { 3 } else { 2 },
+                            err_p: edp - cur_true_dp,
+                            sig_p: esg,
+                        });
+                    }
+                    if req.record_oof {
+                        let mid = (if dr.is_3 {
+                            arm.spec.d3_id.as_deref()
+                        } else {
+                            arm.spec.d2_id.as_deref()
+                        })
+                        .unwrap_or("")
+                        .to_owned();
+                        oofs.push(TrainOofRec::Obs {
+                            arm_id: arm.spec.id.clone(),
+                            model_id: mid,
+                            scene_id: req.scene.id.clone(),
+                            trial_idx: req.trial_idx,
+                            alpha: req.alpha,
+                            step: ep.hist.step,
+                            is_pre: false,
+                            head: if dr.is_3 { "dfd3" } else { "dfd2" },
+                            ev: fobs.obs.ev,
+                            in_pdaf,
+                            p_valid: dr.p_valid,
+                            p_alias: 0.0,
+                            p_bimodal: ep.hist.scene_bimodal,
+                            stack_k: 1,
+                            r_crit_p,
+                            raw_val_p: dr.dp_p,
+                            raw_sig_p: dr.sig_p,
+                            true_val_p: cur_true_dp,
+                        });
+                    }
+                    if dr.p_valid >= tune.dfd_min_valid && dr.sig_p <= tune.dfd_on_s1_max_sig_p {
+                        if dr.is_3 {
+                            ep.hist.n_dfd3_obs += 1;
+                        } else {
+                            ep.hist.n_dfd2_obs += 1;
+                        }
+                        if conj_full {
+                            if let Some(cd) = build_conj_dfd(
+                                arm,
+                                &dr,
+                                fobs.obs.ev,
+                                in_pdaf,
+                                ep.hist.scene_bimodal,
+                                r_crit_um,
+                            ) {
+                                ep.last_d2_poses = dr.d2_poses;
+                                ep.last_dfd_end = Some(dr.end_pose);
+                                let _ = ctrl.stage_conj_dfd(cd);
+                            }
+                        } else {
+                            if dr.mixed_flank {
+                                ctrl.fuse_external_dr_cal(
+                                    None,
+                                    Some((dr.lash_hat, tune.dfd_lash_info)),
+                                );
+                            }
+                            let sig_c = (dr.sig_p * tune.dfd_sig_scale).max(tune.dfd_sig_floor_p);
+                            let obs = make_obs(
+                                AfqwHeadKind::Defocus,
+                                dr.dp_p,
+                                sig_c,
+                                tune.student_t_df,
+                                false,
+                                fobs.obs.timestamp_ms,
+                                None,
+                            );
+                            let _ = ctrl.stage_afqw_observation(obs);
+                        }
+                    }
+                }
+            }
+        }
         Ok((lat, f7m, emwh))
+    };
+
+    type PolForkSnap = (f64, bool, bool, f64, bool, [f32; 28]);
+    // Pre-step on-policy `PolicyNetS8 v2` (+ optional `--split train` counterfactual recorder).
+    let stage_policy_v2 = |fobs_opt: Option<&AfFrameObs>,
+                           pl: &Gr4MultiRatePlant,
+                           ctrl: &mut BayesAfController,
+                           ep: &mut EpState,
+                           tel: &mut Gr4wTel,
+                           at_s1: bool|
+     -> Result<(f64, f64, Option<PolForkSnap>), String> {
+        let want_stage =
+            conj_full && (arm.spec.policy_v2 || arm.spec.stage_conj_policy) && arm.pol.is_some();
+        let want_rec = conj_full && req.record_oof && arm.spec.record_diag;
+        if !want_stage && !want_rec {
+            return Ok((0.0, 0.0, None));
+        }
+        let Some(fobs) = fobs_opt else {
+            return Ok((0.0, 0.0, None));
+        };
+        if !ctrl.prepare_conj_step(fobs, at_s1) {
+            return Ok((0.0, 0.0, None));
+        }
+        let Some(post) = ctrl.conj_posterior() else {
+            return Ok((0.0, 0.0, None));
+        };
+        if post.n_sensor_obs == 0 {
+            return Ok((0.0, 0.0, None));
+        }
+        let (dsk, csnr) = ctrl.conj_stack_and_cdaf_snr().unwrap_or((1, 0.0));
+        let snap = ctrl.belief_snapshot();
+        let in_pdaf = fobs.obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
+        let occ = FrameOcclusionCues::from_frame(
+            fobs,
+            post.map_z_um - snap.opt_z_um,
+            snap.r_crit_um,
+            false,
+        );
+        let pinp = ConjPolicyStateInput {
+            post: &post,
+            snap: &snap,
+            hist: &ep.hist,
+            occ,
+            dark_stack_k: dsk,
+            cdaf_snr: csnr,
+            ev: fobs.obs.ev,
+            elapsed_ms: pl.time_ms,
+            cur_dir: pl.dir(),
+            has_pdaf: in_pdaf,
+            hv_ratio: observable_hv_ratio(fobs),
+        };
+        let st_rec = if want_rec {
+            build_conj_policy_state_28(&pinp)
+        } else {
+            [0.0; 28]
+        };
+        let rec_info = if want_rec {
+            // Evaluate exact 1-step commit outcome on a cloned plant (zero mutation of `pl`).
+            let tgt_rel = (post.map_z_um / gr4::UM_PER_STEP).round() as i32;
+            let tgt_opt =
+                (gr4::INFINITY_POS_STEPS + tgt_rel).clamp(gr4::POS_MIN_STEPS, gr4::POS_MAX_STEPS);
+            let cur_m = pl.motor_pulse();
+            let cur_nom = nom_opt_pulse(cur_m, pl.dir());
+            let dp_nom = tgt_opt - cur_nom;
+            let lock_cmd = if dp_nom == 0 {
+                FrameAfCommand::Finish(AfStatus::Locked)
+            } else {
+                let tgt_cmd = if dp_nom > 0 {
+                    tgt_opt
+                } else {
+                    tgt_opt - NOM_LASH_P
+                }
+                .clamp(gr4::POS_MIN_STEPS, gr4::POS_MAX_STEPS);
+                FrameAfCommand::MoveAndFinish {
+                    via_pulse: None,
+                    target_pulse: tgt_cmd,
+                    max_pps: gr4::MAX_SLEW_SPS,
+                    confirm_frame: false,
+                    status: AfStatus::Locked,
+                }
+            };
+            let mut fork = pl.clone();
+            let t0 = fork.time_ms;
+            let _ = fork.execute(lock_cmd);
+            let e_um = (fork.optical_extension_um() - req.scene.subject_z_um).abs();
+            let c_um = gr4_coc_um(e_um, cfg.shooting_aperture_f);
+            Some((
+                t0,
+                c_um <= GR4_COC_CRIT_UM,
+                c_um > GR4_COC_FALSE_LOCK_UM,
+                (fork.time_ms - t0).max(0.0),
+                in_pdaf,
+                st_rec,
+            ))
+        } else {
+            None
+        };
+        if !want_stage {
+            return Ok((0.0, 0.0, rec_info));
+        }
+        let Some((ref pm, prof)) = arm.pol else {
+            return Ok((0.0, 0.0, rec_info));
+        };
+        let st_infer = build_staged_policy_features_28(arm.spec.policy_v2, &pinp);
+        let po = pm.infer_policy(&st_infer).map_err(|e| e.to_string())?;
+        tel.pol_calls += 1;
+        let cold = !ep.pol_warm;
+        ep.pol_warm = true;
+        let ms = if cold {
+            prof.ms_800_cold_switch
+        } else {
+            prof.ms_800_warm
+        };
+        let mj = if cold {
+            prof.e_mj_cold_switch
+        } else {
+            prof.e_mj_hot
+        };
+        let em = (mj * MJ_TO_MWH).max(ON_S1_POWER_MW * ms / 3.6e6);
+        if let Some((hint, p_brk)) =
+            decode_staged_policy_logits(arm.spec.policy_v2, &arm.policy_cal, &po.pred)
+        {
+            ctrl.stage_conj_policy(hint, p_brk);
+        }
+        Ok((ms, em, rec_info))
     };
 
     let run_policy = |cmd: FrameAfCommand,
@@ -2153,6 +2968,9 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                       ep: &mut EpState,
                       tel: &mut Gr4wTel|
      -> Result<(FrameAfCommand, f64, f64), String> {
+        if conj_full && (arm.spec.policy_v2 || arm.spec.stage_conj_policy) {
+            return Ok((cmd, 0.0, 0.0));
+        }
         let Some((ref pm, prof)) = arm.pol else {
             return Ok((cmd, 0.0, 0.0));
         };
@@ -2221,7 +3039,59 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
     } else {
         (0.0, 0.0, 0.0)
     };
+    let mut pol_oofs: Vec<TrainOofRec> = Vec::new();
+    let mut push_pol_rec =
+        |ri: Option<PolForkSnap>, c: &FrameAfCommand, brk_now: bool, step: u32, ev: f64| {
+            if let Some((t0, lhit, lfl, ldt, ipd, st)) = ri {
+                let locked_now = matches!(
+                    c,
+                    FrameAfCommand::Finish(AfStatus::Locked)
+                        | FrameAfCommand::MoveAndFinish {
+                            status: AfStatus::Locked,
+                            ..
+                        }
+                );
+                pol_oofs.push(TrainOofRec::Pol {
+                    arm_id: arm.spec.id.clone(),
+                    scene_id: req.scene.id.clone(),
+                    trial_idx: req.trial_idx,
+                    alpha: req.alpha,
+                    step,
+                    ev,
+                    in_pdaf: ipd,
+                    base_locked: locked_now,
+                    base_bracketed: brk_now,
+                    t_step_ms: t0,
+                    lock_dt_ms: ldt,
+                    lock_hit: lhit,
+                    lock_fl: lfl,
+                    ep_hit: false,
+                    ep_fl: false,
+                    ep_rem_dt_ms: 0.0,
+                    ep_used_bracket: false,
+                    state28: st,
+                });
+            }
+        };
+
+    let (pv2_ms0, pv2_em0, ri0) = stage_policy_v2(
+        on_s1_cache.as_ref().map(|g| &g.fobs),
+        &plant,
+        &mut ctrl,
+        &mut ep,
+        &mut tel,
+        true,
+    )?;
+    s1_lat += pv2_ms0;
+    s1_em += pv2_em0;
     let mut cmd = ctrl.on_s1(on_s1_cache.as_ref().map(|g| &g.fobs));
+    push_pol_rec(
+        ri0,
+        &cmd,
+        ctrl.conj_bracket_active(),
+        ep.hist.step,
+        setup.ev,
+    );
     let (gcmd, pms, pem) = run_policy(
         cmd,
         on_s1_cache.as_ref().map(|g| &g.fobs),
@@ -2286,7 +3156,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
                 obs_blur_um: tr.obs_in_motion_blur_um,
                 vel_pps: tr.lens_velocity_pps,
                 gyro_ov: g_ov,
-                want_roi: want_dfd,
+                want_roi: want_dfd && !(conj_full && ctrl.conj_bracket_active()),
             },
             Some(&mut ring),
             &mut scratch,
@@ -2302,7 +3172,18 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
             &mut ml_rng,
             false,
         )?;
+        let (pv2_ms, pv2_em, ri) =
+            stage_policy_v2(Some(&gf.fobs), &plant, &mut ctrl, &mut ep, &mut tel, false)?;
+        slat += pv2_ms;
+        sem += pv2_em;
         cmd = ctrl.step(&gf.fobs);
+        push_pol_rec(
+            ri,
+            &cmd,
+            ctrl.conj_bracket_active(),
+            ep.hist.step,
+            gf.fobs.obs.ev,
+        );
         let (gcmd, pms, pem) =
             run_policy(cmd, Some(&gf.fobs), &plant, &mut ctrl, &mut ep, &mut tel)?;
         cmd = gcmd;
@@ -2346,6 +3227,23 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
         tel.park_moves += u64::from(ps.park_moves);
         tel.pre_flushes += u64::from(ps.pan_flushes + ps.scene_jump_flushes);
     }
+    let mut used_brk = false;
+    if let Some(cs) = ctrl.conj_stats() {
+        used_brk = cs.bracket_entries > 0;
+        tel.conj_brackets += u64::from(cs.bracket_entries);
+        tel.conj_bracket_locks += u64::from(cs.bracket_locks);
+        tel.conj_sp_updates += u64::from(cs.sp_updates);
+        tel.conj_sp_stack_repl += u64::from(cs.sp_stack_replacements);
+        tel.conj_d2_updates += u64::from(cs.dfd_d2_updates);
+        tel.conj_d3_updates += u64::from(cs.dfd_d3_updates);
+        tel.conj_d3_repl += u64::from(cs.dfd_d3_replacements);
+        tel.conj_dark_waits += u64::from(cs.dark_stack_waits);
+        tel.conj_dark_flushes += u64::from(cs.dark_stack_flushes);
+        tel.pol_defers += u64::from(cs.policy_vetoes);
+        tel.pol_abstains += u64::from(cs.policy_aborts);
+        tel.conj_pol_fast += u64::from(cs.policy_fast_locks);
+        tel.conj_pol_refines += u64::from(cs.policy_refines);
+    }
 
     let err_um = (plant.optical_extension_um() - req.scene.subject_z_um).abs();
     let coc_um = gr4_coc_um(err_um, cfg.shooting_aperture_f);
@@ -2365,6 +3263,24 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
     } else {
         req.kin_bound.1
     };
+    for rec in &mut pol_oofs {
+        if let TrainOofRec::Pol {
+            t_step_ms,
+            ep_hit,
+            ep_fl,
+            ep_rem_dt_ms,
+            ep_used_bracket,
+            ..
+        } = rec
+        {
+            *ep_hit = hit_crit;
+            *ep_fl = false_lock;
+            *ep_rem_dt_ms = (plant.time_ms - *t_step_ms).max(0.0);
+            *ep_used_bracket = used_brk;
+        }
+    }
+    oofs.extend(pol_oofs);
+
     Ok((
         GTrial {
             lat_ms: plant.time_ms,
@@ -2384,6 +3300,7 @@ fn eval_gr4w_trial(req: &TrialReq<'_>) -> Result<(GTrial, Vec<DiagErr>), String>
             tel,
         },
         diags,
+        oofs,
     ))
 }
 
@@ -2593,6 +3510,7 @@ pub struct Gr4wArmSlice {
     pub hv: Gr4wHv,
     pub union_sat_hv: Gr4wHv,
     pub union_sat_pre2_hv: Gr4wHv,
+    pub union_sat_v3_hv: Gr4wHv,
     pub canonical: Gr4wAlphaPt,
     pub min_fl_pct: f64,
     pub max_fl_pct: f64,
@@ -2704,6 +3622,27 @@ fn farthest_decoys(scenes: &[PreparedRgbdScene]) -> Vec<usize> {
         .collect()
 }
 
+fn parse_and_validate_suite_config(
+    cp: &Path,
+    split: ParetoSplit,
+) -> Result<Gr4wSuiteConfig, ParetoError> {
+    if split == ParetoSplit::Holdout {
+        return Err(ParetoError::Afqw(AfqwEvalError::HoldoutForbidden));
+    }
+    let ctxt =
+        fs::read_to_string(cp).map_err(|e| ParetoError::Gr4w(format!("read config: {e}")))?;
+    let mut suite: Gr4wSuiteConfig =
+        serde_json::from_str(&ctxt).map_err(|e| ParetoError::Gr4w(format!("parse config: {e}")))?;
+    if suite.train_oof_dump.is_some() && split != ParetoSplit::Train {
+        return Err(ParetoError::Gr4w(format!(
+            "train_oof_dump is strictly forbidden on split '{}' (train only)",
+            split.slug()
+        )));
+    }
+    suite.tunes.entry("default".to_string()).or_default();
+    Ok(suite)
+}
+
 pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoError> {
     if inp.cfg.split == ParetoSplit::Holdout {
         return Err(ParetoError::Afqw(AfqwEvalError::HoldoutForbidden));
@@ -2727,11 +3666,7 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
         .as_ref()
         .ok_or_else(|| ParetoError::Gr4w("missing --gr4w-out".into()))?;
 
-    let ctxt =
-        fs::read_to_string(cp).map_err(|e| ParetoError::Gr4w(format!("read config: {e}")))?;
-    let mut suite: Gr4wSuiteConfig =
-        serde_json::from_str(&ctxt).map_err(|e| ParetoError::Gr4w(format!("parse config: {e}")))?;
-    suite.tunes.entry("default".to_string()).or_default();
+    let suite = parse_and_validate_suite_config(cp, inp.cfg.split)?;
 
     let packs = load_needed_packs(mp, &suite.arms).map_err(ParetoError::Gr4w)?;
     let parsed_models: BTreeMap<String, Gr4wModel<'_>> = packs
@@ -2775,6 +3710,45 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
             .tunes
             .get(tname)
             .ok_or_else(|| ParetoError::Gr4w(format!("unknown tune '{tname}'")))?;
+        let conj_sched = match a.conj_schedule.as_deref() {
+            None => ConjScheduleConfig::default(),
+            Some(sn) => {
+                let s = *suite
+                    .conj_schedules
+                    .get(sn)
+                    .ok_or_else(|| ParetoError::Gr4w(format!("unknown conj_schedule '{sn}'")))?;
+                if !s.is_valid() {
+                    return Err(ParetoError::Gr4w(format!("invalid conj_schedule '{sn}'")));
+                }
+                s
+            }
+        };
+        let obs_cal = match a.obs_cal.as_deref() {
+            None => ObsCalibratorSet::identity(),
+            Some(cn) => {
+                let c = *suite
+                    .obs_cals
+                    .get(cn)
+                    .ok_or_else(|| ParetoError::Gr4w(format!("unknown obs_cal '{cn}'")))?;
+                if !c.is_valid() {
+                    return Err(ParetoError::Gr4w(format!("invalid obs_cal '{cn}'")));
+                }
+                c
+            }
+        };
+        let policy_cal = match a.policy_cal.as_deref() {
+            None => PolicyCalibrator::identity(),
+            Some(pn) => {
+                let p = *suite
+                    .policy_cals
+                    .get(pn)
+                    .ok_or_else(|| ParetoError::Gr4w(format!("unknown policy_cal '{pn}'")))?;
+                if !p.is_valid() {
+                    return Err(ParetoError::Gr4w(format!("invalid policy_cal '{pn}'")));
+                }
+                p
+            }
+        };
         let mut act_p = 0_u64;
         let mut res_p = 0_u64;
         let mut w3_ram = 0.0_f64;
@@ -2832,6 +3806,9 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
         bound_arms.push(BoundArm {
             spec: a,
             tune,
+            conj_sched,
+            obs_cal,
+            policy_cal,
             scene_prof,
             sp,
             d2,
@@ -2891,6 +3868,8 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
     let mut tot_sp_out = 0_u64;
     let mut slices_out = Vec::new();
     let mut diags_out = Vec::new();
+    let want_oof = suite.train_oof_dump.is_some() && inp.cfg.split == ParetoSplit::Train;
+    let mut oof_all: Vec<TrainOofRec> = Vec::new();
 
     for realism in realisms {
         let ectx = Rgbd2dEvalCtx {
@@ -2976,12 +3955,16 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                         arm: ba,
                         alpha: *alpha,
                         kin_bound: kin_ref[ti],
+                        trial_idx: ti,
                         record_diag: rec,
+                        record_oof: want_oof
+                            && realism == PlantRealism::DomainRandomized
+                            && ba.spec.record_diag,
                     })
                 });
                 let mut trs = Vec::with_capacity(res.len());
                 for r in res {
-                    let (t, ds) = r.map_err(ParetoError::Gr4w)?;
+                    let (t, ds, os) = r.map_err(ParetoError::Gr4w)?;
                     tot_aud += 1;
                     tot_saf += t.saf;
                     tot_slew += t.slew;
@@ -2989,6 +3972,9 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                     tot_sp_out += t.tel.sp_outer_calls;
                     trs.push(t);
                     arm_diags.extend(ds);
+                    if !os.is_empty() {
+                        oof_all.extend(os);
+                    }
                 }
                 per_a.push(trs);
             }
@@ -3098,8 +4084,15 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                 )),
             );
 
-            // Build Sat_Pre2 = Sat_Pre union all zero-ML Pre120 park arms in this suite.
+            // Build Sat_Pre2 (d947453: Sat_Pre union Pre120 park), Sat_S1_v3 (Sat_S1 union
+            // zero-ML S1 conj/drcal), Sat_Pre3_pre120 (Pre120-only: Sat_Pre2 union zero-ML
+            // Pre120 conj/park), and Sat_Pre3 (full zero-ML non-regressive envelope:
+            // Sat_Pre2 union Sat_S1_v3 union zero-ML Pre120 conj/park).
             let mut sat_pre2 = sat_pre.clone();
+            let mut sat_s1_v3 = sat_s1.clone();
+            let mut sat_pre3_pre120 = sat_pre.clone();
+            let mut sat_pre3 = sat_pre.clone();
+            sat_pre3.extend_from_slice(&sat_s1);
             let mut arm_pts_all = Vec::with_capacity(bound_arms.len());
             for (ba, per_a) in bound_arms.iter().zip(&runs) {
                 let win = ba.spec.pre_mode.window_ms();
@@ -3114,15 +4107,45 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                     apts.push(ap);
                     p5s.push(p5);
                 }
-                if !ba.spec.has_ml()
-                    && ba.spec.pre_mode == Gr4wPreMode::Pre120
-                    && ba.spec.park_mode != PreS1ParkMode::Off
-                {
-                    sat_pre2.extend_from_slice(&p5s);
+                if !ba.spec.has_ml() {
+                    if ba.spec.pre_mode == Gr4wPreMode::Pre120
+                        && ba.spec.park_mode != PreS1ParkMode::Off
+                        && !ba.spec.conj_mode.is_enabled()
+                    {
+                        sat_pre2.extend_from_slice(&p5s);
+                        sat_pre3_pre120.extend_from_slice(&p5s);
+                        sat_pre3.extend_from_slice(&p5s);
+                    } else if ba.spec.pre_mode == Gr4wPreMode::S1Only
+                        && (ba.spec.online_dr_cal || ba.spec.conj_mode.is_enabled())
+                    {
+                        sat_s1_v3.extend_from_slice(&p5s);
+                        sat_pre3.extend_from_slice(&p5s);
+                    } else if ba.spec.pre_mode == Gr4wPreMode::Pre120
+                        && ba.spec.conj_mode.is_enabled()
+                    {
+                        sat_pre3_pre120.extend_from_slice(&p5s);
+                        sat_pre3.extend_from_slice(&p5s);
+                    }
                 }
                 arm_pts_all.push((apts, p5s, tel));
             }
             baselines.insert("sat_pre2".into(), hv_of(&sat_pre2));
+            baselines.insert("sat_s1_v3".into(), hv_of(&sat_s1_v3));
+            baselines.insert("sat_pre3_pre120".into(), hv_of(&sat_pre3_pre120));
+            baselines.insert("sat_pre3".into(), hv_of(&sat_pre3));
+            // Exact point-level Sat_Pre3 u P3_ML union (calibrated `p3c_*` + `p3p2_*` arms).
+            let mut union_pre3_p3ml = sat_pre3.clone();
+            for (ba, (_, p5s, _)) in bound_arms.iter().zip(&arm_pts_all) {
+                if ba.spec.has_ml()
+                    && ba.spec.conj_mode == ConjBracketMode::Full
+                    && ba.spec.obs_cal.is_some()
+                    && (ba.spec.policy_id.is_none()
+                        || (ba.spec.policy_v2 && ba.spec.policy_cal.is_some()))
+                {
+                    union_pre3_p3ml.extend_from_slice(p5s);
+                }
+            }
+            baselines.insert("union_sat_pre3_p3ml".into(), hv_of(&union_pre3_p3ml));
 
             let mut arm_slices = Vec::with_capacity(bound_arms.len());
             for (ba, (apts, p5s, tel)) in bound_arms.iter().zip(arm_pts_all) {
@@ -3136,10 +4159,17 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                 } else {
                     &sat_s1
                 };
+                let base_sat3 = if ba.spec.pre_mode.uses_pre_motor() {
+                    &sat_pre3
+                } else {
+                    &sat_s1_v3
+                };
                 let mut u1 = base_sat.clone();
                 u1.extend_from_slice(&p5s);
                 let mut u2 = base_sat2.clone();
                 u2.extend_from_slice(&p5s);
+                let mut u3 = base_sat3.clone();
+                u3.extend_from_slice(&p5s);
                 let canon = apts[inp.canonical_idx].clone();
                 let min_fl = apts.iter().map(|p| p.fl_pct).fold(f64::INFINITY, f64::min);
                 let max_fl = apts.iter().map(|p| p.fl_pct).fold(0.0_f64, f64::max);
@@ -3152,6 +4182,7 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                     hv: hv_of(&p5s),
                     union_sat_hv: hv_of(&u1),
                     union_sat_pre2_hv: hv_of(&u2),
+                    union_sat_v3_hv: hv_of(&u3),
                     canonical: canon,
                     min_fl_pct: min_fl,
                     max_fl_pct: max_fl,
@@ -3287,12 +4318,14 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
                             arm: ba,
                             alpha: *al,
                             kin_bound: wkin[ti],
+                            trial_idx: ti,
                             record_diag: false,
+                            record_oof: false,
                         })
                     });
                     let mut trs = Vec::with_capacity(res.len());
                     for r in res {
-                        let (t, _) = r.map_err(ParetoError::Gr4w)?;
+                        let (t, _, _) = r.map_err(ParetoError::Gr4w)?;
                         tot_aud += 1;
                         wsaf += t.saf;
                         wslew += t.slew;
@@ -3369,5 +4402,233 @@ pub(super) fn run_rgbd_2d_gr4w(inp: &ParetoGr4wInput<'_>) -> Result<(), ParetoEr
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| ParetoError::Gr4w(format!("serialize report: {e}")))?;
     fs::write(op, json).map_err(|e| ParetoError::Gr4w(format!("write {}: {e}", op.display())))?;
+    if let Some(ref dump_p) = suite.train_oof_dump {
+        debug_assert_eq!(inp.cfg.split, ParetoSplit::Train);
+        if let Some(par) = dump_p.parent() {
+            fs::create_dir_all(par)
+                .map_err(|e| ParetoError::Gr4w(format!("mkdir oof dump: {e}")))?;
+        }
+        let mut buf = String::new();
+        for rec in &oof_all {
+            let line = serde_json::to_string(rec)
+                .map_err(|e| ParetoError::Gr4w(format!("ser oof: {e}")))?;
+            buf.push_str(&line);
+            buf.push('\n');
+        }
+        fs::write(dump_p, buf).map_err(|e| ParetoError::Gr4w(format!("write oof dump: {e}")))?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pareto::{ParetoBenchmark, ParetoConfig, ParetoSplit};
+
+    #[test]
+    fn holdout_and_non_train_oof_dump_fail_closed_before_any_data_read() {
+        // 1. Holdout split with GR4W enabled fails closed before touching data_dir or manifest.
+        let mut cfg = ParetoConfig {
+            split: ParetoSplit::Holdout,
+            benchmark: ParetoBenchmark::Rgbd2d,
+            data_dir: PathBuf::from("/nonexistent/sealed_holdout_must_never_open"),
+            ..ParetoConfig::default()
+        };
+        cfg.gr4w.manifest = Some(PathBuf::from("/nonexistent/manifest.json"));
+        let err = cfg
+            .resolve_operating_points()
+            .expect_err("holdout must fail closed");
+        assert!(
+            matches!(err, ParetoError::Afqw(AfqwEvalError::HoldoutForbidden)),
+            "got {err:?}"
+        );
+
+        // 2. `train_oof_dump` is hard-refused on both `val` and `holdout` (zero disk writes).
+        let tmp = std::env::temp_dir().join(format!("af_p3_oof_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg_p = tmp.join("suite_with_oof.json");
+        let dump_p = tmp.join("must_never_exist.jsonl");
+        fs::write(
+            &cfg_p,
+            format!(
+                r#"{{"label":"guard","train_oof_dump":"{}","arms":[]}}"#,
+                dump_p.display()
+            ),
+        )
+        .unwrap();
+        let eh = parse_and_validate_suite_config(&cfg_p, ParetoSplit::Holdout).unwrap_err();
+        assert!(matches!(
+            eh,
+            ParetoError::Afqw(AfqwEvalError::HoldoutForbidden)
+        ));
+        let ev = parse_and_validate_suite_config(&cfg_p, ParetoSplit::Val).unwrap_err();
+        assert!(format!("{ev}").contains("train_oof_dump"), "got {ev}");
+        assert!(!dump_p.exists(), "dump file must never be created on val");
+        assert!(parse_and_validate_suite_config(&cfg_p, ParetoSplit::Train).is_ok());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_conj_scene_matches_apply_scene_meta_on_all_19_distinct_outputs() {
+        // P1-1: pin `pred[14..18]` (`bimodal, specular, low_tex, conf`) and `pred[5..14]`
+        // (`tile_fg[0..9]`) distinct from `pred[4]` (`w_fg`) across both `decode_scene_meta`
+        // (used by `apply_scene_meta`) and `build_conj_scene_from_cal` (incl. `bimodal_sigma_gain`).
+        let pred: [f32; 19] = [
+            42.0,  // [0] p_fg
+            2.1,   // [1] lsig_fg
+            135.0, // [2] p_bg
+            2.9,   // [3] lsig_bg
+            1.85,  // [4] w_fg (high positive; must NEVER be read as bimodal!)
+            1.10, 0.95, 0.70, 0.45, 0.20, -0.15, -0.40, -0.75,
+            -1.05, // [5..14] 9 tile_fg logits
+            -1.25, // [14] bimodal logit (sigmoid ~ 0.2227 != sigmoid(1.85) ~ 0.8641)
+            -2.10, // [15] specular logit
+            -0.60, // [16] low_tex logit (max with [15] -> sigmoid(f64::from(-0.60_f32)) ~ 0.3543)
+            0.80,  // [17] conf logit
+            0.33,  // [18] aux
+        ];
+        let sp = CachedScenePred {
+            pred,
+            sig: None,
+            is_kf_last: true,
+            dirty_frac: 1.0,
+            expert_switched: false,
+            kf_ms: 1.0,
+            kf_mj: 0.5,
+            last_ms: 1.0,
+            last_mj: 0.5,
+            sust_mw: 1.0,
+            n_forwards: 1,
+        };
+        let dec = decode_scene_meta(&pred);
+        assert!((dec.p_bimodal - sigmoid(-1.25)).abs() < 1e-12);
+        assert!((dec.p_bimodal - sigmoid(1.85)).abs() > 0.5);
+        assert!((dec.p_spec_or_lowt - sigmoid(f64::from(-0.60_f32))).abs() < 1e-12);
+        assert!((dec.p_spec_or_lowt - sigmoid(1.10)).abs() > 0.3);
+        assert!((dec.conf - sigmoid(f64::from(0.80_f32))).abs() < 1e-12);
+        for k in 0..9 {
+            assert!((f64::from(dec.fg9[k]) - sigmoid(f64::from(pred[5 + k]))).abs() < 1e-6);
+        }
+
+        let cal = gr_af_core::ObsCalibrator {
+            bimodal_sigma_gain: 0.20,
+            ..gr_af_core::ObsCalibrator::default()
+        };
+        let obs = build_conj_scene_from_cal(&cal, 6.0, &sp, dec.fg9, 3.0, true, 15.0).unwrap();
+        assert!((obs.p_bimodal - dec.p_bimodal).abs() < 1e-12);
+        assert!((obs.p_spec_lowt - dec.p_spec_or_lowt).abs() < 1e-12);
+        assert!((obs.conf - dec.conf).abs() < 1e-12);
+        assert_eq!(obs.fg9, dec.fg9);
+        // Verify `bimodal_sigma_gain` applied `sigmoid(pred[14])`, NOT `sigmoid(pred[4])`.
+        let expected_sig = dec.fg_sig_p * gr4::UM_PER_STEP * (1.0 + 0.20 * sigmoid(-1.25));
+        assert!((obs.sigma_fg_um - expected_sig).abs() < 1e-9);
+    }
+
+    #[test]
+    fn staged_policy_dispatches_v1_vs_v2_feature_layout_and_output_semantics() {
+        // P1-2: `use_v2_schema = false` (off-policy W3D Pol1) must emit `build_policy_state_28`
+        // byte-for-byte with `p_prefer_bracket = 0.0` and 220 ms dt scale; `use_v2_schema = true`
+        // (on-policy Pol2) must emit `build_conj_policy_state_28` and honor `logits[5]`.
+        let post = gr_af_core::ConjugatePosterior {
+            map_z_um: 180.0,
+            sensor_sigma_um: 12.0,
+            total_sigma_um: 11.5,
+            p_in_crit: 0.72,
+            p_false_lock: 0.05,
+            has_sp: true,
+            has_dfd: true,
+            has_cdaf_peak: false,
+            has_scene: true,
+            n_sensor_obs: 2,
+        };
+        let snap = gr_af_core::BayesBeliefSnapshot {
+            opt_z_um: 170.0,
+            map_z_um: 180.0,
+            local_sigma_um: 12.0,
+            mass_in_crit: 0.72,
+            mass_outside_fl: 0.05,
+            r_crit_um: 15.0,
+            r_fl_um: 28.0,
+            um_per_step: gr4::UM_PER_STEP,
+            phase_hits: 2,
+            cdaf_len: 1,
+            first_cdaf_fv: 1.0,
+            best_cdaf_fv: 2.4,
+            seated_flank: 1,
+            gain_est: 1.03,
+            lash_delta_steps: -0.4,
+        };
+        let hist = PolicyObsHistory {
+            step: 2,
+            has_scene: true,
+            scene_fg_rel_p: 62.0,
+            scene_fg_sig_p: 24.0,
+            scene_bimodal: 0.25,
+            scene_spec_or_lowt: 0.15,
+            scene_conf: 0.78,
+            n_sp_obs: 2,
+            last_sp_dp_p: 3.5,
+            last_sp_sig_p: 4.2,
+            last_sp_alias: 0.08,
+            last_sp_valid: 0.91,
+            last_sp_k: 2,
+            n_dfd2_obs: 1,
+            n_dfd3_obs: 0,
+            last_dfd_valid: 0.82,
+        };
+        let occ = FrameOcclusionCues {
+            sec_peak: 0.12,
+            spread_dof: 0.4,
+            center_edge_ratio: 0.9,
+            lr_asym: 0.05,
+            pure_horiz_1d: false,
+            near_fg_dz_um: None,
+        };
+        let inp = ConjPolicyStateInput {
+            post: &post,
+            snap: &snap,
+            hist: &hist,
+            occ,
+            dark_stack_k: 2,
+            cdaf_snr: 3.1,
+            ev: 3.5,
+            elapsed_ms: 48.0,
+            cur_dir: gr_af_core::MotorDir::Near,
+            has_pdaf: true,
+            hv_ratio: 1.15,
+        };
+        let f_v1 = build_staged_policy_features_28(false, &inp);
+        let f_v2 = build_staged_policy_features_28(true, &inp);
+        let ref_v1 = build_policy_state_28(
+            &snap,
+            &hist,
+            3.5,
+            48.0,
+            gr_af_core::MotorDir::Near,
+            true,
+            1.15,
+        );
+        let ref_v2 = build_conj_policy_state_28(&inp);
+        assert_eq!(f_v1, ref_v1);
+        assert_eq!(f_v2, ref_v2);
+        let n_diff = f_v1
+            .iter()
+            .zip(f_v2.iter())
+            .filter(|(a, b)| (*a - *b).abs() > 1e-6)
+            .count();
+        assert!(
+            n_diff >= 20,
+            "expected distinct schemas, only {n_diff} differed"
+        );
+
+        let logits = [0.6_f32, -1.1, 0.9, -1.5, 0.0, 2.2];
+        let def_cal = PolicyCalibrator::default();
+        let (h1, pb1) = decode_staged_policy_logits(false, &def_cal, &logits).unwrap();
+        let (h2, pb2) = decode_staged_policy_logits(true, &def_cal, &logits).unwrap();
+        assert_eq!(pb1, 0.0);
+        assert!(pb2 > 0.88);
+        assert!((h1.pred_verify_dt_ms - 110.0).abs() < 1e-6);
+        assert!((h2.pred_verify_dt_ms - 0.5 * def_cal.dt_max_ms).abs() < 1e-6);
+    }
 }

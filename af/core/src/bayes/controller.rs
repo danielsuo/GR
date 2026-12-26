@@ -377,6 +377,9 @@ pub struct BayesAfController {
     pub(super) park: Option<super::park::PreS1ParkState>,
     /// Optional 2-step observable phase-gain/backlash updater (`None` = bit-exact `b18c852`).
     pub(super) dr_cal: Option<super::park::OnlineDrCal>,
+    /// Optional conjugate bracket-refine + non-double-counted `SP`/`DfD`/`CDAF`/`Scene`
+    /// channels + pan-flushed `K <= 8` dark-stack window (`None` = bit-exact `d947453`).
+    pub(super) conj: Option<alloc::boxed::Box<super::conj::ConjRuntime>>,
 }
 
 impl BayesAfController {
@@ -438,6 +441,7 @@ impl BayesAfController {
             afqw: None,
             park: None,
             dr_cal: None,
+            conj: None,
         };
         s.init_for_context(&ControllerContext::new(profile), false);
         s
@@ -602,6 +606,9 @@ impl BayesAfController {
             if let Some(ref mut dc) = self.dr_cal {
                 dc.reset(ln, lm, ups);
             }
+        }
+        if self.conj.is_some() {
+            self.reset_conj_runtime();
         }
     }
 
@@ -2947,6 +2954,13 @@ impl AfController for BayesAfController {
         };
 
         // 1. Check exact stationary lock (`Finish(Locked)` — zero extra actuator move or energy!).
+        if self.conj_bracket_active() {
+            if let Some(bcmd) =
+                self.try_conj_bracket_single_rate(obs, cur_z, pex.valid, cam_budget_ms)
+            {
+                return bcmd;
+            }
+        }
         if let Some(sub_sd) = sub_sd_opt {
             let eff_sd = sub_sd
                 .hypot(lash_here)
@@ -3154,6 +3168,13 @@ impl AfController for BayesAfController {
         // 5. Pure dual-band DfD / EIG CDAF trajectory (`PhaseDetectSpec::None` e.g. `ref_compact_cdaf`,
         //    1D-blind `HorizontalTexture`, and sub-`min_ev` low-light): uses analytic 2-point
         //    Gaussian DfD jump inside the wide `w_lo` capture basin + max-stride flyby outside!
+        if self.conj.is_some() {
+            if let Some(bcmd) =
+                self.try_conj_bracket_single_rate(obs, cur_z, pex.valid, cam_budget_ms)
+            {
+                return bcmd;
+            }
+        }
         let next_z = if let Some((zp, _zsig, hi_confirmed, _flk)) = cdaf_dfd {
             let w_hi = if self.cdaf_len > 0 {
                 self.cdaf_hist[self.cdaf_len - 1].w_hi_um.max(12.0)

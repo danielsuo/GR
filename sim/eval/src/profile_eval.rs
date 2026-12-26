@@ -867,7 +867,7 @@ pub struct ProfileParetoReport {
 mod profile_afqw;
 pub use profile_afqw::{
     benchmark_camera_profile_pareto_with_afqw, benchmark_camera_profile_pareto_with_afqw_ext,
-    ProfileAfqwOptions,
+    benchmark_camera_profile_pareto_with_afqw_v3, ProfileAfqwOptions, ProfileClassicalExt,
 };
 
 fn summarize_profile_family(

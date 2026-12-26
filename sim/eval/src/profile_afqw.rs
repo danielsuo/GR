@@ -499,6 +499,9 @@ fn run_bayes_live_episode(
         if v.online_dr_cal {
             ctrl.set_online_dr_cal(true);
         }
+        if v.conj_mode.is_enabled() {
+            ctrl.set_conj_bracket(v.conj_mode);
+        }
     }
     AfController::reset(&mut ctrl, &ctx);
 
@@ -1411,6 +1414,24 @@ where
         None
     };
 
+    let mut sat_s1_v3_coords = sctx.sat_s1_coords.to_vec();
+    let mut sat_pre3_coords = sat_pre2_coords.clone();
+    let mut has_v3_s1 = false;
+    let mut has_v3_pre = false;
+    for vr in &v_reports {
+        if vr.variant_id.starts_with("sat_s1_v3_") {
+            has_v3_s1 = true;
+            sat_s1_v3_coords.extend(vr.points.iter().map(|p| p.hv_coord()));
+            sat_pre3_coords.extend(vr.points.iter().map(|p| p.hv_coord()));
+        } else if vr.variant_id.starts_with("sat_pre3_") {
+            has_v3_pre = true;
+            sat_pre3_coords.extend(vr.points.iter().map(|p| p.hv_coord()));
+        }
+    }
+    let sat_s1_v3_hv = has_v3_s1.then(|| compute_hv_summary(&sat_s1_v3_coords, PROFILE_REF_P95_MS));
+    let sat_pre3_hv =
+        (has_v3_s1 || has_v3_pre).then(|| compute_hv_summary(&sat_pre3_coords, PROFILE_REF_P95_MS));
+
     Ok(AfqwProfileSuiteReport {
         suite_id: sctx.suite_id.to_owned(),
         frame_source: sctx.frame_source.to_owned(),
@@ -1420,6 +1441,8 @@ where
         bayes_pre_s1_hv,
         sat_pre_s1_hv,
         sat_pre2_hv,
+        sat_s1_v3_hv,
+        sat_pre3_hv,
         variants: v_reports,
         diagnostics: summarize_diagnostics(&diags),
         total_trials_audited: total_audited,
@@ -1713,6 +1736,15 @@ pub fn benchmark_camera_profile_pareto_with_afqw(
     )
 }
 
+/// Opt-in zero-ML classical extension arms for `gr-sim profile --pareto` audits
+/// (`train`/`val` only; `holdout` fails closed with [`AfqwEvalError::HoldoutForbidden`]).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ProfileClassicalExt<'a> {
+    pub park_modes: &'a [gr_af_core::PreS1ParkMode],
+    pub online_dr_cal: bool,
+    pub conj_bracket: bool,
+}
+
 /// Like [`benchmark_camera_profile_pareto_with_afqw`], additionally appending
 /// opt-in zero-ML `Sat_Pre2` (`PreS1ParkMode`) and/or `Sat_S1_v2` (`OnlineDrCal`)
 /// comparison arms (`train`/`val` only; `holdout` is hard-refused).
@@ -1725,6 +1757,31 @@ pub fn benchmark_camera_profile_pareto_with_afqw_ext(
     park_modes: &[gr_af_core::PreS1ParkMode],
     online_dr_cal: bool,
 ) -> Result<ProfileParetoReport, AfqwEvalError> {
+    benchmark_camera_profile_pareto_with_afqw_v3(
+        profile,
+        trials_per_scenario,
+        base_seed,
+        opts,
+        afqw,
+        ProfileClassicalExt {
+            park_modes,
+            online_dr_cal,
+            conj_bracket: false,
+        },
+    )
+}
+
+/// Evaluates `gr-sim profile --pareto` with optional `AFQW v1` live arms and
+/// opt-in zero-ML `Sat_Pre2` / `Sat_S1_v3` / `Sat_Pre3` ([`ProfileClassicalExt`])
+/// arms (`train`/`val` only; `holdout` is hard-refused).
+pub fn benchmark_camera_profile_pareto_with_afqw_v3(
+    profile: &CameraProfile,
+    trials_per_scenario: usize,
+    base_seed: u64,
+    opts: &ProfileEvalOptions,
+    afqw: &ProfileAfqwOptions<'_>,
+    ext: ProfileClassicalExt<'_>,
+) -> Result<ProfileParetoReport, AfqwEvalError> {
     if afqw.split == ParetoSplit::Holdout {
         return Err(AfqwEvalError::HoldoutForbidden);
     }
@@ -1735,7 +1792,11 @@ pub fn benchmark_camera_profile_pareto_with_afqw_ext(
     // relative to `INFINITY_POS_STEPS = -130`).
     bound.geom = crate::afqw_features::CameraFeatureGeom::for_single_rate_plant(profile);
     let mut variants = AfqwVariantSpec::matrix_for(afqw.bundle);
-    variants.extend(AfqwVariantSpec::classical_ext(park_modes, online_dr_cal));
+    variants.extend(AfqwVariantSpec::classical_ext(
+        ext.park_modes,
+        ext.online_dr_cal,
+        ext.conj_bracket,
+    ));
     let ap = profile
         .lens
         .clamp_f_number(opts.aperture_f.unwrap_or(profile.lens.min_f_number));

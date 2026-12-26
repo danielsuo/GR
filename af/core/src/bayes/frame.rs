@@ -461,7 +461,12 @@ impl BayesAfController {
     /// Fuses multi-scale raw `u16` split-pupil pyramid (`correlate_raw_phase_strips`), 49-tap
     /// coadded profile (`PhaseCorrProfile49`), and 3x3 per-zone phase clusters (`PdafZoneSample`).
     #[cfg(feature = "alloc")]
-    fn extract_frame_phase(&self, fobs: &AfFrameObs, cur_z_um: f64, k_pd_um: f64) -> PhaseExtract {
+    pub(super) fn extract_frame_phase(
+        &self,
+        fobs: &AfFrameObs,
+        cur_z_um: f64,
+        k_pd_um: f64,
+    ) -> PhaseExtract {
         let zones = fobs.obs.pdaf_zones.as_slice();
         let prof = fobs.zaf_profile.as_ref();
         let curve = fobs.corr_curve.as_ref();
@@ -855,6 +860,9 @@ impl BayesAfController {
             base_budget_ms
         };
         let max_pps = self.max_slew_sps();
+        if self.conj_bracket_active() {
+            return self.step_conj_bracket_frame(fobs, cur_z, elapsed);
+        }
 
         // 0. Already stationary in-focus (including after pre-S1 tracking or close verify)!
         //    Accept `snr >= 2.85` immediately when backed by >= 2 frames (pre-S1 track, coadd
@@ -1664,6 +1672,11 @@ impl BayesAfController {
         {
             return FrameAfCommand::Finish(AfStatus::SnapFallback);
         }
+        if self.conj_bracket_mode() == ConjBracketMode::Endgame && self.cdaf_len <= 1 {
+            if let Some(bcmd) = self.try_endgame_bracket_on_cdaf(fobs, horiz_blind) {
+                return bcmd;
+            }
+        }
         let keep_pdaf = !self.roi_no_pdaf && !horiz_blind && self.phase_misses <= 2 && ev >= 1.5;
         let next_z = self.choose_eig_cdaf_target(cur_z, &s);
         let (via, tgt) = self.plan_move_to_z(next_z, false);
@@ -1828,6 +1841,9 @@ impl FrameAfController for BayesAfController {
             .profile
             .lens
             .half_dof_um(self.shooting_aperture_f, coc_fl);
+        if self.conj.is_some() {
+            self.reset_conj_runtime();
+        }
     }
 
     fn observe_pre_s1(&mut self, fobs: &AfFrameObs) -> Option<PreTriggerMotorCmd> {
@@ -1957,6 +1973,9 @@ impl FrameAfController for BayesAfController {
                 discard_inflight: false,
             };
         };
+        if self.conj_bracket_mode() == ConjBracketMode::Full {
+            return self.step_conj_full_frame(fobs, true);
+        }
         let (pex, cur_z, pan_invalid) = self.assimilate_frame(fobs, true);
         if pan_invalid {
             if self.afqw.is_some() {
@@ -2006,6 +2025,9 @@ impl FrameAfController for BayesAfController {
 
     fn step(&mut self, fobs: &AfFrameObs) -> FrameAfCommand {
         self.step_idx = self.step_idx.saturating_add(1);
+        if self.conj_bracket_mode() == ConjBracketMode::Full {
+            return self.step_conj_full_frame(fobs, false);
+        }
         if self.afqw.is_some() {
             let omega = if self.profile.imu().present {
                 fobs.gyro_omega_rad_s()

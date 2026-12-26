@@ -1605,3 +1605,92 @@ pub fn bill_gr4w_on_s1_latency(
     }
     (ml_lat_ms, slip)
 }
+
+/// Input bundle for [`build_conj_policy_state_28`] (strictly observable
+/// separated-channel belief + sensor/actuator telemetry; zero ground truth).
+#[derive(Debug, Clone, Copy)]
+pub struct ConjPolicyStateInput<'a> {
+    pub post: &'a gr_af_core::ConjugatePosterior,
+    pub snap: &'a BayesBeliefSnapshot,
+    pub hist: &'a PolicyObsHistory,
+    pub occ: gr_af_core::FrameOcclusionCues,
+    pub dark_stack_k: u8,
+    pub cdaf_snr: f64,
+    pub ev: f64,
+    pub elapsed_ms: f64,
+    pub cur_dir: MotorDir,
+    pub has_pdaf: bool,
+    pub hv_ratio: f64,
+}
+
+/// Builds the 28-D strictly observable feature vector for on-policy OOF-calibrated
+/// `PolicyNetS8 v2` over [`gr_af_core::SeparateBeliefChannels`] + [`gr_af_core::DarkStackWindow`].
+#[must_use]
+pub fn build_conj_policy_state_28(inp: &ConjPolicyStateInput<'_>) -> [f32; 28] {
+    let up = inp.snap.um_per_step.max(1e-3);
+    let rc = inp.snap.r_crit_um.max(1.0);
+    let rf = inp.snap.r_fl_um.max(2.0);
+    let cur_z = inp.snap.opt_z_um;
+    let map_z = inp.post.map_z_um;
+    let sens_sig = inp.post.sensor_sigma_um;
+    let sc_gap = if inp.hist.has_scene {
+        ((inp.hist.scene_fg_rel_p - map_z / up) / (rf / up).max(2.0)).clamp(-3.0, 3.0)
+    } else {
+        0.0
+    };
+    let s = [
+        ((inp.ev - 1.0) / 5.0).clamp(-2.5, 2.5),
+        (f64::from(inp.hist.step) + 1.0).ln() / 2.5,
+        (inp.elapsed_ms / 200.0).clamp(0.0, 3.5),
+        if matches!(inp.cur_dir, MotorDir::Near) {
+            1.0
+        } else {
+            -1.0
+        },
+        (inp.occ.spread_dof / 4.0).clamp(0.0, 3.5),
+        (inp.occ.center_edge_ratio * 2.0 - 1.0).clamp(-1.0, 1.0),
+        ((map_z - cur_z) / rc).clamp(-3.5, 3.5),
+        if sens_sig.is_finite() {
+            (sens_sig / rc).clamp(0.0, 3.5)
+        } else {
+            3.5
+        },
+        if sens_sig.is_finite() {
+            (sens_sig / rf).clamp(0.0, 3.5)
+        } else {
+            3.5
+        },
+        (inp.post.p_in_crit * 2.0 - 1.0).clamp(-1.0, 1.0),
+        (inp.post.p_false_lock.clamp(1e-4, 0.9999).ln() / 4.0 + 1.2).clamp(-2.5, 2.5),
+        (inp.occ.lr_asym * 4.0 - 0.8).clamp(-1.0, 3.2),
+        (f64::from(inp.post.n_sensor_obs) / 3.0).min(2.5),
+        (if inp.post.has_sp { 1.0 } else { 0.0 })
+            + (if inp.post.has_dfd { -0.5 } else { 0.0 })
+            + (if inp.post.has_cdaf_peak { 1.5 } else { 0.0 }),
+        if inp.has_pdaf { 1.0 } else { -1.0 },
+        (f64::from(inp.hist.n_sp_obs) / 3.0).min(2.5),
+        inp.hist.last_sp_valid * 2.0 - 1.0,
+        f64::from(inp.dark_stack_k.max(inp.hist.last_sp_k.max(1))).log2() / 3.0,
+        inp.hist.last_sp_alias * 2.0 - 1.0,
+        (f64::from(inp.hist.n_dfd2_obs) / 3.0).min(2.5),
+        (f64::from(inp.hist.n_dfd3_obs) / 2.0).min(2.5),
+        inp.hist.last_dfd_valid * 2.0 - 1.0,
+        ((1.0 + inp.cdaf_snr.max(0.0)).ln() / 2.5).clamp(0.0, 3.0),
+        (inp.hv_ratio.max(1e-3).ln() * 0.5).clamp(-2.5, 2.5),
+        if inp.hist.has_scene {
+            inp.hist.scene_conf
+        } else {
+            0.0
+        },
+        sc_gap,
+        inp.hist.scene_bimodal.max(inp.hist.scene_spec_or_lowt),
+        ((inp.snap.gain_est - 1.0) * 5.0 + inp.snap.lash_delta_steps * 0.15).clamp(-2.5, 2.5),
+    ];
+    s.map(|v| {
+        if v.is_finite() {
+            v.clamp(-3.5, 3.5) as f32
+        } else {
+            0.0
+        }
+    })
+}

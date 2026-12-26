@@ -1413,6 +1413,7 @@ pub(super) fn run_rgbd_2d_afqw(
                     preset,
                     park_mode: gr_af_core::PreS1ParkMode::Off,
                     online_dr_cal: false,
+                    conj_mode: gr_af_core::ConjBracketMode::Off,
                 }),
             ));
         }
