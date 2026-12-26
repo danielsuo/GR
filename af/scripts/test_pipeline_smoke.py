@@ -2429,8 +2429,33 @@ class TestMotivateTraining(unittest.TestCase):
         )
         ws = ag4.apply_debias_weights(np, spec, source_stratum=src, depth_m=dep, metric_mask=mm)
         self.assertAlmostEqual(float(ws.mean()), 1.0, places=4)
-        self.assertTrue(bool(np.all((ws >= 0.099) & (ws <= 6.001))))
+        self.assertTrue(bool(np.all((ws >= 0.1 - 1e-6) & (ws <= 6.0 + 1e-6))))
         self.assertLess(float(ws[:70].sum() / ws.sum()), 0.55)  # down from 0.70 BOP dominance
+        # +inf depth routes to the farthest bin (not MFD), and skewed weights stay strictly in [w_min, w_max].
+        self.assertEqual(int(ag4._bin_depths_np(np, [np.inf], spec.bin_edges_m)[0]), len(spec.bin_edges_m) - 2)
+        self.assertEqual(int(ag4._bin_depths_np(np, [np.nan, -1.0], spec.bin_edges_m).max()), 0)
+        w_skew = ag4._clip_mean1_np(np, np.array([0.2] * 9 + [50.0]), 0.1, 6.0)
+        self.assertAlmostEqual(float(w_skew.mean()), 1.0, places=6)
+        self.assertLessEqual(float(w_skew.max()), 6.0)
+        self.assertGreaterEqual(float(w_skew.min()), 0.1)
+        # Tied isotonic x knots collapse by weighted mean, and reanchor_coalitions_pre_s1 lifts only *_pre_s1 mask=0.
+        kx, ky = ag4.fit_binary_isotonic(
+            np, np.full(60, 0.5), np.array([0] * 40 + [1] * 20), fit_split="val_sel",
+        )
+        self.assertEqual(len(kx), 1)
+        self.assertAlmostEqual(ky[0], 1.0 / 3.0, places=6)
+        rc = ag4.reanchor_coalitions_pre_s1(
+            [
+                {"suite": "oracle_pre_s1", "mask": 0, "hv50": 0.52, "hv50_fl5": 0.45, "hv95": 0.44, "points": [1]},
+                {"suite": "oracle_s1", "mask": 0, "hv50": 0.50, "hv50_fl5": 0.40, "hv95": 0.40},
+            ],
+            {"hv50": 0.54, "hv50_fl5": 0.46, "hv95": 0.47, "points": [2]},
+            union_hv_fn=lambda a, b, metric, fl_cap=None: 0.55 if fl_cap is None else 0.48,
+        )
+        self.assertEqual(len(rc), 3)
+        self.assertEqual((rc[0]["hv50"], rc[0]["hv50_fl5"], rc[0]["hv95"]), (0.54, 0.46, 0.47))
+        self.assertEqual((rc[1]["suite"], rc[1]["hv50"], rc[1]["hv50_fl5"]), ("oracle_pre_s1_over_sat_pre2", 0.55, 0.48))
+        self.assertEqual(rc[2]["hv50"], 0.50)
         sh = ag4.fit_val_sel_bias_shift(np, np.full(300, 100.0), np.zeros(300), fit_split="val_sel")
         self.assertLess(sh, -40.0)
         diag = ag4.compute_scene_debias_diagnostics(

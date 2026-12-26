@@ -2343,6 +2343,8 @@ def extract_corpus_cache(
     merged["meta_split"] = np.array(split)
     merged["meta_kind"] = np.array(kind)
     merged["meta_features"] = np.array(features)
+    if kind == "scenenet" and str(anchor_mode) != "legacy_2m":
+        merged["meta_anchor_mode"] = np.array(str(anchor_mode))
     return merged
 
 
@@ -2363,6 +2365,8 @@ def _load_and_merge_caches(paths: Sequence[str | Path], *, expected_split_prefix
         merged = {k: parts[0][k] for k in arr_keys}
     else:
         merged = {k: np.concatenate([d[k] for d in parts], axis=0) for k in arr_keys}
+    anc_modes = {str(d["meta_anchor_mode"]) for d in parts if "meta_anchor_mode" in d}
+    has_all_anc = len(anc_modes) == 1 and all("meta_anchor_mode" in d for d in parts)
     parts.clear()
     _, uniq_idx = np.unique(merged["sample_hash"], return_index=True)
     uniq_idx.sort()
@@ -2370,6 +2374,8 @@ def _load_and_merge_caches(paths: Sequence[str | Path], *, expected_split_prefix
     if n_dups > 0:
         merged = {k: v[uniq_idx] for k, v in merged.items()}
     merged["_dedup_dropped"] = n_dups
+    if has_all_anc:
+        merged["_meta_anchor_mode"] = next(iter(anc_modes))
     return merged
 
 
@@ -2965,7 +2971,8 @@ def _train_one_jax(
         raise ValueError("kind='policy' with policy_ce_weight > 0 requires policy_action_tr")
     has_pol = is_policy and arch == "physics_res" and policy_action_tr is not None and policy_ce_weight > 0.0
     pol_tr_j = jnp.asarray(policy_action_tr, dtype=jnp.int32) if has_pol else jnp.zeros((1,), dtype=jnp.int32)
-    has_rel = n_tr_rel > 0 and rel_aux_weight > 0.0
+    # policy predicts unsigned |defocus|, so signed (mu + nom_opt) relative-depth aux does not apply.
+    has_rel = n_tr_rel > 0 and rel_aux_weight > 0.0 and not is_policy
     all_metric = (n_tr_metric == n_tr) and not has_sw
     active_mask_b = m_met_b | m_rel_b if has_rel else m_met_b
     active_idx_np = np.flatnonzero(active_mask_b).astype(np.int32)
@@ -3545,7 +3552,7 @@ def _train_one_jax(
             "policy_commit_iso_y": val_policy.get("commit_iso_knots_y") if val_policy else None,
         }
         afqw_export = ag4.export_physics_res_afqw(
-            np=np, jnp=jnp, profile=profile, dims=dims, params_np=bp_np,
+            np=np, profile=profile, dims=dims, params_np=bp_np,
             feat_mean=mean.reshape(-1), feat_std=std.reshape(-1),
             calibration=cal_exp, defocus_scale_um=defocus_scale_um,
             loss_kind=str(lk), student_t_df=float(student_t_df),
@@ -3561,7 +3568,7 @@ def _train_one_jax(
                 loss_kind=lk, student_t_df=student_t_df, fit_split="val_sel",
             )
             afqw_export["bias_shifted"] = ag4.export_physics_res_afqw(
-                np=np, jnp=jnp, profile=profile, dims=dims, params_np=bp_np,
+                np=np, profile=profile, dims=dims, params_np=bp_np,
                 feat_mean=mean.reshape(-1), feat_std=std.reshape(-1),
                 calibration=cal_sh, defocus_scale_um=defocus_scale_um,
                 loss_kind=str(lk), student_t_df=float(student_t_df),
@@ -4887,6 +4894,8 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
             ("expected_travel" if args.features == ac.FeatureMode.SPATIAL2D.value else "legacy_2m")
             if args.scene_anchor == "auto" else str(args.scene_anchor)
         ) if args.kind == "scenenet" else "legacy_2m"
+        tr_anc_meta = str(tr.pop("_meta_anchor_mode", tr.get("meta_anchor_mode", "")))
+        va_anc_meta = str(va.pop("_meta_anchor_mode", va.get("meta_anchor_mode", "")))
         if args.kind == "scenenet" and "shoot_f" in tr and "fl_mm" in tr and "nom_opt_um" in tr:
             for buf in (tr, va):
                 am_u, as_u, _, _ = ag4.scene_anchor_arrays_np(
@@ -4896,8 +4905,14 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                 )
                 buf["anchor_mu_um"] = am_u
                 buf["anchor_sig_um"] = as_u
+                if args.features == ac.FeatureMode.SPATIAL2D.value and buf["x"].shape[1] >= 6:
+                    zp_u = am_u.astype(np.float64) + buf["nom_opt_um"].astype(np.float64)
+                    buf["x"][:, -6] = np.clip(zp_u / float(args.defocus_scale_um), 0.0, 15.0).astype(np.float32)
+                    buf["x"][:, -5] = (np.log1p(np.maximum(as_u, 0.0)) / 6.0).astype(np.float32)
         elif args.kind == "scenenet" and eff_anchor != "legacy_2m" and "nom_opt_um" in tr:
-            for buf in (tr, va):
+            for buf, b_anc in ((tr, tr_anc_meta), (va, va_anc_meta)):
+                if b_anc == eff_anchor:
+                    continue
                 sf = np.full_like(buf["nom_opt_um"], float(profile.lens.min_f_number), dtype=np.float32)
                 fl = np.full_like(buf["nom_opt_um"], float(profile.lens.focal_length_mm), dtype=np.float32)
                 am_u, as_u, _, _ = ag4.scene_anchor_arrays_np(
@@ -5015,7 +5030,11 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
         sw_sel = sw_ev = None
         if args.kind == "scenenet" and "subj_depth_m" in tr:
             mm_full, _ = ac.depth_kind_masks_np(np, tr["depth_kind"], ac.DepthPolicy(args.depth_policy))
-            ev_dm = debias_mode if debias_mode != "none" else ag4.DebiasMode.SOURCE_LOGDIST_IPW.value
+            default_ev_dm = (
+                ag4.DebiasMode.SOURCE_LOGDIST_IPW.value
+                if "source_stratum" in tr else ag4.DebiasMode.LOGDIST_IPW.value
+            )
+            ev_dm = debias_mode if debias_mode != "none" else default_ev_dm
             debias_spec_ev = ag4.fit_debias_weights(
                 np, mode=ev_dm,
                 source_stratum=tr.get("source_stratum"), depth_m=tr.get("subj_depth_m"),
@@ -5243,7 +5262,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--fg-bce-weight", type=float, default=0.5, help="Weight on 4x4 FG tile BCE loss for subject_occ")
     p.add_argument("--policy-ce-weight", type=float, default=0.5, help="Weight on 4-class action CE loss for policy")
     p.add_argument("--scene-anchor", default="auto", choices=("auto", *(str(x) for x in ag4.SceneAnchorMode)))
-    p.add_argument("--debias-mode", default="none", choices=tuple(str(x) for x in ag4.DebiasMode))
+    p.add_argument(
+        "--debias-mode", default="none", choices=tuple(str(x) for x in ag4.DebiasMode),
+        help=(
+            "Scenenet IPW debiasing mode (requires source_stratum/subj_depth_m in cache; "
+            "--features physics --scene-anchor legacy_2m CLI caches omit them for legacy SHA parity "
+            "and must be augmented, or use --features spatial2d)."
+        ),
+    )
     p.add_argument("--debias-max-weight", type=float, default=6.0, help="Upper clip on corpus_train IPW weights")
     p.add_argument("--base-c", type=int, default=None, help="Optional physics_res encoder base_c override")
     p.add_argument("--cost-model", default="legacy", choices=("legacy", "a7_strict_64b"))

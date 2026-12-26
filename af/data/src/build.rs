@@ -1147,7 +1147,8 @@ struct PhaseStackReq<'a> {
 /// Resets to `0.0` at `last_flush` so a pan-flush frame's own gyro is never
 /// integrated. When `reuse_slot0` is true, anchors the origin at the newest
 /// frame `k_req - 1` (`0.0`) to stay continuous with `cur`'s reused photon draw
-/// while preserving every signed inter-slot delta `dx[t] - dx[t - 1]`.
+/// while preserving every signed inter-slot delta `dx[t] - dx[t - 1]` unless
+/// the re-anchored offset exceeds `±PHASE_STACK_MAX_CAM_DX_PX` and is clamped.
 fn compute_phase_stack_cam_dx(
     gyros: &[[f64; 2]; PHASE_STACK_MAX_K],
     k_req: usize,

@@ -120,6 +120,9 @@ FEAT_CYC_POL_CL = 40_000        # 0.05 ms @ 800 MHz (cached AfFrameObs telemetry
 ISA_MAC_SCALE_PERMILLE: dict[str, int] = {
     "scalar32": 4_000,
     "armv7_neon": 1_000,
+    "armv7-a-neon": 1_000,
+    "armv8-a-neon": 1_000,
+    "aarch64-neon-npu": 1_000,
     "arm64_neon": 750,
     "arm64_dot_prod": 500,
     "riscv_vector": 1_000,
@@ -641,7 +644,7 @@ def estimate_a7_strict_cost(
     top_k = int(dims.get("top_k", 1))
     head_rows = out_dim + 1
     qm = ac.QuantMode(quant_mode)
-    pw_rate = MCYC_PW_I4 if qm == ac.QuantMode.INT4 else MCYC_PW_I8
+    pw_rate = MCYC_PW_I4 if ac.bits_for_layer("enc_stem", qm) == 4 else MCYC_PW_I8
 
     enc_shapes, enc_out, _, _ = ac.physics_res_encoder_spec(
         kind, sp, c0, cond_dim, feature_mode=fmode
@@ -727,13 +730,20 @@ def estimate_a7_strict_cost(
         feat_cyc = int(feature_cycles_override)
 
     trunk_in = in_dim + enc_out
+    stem_m = h * trunk_in
     rtr_m = (k_exp * h) if k_exp > 1 else 0
-    trunk_macs = h * trunk_in + rtr_m + top_k * 2 * h * d_ff + head_rows * h
-    trunk_mac_cyc = _ceil_mcyc(trunk_macs, MCYC_GEMV)
+    mid_m = top_k * 2 * h * d_ff
+    head_m = head_rows * h
+    trunk_mac_cyc = (
+        _ceil_mcyc(stem_m, MCYC_GEMV)
+        + _ceil_mcyc(rtr_m, MCYC_GEMV)
+        + _ceil_mcyc(mid_m, MCYC_GEMV)
+        + _ceil_mcyc(head_m, MCYC_GEMV)
+    )
     trunk_nonmac = (
         in_dim * CYC_FEAT_NORM_ELEM
         + h * CYC_RELU_ELEM
-        + top_k * d_ff * CYC_RELU_ELEM
+        + top_k * (d_ff + h) * CYC_RELU_ELEM
         + (k_exp * CYC_SOFTMAX_EXPERT if k_exp > 1 else 0)
         + CYC_HEAD_EPILOGUE
     )
@@ -745,7 +755,8 @@ def estimate_a7_strict_cost(
     a7_total_cyc = feat_cyc + a7_mac_cyc + nonmac_cyc
 
     isa_key = str(profile.compute.isa).strip().lower()
-    isa_pm = ISA_MAC_SCALE_PERMILLE.get(isa_key, 1_000)
+    # Unknown ISA strings fall back conservatively to Scalar32 (4x) to avoid under-billing.
+    isa_pm = ISA_MAC_SCALE_PERMILLE.get(isa_key, 4_000)
     tgt_mac_cyc = _ceil_mcyc(a7_mac_cyc, isa_pm)
     tgt_total_cyc = feat_cyc + tgt_mac_cyc + nonmac_cyc
 
@@ -1406,9 +1417,35 @@ def _optics_logdist_bins(
 
 def _bin_depths_np(np: Any, depth_m: Any, edges: Sequence[float]) -> Any:
     d = np.asarray(depth_m, dtype=np.float64)
-    d_safe = np.where(np.isfinite(d) & (d > 0.0), d, edges[0])
+    d_safe = np.where(np.isposinf(d), edges[-1], np.where(np.isfinite(d) & (d > 0.0), d, edges[0]))
     inner = np.asarray(edges[1:-1], dtype=np.float64)
     return np.clip(np.searchsorted(inner, d_safe, side="right"), 0, len(edges) - 2).astype(np.int32)
+
+
+def _clip_mean1_np(np: Any, raw: Any, w_min: float, w_max: float) -> Any:
+    """Scale and clip ``raw`` so ``w in [w_min, w_max]`` strictly with ``mean(w) == 1``."""
+    r = np.maximum(np.asarray(raw, dtype=np.float64), 0.0)
+    if r.size == 0 or not (w_min <= 1.0 <= w_max):
+        c = np.clip(r, w_min, w_max)
+        return c / max(float(np.mean(c)), 1e-12) if c.size else c
+    c = np.clip(r, w_min, w_max)
+    m = float(np.mean(c))
+    if abs(m - 1.0) <= 1e-12 or float(np.max(r)) <= 0.0:
+        return c if float(np.max(r)) > 0.0 else np.ones_like(r)
+    pos = r[r > 0.0]
+    lo, hi = 0.0, max(1.0, w_max / max(float(np.min(pos)), 1e-12))
+    if m < 1.0:
+        lo = 1.0
+    else:
+        hi = 1.0
+    for _ in range(48):
+        mid = 0.5 * (lo + hi)
+        cm = float(np.mean(np.clip(r * mid, w_min, w_max)))
+        if cm < 1.0:
+            lo = mid
+        else:
+            hi = mid
+    return np.clip(r * (0.5 * (lo + hi)), w_min, w_max)
 
 
 def fit_debias_weights(
@@ -1481,13 +1518,10 @@ def fit_debias_weights(
         w_eff = np.ones((n_met,), dtype=np.float64)
         norm_scale = 1.0
     else:
-        raw_w = w_src * np.asarray(bin_mult, dtype=np.float64)[bins_m]
-        raw_w = raw_w / max(float(np.mean(raw_w)), 1e-12)
-        clipped = np.clip(raw_w, w_min, w_max)
-        # Store norm_scale so apply_debias_weights reproduces exact mean-1 training weights.
-        pre_mean = float(np.mean(w_src * np.asarray(bin_mult, dtype=np.float64)[bins_m]))
-        post_mean = float(np.mean(clipped))
-        w_eff = clipped / max(post_mean, 1e-12)
+        raw_prod = w_src * np.asarray(bin_mult, dtype=np.float64)[bins_m]
+        pre_mean = float(np.mean(raw_prod))
+        raw_w = raw_prod / max(pre_mean, 1e-12)
+        w_eff = _clip_mean1_np(np, raw_w, w_min, w_max)
         norm_scale = pre_mean
 
     ws = float(np.sum(w_eff))
@@ -1565,8 +1599,7 @@ def apply_debias_weights(
     else:
         wb = np.ones_like(ws)
     raw = (ws * wb) / max(spec.norm_scale, 1e-12)
-    clipped = np.clip(raw, spec.w_min, spec.w_max)
-    out[mm] = clipped / max(float(np.mean(clipped)), 1e-12)
+    out[mm] = _clip_mean1_np(np, raw, spec.w_min, spec.w_max)
     return out.astype(np.float32)
 
 
@@ -1794,15 +1827,19 @@ def fit_binary_isotonic(
     vs = [float(np.mean(ys[ch])) for ch in chunks]
     ws = [float(ch.size) for ch in chunks]
     iso = [min(max(v, 0.0), 1.0) for v in ac.pava_isotonic(vs, ws)]
-    # Collapse duplicate x knots cleanly.
+    # Collapse duplicate x knots via chunk-size-weighted mean.
     kx: list[float] = []
     ky: list[float] = []
-    for xv, yv in zip(xs, iso):
+    kw: list[float] = []
+    for xv, yv, wv in zip(xs, iso, ws):
         if kx and abs(xv - kx[-1]) <= 1e-12:
-            ky[-1] = 0.5 * (ky[-1] + yv)
+            tw = kw[-1] + wv
+            ky[-1] = (ky[-1] * kw[-1] + yv * wv) / max(tw, 1e-12)
+            kw[-1] = tw
         else:
             kx.append(xv)
             ky.append(yv)
+            kw.append(wv)
     return kx, ky
 
 
@@ -1871,6 +1908,7 @@ def compute_policy_metrics(
             nf = min(5, int(ug.size))
             oof_p = np.zeros_like(ps_t)
             oof_ci = np.zeros((ys.size,), dtype=np.float64)
+            oof_ok = np.zeros((ys.size,), dtype=bool)
             for fi in range(nf):
                 vg = ug[fi::nf]
                 vm = np.isin(gs, vg)
@@ -1883,9 +1921,11 @@ def compute_policy_metrics(
                 isof = fit_binary_isotonic(np, pt_tr[:, 0], ys[tm] == 0, fit_split="val_sel_oof")
                 oof_p[vm] = pt_va
                 oof_ci[vm] = apply_binary_isotonic(np, pt_va[:, 0], isof)
-            oof_pred = np.argmax(oof_p, axis=1)
-            oof_act_ece = _binned_ece_np(np, np.max(oof_p, axis=1), (oof_pred == ys).astype(np.float64))
-            oof_com_ece = _binned_ece_np(np, oof_ci, (ys == 0).astype(np.float64))
+                oof_ok[vm] = True
+            if np.any(oof_ok):
+                oof_pred = np.argmax(oof_p[oof_ok], axis=1)
+                oof_act_ece = _binned_ece_np(np, np.max(oof_p[oof_ok], axis=1), (oof_pred == ys[oof_ok]).astype(np.float64))
+                oof_com_ece = _binned_ece_np(np, oof_ci[oof_ok], (ys[oof_ok] == 0).astype(np.float64))
 
     pe_raw = _softmax_np(np, le, 1.0)
     pe_t = _softmax_np(np, le, temp)
@@ -2182,7 +2222,6 @@ def format_gate_side_by_side_markdown(sbs: Mapping[str, Any]) -> str:
 def export_physics_res_afqw(
     *,
     np: Any,
-    jnp: Any,
     profile: Any,
     dims: Mapping[str, Any],
     params_np: Mapping[str, Any],
@@ -2260,18 +2299,16 @@ def export_physics_res_afqw(
     reloaded = ac.load_afqw(w_path)
     if reloaded.sha256 != sha:
         raise ac.ContainerError(f"reloaded AFQW SHA-256 mismatch for {w_path}")
-    max_w_diff = 0.0
     for lname, qm in ql_mem.items():
         qr = reloaded.quant_layers[lname]
         if qm.q != qr.q or qm.bias_q != qr.bias_q or qm.scales != qr.scales:
             raise ac.ContainerError(f"reloaded AFQW tensor mismatch on {lname}")
-    _ = jnp  # reserved for callers verifying JAX forward parity
     info: dict[str, Any] = {
         "run_id": run_id,
         "path": str(w_path),
         "bytes": len(raw_bytes),
         "sha256": sha,
-        "reload_parity_max_abs_diff": max_w_diff,
+        "reload_tensors_exact": True,
         "bias_shift_um_folded": float(bias_shift_um),
         "arch": arch.to_dict(),
         "calibration": calibration.to_dict() if calibration is not None else None,

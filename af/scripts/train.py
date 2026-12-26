@@ -1516,8 +1516,12 @@ def _run_physics_res_streaming(
             )
             mc = jnp.sum(bd["m_met"])
             l_met = jnp.where(mc > 0.0, jnp.sum(nll_v * bd["m_met"]) / jnp.maximum(mc, 1.0), 0.0)
-            l_rel = float(args.rel_aux_weight) * scale_shift_aligned_loss_jax(
-                jnp, out[:, 0] + bd["nom_opt"], bd["y"] + bd["nom_opt"], bd["m_rel"],
+            l_rel = (
+                float(args.rel_aux_weight) * scale_shift_aligned_loss_jax(
+                    jnp, out[:, 0] + bd["nom_opt"], bd["y"] + bd["nom_opt"], bd["m_rel"],
+                )
+                if afds_kind != "policy"
+                else jnp.float32(0.0)
             )
             l_anc = (
                 moe_anchor_l2_jax(jnp, pp["e1_w"], pp["e1_b"], pp["e2_w"], pp["e2_b"], anc, eff_anc_l2)
