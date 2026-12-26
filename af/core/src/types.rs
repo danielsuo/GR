@@ -477,11 +477,16 @@ pub fn plan_canonical_near_via(
     let margin = margin_pulses.max(0);
     let needs_pullback = match current_dir {
         MotorDir::Near => target < current_motor_pulse,
-        // From Far flank, optical plane can be as far near as `current + lash + margin`.
-        MotorDir::Far => target < current_motor_pulse + lash + margin,
+        // From Far flank, optical plane can be as far near as `current + lash + margin`
+        // (computed in `i64` so adversarial `i32::MAX`/`i32::MIN` inputs never overflow).
+        MotorDir::Far => {
+            i64::from(target) < i64::from(current_motor_pulse) + i64::from(lash) + i64::from(margin)
+        }
     };
     if needs_pullback {
-        let via = actuator.clamp_pos(target - lash - margin);
+        let raw_via = (i64::from(target) - i64::from(lash) - i64::from(margin))
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        let via = actuator.clamp_pos(raw_via);
         (via < target).then_some(via)
     } else {
         None

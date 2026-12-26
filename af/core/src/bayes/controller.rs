@@ -205,82 +205,7 @@ pub(super) enum SearchPhase {
     VerifySlew,
 }
 
-/// Fixed-capacity ring tracking pre-S1 active motor events over any rolling
-/// `PRE_TRIGGER_DUTY_WINDOW_MS` (`10_000 ms`) window (`10_000 / 120` max events capped by duty).
-const PRE_S1_RING_CAP: usize = 16;
-
-/// Rolling pre-S1 coil duty ledger enforcing `<= PRE_TRIGGER_MAX_DUTY` (`2.5%`) over every
-/// trailing `PRE_TRIGGER_DUTY_WINDOW_MS` (`10 s`) window and minimum inter-move refractory spacing
-/// (`PRE_TRIGGER_MIN_PERIOD_MS`), without starving continuous live-view sessions longer than `10 s`.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct PreS1Ledger {
-    pub(super) stable_ms: f64,
-    pub(super) last_frame_t_ms: Option<f64>,
-    pub(super) last_move_t_ms: Option<f64>,
-    pub(super) ring: [(f64, f64); PRE_S1_RING_CAP],
-    pub(super) ring_head: usize,
-    pub(super) ring_len: usize,
-    /// Overflow accumulator for any un-expired active time evicted if `> PRE_S1_RING_CAP` tiny
-    /// moves ever occur inside one window (keeps the `<= 2.5%` rolling duty bound fail-closed).
-    pub(super) overflow_active_ms: f64,
-    pub(super) overflow_until_ms: f64,
-    pub(super) moved_this_cycle: bool,
-}
-
-impl PreS1Ledger {
-    pub(super) const NEW: Self = Self {
-        stable_ms: 0.0,
-        last_frame_t_ms: None,
-        last_move_t_ms: None,
-        ring: [(0.0, 0.0); PRE_S1_RING_CAP],
-        ring_head: 0,
-        ring_len: 0,
-        overflow_active_ms: 0.0,
-        overflow_until_ms: f64::NEG_INFINITY,
-        moved_this_cycle: false,
-    };
-
-    #[inline]
-    pub(super) fn used_in_window_ms(&self, now_ms: f64, window_ms: f64) -> f64 {
-        let mut sum = if now_ms < self.overflow_until_ms {
-            self.overflow_active_ms
-        } else {
-            0.0
-        };
-        let mut k = 0usize;
-        while k < self.ring_len {
-            let idx = (self.ring_head + PRE_S1_RING_CAP - 1 - k) % PRE_S1_RING_CAP;
-            let (ev_t, ev_ms) = self.ring[idx];
-            if now_ms - ev_t <= window_ms {
-                sum += ev_ms;
-            }
-            k += 1;
-        }
-        sum
-    }
-
-    #[inline]
-    pub(super) fn record_move(&mut self, now_ms: f64, active_ms: f64, window_ms: f64) {
-        if self.ring_len == PRE_S1_RING_CAP {
-            let (old_t, old_ms) = self.ring[self.ring_head];
-            let exp_t = old_t + window_ms;
-            if now_ms < exp_t {
-                let prev = if now_ms < self.overflow_until_ms {
-                    self.overflow_active_ms
-                } else {
-                    0.0
-                };
-                self.overflow_active_ms = prev + old_ms;
-                self.overflow_until_ms = self.overflow_until_ms.max(exp_t);
-            }
-        } else {
-            self.ring_len += 1;
-        }
-        self.ring[self.ring_head] = (now_ms, active_ms.max(0.0));
-        self.ring_head = (self.ring_head + 1) % PRE_S1_RING_CAP;
-        self.last_move_t_ms = Some(now_ms);
-    }
-}
+use super::PreS1Ledger;
 
 /// Camera-agnostic `#![no_std]` zero-ML Bayesian autofocus controller.
 ///
@@ -655,23 +580,79 @@ impl BayesAfController {
 
     #[inline]
     pub(super) fn lash_nom(&self) -> i32 {
-        let act = self.profile.actuator();
-        if act.requires_anti_backlash() {
-            act.nominal_backlash_steps_i32().max(0)
-        } else {
-            0
-        }
+        super::actuator_lash_nom(self.profile.actuator())
     }
 
     /// Safe backlash-clearing margin covering `±40%` unit-to-unit backlash tolerance (`0` on VCM).
     #[inline]
     pub(super) fn lash_margin(&self) -> i32 {
-        let l = self.lash_nom();
-        if l == 0 {
-            0
-        } else {
-            ((f64::from(l) * 0.45).ceil() as i32).max(2) + 1
+        super::actuator_lash_margin(self.profile.actuator())
+    }
+
+    #[inline]
+    pub(crate) fn kp_pose(&self) -> super::KpActuatorPose {
+        super::KpActuatorPose {
+            opt_nom_pulse: self.opt_nom_pulse,
+            last_cmd_pulse: self.last_cmd_pulse,
+            last_dir: self.last_dir,
+            seated_flank: self.seated_flank,
+            pose_init: self.pose_init,
+            inf_pulse: self.inf_pulse,
+            um_per_step: self.um_per_step,
         }
+    }
+
+    #[inline]
+    pub(crate) const fn calibrated_pose_geometry(&self) -> (i32, f64) {
+        (self.inf_pulse, self.um_per_step)
+    }
+
+    #[inline]
+    pub(crate) const fn current_seated_flank(&self) -> i8 {
+        self.seated_flank
+    }
+
+    #[inline]
+    pub(crate) const fn current_phase_gain(&self) -> f64 {
+        self.gain_est
+    }
+
+    #[inline]
+    pub(crate) const fn active_shooting_aperture(&self) -> f64 {
+        self.shooting_aperture_f
+    }
+
+    #[inline]
+    pub(crate) const fn crit_dof_and_step_um(&self) -> (f64, f64) {
+        (self.r_crit_um, self.um_per_step)
+    }
+
+    #[inline]
+    pub(crate) fn posterior_domain_um(&self) -> (f64, f64) {
+        (self.posterior.z_min_um(), self.posterior.z_max_um())
+    }
+
+    #[inline]
+    pub(crate) const fn active_profile(&self) -> CameraProfile {
+        self.profile
+    }
+
+    pub(crate) fn flush_belief_preserving_pose(&mut self) {
+        let (z_lo, z_hi) = self.posterior_domain_um();
+        self.posterior.reset(z_lo, z_hi);
+        self.cdaf_len = 0;
+        self.phase_hits = 0;
+        self.phase_misses = 0;
+        self.prev_phase = None;
+        self.sub_mean_um = 0.0;
+        self.sub_prec = 0.0;
+    }
+
+    #[inline]
+    fn dr_lash_delta(&self) -> f64 {
+        self.dr_cal
+            .as_ref()
+            .map_or(0.0, super::park::OnlineDrCal::lash_delta_steps)
     }
 
     /// Uncertainty (`µm`, 1-sigma) in absolute open-loop optical pose from unverified backlash.
@@ -687,17 +668,14 @@ impl BayesAfController {
                 0.26 * f64::from(l) * self.um_per_step
             }
         } else {
-            0.26 * f64::from(l) * self.um_per_step
+            self.kp_pose().pose_lash_sigma_um(self.profile.actuator())
         }
     }
 
     /// Maximum legal slew rate (`sps`) respecting cold-temperature actuator derating.
     #[inline]
-    pub(super) fn max_slew_sps(&self) -> u16 {
-        self.profile
-            .actuator()
-            .max_velocity_at_temp_sps(self.cfg.ambient_temp_c)
-            .max(1)
+    pub(crate) fn max_slew_sps(&self) -> u16 {
+        super::KpActuatorPose::max_slew_sps(self.profile.actuator(), self.cfg.ambient_temp_c)
     }
 
     /// Legal contrast-scan rate (`sps`).
@@ -712,74 +690,28 @@ impl BayesAfController {
     }
 
     /// Synchronizes open-loop Krasnosel'skii-Pokrovskii play state with observed `(cmd, dir)`.
-    pub(super) fn sync_pose(&mut self, commanded_pulse: i32, motor_dir: MotorDir) {
-        let lash = self.lash_nom();
-        let play = if lash > 0 {
-            lash
-        } else {
-            (self.profile.actuator().backlash_steps.round() as i32).clamp(0, 1)
-        };
-        if !self.pose_init {
-            self.pose_init = true;
-            self.last_cmd_pulse = commanded_pulse;
-            self.last_dir = motor_dir;
-            self.opt_nom_pulse = match motor_dir {
-                MotorDir::Near => commanded_pulse,
-                MotorDir::Far => commanded_pulse + play,
-            };
-            self.seated_flank = if lash == 0 || motor_dir == MotorDir::Near {
-                1
-            } else {
-                -1
-            };
+    pub(crate) fn sync_pose(&mut self, commanded_pulse: i32, motor_dir: MotorDir) {
+        let was_init = self.pose_init;
+        let mut kp = self.kp_pose();
+        kp.sync(self.profile.actuator(), commanded_pulse, motor_dir);
+        self.opt_nom_pulse = kp.opt_nom_pulse;
+        self.last_cmd_pulse = kp.last_cmd_pulse;
+        self.last_dir = kp.last_dir;
+        self.seated_flank = kp.seated_flank;
+        self.pose_init = kp.pose_init;
+        if !was_init {
             self.start_z_um = self.opt_z_um();
-            return;
-        }
-        let delta = commanded_pulse - self.last_cmd_pulse;
-        if delta != 0 {
-            let prev_opt = self.opt_nom_pulse;
-            let new_dir = if delta > 0 {
-                MotorDir::Near
-            } else {
-                MotorDir::Far
-            };
-            self.opt_nom_pulse = match new_dir {
-                MotorDir::Near => self.opt_nom_pulse.max(commanded_pulse),
-                MotorDir::Far => self.opt_nom_pulse.min(commanded_pulse + play),
-            };
-            let margin = self.lash_margin();
-            self.seated_flank = if lash == 0 {
-                1
-            } else if new_dir == MotorDir::Near {
-                if self.seated_flank > 0 || commanded_pulse >= prev_opt + margin {
-                    1
-                } else {
-                    0
-                }
-            } else if self.seated_flank < 0 || commanded_pulse + lash <= prev_opt - margin {
-                -1
-            } else {
-                0
-            };
-            self.last_cmd_pulse = commanded_pulse;
-            self.last_dir = new_dir;
         }
     }
 
     #[inline]
-    pub(super) fn opt_z_um(&self) -> f64 {
-        let base = f64::from(self.opt_nom_pulse - self.inf_pulse) * self.um_per_step;
-        if let Some(ref dc) = self.dr_cal {
-            if self.seated_flank < 0 {
-                return base + dc.lash_delta_steps() * self.um_per_step;
-            }
-        }
-        base
+    pub(crate) fn opt_z_um(&self) -> f64 {
+        self.kp_pose().opt_z_um(self.dr_lash_delta())
     }
 
     #[inline]
-    pub(super) fn clamp_cmd_pulse(&self, p: i32) -> i32 {
-        self.profile.actuator().clamp_pos(p)
+    pub(crate) fn clamp_cmd_pulse(&self, p: i32) -> i32 {
+        super::KpActuatorPose::clamp_pos(self.profile.actuator(), p)
     }
 
     /// Predicts the nominal optical landing pulse after executing `(via, target_pulse)` under the
@@ -787,92 +719,26 @@ impl BayesAfController {
     /// 2-leg `MoveVia`, unseated `pk_flank == 0`, near-`pos_min_steps` single-leg `Far` fallbacks,
     /// and 1-step VCM hysteresis).
     #[inline]
-    pub(super) fn predict_landing_opt_pulse(&self, via: Option<i32>, target_pulse: i32) -> i32 {
-        let lash = self.lash_nom();
-        let play = if lash > 0 {
-            lash
-        } else {
-            (self.profile.actuator().backlash_steps.round() as i32).clamp(0, 1)
-        };
-        let step_play = |cur_cmd: i32, cur_opt: i32, cmd: i32| -> (i32, i32) {
-            if cmd > cur_cmd {
-                (cmd, cur_opt.max(cmd))
-            } else if cmd < cur_cmd {
-                (cmd, cur_opt.min(cmd + play))
-            } else {
-                (cur_cmd, cur_opt)
-            }
-        };
-        let tgt = self.clamp_cmd_pulse(target_pulse);
-        let (mut cur_cmd, mut cur_opt) = (self.last_cmd_pulse, self.opt_nom_pulse);
-        if let Some(vp) = via {
-            let v = self.clamp_cmd_pulse(vp);
-            if v != cur_cmd && v != tgt {
-                (cur_cmd, cur_opt) = step_play(cur_cmd, cur_opt, v);
-            }
-        }
-        step_play(cur_cmd, cur_opt, tgt).1
+    pub(crate) fn predict_landing_opt_pulse(&self, via: Option<i32>, target_pulse: i32) -> i32 {
+        self.kp_pose()
+            .predict_landing_opt_pulse(self.profile.actuator(), via, target_pulse)
     }
 
     /// Converts a target optical extension `z_um` into a clamped optical pulse in
     /// `[inf_pulse, pos_max_steps]`.
     #[inline]
     pub(super) fn z_to_opt_pulse(&self, z_um: f64) -> i32 {
-        let act = self.profile.actuator();
-        let min_opt = (act.pos_min_steps + self.lash_nom()).min(self.inf_pulse);
-        let dp = (z_um / self.um_per_step).round() as i32;
-        (self.inf_pulse + dp).clamp(min_opt, act.pos_max_steps)
+        self.kp_pose().z_to_opt_pulse(self.profile.actuator(), z_um)
     }
 
     /// Plans a motor command `(via_pulse, target_pulse)` to place the optical plane at `target_z_um`.
-    ///
-    /// - On low-backlash VCM/linear/piezo (`!requires_anti_backlash()`): always `(None, target_opt)`.
-    /// - When already seated on the `Far` flank and moving strictly further `Far` by a relative step
-    ///   `target_z_um < cur_z_um`: commands `last_cmd_pulse + round(dz / u_p)` (`via = None`),
-    ///   canceling unknown per-unit backlash `δB` with zero reversal and minimal energy.
-    /// - When `seat_near` is requested (final high-precision lock requiring reversal onto `Near`),
-    ///   emits a canonical `Near`-flank pullback via [`plan_canonical_near_via`].
-    pub(super) fn plan_move_to_z(&self, target_z_um: f64, seat_near: bool) -> (Option<i32>, i32) {
-        let act = self.profile.actuator();
-        let lash = self.lash_nom();
-        let target_opt = self.z_to_opt_pulse(target_z_um);
-        if lash == 0 {
-            let play = (act.backlash_steps.round() as i32).clamp(0, 1);
-            let cmd = if play > 0 && target_opt < self.last_cmd_pulse {
-                target_opt - play
-            } else {
-                target_opt
-            };
-            return (None, self.clamp_cmd_pulse(cmd));
-        }
-        let cur_z = self.opt_z_um();
-        let dz_p = ((target_z_um - cur_z) / self.um_per_step).round() as i32;
-
-        // Relative Far-on-Far continuation: exact optical displacement independent of true backlash!
-        if self.seated_flank < 0 && dz_p < 0 && !seat_near {
-            let cmd = self.clamp_cmd_pulse(self.last_cmd_pulse + dz_p);
-            return (None, cmd);
-        }
-        // Relative Near-on-Near continuation: exact `opt == motor`, zero reversal!
-        if self.seated_flank > 0 && target_opt >= self.last_cmd_pulse {
-            return (None, self.clamp_cmd_pulse(target_opt));
-        }
-        if seat_near {
-            let margin = self.lash_margin();
-            let tgt = self.clamp_cmd_pulse(target_opt);
-            // Ensure `via` fits strictly inside `pos_min_steps` with enough room to re-seat `Near`.
-            if tgt - act.pos_min_steps >= lash + margin {
-                let via =
-                    plan_canonical_near_via(act, self.last_cmd_pulse, self.last_dir, tgt, margin);
-                return (via, tgt);
-            }
-        }
-        // Single-leg direct move compensating nominal backlash when moving `Far`.
-        if target_opt < self.opt_nom_pulse {
-            (None, self.clamp_cmd_pulse(target_opt - lash))
-        } else {
-            (None, self.clamp_cmd_pulse(target_opt))
-        }
+    pub(crate) fn plan_move_to_z(&self, target_z_um: f64, seat_near: bool) -> (Option<i32>, i32) {
+        self.kp_pose().plan_move_to_z(
+            self.profile.actuator(),
+            target_z_um,
+            seat_near,
+            self.dr_lash_delta(),
+        )
     }
 
     /// Plans an exact flank-preserving move to `target_z_um` on the same seated flank

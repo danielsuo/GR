@@ -29,8 +29,8 @@ use crate::readout::{
 use crate::types::MotorDir;
 #[cfg(feature = "alloc")]
 use crate::types::{
-    plan_canonical_near_via, AfStatus, CdafSample, ControllerContext, PdafZoneSample,
-    NOMINAL_CDAF_SIGMA_HI_UM, NOMINAL_CDAF_SIGMA_LO_UM,
+    AfStatus, CdafSample, ControllerContext, PdafZoneSample, NOMINAL_CDAF_SIGMA_HI_UM,
+    NOMINAL_CDAF_SIGMA_LO_UM,
 };
 #[cfg(feature = "alloc")]
 use crate::{
@@ -53,8 +53,7 @@ const MAX_ZONE_TILES: usize = 9;
 const ZONE_CENTRALITY: [f64; MAX_ZONE_TILES] =
     [0.62, 0.88, 0.62, 0.90, 1.00, 0.90, 0.62, 0.88, 0.62];
 /// Gyro angular speed threshold (rad/s) invalidating pre-S1 cached frames and pre-S1 motion.
-#[cfg(feature = "alloc")]
-const GYRO_PAN_GATE_RAD_S: f64 = 0.135;
+pub(crate) const GYRO_PAN_GATE_RAD_S: f64 = 0.135;
 /// Tile clipped-sample fraction above which specular bokeh distortion is excluded when clean tiles exist.
 #[cfg(feature = "alloc")]
 const SPECULAR_TILE_CLIP_GATE: f64 = 0.035;
@@ -1210,6 +1209,468 @@ pub fn gauss_band_prob(offset_um: f64, radius_um: f64, sd_um: f64) -> f64 {
     (0.5 * (signed_erf((radius_um - e) / sd) + signed_erf((radius_um + e) / sd))).clamp(0.0, 1.0)
 }
 
+/// Fixed-capacity ring tracking pre-S1 / preview active motor events over any rolling
+/// `PRE_TRIGGER_DUTY_WINDOW_MS` (`10_000 ms`) window.
+pub(crate) const PRE_S1_RING_CAP: usize = 16;
+
+/// Rolling coil-duty ledger enforcing `<= PRE_TRIGGER_MAX_DUTY` (`2.5%`) over every trailing
+/// `PRE_TRIGGER_DUTY_WINDOW_MS` (`10 s`) window with fail-closed overflow accounting (`#![no_std]`,
+/// zero heap; shared by [`BayesAfController`] and [`crate::whole_system::WakeRestGate`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PreS1Ledger {
+    pub(crate) stable_ms: f64,
+    pub(crate) last_frame_t_ms: Option<f64>,
+    pub(crate) last_move_t_ms: Option<f64>,
+    pub(crate) ring: [(f64, f64); PRE_S1_RING_CAP],
+    pub(crate) ring_head: usize,
+    pub(crate) ring_len: usize,
+    /// Overflow accumulator for any un-expired active time evicted if `> PRE_S1_RING_CAP` tiny
+    /// moves ever occur inside one window (keeps the `<= 2.5%` rolling duty bound fail-closed).
+    pub(crate) overflow_active_ms: f64,
+    pub(crate) overflow_until_ms: f64,
+    pub(crate) moved_this_cycle: bool,
+}
+
+impl PreS1Ledger {
+    pub(crate) const NEW: Self = Self {
+        stable_ms: 0.0,
+        last_frame_t_ms: None,
+        last_move_t_ms: None,
+        ring: [(0.0, 0.0); PRE_S1_RING_CAP],
+        ring_head: 0,
+        ring_len: 0,
+        overflow_active_ms: 0.0,
+        overflow_until_ms: f64::NEG_INFINITY,
+        moved_this_cycle: false,
+    };
+
+    #[inline]
+    pub(crate) fn used_in_window_ms(&self, now_ms: f64, window_ms: f64) -> f64 {
+        if !now_ms.is_finite() || !window_ms.is_finite() || window_ms <= 0.0 {
+            return 0.0;
+        }
+        let mut sum = if now_ms < self.overflow_until_ms {
+            self.overflow_active_ms
+        } else {
+            0.0
+        };
+        let mut k = 0usize;
+        while k < self.ring_len {
+            let idx = (self.ring_head + PRE_S1_RING_CAP - 1 - k) % PRE_S1_RING_CAP;
+            let (ev_t, ev_ms) = self.ring[idx];
+            if now_ms - ev_t <= window_ms {
+                sum += ev_ms;
+            }
+            k += 1;
+        }
+        sum
+    }
+
+    #[inline]
+    pub(crate) fn record_move(&mut self, now_ms: f64, active_ms: f64, window_ms: f64) {
+        if !now_ms.is_finite() || !active_ms.is_finite() || !window_ms.is_finite() {
+            return;
+        }
+        let act_ms = active_ms.max(0.0);
+        if self.ring_len == PRE_S1_RING_CAP {
+            let (old_t, old_ms) = self.ring[self.ring_head];
+            let exp_t = old_t + window_ms;
+            if now_ms < exp_t {
+                let prev = if now_ms < self.overflow_until_ms {
+                    self.overflow_active_ms
+                } else {
+                    0.0
+                };
+                self.overflow_active_ms = prev + old_ms;
+                self.overflow_until_ms = self.overflow_until_ms.max(exp_t);
+            }
+        } else {
+            self.ring_len += 1;
+        }
+        self.ring[self.ring_head] = (now_ms, act_ms);
+        self.ring_head = (self.ring_head + 1) % PRE_S1_RING_CAP;
+        self.last_move_t_ms = Some(now_ms);
+    }
+}
+
+/// Shared `#![no_std]` nominal anti-backlash step count (`0` on low-lash VCM/linear/piezo).
+#[inline]
+pub(crate) fn actuator_lash_nom(act: &crate::profile::ActuatorSpec) -> i32 {
+    if act.requires_anti_backlash() {
+        act.nominal_backlash_steps_i32().max(0)
+    } else {
+        0
+    }
+}
+
+/// Shared `#![no_std]` backlash-clearing pullback margin covering `±40%` unit tolerance (`0` on VCM).
+#[inline]
+pub(crate) fn actuator_lash_margin(act: &crate::profile::ActuatorSpec) -> i32 {
+    let l = actuator_lash_nom(act);
+    if l == 0 {
+        0
+    } else {
+        ((f64::from(l) * 0.45).ceil() as i32).max(2) + 1
+    }
+}
+
+/// Shared `#![no_std]` Krasnosel'skii-Pokrovskii open-loop actuator pose & one-way backlash planner
+/// used identically by [`BayesAfController`] and [`crate::whole_system`] (`WakeRestGate`,
+/// `ContinuousAfServo`, `FullPressSnapResolver`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct KpActuatorPose {
+    pub(crate) opt_nom_pulse: i32,
+    pub(crate) last_cmd_pulse: i32,
+    pub(crate) last_dir: crate::types::MotorDir,
+    pub(crate) seated_flank: i8,
+    pub(crate) pose_init: bool,
+    pub(crate) inf_pulse: i32,
+    pub(crate) um_per_step: f64,
+}
+
+impl KpActuatorPose {
+    /// Initializes a pose tracker from a profile's nominal actuator & step pitch, guarding
+    /// non-finite or inverted bounds safely.
+    pub(crate) fn from_profile(profile: &crate::profile::CameraProfile) -> Self {
+        let act = profile.actuator();
+        let (p_min, p_max) = ordered_pos_bounds(act);
+        let home = act.home_pos_steps.max(p_min).min(p_max);
+        let inf = act.infinity_pos_steps.max(p_min).min(p_max);
+        let raw_ups = if profile.lens.image_plane_um_per_step.is_finite()
+            && profile.lens.image_plane_um_per_step > 0.0
+        {
+            profile.lens.image_plane_um_per_step
+        } else {
+            profile.nominal_um_per_step()
+        };
+        let ups = if raw_ups.is_finite() && raw_ups > 0.0 {
+            raw_ups.max(0.05)
+        } else {
+            1.0
+        };
+        Self {
+            opt_nom_pulse: home,
+            last_cmd_pulse: home,
+            last_dir: crate::types::MotorDir::Near,
+            seated_flank: 1,
+            pose_init: false,
+            inf_pulse: inf,
+            um_per_step: ups,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clamp_pos(act: &crate::profile::ActuatorSpec, p: i32) -> i32 {
+        let (lo, hi) = ordered_pos_bounds(act);
+        p.max(lo).min(hi)
+    }
+
+    #[inline]
+    pub(crate) fn max_slew_sps(
+        act: &crate::profile::ActuatorSpec,
+        ambient_temp_c: Option<f64>,
+    ) -> u16 {
+        let max_v = act.max_velocity_sps.max(1);
+        let cold_ok = ambient_temp_c.is_some_and(|t| {
+            t.is_finite() && act.cold_derate_below_c.is_finite() && t < act.cold_derate_below_c
+        });
+        let raw = if cold_ok {
+            act.cold_max_velocity_sps
+        } else {
+            act.max_velocity_sps
+        };
+        raw.max(1).min(max_v)
+    }
+
+    #[inline]
+    fn play_steps(act: &crate::profile::ActuatorSpec) -> i32 {
+        let lash = actuator_lash_nom(act);
+        if lash > 0 {
+            lash
+        } else if act.backlash_steps.is_finite() {
+            let r = act.backlash_steps.round();
+            if r >= 1.0 {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    }
+
+    /// Synchronizes open-loop KP play state with observed `(commanded_pulse, motor_dir)`.
+    pub(crate) fn sync(
+        &mut self,
+        act: &crate::profile::ActuatorSpec,
+        commanded_pulse: i32,
+        motor_dir: crate::types::MotorDir,
+    ) {
+        let lash = actuator_lash_nom(act);
+        let play = Self::play_steps(act);
+        if !self.pose_init {
+            self.pose_init = true;
+            self.last_cmd_pulse = commanded_pulse;
+            self.last_dir = motor_dir;
+            self.opt_nom_pulse = match motor_dir {
+                crate::types::MotorDir::Near => commanded_pulse,
+                crate::types::MotorDir::Far => commanded_pulse.saturating_add(play),
+            };
+            self.seated_flank = if lash == 0 || motor_dir == crate::types::MotorDir::Near {
+                1
+            } else {
+                -1
+            };
+            return;
+        }
+        let delta = i64::from(commanded_pulse) - i64::from(self.last_cmd_pulse);
+        if delta != 0 {
+            let prev_opt = self.opt_nom_pulse;
+            let new_dir = if delta > 0 {
+                crate::types::MotorDir::Near
+            } else {
+                crate::types::MotorDir::Far
+            };
+            self.opt_nom_pulse = match new_dir {
+                crate::types::MotorDir::Near => self.opt_nom_pulse.max(commanded_pulse),
+                crate::types::MotorDir::Far => {
+                    self.opt_nom_pulse.min(commanded_pulse.saturating_add(play))
+                }
+            };
+            let margin = actuator_lash_margin(act);
+            self.seated_flank = if lash == 0 {
+                1
+            } else if new_dir == crate::types::MotorDir::Near {
+                if self.seated_flank > 0 || commanded_pulse >= prev_opt.saturating_add(margin) {
+                    1
+                } else {
+                    0
+                }
+            } else if self.seated_flank < 0
+                || commanded_pulse.saturating_add(lash) <= prev_opt.saturating_sub(margin)
+            {
+                -1
+            } else {
+                0
+            };
+            self.last_cmd_pulse = commanded_pulse;
+            self.last_dir = new_dir;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn opt_z_um(&self, lash_delta_steps: f64) -> f64 {
+        let dp = f64::from(self.opt_nom_pulse) - f64::from(self.inf_pulse);
+        let base = dp * self.um_per_step;
+        if self.seated_flank < 0 && lash_delta_steps.is_finite() && lash_delta_steps != 0.0 {
+            base + lash_delta_steps * self.um_per_step
+        } else {
+            base
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pose_lash_sigma_um(&self, act: &crate::profile::ActuatorSpec) -> f64 {
+        let l = actuator_lash_nom(act);
+        if l == 0 || self.seated_flank > 0 {
+            0.0
+        } else {
+            0.26 * f64::from(l) * self.um_per_step
+        }
+    }
+
+    #[inline]
+    pub(crate) fn z_to_opt_pulse(&self, act: &crate::profile::ActuatorSpec, z_um: f64) -> i32 {
+        let (p_min, p_max) = ordered_pos_bounds(act);
+        let min_opt = p_min
+            .saturating_add(actuator_lash_nom(act))
+            .min(self.inf_pulse)
+            .max(p_min)
+            .min(p_max);
+        let dp = sat_round_i32(z_um / self.um_per_step.max(1e-6));
+        let raw = self.inf_pulse.saturating_add(dp);
+        if min_opt <= p_max {
+            raw.max(min_opt).min(p_max)
+        } else {
+            p_max
+        }
+    }
+
+    /// Plans `(via_pulse, target_pulse)` within `[pos_min_steps, pos_max_steps]` respecting
+    /// one-way flank continuation and canonical `Near`-flank pullback seating on reversal.
+    pub(crate) fn plan_move_to_z(
+        &self,
+        act: &crate::profile::ActuatorSpec,
+        target_z_um: f64,
+        seat_near: bool,
+        lash_delta_steps: f64,
+    ) -> (Option<i32>, i32) {
+        if !target_z_um.is_finite() {
+            return (None, Self::clamp_pos(act, self.last_cmd_pulse));
+        }
+        let (p_min, _p_max) = ordered_pos_bounds(act);
+        let lash = actuator_lash_nom(act);
+        let target_opt = self.z_to_opt_pulse(act, target_z_um);
+        if lash == 0 {
+            let play = Self::play_steps(act);
+            let cmd = if play > 0 && target_opt < self.last_cmd_pulse {
+                target_opt.saturating_sub(play)
+            } else {
+                target_opt
+            };
+            return (None, Self::clamp_pos(act, cmd));
+        }
+        let cur_z = self.opt_z_um(lash_delta_steps);
+        let dz_p = sat_round_i32((target_z_um - cur_z) / self.um_per_step.max(1e-6));
+        if self.seated_flank < 0 && dz_p < 0 && !seat_near {
+            return (
+                None,
+                Self::clamp_pos(act, self.last_cmd_pulse.saturating_add(dz_p)),
+            );
+        }
+        if self.seated_flank > 0 && target_opt >= self.last_cmd_pulse {
+            return (None, Self::clamp_pos(act, target_opt));
+        }
+        if seat_near {
+            let margin = actuator_lash_margin(act);
+            let tgt = Self::clamp_pos(act, target_opt);
+            if i64::from(tgt) - i64::from(p_min) >= i64::from(lash) + i64::from(margin) {
+                let via = crate::types::plan_canonical_near_via(
+                    act,
+                    self.last_cmd_pulse,
+                    self.last_dir,
+                    tgt,
+                    margin,
+                );
+                return (via, tgt);
+            }
+        }
+        if target_opt < self.opt_nom_pulse {
+            (None, Self::clamp_pos(act, target_opt.saturating_sub(lash)))
+        } else {
+            (None, Self::clamp_pos(act, target_opt))
+        }
+    }
+
+    /// Predicts nominal optical landing pulse after executing `(via, target_pulse)`.
+    #[inline]
+    pub(crate) fn predict_landing_opt_pulse(
+        &self,
+        act: &crate::profile::ActuatorSpec,
+        via: Option<i32>,
+        target_pulse: i32,
+    ) -> i32 {
+        let play = Self::play_steps(act);
+        let step_play = |cur_cmd: i32, cur_opt: i32, cmd: i32| -> (i32, i32) {
+            if cmd > cur_cmd {
+                (cmd, cur_opt.max(cmd))
+            } else if cmd < cur_cmd {
+                (cmd, cur_opt.min(cmd.saturating_add(play)))
+            } else {
+                (cur_cmd, cur_opt)
+            }
+        };
+        let tgt = Self::clamp_pos(act, target_pulse);
+        let (mut cur_cmd, mut cur_opt) = (self.last_cmd_pulse, self.opt_nom_pulse);
+        if let Some(vp) = via {
+            let v = Self::clamp_pos(act, vp);
+            if v != cur_cmd && v != tgt {
+                (cur_cmd, cur_opt) = step_play(cur_cmd, cur_opt, v);
+            }
+        }
+        step_play(cur_cmd, cur_opt, tgt).1
+    }
+
+    /// Applies an emitted `(via, target)` command directly to open-loop KP state.
+    pub(crate) fn commit_move(
+        &mut self,
+        act: &crate::profile::ActuatorSpec,
+        via: Option<i32>,
+        target_pulse: i32,
+    ) {
+        let tgt = Self::clamp_pos(act, target_pulse);
+        if let Some(vp) = via {
+            let v = Self::clamp_pos(act, vp);
+            let v_dir = if v >= self.last_cmd_pulse {
+                crate::types::MotorDir::Near
+            } else {
+                crate::types::MotorDir::Far
+            };
+            self.sync(act, v, v_dir);
+        }
+        let f_dir = if tgt >= self.last_cmd_pulse {
+            crate::types::MotorDir::Near
+        } else {
+            crate::types::MotorDir::Far
+        };
+        self.sync(act, tgt, f_dir);
+    }
+
+    /// Computes exact `(active_ms, energy_mj)` in SI milliseconds and millijoules for `(via, tgt)`
+    /// at `max_pps` using [`crate::readout::pre_trigger_move_energy`] (`1 mWh == 3_600 mJ`).
+    pub(crate) fn move_time_and_energy_mj(
+        &self,
+        act: &crate::profile::ActuatorSpec,
+        via: Option<i32>,
+        target_pulse: i32,
+        max_pps: u16,
+    ) -> (f64, f64) {
+        let pwr_ok = act.drive_power_mw.is_finite() && act.drive_power_mw >= 0.0;
+        let ramp_ok = act.ramp_ms().is_finite() && act.settle_ms().is_finite();
+        if !ramp_ok {
+            return (0.0, 0.0);
+        }
+        let tgt = Self::clamp_pos(act, target_pulse);
+        let leg = |a: i32, b: i32| -> (f64, f64) {
+            let dp = a.abs_diff(b);
+            if dp == 0 {
+                return (0.0, 0.0);
+            }
+            let (ms, mwh) = crate::readout::pre_trigger_move_energy(act, dp, max_pps);
+            let ms_clean = if ms.is_finite() && ms > 0.0 { ms } else { 0.0 };
+            let mj_clean = if pwr_ok && mwh.is_finite() && mwh > 0.0 {
+                mwh * 3_600.0
+            } else {
+                0.0
+            };
+            (ms_clean, mj_clean)
+        };
+        if let Some(vp) = via {
+            let v = Self::clamp_pos(act, vp);
+            if v != self.last_cmd_pulse && v != tgt {
+                let (t1, e1) = leg(self.last_cmd_pulse, v);
+                let (t2, e2) = leg(v, tgt);
+                return (t1 + t2, e1 + e2);
+            }
+        }
+        leg(self.last_cmd_pulse, tgt)
+    }
+}
+
+#[inline]
+pub(crate) fn ordered_pos_bounds(act: &crate::profile::ActuatorSpec) -> (i32, i32) {
+    if act.pos_min_steps <= act.pos_max_steps {
+        (act.pos_min_steps, act.pos_max_steps)
+    } else {
+        (act.pos_max_steps, act.pos_min_steps)
+    }
+}
+
+#[inline]
+pub(crate) fn sat_round_i32(x: f64) -> i32 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let r = x.round();
+    if r <= f64::from(i32::MIN + 1) {
+        i32::MIN + 1
+    } else if r >= f64::from(i32::MAX - 1) {
+        i32::MAX - 1
+    } else {
+        r as i32
+    }
+}
+
 // =============================================================================
 // Multi-rate `FrameAfController` implementation (14-regime + real-image 2D RGB-D)
 // =============================================================================
@@ -1608,7 +2069,7 @@ mod tests {
         assert!(ctrl.posterior.summarize(30.0, 50.0, 80.0).mass_in_crit < 0.05);
 
         // Rolling 10 s pre-S1 duty ledger never exceeds cap and recovers after 10 s (P2-4).
-        let mut ledger = controller::PreS1Ledger::NEW;
+        let mut ledger = PreS1Ledger::NEW;
         for i in 0..20 {
             let t = (i as f64) * 200.0;
             ledger.record_move(t, 12.0, 10_000.0);

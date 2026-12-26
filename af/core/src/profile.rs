@@ -350,16 +350,22 @@ pub struct ActuatorSpec {
 }
 
 impl ActuatorSpec {
-    /// Clamps a requested focus position strictly inside `[pos_min_steps, pos_max_steps]`.
+    /// Clamps a requested focus position strictly inside `[pos_min_steps, pos_max_steps]`
+    /// (panic-free even on unvalidated inverted bounds).
     #[inline]
     pub fn clamp_pos(&self, pos_steps: i32) -> i32 {
-        pos_steps.clamp(self.pos_min_steps, self.pos_max_steps)
+        let (lo, hi) = if self.pos_min_steps <= self.pos_max_steps {
+            (self.pos_min_steps, self.pos_max_steps)
+        } else {
+            (self.pos_max_steps, self.pos_min_steps)
+        };
+        pos_steps.max(lo).min(hi)
     }
 
-    /// Clamps a requested velocity to `[1, max_velocity_sps]`.
+    /// Clamps a requested velocity to `[1, max_velocity_sps]` (panic-free when `max == 0`).
     #[inline]
     pub fn clamp_velocity_sps(&self, velocity_sps: u16) -> u16 {
-        velocity_sps.clamp(1, self.max_velocity_sps)
+        velocity_sps.clamp(1, self.max_velocity_sps.max(1))
     }
 
     /// Temperature-aware peak velocity cap in steps/s (applies cold derate below `cold_derate_below_c`).
@@ -584,10 +590,26 @@ impl LensSpec {
         self.macro_min_focus_distance_mm * 1e-3
     }
 
-    /// Clamps an aperture f-number into `[min_f_number, max_f_number]`.
+    /// Clamps an aperture f-number into `[min_f_number, max_f_number]` (panic-free even on
+    /// unvalidated inverted or non-finite bounds).
     #[inline]
     pub fn clamp_f_number(&self, f_number: f64) -> f64 {
-        f_number.clamp(self.min_f_number, self.max_f_number)
+        let a = if self.min_f_number.is_finite() && self.min_f_number > 0.0 {
+            self.min_f_number
+        } else {
+            2.8
+        };
+        let b = if self.max_f_number.is_finite() && self.max_f_number > 0.0 {
+            self.max_f_number
+        } else {
+            a.max(16.0)
+        };
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        if f_number.is_finite() {
+            f_number.clamp(lo, hi)
+        } else {
+            lo
+        }
     }
 
     /// Thin-lens image-plane extension from infinity in micrometers: `f^2 / (s - f)`.
