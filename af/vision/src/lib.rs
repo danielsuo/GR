@@ -27,6 +27,7 @@ pub mod person_head;
 pub mod preprocess;
 #[cfg(feature = "alloc")]
 pub mod q7x8;
+pub mod tracker;
 pub mod weights;
 
 /// Active kernel backend label for the current build target.
