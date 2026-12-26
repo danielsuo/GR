@@ -2901,6 +2901,8 @@ def _train_one_jax(
     cond_tr_j = jnp.asarray(cond_tr, dtype=jnp.float32) if (arch == "physics_res" and cond_tr is not None) else dummy_f
     am_tr_j = jnp.asarray(am_tr_n) if (arch == "physics_res" and am_tr_n is not None) else dummy_f
     al_tr_j = jnp.asarray(al_tr_n) if (arch == "physics_res" and al_tr_n is not None) else dummy_f
+    if is_subj_occ and arch == "physics_res" and fg_bce_weight > 0.0 and fg_tiles_tr is None:
+        raise ValueError("subject_occ physics_res with fg_bce_weight > 0 requires fg_tiles_tr")
     has_fg = bool(is_subj_occ and arch == "physics_res" and fg_tiles_tr is not None and fg_bce_weight > 0.0)
     fg_tr_j = jnp.asarray(fg_tiles_tr, dtype=jnp.float32) if has_fg else dummy_f
     bim_tr_j = (
@@ -4739,6 +4741,8 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
         zero_ml[args.kind] = zml
         if args.features in ac.AFDS_PHYSICS_FEATURE_MODES:
             zero_ml[f"{args.kind}:{args.features}"] = zml
+            if args.recipe_tag:
+                zero_ml[f"{args.kind}:{args.features}:{args.recipe_tag}"] = zml
         data_audit[f"{args.kind}:{args.features}"] = {
             "n_train_pool": int(tr["x"].shape[0]),
             "n_train_groups": int(tr_groups.size),
@@ -4774,7 +4778,10 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
         # so subsequent [:n_req] slices are zero-copy views and unused spatial rows are freed.
         keep = perm[:max_n]
         tr_nom_opt = (tr["nom_opt_um"] if "nom_opt_um" in tr else tr["cmd_um"])[keep]
-        keep_keys = ("x", "y_um", "depth_kind", "anchor_mu_um", "anchor_sig_um", "cond")
+        keep_keys = (
+            "x", "y_um", "depth_kind", "anchor_mu_um", "anchor_sig_um", "cond",
+            "fg_tiles16", "is_bimodal",
+        )
         tr_trim: dict[str, Any] = {k: tr[k][keep] for k in keep_keys if k in tr}
         if "img" in tr and need_spatial:
             img_keep = tr["img"][keep]
@@ -4840,7 +4847,11 @@ def _run_scaling(args: argparse.Namespace, profile: ac.CameraProfile) -> int:
                                 extra_pair_ms_ev=va["extra_pair_ms"][ev_idx] if "extra_pair_ms" in va else None,
                                 pair_used_ev=va["pair_used"][ev_idx] if "pair_used" in va else None,
                                 stack_k_cap=(
-                                    1 if args.features in ("rich", "canonical", "physics", "physics_v2_base")
+                                    1
+                                    if (
+                                        args.kind != "split_pupil"
+                                        or args.features in ("rich", "canonical", "physics", "physics_v2_base")
+                                    )
                                     else args.stack_k
                                 ),
                                 pair_mode=args.pair_mode,

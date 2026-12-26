@@ -2130,6 +2130,51 @@ class TestMotivateTraining(unittest.TestCase):
             self.assertLess(rec_so["zero_init_anchor_max_diff_um"], 1e-3)
             self.assertIn("bimodal_fg_auroc", rec_so["val_subject_occ"])
             self.assertIn("bimodal_bg_lock_rate", rec_so["val_subject_occ"])
+            # Fail-closed guard: missing fg_tiles_tr must never silently skip FG BCE.
+            with self.assertRaises(ValueError):
+                mt._train_one_jax(
+                    jax=jax, jnp=jnp, np=np, profile=prof,
+                    kind="subject_occ", features="physics_v2", arch="physics_res",
+                    x_tr=c_so["x"], y_tr_um=c_so["y_um"],
+                    x_sel=c_so_v["x"][:4], y_sel_um=c_so_v["y_um"][:4],
+                    x_ev=c_so_v["x"][4:], y_ev_um=c_so_v["y_um"][4:],
+                    ev_ev=c_so_v["ev"][4:], dk_ev=c_so_v["depth_kind"][4:],
+                    img_tr=c_so["img"], img_sel=c_so_v["img"][:4], img_ev=c_so_v["img"][4:],
+                    target_active=2048, num_experts=1, quant="fp32", seed=3,
+                    batch_size=8, total_steps=4, defocus_scale_um=100.0, fl_def_um=84.0,
+                    anc_mu_tr_um=c_so["anchor_mu_um"], anc_sig_tr_um=c_so["anchor_sig_um"], cond_tr=c_so["cond"],
+                    anc_mu_sel_um=c_so_v["anchor_mu_um"][:4], anc_sig_sel_um=c_so_v["anchor_sig_um"][:4], cond_sel=c_so_v["cond"][:4],
+                    anc_mu_ev_um=c_so_v["anchor_mu_um"][4:], anc_sig_ev_um=c_so_v["anchor_sig_um"][4:], cond_ev=c_so_v["cond"][4:],
+                    fg_tiles_tr=None, fg_bce_weight=0.5,
+                )
+            # End-to-end --train-cache/--val-cache scaling must keep fg_tiles16/is_bimodal
+            # across train-pool trimming, move fg_bce off ln(2), and record stack_k_cap=1.
+            tr_npz = dd / "so_tr.npz"
+            va_npz = dd / "so_va.npz"
+            so_out = dd / "so_cli.json"
+            tr_save = {k: v for k, v in c_so.items() if not k.startswith("_")}
+            tr_save["meta_split"] = np.array("corpus_train")
+            va_save = {k: v for k, v in c_so_v.items() if not k.startswith("_")}
+            va_save["meta_split"] = np.array("corpus_val")
+            nv_so = int(va_save["x"].shape[0])
+            va_save["group_hash"] = np.array([90000 + i for i in range(nv_so)], dtype=np.uint64)
+            np.savez(tr_npz, **tr_save)
+            np.savez(va_npz, **va_save)
+            rc_so = mt.main([
+                "--camera", "ricoh_gr4", "--mode", "scaling", "--seed", "3",
+                "--kind", "subject_occ", "--features", "physics_v2", "--arch", "physics_res",
+                "--train-cache", str(tr_npz), "--val-cache", str(va_npz),
+                "--sizes", str(max(4, int(c_so["x"].shape[0]) - 2)), "--params", "2048",
+                "--batch-size", "8", "--step-scale", "0.02", "--bootstrap", "0",
+                "--loss", "student_t", "--early-stop", "cal_nll",
+                "--recipe-tag", "v2_smoke", "--out-json", str(so_out),
+            ])
+            self.assertEqual(rc_so, 0)
+            so_doc = json.loads(so_out.read_text("utf-8"))
+            so_cli = so_doc["runs"][0]
+            self.assertEqual(so_cli["stack_k_cap"], 1)
+            self.assertGreater(abs(float(so_cli["val_subject_occ"]["fg_bce"]) - math.log(2.0)), 1e-4)
+            self.assertIn("subject_occ:physics_v2:v2_smoke", so_doc["zero_ml_baselines"])
 
 
 def main(argv: list[str] | None = None) -> int:
