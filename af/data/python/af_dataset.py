@@ -41,6 +41,12 @@ import numpy as np
 
 SHARD_MAGIC = b"AFDSHD01"
 SHARD_SCHEMA = "af_data_shard_v1"
+SHARD_MAGIC_V2 = b"AFDSHD02"
+SHARD_SCHEMA_V2 = "af_data_shard_v2"
+SHARD_MAGIC_TO_SCHEMA: dict[bytes, str] = {
+    SHARD_MAGIC: SHARD_SCHEMA,
+    SHARD_MAGIC_V2: SHARD_SCHEMA_V2,
+}
 MANIFEST_SCHEMA = "af_data_corpus_manifest_v1"
 
 DTYPE_MAP: dict[str, np.dtype[Any]] = {
@@ -53,12 +59,42 @@ DTYPE_MAP: dict[str, np.dtype[Any]] = {
     "f32": np.dtype("<f4"),
 }
 
+PHASE_OBS_TENSORS: frozenset[str] = frozenset({
+    "left_sum",
+    "right_sum",
+    "left_clip",
+    "right_clip",
+    "zaf_taps49",
+    "zaf_taps49_seq",
+    "zones",
+    "zones_seq",
+    "strip_meta",
+    "left_stack",
+    "right_stack",
+    "stack_frame_meta",
+    "stack_summary",
+    "pair_left_sum",
+    "pair_right_sum",
+    "pair_left_clip",
+    "pair_right_clip",
+    "pair_strip_meta",
+    "pair_zones",
+    "pair_meta",
+    "phase_left_last",
+    "phase_right_last",
+    "phase_left_clip_last",
+    "phase_right_clip_last",
+    "phase_strip_meta_last",
+    "phase_step_idx_last",
+})
+
 FORBIDDEN_OBS_TOKENS: tuple[str, ...] = (
     "true_opt",
     "optical_pulse",
     "subject_depth",
     "subject_rel",
     "subj_p",
+    "z_subj",
     "bg_rel",
     "phase_gain",
     "cal_offset",
@@ -67,6 +103,12 @@ FORBIDDEN_OBS_TOKENS: tuple[str, ...] = (
     "tol_",
     "fg_tiles",
     "fg_mask",
+    "row_fg",
+    "tile_defocus",
+    "actual_dp",
+    "true_dp",
+    "true_p1",
+    "pair_opt",
     "face_mask",
     "eye_mask",
     "occlusion_mask",
@@ -99,6 +141,10 @@ class ValidMask:
     HAS_STEP_PREV1 = 1 << 15
     HAS_STEP_PREV2 = 1 << 16
     DEFOCUS_TARGET = 1 << 17
+    NATIVE_ROI_DFD = 1 << 18
+    PHASE_STACK = 1 << 19
+    PHASE_PAIR_2STEP = 1 << 20
+    SUBTILE_FG_GT = 1 << 21
 
     @staticmethod
     def has(mask: Any, bit: int) -> Any:
@@ -143,23 +189,40 @@ def _validate_obs_names(header: Mapping[str, Any]) -> None:
                     raise ValueError(
                         f"forbidden oracle token {tok!r} in {key} column {col!r}"
                     )
+    if header.get("has_phase_sensor") is False:
+        for name in header.get("obs_tensors", {}):
+            if name in PHASE_OBS_TENSORS:
+                raise ValueError(
+                    f"CDAF-only camera {header.get('camera_id')!r} carries phase tensor {name!r}"
+                )
+        phase_bits = ValidMask.PHASE_STRIPS | ValidMask.PHASE_STACK | ValidMask.PHASE_PAIR_2STEP
+        vm_or = int(header.get("valid_mask_or", 0))
+        if vm_or & phase_bits:
+            raise ValueError(
+                f"CDAF-only camera {header.get('camera_id')!r} sets phase bits "
+                f"0x{vm_or & phase_bits:x} in valid_mask_or"
+            )
 
 
 def read_shard_header(path: Path) -> tuple[dict[str, Any], int]:
-    """Reads and structurally validates an `AFDSHD01` header and file bounds."""
+    """Reads and structurally validates an `AFDSHD01`/`AFDSHD02` header and file bounds."""
     size = path.stat().st_size
     if size < 16:
         raise ValueError(f"truncated shard ({size} bytes)")
     with path.open("rb") as fh:
         magic = fh.read(8)
-        if magic != SHARD_MAGIC:
+        expected_schema = SHARD_MAGIC_TO_SCHEMA.get(magic)
+        if expected_schema is None:
             raise ValueError(f"bad magic {magic!r}")
         (hlen,) = struct.unpack("<Q", fh.read(8))
         if hlen == 0 or hlen > (16 << 20) or 16 + hlen > size:
             raise ValueError(f"invalid header length {hlen} for size {size}")
         header = json.loads(fh.read(hlen).decode("utf-8"))
-    if header.get("schema") != SHARD_SCHEMA:
-        raise ValueError(f"unsupported schema {header.get('schema')!r}")
+    if header.get("schema") != expected_schema:
+        raise ValueError(
+            f"unsupported or mismatched schema {header.get('schema')!r} "
+            f"(expected {expected_schema!r} for magic {magic!r})"
+        )
     data_offset = int(header["data_offset"])
     if data_offset < 16 + hlen or data_offset > size:
         raise ValueError(f"invalid data_offset {data_offset} for size {size}")
@@ -197,6 +260,7 @@ class AfShardReader:
             if got != verify_sha256.lower():
                 raise ValueError(f"sha256 mismatch: got {got}, expected {verify_sha256}")
         self.header, self.file_size = read_shard_header(self.path)
+        self.schema_version: str = str(self.header["schema"])
         self.num_samples: int = int(self.header["num_samples"])
         self.camera_id: str = str(self.header["camera_id"])
         self.kind: str = str(self.header["kind"])
@@ -366,10 +430,8 @@ class AfShardDataset:
                             tail_shape=tuple(int(d) for d in desc["shape"][1:]),
                         ),
                     )
-            if not self.valid_mask_legend:
-                self.valid_mask_legend = {
-                    str(k): int(v) for k, v in hdr.get("valid_mask_legend", {}).items()
-                }
+            for k, v in hdr.get("valid_mask_legend", {}).items():
+                self.valid_mask_legend.setdefault(str(k), int(v))
             self._shards.append(_ShardRef(path=path, header=hdr, expected_sha256=exp_sha))
 
     @property

@@ -21,8 +21,85 @@ use std::path::Path;
 
 pub const SHARD_MAGIC: &[u8; 8] = b"AFDSHD01";
 pub const SHARD_SCHEMA: &str = "af_data_shard_v1";
+pub const SHARD_MAGIC_V2: &[u8; 8] = b"AFDSHD02";
+pub const SHARD_SCHEMA_V2: &str = "af_data_shard_v2";
 pub const MANIFEST_SCHEMA: &str = "af_data_corpus_manifest_v1";
 pub const SHARD_ALIGN: u64 = 64;
+
+/// On-disk `.afds` binary shard format version.
+///
+/// `V2` (`AFDSHD02`) is a strict, RNG-isolated superset of `V1` (`AFDSHD01`):
+/// every `V1` tensor keeps its exact name, dtype, shape, and values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShardVersion {
+    #[default]
+    V1,
+    V2,
+}
+
+impl ShardVersion {
+    pub const fn magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::V1 => SHARD_MAGIC,
+            Self::V2 => SHARD_MAGIC_V2,
+        }
+    }
+
+    pub const fn schema(self) -> &'static str {
+        match self {
+            Self::V1 => SHARD_SCHEMA,
+            Self::V2 => SHARD_SCHEMA_V2,
+        }
+    }
+
+    pub const fn from_magic(magic: &[u8; 8]) -> Option<Self> {
+        if matches!(magic, b"AFDSHD01") {
+            Some(Self::V1)
+        } else if matches!(magic, b"AFDSHD02") {
+            Some(Self::V2)
+        } else {
+            None
+        }
+    }
+
+    pub fn valid_mask_legend(self) -> BTreeMap<String, u32> {
+        match self {
+            Self::V1 => ValidMask::legend(),
+            Self::V2 => ValidMask::legend_v2(),
+        }
+    }
+}
+
+/// Phase-sensor `obs` tensor names forbidden on CDAF-only camera shards.
+pub const PHASE_OBS_TENSORS: &[&str] = &[
+    "left_sum",
+    "right_sum",
+    "left_clip",
+    "right_clip",
+    "zaf_taps49",
+    "zaf_taps49_seq",
+    "zones",
+    "zones_seq",
+    "strip_meta",
+    "left_stack",
+    "right_stack",
+    "stack_frame_meta",
+    "stack_summary",
+    "pair_left_sum",
+    "pair_right_sum",
+    "pair_left_clip",
+    "pair_right_clip",
+    "pair_strip_meta",
+    "pair_zones",
+    "pair_meta",
+    "phase_left_last",
+    "phase_right_last",
+    "phase_left_clip_last",
+    "phase_right_clip_last",
+    "phase_strip_meta_last",
+    "phase_step_idx_last",
+];
 
 /// Substrings strictly forbidden inside any `obs` tensor name or `obs.*`
 /// feature column name (defense-in-depth against oracle leakage).
@@ -32,6 +109,7 @@ pub const FORBIDDEN_OBS_TOKENS: &[&str] = &[
     "subject_depth",
     "subject_rel",
     "subj_p",
+    "z_subj",
     "bg_rel",
     "phase_gain",
     "cal_offset",
@@ -40,6 +118,12 @@ pub const FORBIDDEN_OBS_TOKENS: &[&str] = &[
     "tol_",
     "fg_tiles",
     "fg_mask",
+    "row_fg",
+    "tile_defocus",
+    "actual_dp",
+    "true_dp",
+    "true_p1",
+    "pair_opt",
     "face_mask",
     "eye_mask",
     "occlusion_mask",
@@ -155,28 +239,20 @@ pub fn audit_obs_no_oracle(hdr: &ShardHeader) -> Result<(), String> {
     }
     if !hdr.has_phase_sensor {
         for name in hdr.obs_tensors.keys() {
-            if matches!(
-                name.as_str(),
-                "left_sum"
-                    | "right_sum"
-                    | "left_clip"
-                    | "right_clip"
-                    | "zaf_taps49"
-                    | "zaf_taps49_seq"
-                    | "zones"
-                    | "zones_seq"
-                    | "strip_meta"
-            ) {
+            if PHASE_OBS_TENSORS.contains(&name.as_str()) {
                 return Err(format!(
                     "CDAF-only camera `{}` shard unexpectedly carries phase tensor `{name}`",
                     hdr.camera_id
                 ));
             }
         }
-        if (hdr.valid_mask_or & ValidMask::PHASE_STRIPS) != 0 {
+        let phase_bits =
+            ValidMask::PHASE_STRIPS | ValidMask::PHASE_STACK | ValidMask::PHASE_PAIR_2STEP;
+        if (hdr.valid_mask_or & phase_bits) != 0 {
             return Err(format!(
-                "CDAF-only camera `{}` has PHASE_STRIPS bit set in valid_mask_or",
-                hdr.camera_id
+                "CDAF-only camera `{}` has phase bit(s) (0x{:x}) set in valid_mask_or",
+                hdr.camera_id,
+                hdr.valid_mask_or & phase_bits
             ));
         }
     }
@@ -301,6 +377,10 @@ pub struct ShardManifestEntry {
     pub valid_mask_and: u32,
     pub source_counts: BTreeMap<String, u64>,
     pub spdx_counts: BTreeMap<String, u64>,
+    /// Omitted for `AFDSHD01` so v1 manifests stay byte-identical; set to
+    /// `af_data_shard_v2` for `AFDSHD02` shards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard_schema: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -344,6 +424,17 @@ pub struct ShardWriteSpec<'a> {
 /// Atomically writes an `AFDSHD01` shard via `.part` -> rename, enforcing
 /// `audit_obs_no_oracle` and exact tensor byte lengths before touching disk.
 pub fn write_shard(path: &Path, spec: ShardWriteSpec<'_>) -> DataResult<ShardManifestEntry> {
+    write_shard_version(path, ShardVersion::V1, spec)
+}
+
+/// Atomically writes an `AFDSHD01` or `AFDSHD02` shard via `.part` -> rename,
+/// enforcing `audit_obs_no_oracle` and exact tensor byte lengths before
+/// touching disk.
+pub fn write_shard_version(
+    path: &Path,
+    version: ShardVersion,
+    spec: ShardWriteSpec<'_>,
+) -> DataResult<ShardManifestEntry> {
     let mut obs_tensors = BTreeMap::new();
     let mut gt_tensors = BTreeMap::new();
     let mut meta_tensors = BTreeMap::new();
@@ -404,7 +495,7 @@ pub fn write_shard(path: &Path, spec: ShardWriteSpec<'_>) -> DataResult<ShardMan
     }
 
     let mut hdr = ShardHeader {
-        schema: SHARD_SCHEMA.to_string(),
+        schema: version.schema().to_string(),
         shard_id: spec.shard_id.clone(),
         kind: spec.kind,
         split: spec.split,
@@ -418,7 +509,7 @@ pub fn write_shard(path: &Path, spec: ShardWriteSpec<'_>) -> DataResult<ShardMan
         seed: spec.seed,
         num_samples: spec.num_samples,
         data_offset: 0,
-        valid_mask_legend: ValidMask::legend(),
+        valid_mask_legend: version.valid_mask_legend(),
         valid_mask_or: vm_or,
         valid_mask_and: vm_and,
         source_counts: spec.source_counts.clone(),
@@ -457,7 +548,7 @@ pub fn write_shard(path: &Path, spec: ShardWriteSpec<'_>) -> DataResult<ShardMan
     {
         let f = File::create(&tmp).map_err(|e| DataError::io(&tmp, e))?;
         let mut bw = BufWriter::with_capacity(1 << 20, f);
-        bw.write_all(SHARD_MAGIC)
+        bw.write_all(version.magic())
             .map_err(|e| DataError::io(&tmp, e))?;
         bw.write_all(&(hdr_json.len() as u64).to_le_bytes())
             .map_err(|e| DataError::io(&tmp, e))?;
@@ -495,10 +586,14 @@ pub fn write_shard(path: &Path, spec: ShardWriteSpec<'_>) -> DataResult<ShardMan
         valid_mask_and: vm_and,
         source_counts: spec.source_counts,
         spdx_counts: spec.spdx_counts,
+        shard_schema: match version {
+            ShardVersion::V1 => None,
+            ShardVersion::V2 => Some(SHARD_SCHEMA_V2.to_string()),
+        },
     })
 }
 
-/// Reads and validates an `AFDSHD01` shard header (without loading tensor bytes).
+/// Reads and validates an `AFDSHD01` or `AFDSHD02` shard header (without loading tensor bytes).
 pub fn read_shard_header(path: &Path) -> DataResult<(ShardHeader, u64)> {
     let mut f = File::open(path).map_err(|e| DataError::io(path, e))?;
     let file_len = f.metadata().map_err(|e| DataError::io(path, e))?.len();
@@ -512,9 +607,9 @@ pub fn read_shard_header(path: &Path) -> DataResult<(ShardHeader, u64)> {
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic)
         .map_err(|e| DataError::io(path, e))?;
-    if &magic != SHARD_MAGIC {
-        return Err(bad("invalid AFDSHD01 magic".to_string()));
-    }
+    let Some(version) = ShardVersion::from_magic(&magic) else {
+        return Err(bad("invalid AFDSHD01/AFDSHD02 magic".to_string()));
+    };
     let mut lb = [0u8; 8];
     f.read_exact(&mut lb).map_err(|e| DataError::io(path, e))?;
     let hlen = u64::from_le_bytes(lb);
@@ -524,8 +619,12 @@ pub fn read_shard_header(path: &Path) -> DataResult<(ShardHeader, u64)> {
     let mut hb = vec![0u8; hlen as usize];
     f.read_exact(&mut hb).map_err(|e| DataError::io(path, e))?;
     let hdr: ShardHeader = serde_json::from_slice(&hb).map_err(|e| bad(e.to_string()))?;
-    if hdr.schema != SHARD_SCHEMA {
-        return Err(bad(format!("unsupported shard schema `{}`", hdr.schema)));
+    if hdr.schema != version.schema() {
+        return Err(bad(format!(
+            "unsupported or mismatched shard schema `{}` (expected `{}`)",
+            hdr.schema,
+            version.schema()
+        )));
     }
     if hdr.data_offset != align_up_64(16 + hlen) || hdr.data_offset > file_len {
         return Err(bad(format!("invalid data_offset {}", hdr.data_offset)));

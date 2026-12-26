@@ -32,6 +32,10 @@ def _write_shard(
     kind: str = "scenenet",
     split: str = "corpus_train",
     camera_id: str = "ricoh_gr4",
+    magic: bytes = af_dataset.SHARD_MAGIC,
+    schema: str = af_dataset.SHARD_SCHEMA,
+    has_phase_sensor: bool | None = None,
+    valid_mask_or: int | None = None,
     obs: dict[str, np.ndarray],
     gt: dict[str, np.ndarray],
     meta: dict[str, np.ndarray],
@@ -57,8 +61,8 @@ def _write_shard(
             blobs.append((cursor, raw))
             cursor = _align64(cursor + len(raw))
 
-    hdr = {
-        "schema": af_dataset.SHARD_SCHEMA,
+    hdr: dict[str, object] = {
+        "schema": schema,
         "shard_id": path.stem,
         "kind": kind,
         "split": split,
@@ -69,6 +73,10 @@ def _write_shard(
         "feature_names": {},
         **descs,
     }
+    if has_phase_sensor is not None:
+        hdr["has_phase_sensor"] = has_phase_sensor
+    if valid_mask_or is not None:
+        hdr["valid_mask_or"] = int(valid_mask_or)
     # Fixed-point header length for 64-byte alignment.
     for _ in range(4):
         hb = json.dumps(hdr).encode("utf-8")
@@ -77,7 +85,7 @@ def _write_shard(
     data_off = int(hdr["data_offset"])
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as fh:
-        fh.write(af_dataset.SHARD_MAGIC)
+        fh.write(magic)
         fh.write(struct.pack("<Q", len(hb)))
         fh.write(hb)
         fh.write(b"\x00" * (data_off - 16 - len(hb)))
@@ -269,6 +277,111 @@ class AfDatasetTest(unittest.TestCase):
             label_teachers.validate_teacher_license("model.onnx", "CC-BY-NC-4.0")
         with self.assertRaises(ValueError):
             label_teachers.validate_teacher_license("depth_anything_v2_vitl.onnx", "Apache-2.0")
+
+    def test_afdshd02_roundtrip_mixed_v1_and_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_v1 = root / "shards/v1.afds"
+            p_v2 = root / "shards/v2.afds"
+            roi = np.linspace(-0.05, 0.8, 2 * 2 * 64 * 64, dtype="<f2").reshape(2, 2, 64, 64)
+            stg = np.ones((2, 2, 4, 4, 16), dtype="<f4") * 0.25
+            _write_shard(
+                p_v1,
+                kind="defocus2",
+                obs={"cdaf_seq": np.ones((2, 2, 4), dtype="<f4")},
+                gt={"target": np.zeros((2, 8), dtype="<f4")},
+                meta={"valid_mask": np.array([ValidMask.IMAGE, ValidMask.IMAGE], dtype="<u4")},
+            )
+            vm2 = ValidMask.IMAGE | ValidMask.NATIVE_ROI_DFD | ValidMask.SUBTILE_FG_GT
+            sha2 = _write_shard(
+                p_v2,
+                kind="defocus2",
+                camera_id="ref_compact_cdaf",
+                magic=af_dataset.SHARD_MAGIC_V2,
+                schema=af_dataset.SHARD_SCHEMA_V2,
+                has_phase_sensor=False,
+                valid_mask_or=vm2,
+                obs={
+                    "cdaf_seq": np.full((2, 2, 4), 2.0, dtype="<f4"),
+                    "roi_native_seq": roi,
+                    "subtile_dfd_seq": stg,
+                },
+                gt={
+                    "target": np.ones((2, 8), dtype="<f4"),
+                    "fg_tiles16": np.ones((2, 4, 4), dtype="<f2"),
+                },
+                meta={"valid_mask": np.array([vm2, vm2], dtype="<u4")},
+            )
+            with AfShardReader(p_v2, verify_sha256=sha2) as r2:
+                self.assertEqual(r2.schema_version, af_dataset.SHARD_SCHEMA_V2)
+                np.testing.assert_array_equal(r2.tensor("obs", "roi_native_seq"), roi)
+                np.testing.assert_array_equal(r2.tensor("obs", "subtile_dfd_seq"), stg)
+
+            # Mixed v1 + v2 dataset zero-pads absent v2 tensors on v1 rows.
+            ds = AfShardDataset(root, kind="defocus2", split="corpus_train")
+            self.assertEqual(ds.num_shards, 2)
+            batches = list(ds.iter_batches(batch_size=4, shuffle=False))
+            self.assertEqual(len(batches), 1)
+            self.assertEqual(batches[0]["obs"]["roi_native_seq"].shape, (4, 2, 64, 64))
+            np.testing.assert_array_equal(batches[0]["obs"]["roi_native_seq"][:2], 0.0)
+            np.testing.assert_array_equal(batches[0]["obs"]["roi_native_seq"][2:], roi)
+
+            # Magic/schema mismatch rejected.
+            p_mis = root / "mismatch.afds"
+            _write_shard(
+                p_mis,
+                magic=af_dataset.SHARD_MAGIC_V2,
+                schema=af_dataset.SHARD_SCHEMA,
+                obs={"x": np.zeros((1, 1), dtype="<f4")},
+                gt={},
+                meta={"valid_mask": np.array([1], dtype="<u4")},
+            )
+            with self.assertRaises(ValueError):
+                AfShardReader(p_mis)
+
+            # CDAF-only shard carrying v2 phase tensor or v2 phase valid_mask bit rejected.
+            p_cdaf_t = root / "cdaf_phase_tensor.afds"
+            _write_shard(
+                p_cdaf_t,
+                camera_id="ref_compact_cdaf",
+                magic=af_dataset.SHARD_MAGIC_V2,
+                schema=af_dataset.SHARD_SCHEMA_V2,
+                has_phase_sensor=False,
+                obs={"phase_left_last": np.zeros((1, 9, 116), dtype="<u4")},
+                gt={},
+                meta={"valid_mask": np.array([1], dtype="<u4")},
+            )
+            with self.assertRaises(ValueError):
+                AfShardReader(p_cdaf_t)
+
+            p_cdaf_b = root / "cdaf_phase_bit.afds"
+            _write_shard(
+                p_cdaf_b,
+                camera_id="ref_compact_cdaf",
+                magic=af_dataset.SHARD_MAGIC_V2,
+                schema=af_dataset.SHARD_SCHEMA_V2,
+                has_phase_sensor=False,
+                valid_mask_or=ValidMask.PHASE_STACK,
+                obs={"x": np.zeros((1, 1), dtype="<f4")},
+                gt={},
+                meta={"valid_mask": np.array([ValidMask.PHASE_STACK], dtype="<u4")},
+            )
+            with self.assertRaises(ValueError):
+                AfShardReader(p_cdaf_b)
+
+            # New v2 oracle tokens rejected in obs.
+            for tok in ("z_subj", "row_fg9", "tile_defocus_um16", "pair_opt_rel_pulse", "actual_dp"):
+                p_leak = root / f"leak_{tok}.afds"
+                _write_shard(
+                    p_leak,
+                    magic=af_dataset.SHARD_MAGIC_V2,
+                    schema=af_dataset.SHARD_SCHEMA_V2,
+                    obs={tok: np.zeros((1, 1), dtype="<f4")},
+                    gt={},
+                    meta={"valid_mask": np.array([1], dtype="<u4")},
+                )
+                with self.assertRaises(ValueError, msg=tok):
+                    AfShardReader(p_leak)
 
 
 if __name__ == "__main__":

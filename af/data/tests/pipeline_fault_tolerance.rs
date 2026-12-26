@@ -1784,3 +1784,257 @@ fn verify_guards_truncated_schema_and_validate_depth_rejects_constant() {
     assert!(msg.contains("byte length"), "unexpected err: {msg}");
     assert!(msg.contains("bits above 48"), "unexpected err: {msg}");
 }
+
+#[test]
+fn afdshd02_is_rng_isolated_v1_superset_with_pan_flush_and_cdaf_safety() {
+    use gr_af_data::shard::{
+        ShardVersion, PHASE_OBS_TENSORS, SHARD_MAGIC, SHARD_MAGIC_V2, SHARD_SCHEMA, SHARD_SCHEMA_V2,
+    };
+
+    let td = TempDir::new().expect("tmp");
+    let reg_path = td.path().join("sources.toml");
+    write_local_registry(&reg_path, false);
+    let fix = td.path().join("fix/s0");
+    fs::create_dir_all(&fix).expect("mkdir");
+    let (w, h) = (192usize, 128usize);
+    write_png_rgb(
+        &fix.join("a.png"),
+        w as u32,
+        h as u32,
+        &make_synth_rgb(w, h, 2026),
+    );
+    // Sharp bimodal FG/BG depth step (0.45 m left, 5.0 m right).
+    let dep: Vec<u16> = (0..w * h)
+        .map(|i| if (i % w) < w / 2 { 450 } else { 5000 })
+        .collect();
+    write_png_u16(&fix.join("a.depth.png"), w as u32, h as u32, &dep);
+
+    let work = td.path().join("work");
+    let reg = SourceRegistry::load(&reg_path).expect("load");
+    let mut rep = PipelineReport::new("ricoh_gr4", 0);
+    let mut dopts = DedupOptions::new(work.clone(), fence_path(), manifest_path());
+    dopts.sources_filter = vec!["fixture_local".to_string()];
+    dopts
+        .local_dirs
+        .insert("fixture_local".to_string(), td.path().join("fix"));
+    dopts.min_free_pct = 0.5;
+    assert_eq!(run_dedup(&reg, &reg_path, &dopts, &mut rep).unwrap(), 1);
+
+    let v1_mask_bits = (1u32 << 18) - 1;
+    let mut saw_pan_flush = false;
+    let mut saw_dark_multi = false;
+    let mut saw_prior_pair = false;
+    let mut saw_fwd_pair = false;
+    let mut saw_slot0_reuse = false;
+
+    for (cam_id, sp_n) in [
+        ("ricoh_gr4", 48usize),
+        ("fuji_x100vi", 8usize),
+        ("ref_compact_cdaf", 2usize),
+    ] {
+        let cam = CameraProfile::resolve(cam_id).expect("cam");
+        let build_ver = |ver: ShardVersion, snap_dir: &Path| -> CorpusManifest {
+            let _ = fs::remove_dir_all(work.join("shards"));
+            let _ = fs::remove_file(work.join("corpus_manifest.json"));
+            let mut bopts = BuildOptions::new(
+                work.clone(),
+                fence_path(),
+                manifest_path(),
+                calibration_path(),
+                cam.clone(),
+            );
+            bopts.seed = 777;
+            bopts.scenenet_per_image = 1;
+            bopts.split_pupil_per_image = sp_n;
+            bopts.defocus2_per_image = 2;
+            bopts.defocus3_per_image = 2;
+            bopts.shard_version = ver;
+            bopts.min_free_pct = 0.5;
+            let mut brep = PipelineReport::new(cam_id, 0);
+            let cm = run_build(&bopts, &mut brep).expect("build");
+            run_verify(&VerifyOptions {
+                work_dir: work.clone(),
+                fence_path: fence_path(),
+                manifest_path: manifest_path(),
+                min_free_pct: 0.5,
+                allow_empty: false,
+                allow_missing_shards: false,
+            })
+            .expect("verify");
+            for e in &cm.shards {
+                let dst = snap_dir.join(&e.rel_path);
+                fs::create_dir_all(dst.parent().unwrap()).unwrap();
+                fs::copy(work.join(&e.rel_path), dst).unwrap();
+            }
+            cm
+        };
+
+        let d1 = td.path().join(format!("{cam_id}_v1"));
+        let d2 = td.path().join(format!("{cam_id}_v2"));
+        let cm1 = build_ver(ShardVersion::V1, &d1);
+        let cm2 = build_ver(ShardVersion::V2, &d2);
+        assert_eq!(cm1.shards.len(), cm2.shards.len());
+        assert_eq!(cm1.valid_mask_legend, ValidMask::legend());
+        assert_eq!(cm2.valid_mask_legend, ValidMask::legend_v2());
+
+        for (e1, e2) in cm1.shards.iter().zip(&cm2.shards) {
+            assert_eq!(e1.rel_path, e2.rel_path);
+            assert!(e1.shard_schema.is_none());
+            assert_eq!(e2.shard_schema.as_deref(), Some(SHARD_SCHEMA_V2));
+            let p1 = d1.join(&e1.rel_path);
+            let p2 = d2.join(&e2.rel_path);
+            assert_eq!(&fs::read(&p1).unwrap()[..8], SHARD_MAGIC);
+            assert_eq!(&fs::read(&p2).unwrap()[..8], SHARD_MAGIC_V2);
+            let (h1, _) = read_shard_header(&p1).unwrap();
+            let (h2, _) = read_shard_header(&p2).unwrap();
+            assert_eq!(h1.schema, SHARD_SCHEMA);
+            assert_eq!(h2.schema, SHARD_SCHEMA_V2);
+
+            // Every V1 obs & gt tensor must be byte-for-byte identical in V2!
+            for (name, desc1) in &h1.obs_tensors {
+                let desc2 = h2.obs_tensors.get(name).expect(name);
+                assert_eq!(
+                    read_tensor_bytes(&p1, &h1, desc1).unwrap(),
+                    read_tensor_bytes(&p2, &h2, desc2).unwrap(),
+                    "{cam_id} {:?} obs.{name} drifted between V1 and V2",
+                    e1.kind
+                );
+            }
+            for (name, desc1) in &h1.gt_tensors {
+                let desc2 = h2.gt_tensors.get(name).expect(name);
+                assert_eq!(
+                    read_tensor_bytes(&p1, &h1, desc1).unwrap(),
+                    read_tensor_bytes(&p2, &h2, desc2).unwrap(),
+                    "{cam_id} {:?} gt.{name} drifted between V1 and V2",
+                    e1.kind
+                );
+            }
+            for (name, desc1) in &h1.meta_tensors {
+                let b1 = read_tensor_bytes(&p1, &h1, desc1).unwrap();
+                let b2 = read_tensor_bytes(&p2, &h2, &h2.meta_tensors[name]).unwrap();
+                if name == "valid_mask" {
+                    for (c1, c2) in b1.as_chunks::<4>().0.iter().zip(b2.as_chunks::<4>().0) {
+                        let m1 = u32::from_le_bytes(*c1);
+                        let m2 = u32::from_le_bytes(*c2);
+                        assert_eq!(m1, m2 & v1_mask_bits);
+                    }
+                } else {
+                    assert_eq!(b1, b2, "{cam_id} meta.{name} drifted");
+                }
+            }
+
+            if !cam.has_phase_sensor() {
+                for name in h2.obs_tensors.keys() {
+                    assert!(!PHASE_OBS_TENSORS.contains(&name.as_str()), "{name}");
+                }
+            }
+
+            if e2.kind == ShardKind::SplitPupil {
+                let sc = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["scalar"]).unwrap();
+                let ss = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["stack_summary"]).unwrap();
+                let sf = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["stack_frame_meta"]).unwrap();
+                let lstk = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["left_stack"]).unwrap();
+                let rstk = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["right_stack"]).unwrap();
+                let lsum = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["left_sum"]).unwrap();
+                let pm = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["pair_meta"]).unwrap();
+                let f32_at = |b: &[u8], idx: usize| -> f32 {
+                    f32::from_le_bytes([b[idx * 4], b[idx * 4 + 1], b[idx * 4 + 2], b[idx * 4 + 3]])
+                };
+                let plane_u16 = 9 * 116;
+                let plane_bytes = plane_u16 * 2;
+                for i in 0..h2.num_samples {
+                    let ev = f32_at(&sc, i * 26);
+                    let k_req = f32_at(&ss, i * 8) as usize;
+                    let k_val = f32_at(&ss, i * 8 + 1) as usize;
+                    let flushed = f32_at(&ss, i * 8 + 2) > 0.5;
+                    let reuse0 = f32_at(&ss, i * 8 + 5) > 0.5;
+                    if k_req > 0 {
+                        assert_eq!(k_req, if ev <= 0.0 { 8 } else { 1 });
+                        assert!((1..=k_req).contains(&k_val));
+                    }
+                    for s in k_val..8 {
+                        let off = (i * 8 + s) * plane_bytes;
+                        assert!(lstk[off..off + plane_bytes].iter().all(|&x| x == 0));
+                        assert!(rstk[off..off + plane_bytes].iter().all(|&x| x == 0));
+                    }
+                    if k_val >= 2 {
+                        let o0 = (i * 8) * plane_bytes;
+                        let o1 = (i * 8 + 1) * plane_bytes;
+                        assert_ne!(
+                            &lstk[o0..o0 + plane_bytes],
+                            &lstk[o1..o1 + plane_bytes],
+                            "dark stack frames must have independent noise draws"
+                        );
+                        saw_dark_multi = true;
+                    }
+                    if reuse0 && k_val >= 1 {
+                        let o0 = (i * 8) * plane_bytes;
+                        for j in 0..plane_u16 {
+                            let q = u16::from_le_bytes([lstk[o0 + 2 * j], lstk[o0 + 2 * j + 1]]);
+                            let lo = (i * plane_u16 + j) * 4;
+                            let u = u32::from_le_bytes([
+                                lsum[lo],
+                                lsum[lo + 1],
+                                lsum[lo + 2],
+                                lsum[lo + 3],
+                            ]);
+                            assert_eq!(u32::from(q), u);
+                        }
+                        saw_slot0_reuse = true;
+                    }
+                    if flushed {
+                        assert!(k_val < k_req);
+                        let fslot = k_val - 1;
+                        let gx = f32_at(&sf, (i * 8 + fslot) * 5 + 2);
+                        let gy = f32_at(&sf, (i * 8 + fslot) * 5 + 3);
+                        assert!(
+                            gx.hypot(gy) > 0.14,
+                            "flush slot gyro must exceed 0.14 rad/s"
+                        );
+                        saw_pan_flush = true;
+                    }
+                    if f32_at(&pm, i * 12) > 0.5 {
+                        if f32_at(&pm, i * 12 + 7) > 0.5 {
+                            saw_prior_pair = true;
+                        } else {
+                            saw_fwd_pair = true;
+                        }
+                    }
+                }
+            }
+
+            if matches!(e2.kind, ShardKind::Defocus2 | ShardKind::Defocus3) {
+                assert_ne!(h2.valid_mask_and & ValidMask::NATIVE_ROI_DFD, 0);
+                assert_ne!(h2.valid_mask_and & ValidMask::SUBTILE_FG_GT, 0);
+                let stg = read_tensor_bytes(&p2, &h2, &h2.obs_tensors["subtile_dfd_seq"]).unwrap();
+                assert!(stg
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|c| f32::from_le_bytes(*c) > 0.0));
+            }
+        }
+
+        // Tampered magic (AFDSHD01 magic wrapping AFDSHD02 header) must fail closed.
+        if cam_id == "ref_compact_cdaf" {
+            let mut raw = fs::read(d2.join(&cm2.shards[0].rel_path)).unwrap();
+            raw[..8].copy_from_slice(SHARD_MAGIC);
+            let bad = td.path().join("bad_magic.afds");
+            fs::write(&bad, raw).unwrap();
+            assert!(read_shard_header(&bad).is_err());
+        }
+    }
+    assert!(saw_dark_multi, "expected EV<=0 multi-frame dark stack");
+    assert!(
+        saw_pan_flush,
+        "expected at least one gyro-pan flush in 56 rows"
+    );
+    assert!(
+        saw_prior_pair && saw_fwd_pair,
+        "expected both prior and fwd pairs"
+    );
+    assert!(
+        saw_slot0_reuse,
+        "expected slot0 photon reuse when stack_n == 1"
+    );
+}

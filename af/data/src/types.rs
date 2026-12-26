@@ -344,6 +344,18 @@ impl ValidMask {
     pub const HAS_STEP_PREV2: u32 = 1 << 16;
     /// On-S1 defocus target is well-posed (non-blank, in-range, non-degenerate).
     pub const DEFOCUS_TARGET: u32 = 1 << 17;
+    /// `AFDSHD02`: un-downsampled native-pixel linear DfD ROI crop + `4x4`
+    /// 4-octave sub-tile energy grid + nominal exposure metadata populated.
+    pub const NATIVE_ROI_DFD: u32 = 1 << 18;
+    /// `AFDSHD02`: causal `K <= 8` individual-frame multi-row L/R phase stack
+    /// (with gyro-pan flush metadata) populated.
+    pub const PHASE_STACK: u32 = 1 << 19;
+    /// `AFDSHD02`: causal 2-step `(p_0, p_1)` paired multi-row L/R phase
+    /// observation and observable-only `pair_meta` populated.
+    pub const PHASE_PAIR_2STEP: u32 = 1 << 20;
+    /// `AFDSHD02`: `4x4` sub-tile FG fraction/defocus and per-row FG fraction
+    /// ground-truth tensors populated (strictly in `gt`, never `obs`).
+    pub const SUBTILE_FG_GT: u32 = 1 << 21;
 
     #[inline]
     pub const fn empty() -> Self {
@@ -389,6 +401,17 @@ impl ValidMask {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v))
         .collect()
+    }
+
+    /// Legend embedded in `AFDSHD02` shard headers and v2 `corpus_manifest.json`
+    /// (strict superset of [`Self::legend`]).
+    pub fn legend_v2() -> BTreeMap<String, u32> {
+        let mut m = Self::legend();
+        m.insert("native_roi_dfd".to_string(), Self::NATIVE_ROI_DFD);
+        m.insert("phase_stack".to_string(), Self::PHASE_STACK);
+        m.insert("phase_pair_2step".to_string(), Self::PHASE_PAIR_2STEP);
+        m.insert("subtile_fg_gt".to_string(), Self::SUBTILE_FG_GT);
+        m
     }
 }
 

@@ -9,6 +9,7 @@ use gr_af_data::disk::{dir_size_bytes, remove_stale_parts};
 use gr_af_data::error::{DataError, DataResult};
 use gr_af_data::fetch::{run_fetch, FetchOptions};
 use gr_af_data::report::PipelineReport;
+use gr_af_data::shard::ShardVersion;
 use gr_af_data::verify::{run_verify, VerifyOptions};
 use std::collections::BTreeMap;
 use std::fs;
@@ -129,6 +130,11 @@ struct BuildArgs {
     defocus3_per_image: usize,
     #[arg(long, default_value = "")]
     shard_prefix: String,
+    /// Output shard format version: `1` (`AFDSHD01`, default) or `2` (`AFDSHD02`
+    /// superset with native-res linear DfD ROI, `4x4` 4-octave sub-tile grid,
+    /// `K <= 8` dark phase stack, and 2-step paired phase strips).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=2))]
+    shard_version: u8,
     /// Delete each `canonical/*.afdc` bundle right after its shards finalize.
     #[arg(long)]
     purge_canonical: bool,
@@ -290,6 +296,11 @@ fn make_build_opts(
     o.defocus2_per_image = b.defocus2_per_image;
     o.defocus3_per_image = b.defocus3_per_image;
     o.shard_prefix = b.shard_prefix.clone();
+    o.shard_version = if b.shard_version == 2 {
+        ShardVersion::V2
+    } else {
+        ShardVersion::V1
+    };
     o.min_free_pct = c.min_free_pct;
     o.purge_raw = purge_raw;
     o.purge_canonical = b.purge_canonical;

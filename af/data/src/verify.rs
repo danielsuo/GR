@@ -25,7 +25,7 @@ use crate::leakage::{
 use crate::phash::PerceptualHash;
 use crate::shard::{
     audit_obs_no_oracle, read_shard_header, read_tensor_bytes, CorpusManifest, DType,
-    MANIFEST_SCHEMA,
+    MANIFEST_SCHEMA, SHARD_SCHEMA, SHARD_SCHEMA_V2,
 };
 use crate::types::{CorpusSplit, ShardKind, SpdxLicense, ValidMask};
 use half::f16;
@@ -251,10 +251,12 @@ fn verify_one_shard(
         out.errors
             .push(format!("shard `{}` oracle: {e}", entry.rel_path));
     }
+    let expected_schema = entry.shard_schema.as_deref().unwrap_or(SHARD_SCHEMA);
     if hdr.num_samples != entry.num_samples
         || hdr.camera_id != entry.camera_id
         || hdr.kind != entry.kind
         || hdr.split != entry.split
+        || hdr.schema != expected_schema
     {
         out.errors.push(format!(
             "shard `{}` header/manifest mismatch",
@@ -649,6 +651,172 @@ fn verify_one_shard(
         }
     }
 
+    if hdr.schema == SHARD_SCHEMA_V2 {
+        let ns = hdr.num_samples;
+        let check_obs = |errs: &mut Vec<String>, name: &str, dt: DType, shape: &[usize]| match hdr
+            .obs_tensors
+            .get(name)
+        {
+            Some(d) if d.dtype == dt && d.shape.as_slice() == shape => {}
+            Some(d) => errs.push(format!(
+                "shard `{}` AFDSHD02 obs.{name} expected {dt:?} {shape:?}, got {:?} {:?}",
+                entry.rel_path, d.dtype, d.shape
+            )),
+            None => errs.push(format!(
+                "shard `{}` AFDSHD02 missing obs.{name}",
+                entry.rel_path
+            )),
+        };
+        let check_gt = |errs: &mut Vec<String>, name: &str, dt: DType, shape: &[usize]| match hdr
+            .gt_tensors
+            .get(name)
+        {
+            Some(d) if d.dtype == dt && d.shape.as_slice() == shape => {}
+            Some(d) => errs.push(format!(
+                "shard `{}` AFDSHD02 gt.{name} expected {dt:?} {shape:?}, got {:?} {:?}",
+                entry.rel_path, d.dtype, d.shape
+            )),
+            None => errs.push(format!(
+                "shard `{}` AFDSHD02 missing gt.{name}",
+                entry.rel_path
+            )),
+        };
+        match hdr.kind {
+            ShardKind::SplitPupil => {
+                check_obs(&mut out.errors, "left_stack", DType::U16, &[ns, 8, 9, 116]);
+                check_obs(&mut out.errors, "right_stack", DType::U16, &[ns, 8, 9, 116]);
+                check_obs(&mut out.errors, "stack_frame_meta", DType::F32, &[ns, 8, 5]);
+                check_obs(&mut out.errors, "stack_summary", DType::F32, &[ns, 8]);
+                check_obs(&mut out.errors, "pair_left_sum", DType::U32, &[ns, 9, 116]);
+                check_obs(&mut out.errors, "pair_right_sum", DType::U32, &[ns, 9, 116]);
+                check_obs(&mut out.errors, "pair_left_clip", DType::U32, &[ns, 9, 4]);
+                check_obs(&mut out.errors, "pair_right_clip", DType::U32, &[ns, 9, 4]);
+                check_obs(&mut out.errors, "pair_strip_meta", DType::U16, &[ns, 12]);
+                check_obs(&mut out.errors, "pair_zones", DType::F16, &[ns, 9, 10]);
+                check_obs(&mut out.errors, "pair_meta", DType::F32, &[ns, 12]);
+                check_gt(&mut out.errors, "fg_tiles16", DType::F16, &[ns, 4, 4]);
+                check_gt(&mut out.errors, "row_fg9", DType::F16, &[ns, 9]);
+                check_gt(&mut out.errors, "pair_opt_rel_pulse", DType::F32, &[ns]);
+                if let (Some(ssd), Some(sfd)) = (
+                    hdr.obs_tensors.get("stack_summary"),
+                    hdr.obs_tensors.get("stack_frame_meta"),
+                ) {
+                    if let (Ok(ssb), Ok(sfb)) = (
+                        read_tensor_bytes(&path, &hdr, ssd),
+                        read_tensor_bytes(&path, &hdr, sfd),
+                    ) {
+                        if ssb.len() == ns.saturating_mul(8 * 4)
+                            && sfb.len() == ns.saturating_mul(8 * 5 * 4)
+                        {
+                            for i in 0..ns {
+                                let sr = &ssb[i * 32..(i + 1) * 32];
+                                let k_req = f32::from_le_bytes([sr[0], sr[1], sr[2], sr[3]]);
+                                let k_val = f32::from_le_bytes([sr[4], sr[5], sr[6], sr[7]]);
+                                let ok_req = k_req == 0.0 || k_req == 1.0 || k_req == 8.0;
+                                let ok_val = if k_req == 0.0 {
+                                    k_val == 0.0
+                                } else {
+                                    (1.0..=k_req).contains(&k_val)
+                                };
+                                if !ok_req || !ok_val {
+                                    out.errors.push(format!(
+                                        "shard `{}` row {i} invalid stack_summary k_req={k_req} k_valid={k_val}",
+                                        entry.rel_path
+                                    ));
+                                    break;
+                                }
+                                let kv = k_val as usize;
+                                let mut bad_slot = false;
+                                for s in 0..8 {
+                                    let off = (i * 8 + s) * 20;
+                                    let vf = f32::from_le_bytes([
+                                        sfb[off],
+                                        sfb[off + 1],
+                                        sfb[off + 2],
+                                        sfb[off + 3],
+                                    ]);
+                                    if (s < kv && vf != 1.0) || (s >= kv && vf != 0.0) {
+                                        bad_slot = true;
+                                        break;
+                                    }
+                                }
+                                if bad_slot {
+                                    out.errors.push(format!(
+                                        "shard `{}` row {i} stack_frame_meta valid flags disagree with k_valid={kv}",
+                                        entry.rel_path
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ShardKind::Defocus2 | ShardKind::Defocus3 => {
+                let t = if hdr.kind == ShardKind::Defocus2 {
+                    2
+                } else {
+                    3
+                };
+                check_obs(
+                    &mut out.errors,
+                    "roi_native_seq",
+                    DType::F16,
+                    &[ns, t, 64, 64],
+                );
+                check_obs(
+                    &mut out.errors,
+                    "subtile_dfd_seq",
+                    DType::F32,
+                    &[ns, t, 4, 4, 16],
+                );
+                check_obs(&mut out.errors, "roi_exp_meta_seq", DType::F32, &[ns, t, 8]);
+                check_gt(&mut out.errors, "fg_tiles16", DType::F16, &[ns, 4, 4]);
+                check_gt(
+                    &mut out.errors,
+                    "tile_defocus_um16",
+                    DType::F32,
+                    &[ns, 4, 4],
+                );
+                check_gt(&mut out.errors, "row_fg9", DType::F16, &[ns, 9]);
+                if hdr.has_phase_sensor {
+                    check_obs(
+                        &mut out.errors,
+                        "phase_left_last",
+                        DType::U32,
+                        &[ns, 9, 116],
+                    );
+                    check_obs(
+                        &mut out.errors,
+                        "phase_right_last",
+                        DType::U32,
+                        &[ns, 9, 116],
+                    );
+                    check_obs(
+                        &mut out.errors,
+                        "phase_left_clip_last",
+                        DType::U32,
+                        &[ns, 9, 4],
+                    );
+                    check_obs(
+                        &mut out.errors,
+                        "phase_right_clip_last",
+                        DType::U32,
+                        &[ns, 9, 4],
+                    );
+                    check_obs(
+                        &mut out.errors,
+                        "phase_strip_meta_last",
+                        DType::U16,
+                        &[ns, 12],
+                    );
+                    check_obs(&mut out.errors, "phase_step_idx_last", DType::U8, &[ns]);
+                }
+            }
+            ShardKind::Scenenet | ShardKind::DualPixel => {}
+        }
+    }
+
     out.samples = hdr.num_samples as u64;
     out
 }
@@ -825,7 +993,17 @@ pub fn run_verify(opts: &VerifyOptions) -> DataResult<VerifyReport> {
         ));
     }
 
-    let legend: Vec<(String, u32)> = ValidMask::legend().into_iter().collect();
+    let has_v2 = cm
+        .shards
+        .iter()
+        .any(|e| e.shard_schema.as_deref() == Some(SHARD_SCHEMA_V2));
+    let legend: Vec<(String, u32)> = if has_v2 {
+        ValidMask::legend_v2()
+    } else {
+        ValidMask::legend()
+    }
+    .into_iter()
+    .collect();
     let results: Vec<ShardCheckOut> = cm
         .shards
         .par_iter()

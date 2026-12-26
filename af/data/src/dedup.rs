@@ -27,9 +27,9 @@ use crate::types::{CorpusSplit, DepthKind, SkipReason, SpdxLicense, ValidMask};
 use flate2::read::GzDecoder;
 use rayon::prelude::*;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -37,6 +37,294 @@ use zip::ZipArchive;
 
 const MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
 const BATCH_SIZE: usize = 256;
+const MAX_BATCH_BYTES: usize = 256 * 1024 * 1024;
+
+/// Deterministic memory/entry/spill budget for streaming out-of-order tar
+/// pairing (`ingest_tum_rgbd`, `ingest_cleargrasp`, `ingest_google_dpmvd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TarPairBudget {
+    /// Maximum number of pending raw blobs kept resident in RAM simultaneously.
+    pub max_mem_entries: usize,
+    /// Maximum total bytes of pending raw blobs kept resident in RAM.
+    pub max_mem_bytes: usize,
+    /// Hard cap on tracked pending pairing slots (RAM + spilled); oldest FIFO
+    /// slot is deterministically evicted once reached.
+    pub max_pending_slots: usize,
+    /// Hard cap on ephemeral append-only spill-file bytes per tar archive.
+    pub max_spill_bytes: u64,
+}
+
+impl Default for TarPairBudget {
+    fn default() -> Self {
+        Self {
+            max_mem_entries: 512,
+            max_mem_bytes: 256 * 1024 * 1024,
+            max_pending_slots: 200_000,
+            max_spill_bytes: 64 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// Summary counters recorded by [`BoundedBlobStore`] during tar pairing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TarSpillStats {
+    pub peak_mem_entries: usize,
+    pub peak_mem_bytes: usize,
+    pub spilled_blobs: u64,
+    pub spilled_bytes: u64,
+    pub rejected_over_spill: u64,
+    pub evicted_slots: u64,
+}
+
+static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// FIFO-bounded pending blob store that spills oldest resident blobs to a
+/// single ephemeral append-only `.part` file removed automatically on `Drop`.
+struct BoundedBlobStore {
+    spill_dir: PathBuf,
+    budget: TarPairBudget,
+    next_id: u64,
+    mem: HashMap<u64, Vec<u8>>,
+    mem_fifo: VecDeque<u64>,
+    mem_bytes: usize,
+    spilled: HashMap<u64, (u64, usize)>,
+    spill_file: Option<File>,
+    spill_path: Option<PathBuf>,
+    spill_len: u64,
+    stats: TarSpillStats,
+}
+
+impl BoundedBlobStore {
+    fn new(spill_dir: &Path, budget: TarPairBudget) -> Self {
+        Self {
+            spill_dir: spill_dir.to_path_buf(),
+            budget,
+            next_id: 1,
+            mem: HashMap::new(),
+            mem_fifo: VecDeque::new(),
+            mem_bytes: 0,
+            spilled: HashMap::new(),
+            spill_file: None,
+            spill_path: None,
+            spill_len: 0,
+            stats: TarSpillStats::default(),
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    fn write_spill(&mut self, id: u64, data: &[u8]) -> DataResult<bool> {
+        let len_u64 = data.len() as u64;
+        if self.spill_len.saturating_add(len_u64) > self.budget.max_spill_bytes {
+            self.stats.rejected_over_spill += 1;
+            return Ok(false);
+        }
+        if self.spill_file.is_none() {
+            fs::create_dir_all(&self.spill_dir).map_err(|e| DataError::io(&self.spill_dir, e))?;
+            let seq = SPILL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = self
+                .spill_dir
+                .join(format!("tar_spill_{}_{seq}.part", std::process::id()));
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .map_err(|e| DataError::io(&path, e))?;
+            self.spill_path = Some(path);
+            self.spill_file = Some(f);
+        }
+        let off = self.spill_len;
+        let path = self.spill_path.as_deref().unwrap_or(&self.spill_dir);
+        let f = self.spill_file.as_mut().expect("spill file initialized");
+        f.seek(SeekFrom::Start(off))
+            .map_err(|e| DataError::io(path, e))?;
+        f.write_all(data).map_err(|e| DataError::io(path, e))?;
+        self.spill_len = off + len_u64;
+        self.spilled.insert(id, (off, data.len()));
+        self.stats.spilled_blobs += 1;
+        self.stats.spilled_bytes = self.spill_len;
+        Ok(true)
+    }
+
+    fn spill_oldest(&mut self) -> DataResult<bool> {
+        while let Some(old_id) = self.mem_fifo.pop_front() {
+            if let Some(old_bytes) = self.mem.remove(&old_id) {
+                self.mem_bytes = self.mem_bytes.saturating_sub(old_bytes.len());
+                if self.write_spill(old_id, &old_bytes)? {
+                    return Ok(true);
+                }
+                // Spill cap reached: restore the older resident blob and reject the new one.
+                self.mem_bytes += old_bytes.len();
+                self.mem.insert(old_id, old_bytes);
+                self.mem_fifo.push_front(old_id);
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
+
+    fn compact_fifo_if_needed(&mut self) {
+        let limit = self.mem.len().saturating_mul(4).max(1024);
+        if self.mem_fifo.len() > limit {
+            self.mem_fifo.retain(|id| self.mem.contains_key(id));
+        }
+    }
+
+    /// Stores `bytes` while strictly preserving `mem.len() <= max_mem_entries`
+    /// and `mem_bytes <= max_mem_bytes`. Returns `Ok(None)` only if the spill
+    /// byte cap would be exceeded.
+    fn put(&mut self, bytes: Vec<u8>) -> DataResult<Option<u64>> {
+        let id = self.alloc_id();
+        if self.budget.max_mem_entries == 0 || bytes.len() > self.budget.max_mem_bytes {
+            return if self.write_spill(id, &bytes)? {
+                Ok(Some(id))
+            } else {
+                Ok(None)
+            };
+        }
+        while self.mem.len() >= self.budget.max_mem_entries
+            || self.mem_bytes.saturating_add(bytes.len()) > self.budget.max_mem_bytes
+        {
+            if !self.spill_oldest()? {
+                return Ok(None);
+            }
+        }
+        self.mem_bytes += bytes.len();
+        self.mem.insert(id, bytes);
+        self.mem_fifo.push_back(id);
+        self.stats.peak_mem_entries = self.stats.peak_mem_entries.max(self.mem.len());
+        self.stats.peak_mem_bytes = self.stats.peak_mem_bytes.max(self.mem_bytes);
+        self.compact_fifo_if_needed();
+        Ok(Some(id))
+    }
+
+    fn put_u16(&mut self, vals: &[u16]) -> DataResult<Option<u64>> {
+        let mut raw = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.put(raw)
+    }
+
+    fn replace(&mut self, slot: &mut Option<u64>, bytes: Vec<u8>) -> DataResult<()> {
+        if let Some(prev) = slot.take() {
+            self.remove(prev);
+        }
+        *slot = self.put(bytes)?;
+        Ok(())
+    }
+
+    fn replace_u16(&mut self, slot: &mut Option<u64>, vals: &[u16]) -> DataResult<()> {
+        if let Some(prev) = slot.take() {
+            self.remove(prev);
+        }
+        *slot = self.put_u16(vals)?;
+        Ok(())
+    }
+
+    fn read_spilled(&mut self, off: u64, len: usize) -> DataResult<Vec<u8>> {
+        let path = self.spill_path.as_deref().unwrap_or(&self.spill_dir);
+        let f = self.spill_file.as_mut().expect("spill file exists");
+        f.seek(SeekFrom::Start(off))
+            .map_err(|e| DataError::io(path, e))?;
+        let mut buf = vec![0u8; len];
+        f.read_exact(&mut buf).map_err(|e| DataError::io(path, e))?;
+        Ok(buf)
+    }
+
+    fn read(&mut self, id: u64) -> DataResult<Option<Vec<u8>>> {
+        if let Some(b) = self.mem.get(&id) {
+            return Ok(Some(b.clone()));
+        }
+        if let Some(&(off, len)) = self.spilled.get(&id) {
+            return self.read_spilled(off, len).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn take(&mut self, id: u64) -> DataResult<Option<Vec<u8>>> {
+        if let Some(b) = self.mem.remove(&id) {
+            self.mem_bytes = self.mem_bytes.saturating_sub(b.len());
+            self.compact_fifo_if_needed();
+            return Ok(Some(b));
+        }
+        if let Some((off, len)) = self.spilled.remove(&id) {
+            return self.read_spilled(off, len).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn take_opt(&mut self, id: Option<u64>) -> DataResult<Option<Vec<u8>>> {
+        match id {
+            Some(h) => self.take(h),
+            None => Ok(None),
+        }
+    }
+
+    fn take_u16_opt(&mut self, id: Option<u64>) -> DataResult<Option<Vec<u16>>> {
+        let Some(raw) = self.take_opt(id)? else {
+            return Ok(None);
+        };
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        for c in raw.as_chunks::<2>().0 {
+            out.push(u16::from_le_bytes(*c));
+        }
+        Ok(Some(out))
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(b) = self.mem.remove(&id) {
+            self.mem_bytes = self.mem_bytes.saturating_sub(b.len());
+            self.compact_fifo_if_needed();
+        } else {
+            self.spilled.remove(&id);
+        }
+    }
+}
+
+impl Drop for BoundedBlobStore {
+    fn drop(&mut self) {
+        self.spill_file.take();
+        if let Some(p) = self.spill_path.take() {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+/// Evicts the oldest live slot in FIFO order when `map.len() >= max_slots` and
+/// `key` is not already present, keeping the pending `HashMap` strictly bounded.
+fn evict_oldest_slot_if_full<V>(
+    map: &mut HashMap<String, V>,
+    fifo: &mut VecDeque<String>,
+    key: &str,
+    max_slots: usize,
+) -> Option<(String, V)> {
+    if map.contains_key(key) {
+        return None;
+    }
+    let cap = max_slots.max(1);
+    let mut evicted = None;
+    while map.len() >= cap {
+        let Some(old_key) = fifo.pop_front() else {
+            break;
+        };
+        if let Some(val) = map.remove(&old_key) {
+            evicted = Some((old_key, val));
+            break;
+        }
+    }
+    fifo.push_back(key.to_string());
+    let limit = map.len().saturating_mul(4).max(1024);
+    if fifo.len() > limit {
+        fifo.retain(|k| map.contains_key(k) || k == key);
+    }
+    evicted
+}
 
 #[derive(Debug, Clone)]
 pub struct DedupOptions {
@@ -57,6 +345,8 @@ pub struct DedupOptions {
     pub purge_raw: bool,
     pub strict: bool,
     pub allow_empty: bool,
+    /// Memory/entry/spill budget for streaming out-of-order tar pairing.
+    pub tar_pair_budget: TarPairBudget,
 }
 
 impl DedupOptions {
@@ -76,6 +366,7 @@ impl DedupOptions {
             purge_raw: false,
             strict: false,
             allow_empty: false,
+            tar_pair_budget: TarPairBudget::default(),
         }
     }
 }
@@ -152,6 +443,33 @@ struct RawCandidate {
     dp_left: Option<Vec<u16>>,
     dp_right: Option<Vec<u16>>,
     dp_conf: Option<Vec<u8>>,
+}
+
+impl RawCandidate {
+    fn approx_bytes(&self) -> usize {
+        let dep = match &self.depth {
+            DepthPayload::None => 0,
+            DepthPayload::TartanAirV2(b)
+            | DepthPayload::Exr(b)
+            | DepthPayload::F32Le(b)
+            | DepthPayload::Pfm(b)
+            | DepthPayload::DpmvdRel(b) => b.len(),
+            DepthPayload::PngU16 { bytes, .. } => bytes.len(),
+        };
+        let mask_len = |m: &MaskPayload| match m {
+            MaskPayload::None => 0,
+            MaskPayload::Ready(b) | MaskPayload::Png(b) => b.len(),
+            MaskPayload::PngUnion(vs) => vs.iter().map(Vec::len).sum(),
+        };
+        self.image.raw_bytes().len()
+            + dep
+            + mask_len(&self.fg)
+            + mask_len(&self.face)
+            + mask_len(&self.eye)
+            + self.dp_left.as_ref().map_or(0, |v| v.len() * 2)
+            + self.dp_right.as_ref().map_or(0, |v| v.len() * 2)
+            + self.dp_conf.as_ref().map_or(0, Vec::len)
+    }
 }
 
 struct ProcessedItem {
@@ -511,6 +829,7 @@ struct DedupSink<'a> {
     idx_writer: &'a mut BufWriter<File>,
     report: &'a mut PipelineReport,
     pending: Vec<RawCandidate>,
+    pending_bytes: usize,
     buf_recs: Vec<CanonicalRecord>,
     buf_idx: Vec<IndexEntry>,
     next_bundle: usize,
@@ -541,10 +860,11 @@ impl DedupSink<'_> {
         if self.at_limit() {
             return Ok(());
         }
+        self.pending_bytes = self.pending_bytes.saturating_add(cand.approx_bytes());
         self.pending.push(cand);
         let rem = self.max_frames.saturating_sub(self.accepted_here);
         let cap = BATCH_SIZE.min(rem.max(1).saturating_mul(2));
-        if self.pending.len() >= cap {
+        if self.pending.len() >= cap || self.pending_bytes >= MAX_BATCH_BYTES {
             self.flush_batch()?;
         }
         Ok(())
@@ -555,6 +875,7 @@ impl DedupSink<'_> {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
         let src = self.src;
         let fence = self.fence;
         let opts = self.opts;
@@ -999,8 +1320,10 @@ fn ingest_tum_rgbd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<()> {
             sink.skip(SkipReason::CorruptArchive, &seq, "tar header failed");
             continue;
         };
-        let mut rgbs: Vec<(f64, String, Vec<u8>)> = Vec::new();
-        let mut deps: Vec<(f64, Vec<u8>)> = Vec::new();
+        let mut store = BoundedBlobStore::new(sink.tmp_dir, sink.opts.tar_pair_budget);
+        let max_slots = sink.opts.tar_pair_budget.max_pending_slots.max(1);
+        let mut rgbs: VecDeque<(f64, String, u64)> = VecDeque::new();
+        let mut deps: VecDeque<(f64, u64)> = VecDeque::new();
         let mut rgb_seen = 0usize;
         for er in entries {
             let mut e = match er {
@@ -1021,24 +1344,45 @@ fn ingest_tum_rgbd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<()> {
                 let stem = ps.rsplit('/').next().unwrap_or("").trim_end_matches(".png");
                 if let Ok(ts) = stem.parse::<f64>() {
                     if let Ok(b) = read_limited(&mut e) {
-                        rgbs.push((ts, stem.to_string(), b));
+                        if rgbs.len() >= max_slots {
+                            if let Some((_, _, old_h)) = rgbs.pop_front() {
+                                store.remove(old_h);
+                                store.stats.evicted_slots += 1;
+                            }
+                        }
+                        if let Some(h) = store.put(b)? {
+                            rgbs.push_back((ts, stem.to_string(), h));
+                        }
                     }
                 }
             } else if ps.contains("/depth/") && ps.ends_with(".png") {
                 let stem = ps.rsplit('/').next().unwrap_or("").trim_end_matches(".png");
                 if let Ok(ts) = stem.parse::<f64>() {
                     if let Ok(b) = read_limited(&mut e) {
-                        deps.push((ts, b));
+                        if deps.len() >= max_slots {
+                            if let Some((_, old_h)) = deps.pop_front() {
+                                store.remove(old_h);
+                                store.stats.evicted_slots += 1;
+                            }
+                        }
+                        if let Some(h) = store.put(b)? {
+                            deps.push_back((ts, h));
+                        }
                     }
                 }
             }
         }
+        let mut rgbs: Vec<(f64, String, u64)> = rgbs.into();
+        let mut deps: Vec<(f64, u64)> = deps.into();
         rgbs.sort_by(|a, b| a.0.total_cmp(&b.0));
         deps.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (ts, stem, ib) in rgbs {
+        for (ts, stem, rgb_h) in rgbs {
             if sink.at_limit() {
                 break;
             }
+            let Some(ib) = store.take(rgb_h)? else {
+                continue;
+            };
             let depth = if deps.is_empty() {
                 DepthPayload::None
             } else {
@@ -1053,9 +1397,9 @@ fn ingest_tum_rgbd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<()> {
                     }
                 }
                 match best {
-                    Some((_, i)) => DepthPayload::PngU16 {
-                        bytes: deps[i].1.clone(),
-                        scale_m,
+                    Some((_, i)) => match store.read(deps[i].1)? {
+                        Some(bytes) => DepthPayload::PngU16 { bytes, scale_m },
+                        None => DepthPayload::None,
                     },
                     None => DepthPayload::None,
                 }
@@ -1084,6 +1428,146 @@ fn ingest_tum_rgbd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<()> {
     Ok(())
 }
 
+struct ClearGraspItem {
+    key: String,
+    group: String,
+    rgb: Vec<u8>,
+    dep: Option<Vec<u8>>,
+    mask: Option<Vec<u8>>,
+}
+
+/// Streams a ClearGrasp tar archive with a bounded pending-entry `HashMap` and
+/// spill-backed blob store. Returns `(stats, truncation_err)`; `on_item` returns
+/// `Ok(false)` to stop early once the caller reaches its frame cap.
+fn stream_cleargrasp_tar<R: Read, F>(
+    reader: R,
+    stride: usize,
+    spill_dir: &Path,
+    budget: TarPairBudget,
+    mut on_item: F,
+) -> DataResult<Option<(TarSpillStats, Option<String>)>>
+where
+    F: FnMut(ClearGraspItem) -> DataResult<bool>,
+{
+    #[derive(Default)]
+    struct Slot {
+        group: String,
+        rgb: Option<u64>,
+        dep: Option<u64>,
+        mask: Option<u64>,
+    }
+    fn emit_slot<F>(
+        key: String,
+        slot: Slot,
+        store: &mut BoundedBlobStore,
+        on_item: &mut F,
+    ) -> DataResult<bool>
+    where
+        F: FnMut(ClearGraspItem) -> DataResult<bool>,
+    {
+        let rgb = store.take_opt(slot.rgb)?;
+        let dep = store.take_opt(slot.dep)?;
+        let mask = store.take_opt(slot.mask)?;
+        if let Some(rgb) = rgb {
+            return on_item(ClearGraspItem {
+                key,
+                group: slot.group,
+                rgb,
+                dep,
+                mask,
+            });
+        }
+        Ok(true)
+    }
+
+    let mut arch = tar::Archive::new(reader);
+    let Ok(entries) = arch.entries() else {
+        return Ok(None);
+    };
+    let mut store = BoundedBlobStore::new(spill_dir, budget);
+    let mut pending: HashMap<String, Slot> = HashMap::new();
+    let mut fifo: VecDeque<String> = VecDeque::new();
+    let mut trunc_err = None;
+    let mut keep_going = true;
+    for er in entries {
+        if !keep_going {
+            break;
+        }
+        let mut e = match er {
+            Ok(e) => e,
+            Err(err) => {
+                trunc_err = Some(err.to_string());
+                break;
+            }
+        };
+        let Ok(p) = e.path() else { continue };
+        let ps = p.to_string_lossy().to_string();
+        let file = ps.rsplit('/').next().unwrap_or("");
+        let kind = if file.ends_with("-rgb.jpg") || file.ends_with("-transparent-rgb-img.jpg") {
+            0
+        } else if file.ends_with("-depth-rectified.exr") || file.ends_with("-opaque-depth-img.exr")
+        {
+            1
+        } else if file.ends_with("-segmentation-mask.png") || file.ends_with("-mask.png") {
+            2
+        } else {
+            continue;
+        };
+        let Some((fid, _)) = file.split_once('-') else {
+            continue;
+        };
+        if let Ok(num) = fid.parse::<usize>() {
+            if !num.is_multiple_of(stride) {
+                continue;
+            }
+        }
+        let parts: Vec<&str> = ps.split('/').collect();
+        let group = if parts.len() >= 3 {
+            format!("{}/{}", parts[1], parts[2])
+        } else {
+            "cleargrasp".to_string()
+        };
+        let key = format!("{group}/{fid}");
+        let Ok(b) = read_limited(&mut e) else {
+            continue;
+        };
+        if let Some((ev_k, ev_slot)) =
+            evict_oldest_slot_if_full(&mut pending, &mut fifo, &key, budget.max_pending_slots)
+        {
+            store.stats.evicted_slots += 1;
+            keep_going = emit_slot(ev_k, ev_slot, &mut store, &mut on_item)?;
+            if !keep_going {
+                break;
+            }
+        }
+        let sl = pending.entry(key.clone()).or_default();
+        sl.group = group;
+        match kind {
+            0 => store.replace(&mut sl.rgb, b)?,
+            1 => store.replace(&mut sl.dep, b)?,
+            _ => store.replace(&mut sl.mask, b)?,
+        }
+        if sl.rgb.is_some() && sl.dep.is_some() && sl.mask.is_some() {
+            if let Some(done) = pending.remove(&key) {
+                keep_going = emit_slot(key, done, &mut store, &mut on_item)?;
+            }
+        }
+    }
+    if keep_going {
+        let mut keys: Vec<String> = pending.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let Some(done) = pending.remove(&key) else {
+                continue;
+            };
+            if !emit_slot(key, done, &mut store, &mut on_item)? {
+                break;
+            }
+        }
+    }
+    Ok(Some((store.stats, trunc_err)))
+}
+
 fn ingest_cleargrasp(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<()> {
     let tars: Vec<PathBuf> = list_files_recursive(raw_dir)
         .into_iter()
@@ -1098,133 +1582,63 @@ fn ingest_cleargrasp(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<()>
         return Ok(());
     }
     let stride = sink.src.frame_stride.max(1);
+    let budget = sink.opts.tar_pair_budget;
+    let tmp_dir = sink.tmp_dir.to_path_buf();
     for tp in tars {
         if sink.at_limit() {
             break;
         }
         let Ok(f) = File::open(&tp) else { continue };
-        let mut arch = tar::Archive::new(BufReader::with_capacity(1 << 20, f));
-        let Ok(entries) = arch.entries() else {
-            sink.skip(SkipReason::CorruptArchive, &tp.display().to_string(), "tar");
-            continue;
-        };
-        #[derive(Default)]
-        struct Slot {
-            group: String,
-            rgb: Option<Vec<u8>>,
-            dep: Option<Vec<u8>>,
-            mask: Option<Vec<u8>>,
-        }
-        let mut pending: HashMap<String, Slot> = HashMap::new();
-        for er in entries {
-            if sink.at_limit() {
-                break;
-            }
-            let mut e = match er {
-                Ok(e) => e,
-                Err(err) => {
+        let res = stream_cleargrasp_tar(
+            BufReader::with_capacity(1 << 20, f),
+            stride,
+            &tmp_dir,
+            budget,
+            |item| {
+                sink.push(RawCandidate {
+                    image_id: item.key,
+                    group_id: item.group,
+                    spdx: sink.src.spdx,
+                    source_url: None,
+                    landing_url: None,
+                    author: None,
+                    author_profile_url: None,
+                    flickr_photo_id: None,
+                    exif: ExifMeta::default(),
+                    image: ImagePayload::Srgb(item.rgb),
+                    depth: item.dep.map_or(DepthPayload::None, DepthPayload::Exr),
+                    fg: item.mask.map_or(MaskPayload::None, MaskPayload::Png),
+                    face: MaskPayload::None,
+                    eye: MaskPayload::None,
+                    dp_left: None,
+                    dp_right: None,
+                    dp_conf: None,
+                })?;
+                Ok(!sink.at_limit())
+            },
+        )?;
+        match res {
+            None => sink.skip(SkipReason::CorruptArchive, &tp.display().to_string(), "tar"),
+            Some((stats, trunc)) => {
+                if let Some(err) = trunc {
                     sink.skip(
                         SkipReason::TruncatedArchive,
                         &tp.display().to_string(),
-                        &err.to_string(),
+                        &err,
                     );
-                    break;
                 }
-            };
-            let Ok(p) = e.path() else { continue };
-            let ps = p.to_string_lossy().to_string();
-            let file = ps.rsplit('/').next().unwrap_or("");
-            let kind = if file.ends_with("-rgb.jpg") || file.ends_with("-transparent-rgb-img.jpg") {
-                0
-            } else if file.ends_with("-depth-rectified.exr")
-                || file.ends_with("-opaque-depth-img.exr")
-            {
-                1
-            } else if file.ends_with("-segmentation-mask.png") || file.ends_with("-mask.png") {
-                2
-            } else {
-                continue;
-            };
-            let Some((fid, _)) = file.split_once('-') else {
-                continue;
-            };
-            if let Ok(num) = fid.parse::<usize>() {
-                if !num.is_multiple_of(stride) {
-                    continue;
+                if stats.spilled_blobs > 0 || stats.evicted_slots > 0 {
+                    eprintln!(
+                        "[dedup] cleargrasp {} peak_mem={}B/{} spilled={} ({}B) evicted={}",
+                        tp.file_name().and_then(|s| s.to_str()).unwrap_or("tar"),
+                        stats.peak_mem_bytes,
+                        stats.peak_mem_entries,
+                        stats.spilled_blobs,
+                        stats.spilled_bytes,
+                        stats.evicted_slots,
+                    );
                 }
             }
-            let parts: Vec<&str> = ps.split('/').collect();
-            let group = if parts.len() >= 3 {
-                format!("{}/{}", parts[1], parts[2])
-            } else {
-                "cleargrasp".to_string()
-            };
-            let key = format!("{group}/{fid}");
-            let Ok(b) = read_limited(&mut e) else {
-                continue;
-            };
-            let sl = pending.entry(key.clone()).or_default();
-            sl.group = group;
-            match kind {
-                0 => sl.rgb = Some(b),
-                1 => sl.dep = Some(b),
-                _ => sl.mask = Some(b),
-            }
-            if sl.rgb.is_some() && sl.dep.is_some() && sl.mask.is_some() {
-                if let Some(done) = pending.remove(&key) {
-                    if let Some(rgb) = done.rgb {
-                        sink.push(RawCandidate {
-                            image_id: key,
-                            group_id: done.group,
-                            spdx: sink.src.spdx,
-                            source_url: None,
-                            landing_url: None,
-                            author: None,
-                            author_profile_url: None,
-                            flickr_photo_id: None,
-                            exif: ExifMeta::default(),
-                            image: ImagePayload::Srgb(rgb),
-                            depth: done.dep.map_or(DepthPayload::None, DepthPayload::Exr),
-                            fg: done.mask.map_or(MaskPayload::None, MaskPayload::Png),
-                            face: MaskPayload::None,
-                            eye: MaskPayload::None,
-                            dp_left: None,
-                            dp_right: None,
-                            dp_conf: None,
-                        })?;
-                    }
-                }
-            }
-        }
-        let mut keys: Vec<String> = pending.keys().cloned().collect();
-        keys.sort();
-        for key in keys {
-            if sink.at_limit() {
-                break;
-            }
-            let Some(done) = pending.remove(&key) else {
-                continue;
-            };
-            let Some(rgb) = done.rgb else { continue };
-            sink.push(RawCandidate {
-                image_id: key,
-                group_id: done.group,
-                spdx: sink.src.spdx,
-                source_url: None,
-                landing_url: None,
-                author: None,
-                author_profile_url: None,
-                flickr_photo_id: None,
-                exif: ExifMeta::default(),
-                image: ImagePayload::Srgb(rgb),
-                depth: done.dep.map_or(DepthPayload::None, DepthPayload::Exr),
-                fg: done.mask.map_or(MaskPayload::None, MaskPayload::Png),
-                face: MaskPayload::None,
-                eye: MaskPayload::None,
-                dp_left: None,
-                dp_right: None,
-                dp_conf: None,
-            })?;
         }
     }
     Ok(())
@@ -1532,12 +1946,50 @@ fn ingest_google_dpmvd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<(
     #[derive(Default)]
     struct DpSlot {
         cap: String,
-        rgb: Option<Vec<u8>>,
-        left: Option<Vec<u16>>,
-        right: Option<Vec<u16>>,
-        dep: Option<Vec<u8>>,
-        conf: Option<Vec<u8>>,
+        rgb: Option<u64>,
+        left: Option<u64>,
+        right: Option<u64>,
+        dep: Option<u64>,
+        conf: Option<u64>,
     }
+    fn emit_dp_slot(
+        key: String,
+        d: DpSlot,
+        store: &mut BoundedBlobStore,
+        sink: &mut DedupSink<'_>,
+    ) -> DataResult<()> {
+        let rgb = store.take_opt(d.rgb)?;
+        let left = store.take_u16_opt(d.left)?;
+        let right = store.take_u16_opt(d.right)?;
+        let dep = store.take_opt(d.dep)?;
+        let conf = store.take_opt(d.conf)?;
+        match (rgb, left, right) {
+            (Some(rgb), Some(l), Some(r)) => sink.push(RawCandidate {
+                image_id: key,
+                group_id: d.cap,
+                spdx: sink.src.spdx,
+                source_url: None,
+                landing_url: None,
+                author: None,
+                author_profile_url: None,
+                flickr_photo_id: None,
+                exif: ExifMeta::default(),
+                image: ImagePayload::Srgb(rgb),
+                depth: dep.map_or(DepthPayload::None, DepthPayload::DpmvdRel),
+                fg: MaskPayload::None,
+                face: MaskPayload::None,
+                eye: MaskPayload::None,
+                dp_left: Some(l),
+                dp_right: Some(r),
+                dp_conf: conf,
+            }),
+            _ => {
+                sink.skip(SkipReason::UnpairedDualPixel, &key, "missing L/R/RGB");
+                Ok(())
+            }
+        }
+    }
+    let budget = sink.opts.tar_pair_budget;
     for tp in tgzs {
         if sink.at_limit() {
             break;
@@ -1548,7 +2000,9 @@ fn ingest_google_dpmvd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<(
             sink.skip(SkipReason::CorruptArchive, &tp.display().to_string(), "tar");
             continue;
         };
+        let mut store = BoundedBlobStore::new(sink.tmp_dir, budget);
         let mut slots: HashMap<String, DpSlot> = HashMap::new();
+        let mut fifo: VecDeque<String> = VecDeque::new();
         for er in entries {
             if sink.at_limit() {
                 break;
@@ -1620,14 +2074,35 @@ fn ingest_google_dpmvd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<(
                 continue;
             };
             let key = format!("{cap}/{view}");
+            if let Some((ev_k, ev_slot)) =
+                evict_oldest_slot_if_full(&mut slots, &mut fifo, &key, budget.max_pending_slots)
+            {
+                store.stats.evicted_slots += 1;
+                emit_dp_slot(ev_k, ev_slot, &mut store, sink)?;
+                if sink.at_limit() {
+                    break;
+                }
+            }
             let sl = slots.entry(key.clone()).or_default();
             sl.cap = cap.to_string();
             match kind {
-                0 => sl.rgb = Some(b),
-                1 => sl.left = decode_gray_u16(&b, DP_W, DP_H).ok(),
-                2 => sl.right = decode_gray_u16(&b, DP_W, DP_H).ok(),
-                3 => sl.dep = Some(b),
-                _ => sl.conf = decode_conf_exr_u8(&b, DP_W, DP_H),
+                0 => store.replace(&mut sl.rgb, b)?,
+                1 => {
+                    if let Ok(v) = decode_gray_u16(&b, DP_W, DP_H) {
+                        store.replace_u16(&mut sl.left, &v)?;
+                    }
+                }
+                2 => {
+                    if let Ok(v) = decode_gray_u16(&b, DP_W, DP_H) {
+                        store.replace_u16(&mut sl.right, &v)?;
+                    }
+                }
+                3 => store.replace(&mut sl.dep, b)?,
+                _ => {
+                    if let Some(v) = decode_conf_exr_u8(&b, DP_W, DP_H) {
+                        store.replace(&mut sl.conf, v)?;
+                    }
+                }
             }
             if sl.rgb.is_some()
                 && sl.left.is_some()
@@ -1636,27 +2111,7 @@ fn ingest_google_dpmvd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<(
                 && sl.conf.is_some()
             {
                 if let Some(d) = slots.remove(&key) {
-                    if let Some(rgb) = d.rgb {
-                        sink.push(RawCandidate {
-                            image_id: key,
-                            group_id: d.cap,
-                            spdx: sink.src.spdx,
-                            source_url: None,
-                            landing_url: None,
-                            author: None,
-                            author_profile_url: None,
-                            flickr_photo_id: None,
-                            exif: ExifMeta::default(),
-                            image: ImagePayload::Srgb(rgb),
-                            depth: d.dep.map_or(DepthPayload::None, DepthPayload::DpmvdRel),
-                            fg: MaskPayload::None,
-                            face: MaskPayload::None,
-                            eye: MaskPayload::None,
-                            dp_left: d.left,
-                            dp_right: d.right,
-                            dp_conf: d.conf,
-                        })?;
-                    }
+                    emit_dp_slot(key, d, &mut store, sink)?;
                 }
             }
         }
@@ -1669,30 +2124,18 @@ fn ingest_google_dpmvd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<(
             let Some(d) = slots.remove(&key) else {
                 continue;
             };
-            match (d.rgb, d.left, d.right) {
-                (Some(rgb), Some(l), Some(r)) => {
-                    sink.push(RawCandidate {
-                        image_id: key,
-                        group_id: d.cap,
-                        spdx: sink.src.spdx,
-                        source_url: None,
-                        landing_url: None,
-                        author: None,
-                        author_profile_url: None,
-                        flickr_photo_id: None,
-                        exif: ExifMeta::default(),
-                        image: ImagePayload::Srgb(rgb),
-                        depth: d.dep.map_or(DepthPayload::None, DepthPayload::DpmvdRel),
-                        fg: MaskPayload::None,
-                        face: MaskPayload::None,
-                        eye: MaskPayload::None,
-                        dp_left: Some(l),
-                        dp_right: Some(r),
-                        dp_conf: d.conf,
-                    })?;
-                }
-                _ => sink.skip(SkipReason::UnpairedDualPixel, &key, "missing L/R/RGB"),
-            }
+            emit_dp_slot(key, d, &mut store, sink)?;
+        }
+        if store.stats.spilled_blobs > 0 || store.stats.evicted_slots > 0 {
+            eprintln!(
+                "[dedup] dpmvd {} peak_mem={}B/{} spilled={} ({}B) evicted={}",
+                tp.file_name().and_then(|s| s.to_str()).unwrap_or("tgz"),
+                store.stats.peak_mem_bytes,
+                store.stats.peak_mem_entries,
+                store.stats.spilled_blobs,
+                store.stats.spilled_bytes,
+                store.stats.evicted_slots,
+            );
         }
     }
     Ok(())
@@ -2673,6 +3116,7 @@ pub fn run_dedup(
             idx_writer: &mut idx_writer,
             report,
             pending: Vec::with_capacity(BATCH_SIZE),
+            pending_bytes: 0,
             buf_recs: Vec::new(),
             buf_idx: Vec::new(),
             next_bundle,
@@ -2735,4 +3179,156 @@ pub fn run_dedup(
         return Err(DataError::EmptyOutput { stage: "dedup" });
     }
     Ok(total_indexed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn append_tar_bytes(builder: &mut tar::Builder<Vec<u8>>, path: &str, data: &[u8]) {
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder.append_data(&mut hdr, path, data).unwrap();
+    }
+
+    #[test]
+    fn bounded_blob_store_enforces_entry_byte_and_spill_caps_and_cleans_up() {
+        let td = tempfile::tempdir().unwrap();
+        let budget = TarPairBudget {
+            max_mem_entries: 2,
+            max_mem_bytes: 1024,
+            max_pending_slots: 16,
+            max_spill_bytes: 4096,
+        };
+        let spill_path;
+        {
+            let mut store = BoundedBlobStore::new(td.path(), budget);
+            let h0 = store.put(vec![0x11; 600]).unwrap().unwrap();
+            let h1 = store.put(vec![0x22; 600]).unwrap().unwrap(); // forces h0 spill (byte cap)
+            let h2 = store.put(vec![0x33; 100]).unwrap().unwrap(); // 2 in RAM: h1+h2 = 700B
+            let h3 = store.put(vec![0x44; 100]).unwrap().unwrap(); // forces h1 spill (entry cap)
+            let h_big = store.put(vec![0x55; 1500]).unwrap().unwrap(); // > max_mem_bytes -> direct spill
+            let u16_src: Vec<u16> = (0u16..64).map(|i| i * 1009).collect();
+            let mut h_u16 = None;
+            store.replace_u16(&mut h_u16, &u16_src).unwrap();
+            // Over-spill single blob rejected cleanly without exceeding budget.
+            assert!(store.put(vec![0x99; 4096]).unwrap().is_none());
+            assert_eq!(store.stats.rejected_over_spill, 1);
+            assert!(store.stats.peak_mem_entries <= 2);
+            assert!(store.stats.peak_mem_bytes <= 1024);
+            assert!(store.stats.spilled_bytes <= 4096);
+            assert!(store.stats.spilled_blobs >= 3);
+            spill_path = store.spill_path.clone().expect("spill file created");
+            assert!(spill_path.exists());
+
+            // Non-consuming read + consuming take preserve exact bytes.
+            assert_eq!(store.read(h0).unwrap().unwrap(), vec![0x11; 600]);
+            assert_eq!(store.take(h0).unwrap().unwrap(), vec![0x11; 600]);
+            assert!(store.take(h0).unwrap().is_none());
+            assert_eq!(store.take(h1).unwrap().unwrap(), vec![0x22; 600]);
+            assert_eq!(store.take(h2).unwrap().unwrap(), vec![0x33; 100]);
+            assert_eq!(store.take(h3).unwrap().unwrap(), vec![0x44; 100]);
+            assert_eq!(store.take(h_big).unwrap().unwrap(), vec![0x55; 1500]);
+            assert_eq!(store.take_u16_opt(h_u16).unwrap().unwrap(), u16_src);
+            assert_eq!(store.mem_bytes, 0);
+            assert!(store.mem.is_empty());
+            assert!(store.spilled.is_empty());
+        }
+        assert!(!spill_path.exists(), "spill file must be removed on Drop");
+    }
+
+    #[test]
+    fn out_of_order_cleargrasp_tar_pairs_losslessly_within_budget_and_evicts_fifo() {
+        let mut tb = tar::Builder::new(Vec::new());
+        let n = 12usize;
+        // Directory-grouped worst case: all RGBs first, then all depths reversed, then all masks.
+        for i in 0..n {
+            append_tar_bytes(
+                &mut tb,
+                &format!("cg/val/scene_a/rgb-imgs/{i:06}-rgb.jpg"),
+                &vec![(i + 1) as u8; 512],
+            );
+        }
+        for i in (0..n).rev() {
+            append_tar_bytes(
+                &mut tb,
+                &format!("cg/val/scene_a/depth-imgs/{i:06}-depth-rectified.exr"),
+                &vec![(i + 50) as u8; 512],
+            );
+        }
+        for i in 0..n {
+            append_tar_bytes(
+                &mut tb,
+                &format!("cg/val/scene_a/masks/{i:06}-segmentation-mask.png"),
+                &vec![(i + 100) as u8; 256],
+            );
+        }
+        let tar_bytes = tb.into_inner().unwrap();
+
+        let td = tempfile::tempdir().unwrap();
+        let budget = TarPairBudget {
+            max_mem_entries: 3,
+            max_mem_bytes: 1024,
+            max_pending_slots: 32,
+            max_spill_bytes: 1 << 20,
+        };
+        let mut got: BTreeMap<String, ClearGraspItem> = BTreeMap::new();
+        let (stats, trunc) =
+            stream_cleargrasp_tar(Cursor::new(&tar_bytes), 1, td.path(), budget, |item| {
+                got.insert(item.key.clone(), item);
+                Ok(true)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(trunc.is_none());
+        assert!(stats.peak_mem_entries <= 3);
+        assert!(stats.peak_mem_bytes <= 1024);
+        assert!(stats.spilled_blobs >= 10);
+        assert_eq!(stats.evicted_slots, 0);
+        assert_eq!(got.len(), n);
+        for i in 0..n {
+            let k = format!("val/scene_a/{i:06}");
+            let it = &got[&k];
+            assert_eq!(it.rgb, vec![(i + 1) as u8; 512]);
+            assert_eq!(
+                it.dep.as_deref(),
+                Some(vec![(i + 50) as u8; 512].as_slice())
+            );
+            assert_eq!(
+                it.mask.as_deref(),
+                Some(vec![(i + 100) as u8; 256].as_slice())
+            );
+        }
+        assert_eq!(fs::read_dir(td.path()).unwrap().count(), 0);
+
+        // Tight slot cap: deterministically evicts oldest FIFO keys (0..8) before depths arrive.
+        let tight = TarPairBudget {
+            max_mem_entries: 2,
+            max_mem_bytes: 1024,
+            max_pending_slots: 4,
+            max_spill_bytes: 1 << 20,
+        };
+        let mut order = Vec::new();
+        let (tstats, ttrunc) =
+            stream_cleargrasp_tar(Cursor::new(&tar_bytes), 1, td.path(), tight, |item| {
+                order.push((item.key, item.dep.is_some()));
+                Ok(true)
+            })
+            .unwrap()
+            .unwrap();
+        assert!(ttrunc.is_none());
+        assert!(tstats.peak_mem_entries <= 2);
+        assert!(tstats.peak_mem_bytes <= 1024);
+        assert!(tstats.evicted_slots >= 8);
+        let first_eight: Vec<String> = order.iter().take(8).map(|(k, _)| k.clone()).collect();
+        let expected: Vec<String> = (0..8).map(|i| format!("val/scene_a/{i:06}")).collect();
+        assert_eq!(first_eight, expected);
+        assert!(order.iter().take(8).all(|(_, has_dep)| !has_dep));
+        // Last 4 RGBs (8..12) stayed in the 4-slot window and matched their reversed depths!
+        assert!(order.iter().skip(8).all(|(_, has_dep)| *has_dep));
+        assert_eq!(fs::read_dir(td.path()).unwrap().count(), 0);
+    }
 }

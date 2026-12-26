@@ -31,8 +31,8 @@ use crate::error::{DataError, DataResult};
 use crate::leakage::LeakageFence;
 use crate::report::{PipelineReport, SkipEvent};
 use crate::shard::{
-    read_shard_header, write_shard, CorpusManifest, RawTensor, ShardManifestEntry, ShardWriteSpec,
-    TensorGroup, MANIFEST_SCHEMA,
+    read_shard_header, write_shard_version, CorpusManifest, RawTensor, ShardManifestEntry,
+    ShardVersion, ShardWriteSpec, TensorGroup, MANIFEST_SCHEMA,
 };
 use crate::types::{regime, CorpusSplit, DepthKind, ShardKind, SkipReason, ValidMask};
 use gr_af_core::profiles::ricoh_gr4;
@@ -44,12 +44,14 @@ use gr_sim_camera::gr4_plant::{
     gr4_coc_um, gr4_mode_exposures, gr4_regime_roi_bbox_norm, render_gr4_frame_2d,
     render_gr4_pdaf_strips_2d, sample_gr4_frame_2d_with_ring, Gr4MultiRatePlant, Gr4PlantInit,
     Gr4PlantTolerance, Gr4Readout2dParams, PlantRealism, ZafWave2dRing,
+    ZAF_RING_PAN_INVALIDATE_RAD_S,
 };
 use gr_sim_camera::{
     compute_cdaf_2d, correlate_1d_rows, inpaint_invalid, roi_tile_centers_norm,
     split_pupil_k_pd_um_per_px, CachedPatchRenderer, CalibratedExposure, CorrelationMode,
     LayeredScenePatch, NoiselessFrame, PatchGeometry, PdafZoneInput, ReadNoiseMode, ReadoutScratch,
-    SensorNoiseCalibration, SimRng, DEFAULT_EV_LADDER,
+    SensorNoiseCalibration, SimRng, ADC_CLIP_THRESHOLD, DEFAULT_EV_LADDER,
+    PDAF_HALF_PUPIL_THROUGHPUT,
 };
 use gr_sim_world::{
     apply_specular_boost, fnv1a_64, linear_to_srgb_u8, srgb_u8_to_linear,
@@ -80,6 +82,18 @@ pub const YCC_HI_H: usize = 128;
 pub const YCC_LO_W: usize = 128;
 pub const YCC_LO_H: usize = 96;
 
+// `AFDSHD02` additive observation dimensions (strict superset of `AFDSHD01`).
+pub const NATIVE_ROI_W: usize = 64;
+pub const NATIVE_ROI_H: usize = 64;
+pub const SUBTILE_GRID: usize = 4;
+pub const SUBTILE_CH: usize = 16; // 4 octaves * (brenner, lap, tenengrad) + 4 tile stats
+pub const ROI_EXP_META_DIM: usize = 8;
+pub const PHASE_STACK_MAX_K: usize = 8;
+pub const STACK_FRAME_META_DIM: usize = 5;
+pub const STACK_SUMMARY_DIM: usize = 8;
+pub const PAIR_META_DIM: usize = 12;
+const DARK_STACK_PAN_PROB: f64 = 0.12;
+
 const APERTURE_STOPS: [f64; 7] = [1.8, 2.0, 2.8, 4.0, 5.6, 8.0, 11.0];
 
 #[derive(Debug, Clone)]
@@ -96,6 +110,7 @@ pub struct BuildOptions {
     pub defocus2_per_image: usize,
     pub defocus3_per_image: usize,
     pub shard_prefix: String,
+    pub shard_version: ShardVersion,
     pub min_free_pct: f64,
     pub purge_raw: bool,
     pub purge_canonical: bool,
@@ -124,6 +139,7 @@ impl BuildOptions {
             defocus2_per_image: 1,
             defocus3_per_image: 1,
             shard_prefix: String::new(),
+            shard_version: ShardVersion::V1,
             min_free_pct: 20.0,
             purge_raw: false,
             purge_canonical: false,
@@ -504,6 +520,9 @@ struct PatchCrop {
     bg_rel_pulse: f64,
     is_bimodal: bool,
     fg_tiles9: [f32; 9],
+    fg_tiles16: [f32; SUBTILE_GRID * SUBTILE_GRID],
+    tile_rel_pulse16: [f64; SUBTILE_GRID * SUBTILE_GRID],
+    row_fg9: [f32; STRIP_ROWS],
     used_synth_surface: bool,
     low_contrast: bool,
     horizontal_only: bool,
@@ -717,6 +736,65 @@ fn extract_patch_crop(ctx: &CropCtx<'_>, rng: &mut SimRng) -> PatchCrop {
         }
     }
 
+    // `AFDSHD02` 4x4 GT foreground tile fraction + median tile rel pulse, and
+    // per-PDAF-row GT foreground fraction (strictly stored in `gt`, NEVER `obs`;
+    // zero RNG draws so `AFDSHD01` stays bit-identical).
+    let mut fg_tiles16 = [0.0f32; SUBTILE_GRID * SUBTILE_GRID];
+    let mut tile_rel_pulse16 = [0.0f64; SUBTILE_GRID * SUBTILE_GRID];
+    let mut tile_depths = Vec::with_capacity((rw / SUBTILE_GRID + 1) * (rh / SUBTILE_GRID + 1));
+    for ty in 0..SUBTILE_GRID {
+        let r0 = py + (ty * rh) / SUBTILE_GRID;
+        let r1 = py + ((ty + 1) * rh) / SUBTILE_GRID;
+        for tx in 0..SUBTILE_GRID {
+            let c0 = px + (tx * rw) / SUBTILE_GRID;
+            let c1 = px + ((tx + 1) * rw) / SUBTILE_GRID;
+            let mut hit = 0usize;
+            tile_depths.clear();
+            for y in r0..r1 {
+                for x in c0..c1 {
+                    let d = patch_depth[y * cw + x];
+                    tile_depths.push(d);
+                    let p = ctx.cam.depth_m_to_rel_pulse_at(f64::from(d), ctx.fl_mm);
+                    if !is_bimodal || p >= fg_thresh_p {
+                        hit += 1;
+                    }
+                }
+            }
+            let idx = ty * SUBTILE_GRID + tx;
+            let tot = tile_depths.len().max(1);
+            fg_tiles16[idx] = (hit as f32) / (tot as f32);
+            if tile_depths.is_empty() {
+                tile_rel_pulse16[idx] = subject_rel_pulse;
+            } else {
+                let mid = tile_depths.len() / 2;
+                tile_depths.select_nth_unstable_by(mid, f32::total_cmp);
+                tile_rel_pulse16[idx] = ctx
+                    .cam
+                    .depth_m_to_rel_pulse_at(f64::from(tile_depths[mid]), ctx.fl_mm);
+            }
+        }
+    }
+    let mut row_fg9 = [0.0f32; STRIP_ROWS];
+    for (ri, ry) in ctx
+        .geom
+        .pdaf_roi_rows()
+        .into_iter()
+        .take(STRIP_ROWS)
+        .enumerate()
+    {
+        let y = py + ry.min(rh.saturating_sub(1));
+        let mut hit = 0usize;
+        for x in px..px + rw {
+            let p = ctx
+                .cam
+                .depth_m_to_rel_pulse_at(f64::from(patch_depth[y * cw + x]), ctx.fl_mm);
+            if !is_bimodal || p >= fg_thresh_p {
+                hit += 1;
+            }
+        }
+        row_fg9[ri] = (hit as f32) / (rw.max(1) as f32);
+    }
+
     PatchCrop {
         luma: patch_luma,
         depth_m: patch_depth,
@@ -725,6 +803,9 @@ fn extract_patch_crop(ctx: &CropCtx<'_>, rng: &mut SimRng) -> PatchCrop {
         bg_rel_pulse,
         is_bimodal,
         fg_tiles9,
+        fg_tiles16,
+        tile_rel_pulse16,
+        row_fg9,
         used_synth_surface,
         low_contrast,
         horizontal_only,
@@ -796,6 +877,447 @@ fn sample_roi_luma_u8(
     out
 }
 
+struct NativeDfdV2 {
+    roi_native: [u16; NATIVE_ROI_H * NATIVE_ROI_W],
+    subtile_dfd: [f32; SUBTILE_GRID * SUBTILE_GRID * SUBTILE_CH],
+    exp_meta: [f32; ROI_EXP_META_DIM],
+}
+
+struct PhaseStackV2 {
+    left: Vec<u16>,  // PHASE_STACK_MAX_K * STRIP_ROWS * STRIP_W
+    right: Vec<u16>, // PHASE_STACK_MAX_K * STRIP_ROWS * STRIP_W
+    frame_meta: [f32; PHASE_STACK_MAX_K * STACK_FRAME_META_DIM],
+    summary: [f32; STACK_SUMMARY_DIM],
+    valid: bool,
+}
+
+impl PhaseStackV2 {
+    fn empty(nom_exp: &CalibratedExposure, frame_dt_ms: f64) -> Self {
+        let sz = PHASE_STACK_MAX_K * STRIP_ROWS * STRIP_W;
+        Self {
+            left: vec![0u16; sz],
+            right: vec![0u16; sz],
+            frame_meta: [0.0f32; PHASE_STACK_MAX_K * STACK_FRAME_META_DIM],
+            summary: [
+                0.0,
+                0.0,
+                0.0,
+                finite_f32(frame_dt_ms),
+                finite_f32((nom_exp.exposure_us as f64) * 1e-3),
+                0.0,
+                finite_f32(nom_exp.shot_a_norm),
+                finite_f32(nom_exp.read_var_norm),
+            ],
+            valid: false,
+        }
+    }
+}
+
+struct PhasePairV2 {
+    left_sum: [u32; STRIP_ROWS * STRIP_W],
+    right_sum: [u32; STRIP_ROWS * STRIP_W],
+    left_clip: [u32; STRIP_ROWS * 4],
+    right_clip: [u32; STRIP_ROWS * 4],
+    strip_meta: [u16; 12],
+    zones: [u16; 9 * ZONE_DIM],
+    meta: [f32; PAIR_META_DIM],
+    gt_pair_opt_rel_pulse: f32,
+    valid: bool,
+}
+
+struct SpV2Extra {
+    stack: PhaseStackV2,
+    pair: PhasePairV2,
+    fg_tiles16: [u16; SUBTILE_GRID * SUBTILE_GRID],
+    row_fg9: [u16; STRIP_ROWS],
+}
+
+struct DfdV2Extra {
+    fg_tiles16: [u16; SUBTILE_GRID * SUBTILE_GRID],
+    tile_defocus_um16: [f32; SUBTILE_GRID * SUBTILE_GRID],
+    row_fg9: [u16; STRIP_ROWS],
+}
+
+fn downsample_2x2(src: &[f32], w: usize, h: usize) -> (Vec<f32>, usize, usize) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![0.0f32; nw * nh];
+    for y in 0..nh {
+        let y0 = (2 * y).min(h - 1);
+        let y1 = (2 * y + 1).min(h - 1);
+        for x in 0..nw {
+            let x0 = (2 * x).min(w - 1);
+            let x1 = (2 * x + 1).min(w - 1);
+            dst[y * nw + x] =
+                0.25 * (src[y0 * w + x0] + src[y0 * w + x1] + src[y1 * w + x0] + src[y1 * w + x1]);
+        }
+    }
+    (dst, nw, nh)
+}
+
+fn accum_octave_ops(
+    img: &[f32],
+    stride: usize,
+    pad: usize,
+    w: usize,
+    h: usize,
+    oct: usize,
+    out: &mut [f32; SUBTILE_GRID * SUBTILE_GRID * SUBTILE_CH],
+) {
+    let max_x = (stride - 1) as isize;
+    let max_y = (img.len() / stride - 1) as isize;
+    let at = |ix: isize, iy: isize| -> f64 {
+        let cx = ix.clamp(0, max_x) as usize;
+        let cy = iy.clamp(0, max_y) as usize;
+        f64::from(img[cy * stride + cx])
+    };
+    let ch0 = oct * 3;
+    for ty in 0..SUBTILE_GRID {
+        let y0 = (ty * h) / SUBTILE_GRID;
+        let y1 = (((ty + 1) * h) / SUBTILE_GRID).max((y0 + 1).min(h));
+        for tx in 0..SUBTILE_GRID {
+            let x0 = (tx * w) / SUBTILE_GRID;
+            let x1 = (((tx + 1) * w) / SUBTILE_GRID).max((x0 + 1).min(w));
+            let (mut br, mut lp, mut tn, mut cnt) = (0.0f64, 0.0f64, 0.0f64, 0usize);
+            for y in y0..y1 {
+                let py = (pad + y) as isize;
+                for x in x0..x1 {
+                    let px = (pad + x) as isize;
+                    let c = at(px, py);
+                    let l = at(px - 1, py);
+                    let r = at(px + 1, py);
+                    let u = at(px, py - 1);
+                    let d = at(px, py + 1);
+                    let ul = at(px - 1, py - 1);
+                    let ur = at(px + 1, py - 1);
+                    let dl = at(px - 1, py + 1);
+                    let dr = at(px + 1, py + 1);
+                    let dx = r - l;
+                    let dy = d - u;
+                    br += dx * dx + dy * dy;
+                    let lap = l + r + u + d - 4.0 * c;
+                    lp += lap * lap;
+                    let gx = 0.25 * ((ur + 2.0 * r + dr) - (ul + 2.0 * l + dl));
+                    let gy = 0.25 * ((dl + 2.0 * d + dr) - (ul + 2.0 * u + ur));
+                    tn += gx * gx + gy * gy;
+                    cnt += 1;
+                }
+            }
+            let inv = 1.0 / (cnt.max(1) as f64);
+            let base = (ty * SUBTILE_GRID + tx) * SUBTILE_CH + ch0;
+            out[base] = finite_f32(br * inv);
+            out[base + 1] = finite_f32(lp * inv);
+            out[base + 2] = finite_f32(tn * inv);
+        }
+    }
+}
+
+/// Extracts `AFDSHD02` native-resolution linear-ADC `64x64` crop + `4x4`
+/// 4-octave (Brenner, Laplacian, Tenengrad) sub-tile energy grid directly from
+/// the *already-sampled* noisy `roi_buf` (zero extra RNG draw, zero 2x photon
+/// cheat). Uses strictly controller-visible `nom_exp` for noise/scale metadata.
+fn extract_native_dfd_v2(
+    noisy_full: &[f32],
+    geom: &PatchGeometry,
+    nom_exp: &CalibratedExposure,
+    cam: &CameraProfile,
+    system_sigma_px: f64,
+) -> Box<NativeDfdV2> {
+    let fw = geom.full_w();
+    let pad = geom.cdaf_pad;
+    let rw = geom.roi_w;
+    let rh = geom.roi_h;
+
+    let ox = pad + rw.saturating_sub(NATIVE_ROI_W) / 2;
+    let oy = pad + rh.saturating_sub(NATIVE_ROI_H) / 2;
+    let max_x = pad + rw.saturating_sub(1);
+    let max_y = pad + rh.saturating_sub(1);
+    let mut roi_native = [0u16; NATIVE_ROI_H * NATIVE_ROI_W];
+    for y in 0..NATIVE_ROI_H {
+        let sy = (oy + y).min(max_y);
+        let row = &noisy_full[sy * fw..];
+        let dst = &mut roi_native[y * NATIVE_ROI_W..(y + 1) * NATIVE_ROI_W];
+        for (x, slot) in dst.iter_mut().enumerate() {
+            *slot = f16_bits(row[(ox + x).min(max_x)]);
+        }
+    }
+
+    let mut subtile_dfd = [0.0f32; SUBTILE_GRID * SUBTILE_GRID * SUBTILE_CH];
+    accum_octave_ops(noisy_full, fw, pad, rw, rh, 0, &mut subtile_dfd);
+
+    let mut l0 = vec![0.0f32; rw * rh];
+    for y in 0..rh {
+        let src = &noisy_full[(pad + y) * fw + pad..(pad + y) * fw + pad + rw];
+        l0[y * rw..(y + 1) * rw].copy_from_slice(src);
+    }
+    let (l1, w1, h1) = downsample_2x2(&l0, rw, rh);
+    accum_octave_ops(&l1, w1, 0, w1, h1, 1, &mut subtile_dfd);
+    let (l2, w2, h2) = downsample_2x2(&l1, w1, h1);
+    accum_octave_ops(&l2, w2, 0, w2, h2, 2, &mut subtile_dfd);
+    let (l3, w3, h3) = downsample_2x2(&l2, w2, h2);
+    accum_octave_ops(&l3, w3, 0, w3, h3, 3, &mut subtile_dfd);
+
+    for ty in 0..SUBTILE_GRID {
+        let y0 = (ty * rh) / SUBTILE_GRID;
+        let y1 = ((ty + 1) * rh) / SUBTILE_GRID;
+        for tx in 0..SUBTILE_GRID {
+            let x0 = (tx * rw) / SUBTILE_GRID;
+            let x1 = ((tx + 1) * rw) / SUBTILE_GRID;
+            let (mut s, mut sq, mut clip, mut cnt) = (0.0f64, 0.0f64, 0usize, 0usize);
+            for y in y0..y1 {
+                let row = &l0[y * rw..];
+                for &v in &row[x0..x1] {
+                    let vf = f64::from(v);
+                    s += vf;
+                    sq += vf * vf;
+                    if v >= ADC_CLIP_THRESHOLD {
+                        clip += 1;
+                    }
+                    cnt += 1;
+                }
+            }
+            let inv = 1.0 / (cnt.max(1) as f64);
+            let mean = s * inv;
+            let var = (sq * inv - mean * mean).max(0.0);
+            let base = (ty * SUBTILE_GRID + tx) * SUBTILE_CH;
+            subtile_dfd[base + 12] = finite_f32(mean);
+            subtile_dfd[base + 13] = finite_f32(var);
+            subtile_dfd[base + 14] = finite_f32((clip as f64) * inv);
+            subtile_dfd[base + 15] = finite_f32(nom_exp.pixel_var_norm(mean, 1));
+        }
+    }
+
+    let exp_meta = [
+        finite_f32(nom_exp.shot_a_norm),
+        finite_f32(nom_exp.read_var_norm),
+        finite_f32(nom_exp.white_headroom),
+        finite_f32(nom_exp.signal_scale(1.0)),
+        finite_f32(cam.pixel_pitch_um),
+        finite_f32(cam.um_per_pulse),
+        finite_f32(system_sigma_px),
+        f32::from(cam.nominal_backlash_pulses),
+    ];
+    Box::new(NativeDfdV2 {
+        roi_native,
+        subtile_dfd,
+        exp_meta,
+    })
+}
+
+fn shift_rows_1d_clamped(src: &[f32], dst: &mut [f32], w: usize, delta_px: f64) {
+    if w == 0 || delta_px.abs() <= 1e-6 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    let max_x = (w - 1) as f64;
+    for (s_row, d_row) in src.chunks_exact(w).zip(dst.chunks_exact_mut(w)) {
+        for (x, out) in d_row.iter_mut().enumerate() {
+            let u = ((x as f64) + delta_px).clamp(0.0, max_x);
+            let i0 = (u.floor() as usize).min(w - 1);
+            let i1 = (i0 + 1).min(w - 1);
+            let frac = (u - (i0 as f64)) as f32;
+            *out = s_row[i0] + frac * (s_row[i1] - s_row[i0]);
+        }
+    }
+}
+
+struct PhaseStackReq<'a> {
+    cur: &'a StepObs,
+    base_l: &'a [f32],
+    base_r: &'a [f32],
+    pw: usize,
+    n_rows: usize,
+    shift_px: f64,
+    throughput: f64,
+    clip_u16: u16,
+    nom_exp: &'a CalibratedExposure,
+    true_exp: &'a CalibratedExposure,
+    ev: f64,
+    frame_dt_ms: f64,
+}
+
+/// Samples a causal, newest-first `K <= 8` multi-row L/R phase stack at `cur`
+/// using an isolated `v2_rng` (never touching the `AFDSHD01` RNG stream).
+/// When `EV <= 0`, simulates 8 sequential exposures obeying
+/// `ZAF_RING_PAN_INVALIDATE_RAD_S` gyro-pan flush (flushed older slots are
+/// zeroed); when `cur.stack_n == 1`, slot 0 reuses `cur`'s exact photon draw.
+fn sample_phase_stack_v2(req: &PhaseStackReq<'_>, v2_rng: &mut SimRng) -> PhaseStackV2 {
+    let mut out = PhaseStackV2::empty(req.nom_exp, req.frame_dt_ms);
+    if !req.cur.has_phase || req.base_l.is_empty() || req.base_l.len() != req.base_r.len() {
+        return out;
+    }
+    let k_req = if req.ev <= 0.0 { PHASE_STACK_MAX_K } else { 1 };
+    let reuse_slot0 = req.cur.stack_n == 1;
+    let mut gyros = [[0.0f64; 2]; PHASE_STACK_MAX_K];
+    let pan_idx = if k_req > 1 && v2_rng.bernoulli(DARK_STACK_PAN_PROB) {
+        Some(v2_rng.int_inclusive(1, (k_req - 1) as i32) as usize)
+    } else {
+        None
+    };
+    for (t, g) in gyros.iter_mut().enumerate().take(k_req) {
+        if Some(t) == pan_idx {
+            let omega = v2_rng.uniform(0.16, 0.45);
+            let ang = v2_rng.uniform(0.0, std::f64::consts::TAU);
+            *g = [omega * ang.cos(), omega * ang.sin()];
+        } else if t + 1 == k_req && reuse_slot0 {
+            *g = [f64::from(req.cur.scalar[12]), f64::from(req.cur.scalar[13])];
+        } else {
+            *g = [v2_rng.normal(0.0, 0.015), v2_rng.normal(0.0, 0.015)];
+        }
+    }
+    let mut last_flush = 0usize;
+    let mut pan_flushed = false;
+    for (t, g) in gyros.iter().enumerate().take(k_req).skip(1) {
+        if g[0].hypot(g[1]) > ZAF_RING_PAN_INVALIDATE_RAD_S {
+            last_flush = t;
+            pan_flushed = true;
+        }
+    }
+    let k_valid = (k_req - last_flush).clamp(1, k_req);
+
+    let sw = req.pw.min(STRIP_W);
+    let n_rows = req.n_rows.min(STRIP_ROWS);
+    let plane = STRIP_ROWS * STRIP_W;
+    let need_draw = k_valid > 1 || !reuse_slot0;
+    let mut sh_l = Vec::new();
+    let mut sh_r = Vec::new();
+    let mut nl = Vec::new();
+    let mut nr = Vec::new();
+    if need_draw {
+        let n_samp = req.base_l.len();
+        sh_l.resize(n_samp, 0.0);
+        sh_r.resize(n_samp, 0.0);
+        nl.resize(n_samp, 0.0);
+        nr.resize(n_samp, 0.0);
+        shift_rows_1d_clamped(req.base_l, &mut sh_l, req.pw, 0.5 * req.shift_px);
+        shift_rows_1d_clamped(req.base_r, &mut sh_r, req.pw, -0.5 * req.shift_px);
+    }
+
+    for slot in 0..k_req {
+        let t = k_req - 1 - slot; // slot 0 = newest
+        let [gx, gy] = gyros[t];
+        let age_ms = (slot as f64) * req.frame_dt_ms;
+        let mo = slot * STACK_FRAME_META_DIM;
+        if slot >= k_valid {
+            out.frame_meta[mo..mo + STACK_FRAME_META_DIM].copy_from_slice(&[
+                0.0,
+                finite_f32(age_ms),
+                finite_f32(gx),
+                finite_f32(gy),
+                0.0,
+            ]);
+            continue;
+        }
+        let po = slot * plane;
+        let mut clip_cnt = 0usize;
+        let mut tot_cnt = 0usize;
+        if slot == 0 && reuse_slot0 {
+            for r in 0..n_rows {
+                let ro = r * STRIP_W;
+                for x in 0..sw {
+                    let ql = req.cur.left_sum[ro + x].min(u32::from(u16::MAX)) as u16;
+                    let qr = req.cur.right_sum[ro + x].min(u32::from(u16::MAX)) as u16;
+                    out.left[po + ro + x] = ql;
+                    out.right[po + ro + x] = qr;
+                    clip_cnt += usize::from(ql >= req.clip_u16) + usize::from(qr >= req.clip_u16);
+                    tot_cnt += 2;
+                }
+            }
+        } else {
+            req.true_exp
+                .sample_noisy_into(&sh_l, &mut nl, req.throughput, 1, v2_rng);
+            req.true_exp
+                .sample_noisy_into(&sh_r, &mut nr, req.throughput, 1, v2_rng);
+            for r in 0..n_rows {
+                let so = r * req.pw;
+                let ro = r * STRIP_W;
+                if so + sw > nl.len() {
+                    break;
+                }
+                for x in 0..sw {
+                    let ql = quantize_zaf_u16(nl[so + x]);
+                    let qr = quantize_zaf_u16(nr[so + x]);
+                    out.left[po + ro + x] = ql;
+                    out.right[po + ro + x] = qr;
+                    clip_cnt += usize::from(ql >= req.clip_u16) + usize::from(qr >= req.clip_u16);
+                    tot_cnt += 2;
+                }
+            }
+        }
+        let cf = (clip_cnt as f64) / (tot_cnt.max(1) as f64);
+        out.frame_meta[mo..mo + STACK_FRAME_META_DIM].copy_from_slice(&[
+            1.0,
+            finite_f32(age_ms),
+            finite_f32(gx),
+            finite_f32(gy),
+            finite_f32(cf),
+        ]);
+    }
+    out.summary = [
+        k_req as f32,
+        k_valid as f32,
+        if pan_flushed { 1.0 } else { 0.0 },
+        finite_f32(req.frame_dt_ms),
+        finite_f32((req.nom_exp.exposure_us as f64) * 1e-3),
+        if reuse_slot0 { 1.0 } else { 0.0 },
+        finite_f32(req.nom_exp.shot_a_norm),
+        finite_f32(req.nom_exp.read_var_norm),
+    ];
+    out.valid = true;
+    out
+}
+
+fn make_phase_pair_v2(
+    cur: &StepObs,
+    pair: Option<(&StepObs, bool)>,
+    cam: &CameraProfile,
+) -> PhasePairV2 {
+    let Some((p, is_prior)) = pair else {
+        return PhasePairV2 {
+            left_sum: [0u32; STRIP_ROWS * STRIP_W],
+            right_sum: [0u32; STRIP_ROWS * STRIP_W],
+            left_clip: [0u32; STRIP_ROWS * 4],
+            right_clip: [0u32; STRIP_ROWS * 4],
+            strip_meta: [0u16; 12],
+            zones: [0u16; 9 * ZONE_DIM],
+            meta: [0.0f32; PAIR_META_DIM],
+            gt_pair_opt_rel_pulse: finite_f32(cur.true_opt_rel_pulse),
+            valid: false,
+        };
+    };
+    let valid = cur.has_phase && p.has_phase;
+    let dp_cmd = cur.cmd_rel_pulse - p.cmd_rel_pulse;
+    let dir_rev = if (cur.motor_dir_f - p.motor_dir_f).abs() > 0.5 {
+        1.0
+    } else {
+        0.0
+    };
+    PhasePairV2 {
+        left_sum: p.left_sum,
+        right_sum: p.right_sum,
+        left_clip: p.left_clip,
+        right_clip: p.right_clip,
+        strip_meta: p.strip_meta,
+        zones: p.zones,
+        meta: [
+            if valid { 1.0 } else { 0.0 },
+            dp_cmd,
+            finite_f32(f64::from(dp_cmd) * cam.um_per_pulse),
+            cur.motor_dir_f,
+            p.motor_dir_f,
+            dir_rev,
+            (cur.timestamp_ms - p.timestamp_ms).abs(),
+            if is_prior { 1.0 } else { 0.0 },
+            p.mode_id,
+            f32::from(p.stack_n),
+            f32::from(cam.nominal_backlash_pulses),
+            finite_f32(cam.um_per_pulse),
+        ],
+        gt_pair_opt_rel_pulse: finite_f32(p.true_opt_rel_pulse),
+        valid,
+    }
+}
+
 struct StepObs {
     left_sum: [u32; STRIP_ROWS * STRIP_W],
     right_sum: [u32; STRIP_ROWS * STRIP_W],
@@ -817,6 +1339,7 @@ struct StepObs {
     stack_n: u16,
     true_opt_rel_pulse: f64,
     roi_luma: Option<[u8; ROI_LUMA_W * ROI_LUMA_H]>,
+    native_dfd: Option<Box<NativeDfdV2>>,
     periodic_hint: bool,
 }
 
@@ -979,6 +1502,7 @@ fn pack_gr4_step(
         stack_n,
         true_opt_rel_pulse,
         roi_luma,
+        native_dfd: None,
         periodic_hint,
     }
 }
@@ -1268,6 +1792,7 @@ fn sample_generic_step(req: &GenericStepReq<'_>, buf: &mut Vec<f32>, rng: &mut S
         stack_n: used_stack,
         true_opt_rel_pulse: f64::from(req.opt_rel),
         roi_luma,
+        native_dfd: None,
         periodic_hint: false,
     }
 }
@@ -1354,6 +1879,7 @@ struct SpSample {
     fg_tiles9: [u16; 9],
     regime_flags: u32,
     meta: SampleMeta,
+    v2: Option<Box<SpV2Extra>>,
 }
 
 struct DfdSample {
@@ -1365,6 +1891,7 @@ struct DfdSample {
     fg_tiles9: [u16; 9],
     regime_flags: u32,
     meta: SampleMeta,
+    v2: Option<Box<DfdV2Extra>>,
 }
 
 struct DpSample {
@@ -1578,6 +2105,16 @@ struct TrajCtx<'a> {
     roi_norm: [f64; 2],
     n_steps: usize,
     for_dfd: bool,
+    /// When `Some(seed)`, populates `AFDSHD02` additive observations using a
+    /// strictly isolated `SimRng` so `AFDSHD01` tensors remain bit-identical.
+    v2_seed: Option<u64>,
+    system_sigma_px: f64,
+}
+
+struct TrajOut {
+    steps: Vec<StepObs>,
+    sp_stack: Option<PhaseStackV2>,
+    sp_fwd_pair: Option<Box<StepObs>>,
 }
 
 fn run_trajectory(
@@ -1585,7 +2122,7 @@ fn run_trajectory(
     scratch: &mut ReadoutScratch,
     roi_buf: &mut Vec<f32>,
     rng: &mut SimRng,
-) -> Vec<StepObs> {
+) -> TrajOut {
     let roi_bbox = gr4_regime_roi_bbox_norm(tc.roi_norm);
     let max_rel = tc.cam.max_rel_pulse();
     let min_rel = tc.cam.soft_min_pulse - tc.cam.inf_pulse;
@@ -1605,6 +2142,9 @@ fn run_trajectory(
         MotorDir::Far
     };
     let mut steps = Vec::with_capacity(tc.n_steps);
+    let want_v2 = tc.v2_seed.is_some();
+    let mut sp_stack = None;
+    let mut sp_fwd_pair = None;
 
     if tc.cam.is_gr4_exact() {
         let mut plant = Gr4MultiRatePlant::new_engaged(Gr4PlantInit {
@@ -1676,8 +2216,23 @@ fn run_trajectory(
             None
         };
         if let Some(fo) = last_fo {
-            steps.push(pack_gr4_step(&fo, tc.fl_mm, f64::from(rel0), rl0));
+            let mut st = pack_gr4_step(&fo, tc.fl_mm, f64::from(rel0), rl0);
+            if tc.for_dfd && want_v2 {
+                st.native_dfd = Some(extract_native_dfd_v2(
+                    roi_buf,
+                    tc.geom,
+                    &nom0,
+                    tc.cam,
+                    tc.system_sigma_px,
+                ));
+            }
+            steps.push(st);
         }
+        let mut last_mode = m0;
+        let mut last_nom = nom0;
+        let mut last_true = true0;
+        let mut last_rel = rel0;
+        let mut last_blur = 0.0f64;
 
         for si in 1..tc.n_steps {
             let cur_cmd = plant.motor_pulse();
@@ -1744,7 +2299,121 @@ fn run_trajectory(
             } else {
                 None
             };
-            steps.push(pack_gr4_step(&fo, tc.fl_mm, f64::from(rels), rls));
+            let mut st = pack_gr4_step(&fo, tc.fl_mm, f64::from(rels), rls);
+            if tc.for_dfd && want_v2 {
+                st.native_dfd = Some(extract_native_dfd_v2(
+                    roi_buf,
+                    tc.geom,
+                    &noms,
+                    tc.cam,
+                    tc.system_sigma_px,
+                ));
+            }
+            steps.push(st);
+            last_mode = ms;
+            last_nom = noms;
+            last_true = trues;
+            last_rel = rels;
+            last_blur = tr.in_motion_blur_um;
+        }
+        if !tc.for_dfd {
+            if let (Some(v2_seed), Some(cur)) = (tc.v2_seed, steps.last()) {
+                let mut v2_rng = SimRng::from_seed(v2_seed);
+                let frame_c = render_gr4_frame_2d(tc.renderer, last_rel, last_blur);
+                let dr_c = render_gr4_pdaf_strips_2d(tc.renderer, last_rel, last_blur, &plant);
+                let (bl, br) = match (
+                    dr_c.as_ref(),
+                    frame_c.pdaf_left.as_deref(),
+                    frame_c.pdaf_right.as_deref(),
+                ) {
+                    (Some((l, r)), _, _) if l.len() == r.len() => (l.as_slice(), r.as_slice()),
+                    (_, Some(l), Some(r)) => (l, r),
+                    _ => (&[][..], &[][..]),
+                };
+                let k_pd = split_pupil_k_pd_um_per_px(&plant.spec().optics, last_nom.aperture_f);
+                let shift_px = (tc.tol.cal_offset_pulses * tc.cam.um_per_pulse) / k_pd.max(1e-6);
+                sp_stack = Some(sample_phase_stack_v2(
+                    &PhaseStackReq {
+                        cur,
+                        base_l: bl,
+                        base_r: br,
+                        pw: tc.geom.pdaf_w(),
+                        n_rows: 3 * tc.geom.pdaf_rows_per_tile.max(1),
+                        shift_px,
+                        throughput: PDAF_HALF_PUPIL_THROUGHPUT,
+                        clip_u16: ricoh_gr4::PHASE_ADC_CLIP_U16,
+                        nom_exp: &last_nom,
+                        true_exp: &last_true,
+                        ev: tc.ev,
+                        frame_dt_ms: last_mode.period_ms(),
+                    },
+                    &mut v2_rng,
+                ));
+                if steps.len() == 1 {
+                    let cur_cmd = plant.motor_pulse();
+                    let delta = sample_causal_step_delta(
+                        Some(cur.causal_move_obs()),
+                        tc.cam.um_per_pulse,
+                        false,
+                        &mut v2_rng,
+                    );
+                    let target = tc.cam.clamp_soft(cur_cmd + delta);
+                    let mp = sample_gr4_mode_for_step(tc.ev, 1, false, &mut v2_rng);
+                    let tr = plant.execute(FrameAfCommand::MoveTo {
+                        target_pulse: target,
+                        max_pps: ricoh_gr4::MAX_SLEW_SPS,
+                        flyby: false,
+                        in_motion_read: false,
+                        mode_req: Some(mp),
+                    });
+                    let (nomp, truep) = gr4_mode_exposures(
+                        tc.cal,
+                        plant.spec(),
+                        tc.ev,
+                        tc.af_f,
+                        ReadNoiseMode::OpticalBlack,
+                        mp,
+                        tc.tol,
+                    );
+                    let relp = plant.optical_pulse() - ricoh_gr4::INFINITY_POS_STEPS;
+                    let framep = render_gr4_frame_2d(tc.renderer, relp, tr.in_motion_blur_um);
+                    let drp =
+                        render_gr4_pdaf_strips_2d(tc.renderer, relp, tr.in_motion_blur_um, &plant);
+                    let gyro = [v2_rng.normal(0.0, 0.02), v2_rng.normal(0.0, 0.02)];
+                    let fo = sample_gr4_frame_2d_with_ring(
+                        &framep,
+                        &plant,
+                        &Gr4Readout2dParams {
+                            geom: tc.geom,
+                            nominal_exposure: &nomp,
+                            true_exposure: &truep,
+                            roi_bbox_norm: roi_bbox,
+                            mode: mp,
+                            timestamp_ms: tr.integration_mid_ms,
+                            coadded_frames: tr.coadd_frames.clamp(1, 8),
+                            corr_mode: CorrelationMode::Zncc,
+                            gyro_rad_s: gyro,
+                            is_pre_s1_cached: false,
+                            frame_age_ms: 0.5 * (nomp.exposure_us as f64) * 1e-3,
+                            in_motion_blur_um: tr.obs_in_motion_blur_um,
+                            lens_velocity_pps: tr.lens_velocity_pps,
+                            pan_parallax_bias_um: 0.0,
+                            subject_hint: None,
+                            raw_pdaf_lr: drp.as_ref().map(|(l, r)| (l.as_slice(), r.as_slice())),
+                        },
+                        scratch,
+                        Some(&mut ring),
+                        4,
+                        &mut v2_rng,
+                    );
+                    sp_fwd_pair = Some(Box::new(pack_gr4_step(
+                        &fo,
+                        tc.fl_mm,
+                        f64::from(relp),
+                        None,
+                    )));
+                }
+            }
         }
     } else {
         let mut ref_spec = tc.cam.noise_ref_spec();
@@ -1757,6 +2426,7 @@ fn run_trajectory(
         };
         let mut dir = start_dir;
         let mut t_ms = 0.0f64;
+        let mut last_gen_exp: Option<(CalibratedExposure, CalibratedExposure, f64)> = None;
         for si in 0..tc.n_steps {
             if si > 0 {
                 let delta = sample_causal_step_delta(
@@ -1796,7 +2466,7 @@ fn run_trajectory(
             let gyro_sd = 0.015 * (1.0 + tc.cam.sr_residual_gain);
             let gyro = [rng.normal(0.0, gyro_sd), rng.normal(0.0, gyro_sd)];
             t_ms += 1_000.0 / rate_hz;
-            steps.push(sample_generic_step(
+            let mut st = sample_generic_step(
                 &GenericStepReq {
                     cam: tc.cam,
                     geom: tc.geom,
@@ -1820,10 +2490,124 @@ fn run_trajectory(
                 },
                 roi_buf,
                 rng,
-            ));
+            );
+            if tc.for_dfd && want_v2 {
+                st.native_dfd = Some(extract_native_dfd_v2(
+                    roi_buf,
+                    tc.geom,
+                    &nom,
+                    tc.cam,
+                    tc.system_sigma_px,
+                ));
+            }
+            steps.push(st);
+            last_gen_exp = Some((nom, truth, rate_hz));
+        }
+        if !tc.for_dfd && tc.cam.has_phase_sensor() {
+            if let (Some(v2_seed), Some(cur), Some((lnom, ltrue, lrate))) =
+                (tc.v2_seed, steps.last(), last_gen_exp.as_ref())
+            {
+                let mut v2_rng = SimRng::from_seed(v2_seed);
+                let frame_c = tc.renderer.frame_at_pulse(opt_rel);
+                let dr_c = if (tc.tol.phase_gain_scale - 1.0).abs() > 1e-9 {
+                    tc.renderer
+                        .pdaf_strips_at_pulse_with_gain(opt_rel, tc.tol.phase_gain_scale)
+                } else {
+                    None
+                };
+                let (bl, br) = match (
+                    dr_c.as_ref(),
+                    frame_c.pdaf_left.as_deref(),
+                    frame_c.pdaf_right.as_deref(),
+                ) {
+                    (Some((l, r)), _, _) if l.len() == r.len() => (l.as_slice(), r.as_slice()),
+                    (_, Some(l), Some(r)) => (l, r),
+                    _ => (&[][..], &[][..]),
+                };
+                sp_stack = Some(sample_phase_stack_v2(
+                    &PhaseStackReq {
+                        cur,
+                        base_l: bl,
+                        base_r: br,
+                        pw: tc.geom.pdaf_w(),
+                        n_rows: 3 * tc.geom.pdaf_rows_per_tile.max(1),
+                        shift_px: 0.0,
+                        throughput: tc.cam.phase_throughput,
+                        clip_u16: tc.cam.phase_clip_u16,
+                        nom_exp: lnom,
+                        true_exp: ltrue,
+                        ev: tc.ev,
+                        frame_dt_ms: 1_000.0 / lrate.max(1.0),
+                    },
+                    &mut v2_rng,
+                ));
+                if steps.len() == 1 {
+                    let delta = sample_causal_step_delta(
+                        Some(cur.causal_move_obs()),
+                        tc.cam.um_per_pulse,
+                        false,
+                        &mut v2_rng,
+                    );
+                    let next_cmd = (cmd_rel + delta).clamp(min_rel, max_rel);
+                    if next_cmd > cmd_rel {
+                        dir = MotorDir::Near;
+                    } else if next_cmd < cmd_rel {
+                        dir = MotorDir::Far;
+                    }
+                    let move_ms = ((next_cmd - cmd_rel).abs() as f64)
+                        / f64::from(tc.cam.max_slew_pps.max(100))
+                        * 1_000.0;
+                    cmd_rel = next_cmd;
+                    opt_rel = opt_rel.clamp(cmd_rel, cmd_rel + b);
+                    t_ms += move_ms;
+                    let ri =
+                        v2_rng.int_inclusive(0, (tc.cam.af_rates_hz.len() - 1) as i32) as usize;
+                    let rate_hz = tc.cam.af_rates_hz[ri];
+                    let nomp = tc.cal.exposure_for_max_exp_s(
+                        &ref_spec,
+                        tc.ev,
+                        tc.af_f,
+                        ReadNoiseMode::OpticalBlack,
+                        1.0 / rate_hz,
+                    );
+                    let truep = nomp.with_read_noise_scale(tc.tol.read_noise_scale);
+                    let gyro_sd = 0.015 * (1.0 + tc.cam.sr_residual_gain);
+                    let gyro = [v2_rng.normal(0.0, gyro_sd), v2_rng.normal(0.0, gyro_sd)];
+                    t_ms += 1_000.0 / rate_hz;
+                    sp_fwd_pair = Some(Box::new(sample_generic_step(
+                        &GenericStepReq {
+                            cam: tc.cam,
+                            geom: tc.geom,
+                            renderer: tc.renderer,
+                            nom_exp: &nomp,
+                            true_exp: &truep,
+                            roi_norm: tc.roi_norm,
+                            roi_bbox,
+                            fl_mm: tc.fl_mm,
+                            af_f: tc.af_f,
+                            shoot_f: tc.shoot_f,
+                            rate_hz,
+                            cmd_rel,
+                            opt_rel,
+                            dir,
+                            gyro,
+                            t_ms,
+                            stack_n: 1,
+                            tol: tc.tol,
+                            want_roi_luma: false,
+                        },
+                        roi_buf,
+                        &mut v2_rng,
+                    )));
+                }
+            }
         }
     }
-    steps
+    TrajOut {
+        steps,
+        sp_stack,
+        sp_fwd_pair,
+    }
 }
 
 fn process_record(
@@ -2112,12 +2896,16 @@ fn process_record(
             &mut rng,
         );
         let optics = cam.optics_spec_at(fl_mm, af_f);
+        let system_sigma_px = geom.system_sigma_px(&optics, af_f);
+        let want_v2 = opts.shard_version == ShardVersion::V2;
         let patch = LayeredScenePatch::from_rgbd(&crop.luma, &crop.depth_m, *geom, optics);
         let renderer =
             CachedPatchRenderer::new(patch, af_f, cam.um_per_pulse, cam.has_phase_sensor());
         let mut scratch = ReadoutScratch::default();
         let mut roi_buf = Vec::new();
         let fg9_bits = crop.fg_tiles9.map(f16_bits);
+        let fg16_bits = crop.fg_tiles16.map(f16_bits);
+        let row_fg9_bits = crop.row_fg9.map(f16_bits);
         let mut patch_reg = base_reg | distance_regime(crop.subject_depth_m);
         if crop.is_bimodal {
             patch_reg |= regime::BUSY_BG_BIMODAL;
@@ -2141,7 +2929,10 @@ fn process_record(
             let tol = sample_tolerance(cam, rec_seed ^ (0x1000 + k as u64), &mut rng);
             let roi = sample_roi_norm(cam, false, &mut rng);
             let n_steps = rng.int_inclusive(1, 3) as usize;
-            let mut steps = run_trajectory(
+            let v2_seed = want_v2.then(|| {
+                rec_seed ^ 0xAFD2_0000_0000_0001 ^ (k as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            });
+            let mut tout = run_trajectory(
                 &TrajCtx {
                     cam,
                     cal,
@@ -2156,11 +2947,14 @@ fn process_record(
                     roi_norm: roi,
                     n_steps,
                     for_dfd: false,
+                    v2_seed,
+                    system_sigma_px,
                 },
                 &mut scratch,
                 &mut roi_buf,
                 &mut rng,
             );
+            let steps = &mut tout.steps;
             if let Some(cur) = steps.pop() {
                 let mut prev_taps = [0u16; 2 * PHASE_CORR_TAPS];
                 let mut prev_scalar = [0.0f32; 2 * PREV_SCALAR_DIM];
@@ -2189,10 +2983,34 @@ fn process_record(
                 if mask_bits != 0 && mask_bits != 0x01ff {
                     rf |= regime::PARTIAL_PDAF;
                 }
-                let vm = patch_vm
+                let v2 = if want_v2 {
+                    tout.sp_stack.map(|stack| {
+                        let pair_src = if let Some(p1) = steps.last() {
+                            Some((p1, true))
+                        } else {
+                            tout.sp_fwd_pair.as_deref().map(|fp| (fp, false))
+                        };
+                        let pair = make_phase_pair_v2(&cur, pair_src, cam);
+                        Box::new(SpV2Extra {
+                            stack,
+                            pair,
+                            fg_tiles16: fg16_bits,
+                            row_fg9: row_fg9_bits,
+                        })
+                    })
+                } else {
+                    None
+                };
+                let mut vm = patch_vm
                     .with(ValidMask::PHASE_STRIPS, cur.has_phase)
                     .with(ValidMask::HAS_STEP_PREV1, has_p1)
                     .with(ValidMask::HAS_STEP_PREV2, has_p2);
+                if let Some(ref ex) = v2 {
+                    vm = vm
+                        .with(ValidMask::PHASE_STACK, ex.stack.valid)
+                        .with(ValidMask::PHASE_PAIR_2STEP, ex.pair.valid)
+                        .with(ValidMask::SUBTILE_FG_GT, true);
+                }
                 let target = make_gt_target(&crop, cur.true_opt_rel_pulse, cam, shoot_f);
                 out.sp.push(SpSample {
                     source_id: rec.header.source_id.clone(),
@@ -2213,6 +3031,7 @@ fn process_record(
                         group_hash: ghash,
                         dynamic_range: rec.header.dynamic_range,
                     },
+                    v2,
                 });
             }
         }
@@ -2226,6 +3045,11 @@ fn process_record(
                 let shoot_f = sample_shooting_aperture(wide_f, cam.min_aperture_f, &mut rng);
                 let tol = sample_tolerance(cam, rec_seed ^ (tag + k as u64), &mut rng);
                 let roi = sample_roi_norm(cam, true, &mut rng);
+                let v2_seed = want_v2.then(|| {
+                    rec_seed
+                        ^ 0xAFD2_0000_0000_0002
+                        ^ (tag + k as u64).wrapping_mul(0x94D0_49BB_1331_11EB)
+                });
                 let steps = run_trajectory(
                     &TrajCtx {
                         cam,
@@ -2241,11 +3065,14 @@ fn process_record(
                         roi_norm: roi,
                         n_steps: t_steps,
                         for_dfd: true,
+                        v2_seed,
+                        system_sigma_px,
                     },
                     &mut scratch,
                     &mut roi_buf,
                     &mut rng,
-                );
+                )
+                .steps;
                 if steps.len() != t_steps {
                     continue;
                 }
@@ -2264,10 +3091,27 @@ fn process_record(
                 if steps.iter().any(|s| (s.mode_id - 26.0).abs() < 0.5) {
                     rf |= regime::MODE_400HZ;
                 }
-                let vm = patch_vm
+                let mut vm = patch_vm
                     .with(ValidMask::PHASE_STRIPS, any_phase)
                     .with(ValidMask::HAS_STEP_PREV1, true)
                     .with(ValidMask::HAS_STEP_PREV2, t_steps >= 3);
+                let v2 = if want_v2 {
+                    let has_native = steps.iter().all(|s| s.native_dfd.is_some());
+                    vm = vm
+                        .with(ValidMask::NATIVE_ROI_DFD, has_native)
+                        .with(ValidMask::SUBTILE_FG_GT, true);
+                    let mut tile_defocus_um16 = [0.0f32; SUBTILE_GRID * SUBTILE_GRID];
+                    for (dst, &tp) in tile_defocus_um16.iter_mut().zip(&crop.tile_rel_pulse16) {
+                        *dst = finite_f32((tp - last.true_opt_rel_pulse) * cam.um_per_pulse);
+                    }
+                    Some(Box::new(DfdV2Extra {
+                        fg_tiles16: fg16_bits,
+                        tile_defocus_um16,
+                        row_fg9: row_fg9_bits,
+                    }))
+                } else {
+                    None
+                };
                 let sample = DfdSample {
                     source_id: rec.header.source_id.clone(),
                     spdx: rec.header.spdx.as_str().to_string(),
@@ -2285,6 +3129,7 @@ fn process_record(
                         group_hash: ghash,
                         dynamic_range: rec.header.dynamic_range,
                     },
+                    v2,
                 };
                 if t_steps == 2 {
                     out.dfd2.push(sample);
@@ -2553,8 +3398,9 @@ fn write_scene_shard(
             "defocus_pulses",
         ]),
     );
-    write_shard(
+    write_shard_version(
         &abs,
+        opts.shard_version,
         ShardWriteSpec {
             shard_id: id,
             rel_path: rel,
@@ -2723,8 +3569,149 @@ fn write_sp_shard(
             "read_noise_scale",
         ]),
     );
-    write_shard(
+    if opts.shard_version == ShardVersion::V2 {
+        let stk_plane = PHASE_STACK_MAX_K * STRIP_ROWS * STRIP_W;
+        let mut lstk = Vec::with_capacity(n * stk_plane);
+        let mut rstk = Vec::with_capacity(n * stk_plane);
+        let mut sfmeta = Vec::with_capacity(n * PHASE_STACK_MAX_K * STACK_FRAME_META_DIM);
+        let mut ssum = Vec::with_capacity(n * STACK_SUMMARY_DIM);
+        let mut pls = Vec::with_capacity(n * STRIP_ROWS * STRIP_W);
+        let mut prs = Vec::with_capacity(n * STRIP_ROWS * STRIP_W);
+        let mut plc = Vec::with_capacity(n * STRIP_ROWS * 4);
+        let mut prc = Vec::with_capacity(n * STRIP_ROWS * 4);
+        let mut psm = Vec::with_capacity(n * 12);
+        let mut pzn = Vec::with_capacity(n * 9 * ZONE_DIM);
+        let mut pmeta = Vec::with_capacity(n * PAIR_META_DIM);
+        let mut fg16 = Vec::with_capacity(n * SUBTILE_GRID * SUBTILE_GRID);
+        let mut rfg9 = Vec::with_capacity(n * STRIP_ROWS);
+        let mut popt = Vec::with_capacity(n);
+        for r in rows {
+            let ex = r.v2.as_deref().expect("AFDSHD02 SpSample missing v2 extra");
+            lstk.extend_from_slice(&ex.stack.left);
+            rstk.extend_from_slice(&ex.stack.right);
+            sfmeta.extend_from_slice(&ex.stack.frame_meta);
+            ssum.extend_from_slice(&ex.stack.summary);
+            pls.extend_from_slice(&ex.pair.left_sum);
+            prs.extend_from_slice(&ex.pair.right_sum);
+            plc.extend_from_slice(&ex.pair.left_clip);
+            prc.extend_from_slice(&ex.pair.right_clip);
+            psm.extend_from_slice(&ex.pair.strip_meta);
+            pzn.extend_from_slice(&ex.pair.zones);
+            pmeta.extend_from_slice(&ex.pair.meta);
+            fg16.extend_from_slice(&ex.fg_tiles16);
+            rfg9.extend_from_slice(&ex.row_fg9);
+            popt.push(ex.pair.gt_pair_opt_rel_pulse);
+        }
+        tensors.extend([
+            RawTensor::u16(
+                TensorGroup::Obs,
+                "left_stack",
+                vec![n, PHASE_STACK_MAX_K, STRIP_ROWS, STRIP_W],
+                &lstk,
+            ),
+            RawTensor::u16(
+                TensorGroup::Obs,
+                "right_stack",
+                vec![n, PHASE_STACK_MAX_K, STRIP_ROWS, STRIP_W],
+                &rstk,
+            ),
+            RawTensor::f32(
+                TensorGroup::Obs,
+                "stack_frame_meta",
+                vec![n, PHASE_STACK_MAX_K, STACK_FRAME_META_DIM],
+                &sfmeta,
+            ),
+            RawTensor::f32(
+                TensorGroup::Obs,
+                "stack_summary",
+                vec![n, STACK_SUMMARY_DIM],
+                &ssum,
+            ),
+            RawTensor::u32(
+                TensorGroup::Obs,
+                "pair_left_sum",
+                vec![n, STRIP_ROWS, STRIP_W],
+                &pls,
+            ),
+            RawTensor::u32(
+                TensorGroup::Obs,
+                "pair_right_sum",
+                vec![n, STRIP_ROWS, STRIP_W],
+                &prs,
+            ),
+            RawTensor::u32(
+                TensorGroup::Obs,
+                "pair_left_clip",
+                vec![n, STRIP_ROWS, 4],
+                &plc,
+            ),
+            RawTensor::u32(
+                TensorGroup::Obs,
+                "pair_right_clip",
+                vec![n, STRIP_ROWS, 4],
+                &prc,
+            ),
+            RawTensor::u16(TensorGroup::Obs, "pair_strip_meta", vec![n, 12], &psm),
+            RawTensor::f16_bits(TensorGroup::Obs, "pair_zones", vec![n, 9, ZONE_DIM], &pzn),
+            RawTensor::f32(
+                TensorGroup::Obs,
+                "pair_meta",
+                vec![n, PAIR_META_DIM],
+                &pmeta,
+            ),
+            RawTensor::f16_bits(
+                TensorGroup::Gt,
+                "fg_tiles16",
+                vec![n, SUBTILE_GRID, SUBTILE_GRID],
+                &fg16,
+            ),
+            RawTensor::f16_bits(TensorGroup::Gt, "row_fg9", vec![n, STRIP_ROWS], &rfg9),
+            RawTensor::f32(TensorGroup::Gt, "pair_opt_rel_pulse", vec![n], &popt),
+        ]);
+        fnames.insert(
+            "obs.stack_frame_meta".to_string(),
+            svec(&[
+                "valid",
+                "age_ms",
+                "gyro_x_rad_s",
+                "gyro_y_rad_s",
+                "clip_frac",
+            ]),
+        );
+        fnames.insert(
+            "obs.stack_summary".to_string(),
+            svec(&[
+                "k_req",
+                "k_valid",
+                "pan_flushed",
+                "frame_dt_ms",
+                "exposure_ms",
+                "slot0_reuses_cur",
+                "nom_shot_a",
+                "nom_read_var",
+            ]),
+        );
+        fnames.insert(
+            "obs.pair_meta".to_string(),
+            svec(&[
+                "has_pair",
+                "dp_cmd_pulses",
+                "dp_cmd_um",
+                "cur_dir",
+                "pair_dir",
+                "dir_reversed",
+                "dt_ms",
+                "is_prior",
+                "pair_mode_id",
+                "pair_stack_n",
+                "nom_deadband_pulses",
+                "um_per_pulse",
+            ]),
+        );
+    }
+    write_shard_version(
         &abs,
+        opts.shard_version,
         ShardWriteSpec {
             shard_id: id,
             rel_path: rel,
@@ -2841,8 +3828,187 @@ fn write_dfd_shard(
         count_src_spdx(rows.iter().map(|r| (r.source_id.as_str(), r.spdx.as_str())));
     let mut fnames = BTreeMap::new();
     fnames.insert("obs.scalar_seq".to_string(), scalar_feature_names());
-    write_shard(
+    if opts.shard_version == ShardVersion::V2 {
+        let mut rnat = Vec::with_capacity(n * t_steps * NATIVE_ROI_H * NATIVE_ROI_W);
+        let mut stg = Vec::with_capacity(n * t_steps * SUBTILE_GRID * SUBTILE_GRID * SUBTILE_CH);
+        let mut em = Vec::with_capacity(n * t_steps * ROI_EXP_META_DIM);
+        let mut fg16 = Vec::with_capacity(n * SUBTILE_GRID * SUBTILE_GRID);
+        let mut tdef = Vec::with_capacity(n * SUBTILE_GRID * SUBTILE_GRID);
+        let mut rfg9 = Vec::with_capacity(n * STRIP_ROWS);
+        let mut ph_l = if has_phase {
+            Vec::with_capacity(n * STRIP_ROWS * STRIP_W)
+        } else {
+            Vec::new()
+        };
+        let mut ph_r = if has_phase {
+            Vec::with_capacity(n * STRIP_ROWS * STRIP_W)
+        } else {
+            Vec::new()
+        };
+        let mut ph_lc = if has_phase {
+            Vec::with_capacity(n * STRIP_ROWS * 4)
+        } else {
+            Vec::new()
+        };
+        let mut ph_rc = if has_phase {
+            Vec::with_capacity(n * STRIP_ROWS * 4)
+        } else {
+            Vec::new()
+        };
+        let mut ph_sm = if has_phase {
+            Vec::with_capacity(n * 12)
+        } else {
+            Vec::new()
+        };
+        let mut ph_idx = if has_phase {
+            Vec::with_capacity(n)
+        } else {
+            Vec::new()
+        };
+        let zero_strip = [0u32; STRIP_ROWS * STRIP_W];
+        let zero_clip = [0u32; STRIP_ROWS * 4];
+        let zero_sm = [0u16; 12];
+        for r in rows {
+            for s in &r.steps {
+                let nd = s
+                    .native_dfd
+                    .as_deref()
+                    .expect("AFDSHD02 DfdSample step missing native_dfd");
+                rnat.extend_from_slice(&nd.roi_native);
+                stg.extend_from_slice(&nd.subtile_dfd);
+                em.extend_from_slice(&nd.exp_meta);
+            }
+            let ex =
+                r.v2.as_deref()
+                    .expect("AFDSHD02 DfdSample missing v2 extra");
+            fg16.extend_from_slice(&ex.fg_tiles16);
+            tdef.extend_from_slice(&ex.tile_defocus_um16);
+            rfg9.extend_from_slice(&ex.row_fg9);
+            if has_phase {
+                if let Some((si, ps)) = r.steps.iter().enumerate().rev().find(|(_, s)| s.has_phase)
+                {
+                    ph_l.extend_from_slice(&ps.left_sum);
+                    ph_r.extend_from_slice(&ps.right_sum);
+                    ph_lc.extend_from_slice(&ps.left_clip);
+                    ph_rc.extend_from_slice(&ps.right_clip);
+                    ph_sm.extend_from_slice(&ps.strip_meta);
+                    ph_idx.push(si as u8);
+                } else {
+                    ph_l.extend_from_slice(&zero_strip);
+                    ph_r.extend_from_slice(&zero_strip);
+                    ph_lc.extend_from_slice(&zero_clip);
+                    ph_rc.extend_from_slice(&zero_clip);
+                    ph_sm.extend_from_slice(&zero_sm);
+                    ph_idx.push(u8::MAX);
+                }
+            }
+        }
+        tensors.extend([
+            RawTensor::f16_bits(
+                TensorGroup::Obs,
+                "roi_native_seq",
+                vec![n, t_steps, NATIVE_ROI_H, NATIVE_ROI_W],
+                &rnat,
+            ),
+            RawTensor::f32(
+                TensorGroup::Obs,
+                "subtile_dfd_seq",
+                vec![n, t_steps, SUBTILE_GRID, SUBTILE_GRID, SUBTILE_CH],
+                &stg,
+            ),
+            RawTensor::f32(
+                TensorGroup::Obs,
+                "roi_exp_meta_seq",
+                vec![n, t_steps, ROI_EXP_META_DIM],
+                &em,
+            ),
+            RawTensor::f16_bits(
+                TensorGroup::Gt,
+                "fg_tiles16",
+                vec![n, SUBTILE_GRID, SUBTILE_GRID],
+                &fg16,
+            ),
+            RawTensor::f32(
+                TensorGroup::Gt,
+                "tile_defocus_um16",
+                vec![n, SUBTILE_GRID, SUBTILE_GRID],
+                &tdef,
+            ),
+            RawTensor::f16_bits(TensorGroup::Gt, "row_fg9", vec![n, STRIP_ROWS], &rfg9),
+        ]);
+        if has_phase {
+            tensors.extend([
+                RawTensor::u32(
+                    TensorGroup::Obs,
+                    "phase_left_last",
+                    vec![n, STRIP_ROWS, STRIP_W],
+                    &ph_l,
+                ),
+                RawTensor::u32(
+                    TensorGroup::Obs,
+                    "phase_right_last",
+                    vec![n, STRIP_ROWS, STRIP_W],
+                    &ph_r,
+                ),
+                RawTensor::u32(
+                    TensorGroup::Obs,
+                    "phase_left_clip_last",
+                    vec![n, STRIP_ROWS, 4],
+                    &ph_lc,
+                ),
+                RawTensor::u32(
+                    TensorGroup::Obs,
+                    "phase_right_clip_last",
+                    vec![n, STRIP_ROWS, 4],
+                    &ph_rc,
+                ),
+                RawTensor::u16(
+                    TensorGroup::Obs,
+                    "phase_strip_meta_last",
+                    vec![n, 12],
+                    &ph_sm,
+                ),
+                RawTensor::u8(TensorGroup::Obs, "phase_step_idx_last", vec![n], ph_idx),
+            ]);
+        }
+        fnames.insert(
+            "obs.subtile_dfd_seq".to_string(),
+            svec(&[
+                "oct0_brenner",
+                "oct0_lap",
+                "oct0_tenengrad",
+                "oct1_brenner",
+                "oct1_lap",
+                "oct1_tenengrad",
+                "oct2_brenner",
+                "oct2_lap",
+                "oct2_tenengrad",
+                "oct3_brenner",
+                "oct3_lap",
+                "oct3_tenengrad",
+                "mean_lin",
+                "var_lin",
+                "clip_frac",
+                "nom_noise_var",
+            ]),
+        );
+        fnames.insert(
+            "obs.roi_exp_meta_seq".to_string(),
+            svec(&[
+                "nom_shot_a",
+                "nom_read_var",
+                "white_headroom",
+                "nom_signal_scale",
+                "pixel_pitch_um",
+                "um_per_pulse",
+                "system_sigma_px",
+                "nom_deadband_pulses",
+            ]),
+        );
+    }
+    write_shard_version(
         &abs,
+        opts.shard_version,
         ShardWriteSpec {
             shard_id: id,
             rel_path: rel,
@@ -2895,8 +4061,9 @@ fn write_dp_shard(
     let vms = push_meta_tensors(&metas, &mut tensors);
     let (source_counts, spdx_counts) =
         count_src_spdx(rows.iter().map(|r| (r.source_id.as_str(), r.spdx.as_str())));
-    write_shard(
+    write_shard_version(
         &abs,
+        opts.shard_version,
         ShardWriteSpec {
             shard_id: id,
             rel_path: rel,
@@ -2956,6 +4123,9 @@ fn build_config_fingerprint(opts: &BuildOptions) -> DataResult<String> {
     h.update((opts.defocus2_per_image as u64).to_le_bytes());
     h.update((opts.defocus3_per_image as u64).to_le_bytes());
     h.update(opts.shard_prefix.as_bytes());
+    if opts.shard_version == ShardVersion::V2 {
+        h.update(b"\0afdshd02");
+    }
     Ok(hex::encode(&h.finalize()[..8]))
 }
 
@@ -3312,7 +4482,7 @@ pub fn run_build(opts: &BuildOptions, report: &mut PipelineReport) -> DataResult
         seed: opts.seed,
         fence_manifest_sha256: fence.manifest_sha256.clone(),
         fence_entry_count: fence.entry_count,
-        valid_mask_legend: ValidMask::legend(),
+        valid_mask_legend: opts.shard_version.valid_mask_legend(),
         unique_images_total: u_tot,
         unique_images_train: u_tr,
         unique_images_val: u_va,
