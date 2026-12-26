@@ -2623,9 +2623,9 @@ impl BayesAfController {
         };
         let mut lo_v = cur_z_um;
         let mut hi_v = cur_z_um;
-        for i in 0..self.cdaf_len {
-            lo_v = lo_v.min(self.cdaf_hist[i].z_um);
-            hi_v = hi_v.max(self.cdaf_hist[i].z_um);
+        for rec in self.cdaf_hist.iter().take(self.cdaf_len) {
+            lo_v = lo_v.min(rec.z_um);
+            hi_v = hi_v.max(rec.z_um);
         }
         if opp == MotorDir::Near {
             (hi_v + stride).min(z_max)
