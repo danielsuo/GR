@@ -5,9 +5,9 @@
 
 use super::AfqwError;
 
-pub(super) const MAX_JSON_DEPTH: usize = 16;
+pub(crate) const MAX_JSON_DEPTH: usize = 16;
 
-pub(super) struct JsonCursor<'a> {
+pub(crate) struct JsonCursor<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
@@ -15,7 +15,7 @@ pub(super) struct JsonCursor<'a> {
 }
 
 impl<'a> JsonCursor<'a> {
-    pub(super) fn new(raw: &'a [u8]) -> Result<Self, AfqwError> {
+    pub(crate) fn new(raw: &'a [u8]) -> Result<Self, AfqwError> {
         let src = core::str::from_utf8(raw).map_err(|_| AfqwError::InvalidJson("invalid UTF-8"))?;
         Ok(Self {
             src,
@@ -26,7 +26,7 @@ impl<'a> JsonCursor<'a> {
     }
 
     #[inline]
-    pub(super) fn skip_ws(&mut self) {
+    pub(crate) fn skip_ws(&mut self) {
         while let Some(&b) = self.bytes.get(self.pos) {
             if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
                 self.pos += 1;
@@ -37,12 +37,12 @@ impl<'a> JsonCursor<'a> {
     }
 
     #[inline]
-    pub(super) fn peek(&mut self) -> Option<u8> {
+    pub(crate) fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
         self.bytes.get(self.pos).copied()
     }
 
-    pub(super) fn expect_eof(&mut self) -> Result<(), AfqwError> {
+    pub(crate) fn expect_eof(&mut self) -> Result<(), AfqwError> {
         self.skip_ws();
         if self.pos != self.bytes.len() {
             return Err(AfqwError::InvalidJson("trailing bytes after JSON root"));
@@ -74,7 +74,7 @@ impl<'a> JsonCursor<'a> {
 
     /// Parses a JSON string without backslash escapes, returning a borrowed
     /// slice into the validated UTF-8 metadata buffer.
-    pub(super) fn parse_str(&mut self) -> Result<&'a str, AfqwError> {
+    pub(crate) fn parse_str(&mut self) -> Result<&'a str, AfqwError> {
         self.expect_byte(b'"', "expected string")?;
         let start = self.pos;
         while let Some(&b) = self.bytes.get(self.pos) {
@@ -101,7 +101,7 @@ impl<'a> JsonCursor<'a> {
         Err(AfqwError::InvalidJson("unterminated string"))
     }
 
-    pub(super) fn parse_bool(&mut self) -> Result<bool, AfqwError> {
+    pub(crate) fn parse_bool(&mut self) -> Result<bool, AfqwError> {
         self.skip_ws();
         let rest = &self.bytes[self.pos..];
         if rest.starts_with(b"true") {
@@ -168,7 +168,7 @@ impl<'a> JsonCursor<'a> {
         Ok((tok, is_int))
     }
 
-    pub(super) fn parse_u64(&mut self) -> Result<u64, AfqwError> {
+    pub(crate) fn parse_u64(&mut self) -> Result<u64, AfqwError> {
         let (tok, is_int) = self.scan_number()?;
         if !is_int || tok.starts_with('-') {
             return Err(AfqwError::InvalidJson("expected non-negative integer"));
@@ -177,12 +177,12 @@ impl<'a> JsonCursor<'a> {
             .map_err(|_| AfqwError::InvalidJson("integer overflow"))
     }
 
-    pub(super) fn parse_usize(&mut self) -> Result<usize, AfqwError> {
+    pub(crate) fn parse_usize(&mut self) -> Result<usize, AfqwError> {
         let v = self.parse_u64()?;
         usize::try_from(v).map_err(|_| AfqwError::InvalidJson("integer exceeds usize"))
     }
 
-    pub(super) fn parse_f64(&mut self) -> Result<f64, AfqwError> {
+    pub(crate) fn parse_f64(&mut self) -> Result<f64, AfqwError> {
         let (tok, _) = self.scan_number()?;
         let v = tok
             .parse::<f64>()
@@ -194,7 +194,7 @@ impl<'a> JsonCursor<'a> {
     }
 
     /// Iterates over `"key": value` pairs of a JSON object.
-    pub(super) fn parse_object<F>(&mut self, mut on_field: F) -> Result<(), AfqwError>
+    pub(crate) fn parse_object<F>(&mut self, mut on_field: F) -> Result<(), AfqwError>
     where
         F: FnMut(&mut Self, &'a str) -> Result<(), AfqwError>,
     {
@@ -222,7 +222,7 @@ impl<'a> JsonCursor<'a> {
     }
 
     /// Iterates over elements of a JSON array.
-    pub(super) fn parse_array<F>(&mut self, mut on_elem: F) -> Result<(), AfqwError>
+    pub(crate) fn parse_array<F>(&mut self, mut on_elem: F) -> Result<(), AfqwError>
     where
         F: FnMut(&mut Self) -> Result<(), AfqwError>,
     {
@@ -250,7 +250,7 @@ impl<'a> JsonCursor<'a> {
 
 /// Marks bit `bit` in `seen`, failing closed on duplicate object keys.
 #[inline]
-pub(super) fn mark_seen(seen: &mut u32, bit: u32) -> Result<(), AfqwError> {
+pub(crate) fn mark_seen(seen: &mut u32, bit: u32) -> Result<(), AfqwError> {
     let mask = 1u32 << bit;
     if (*seen & mask) != 0 {
         return Err(AfqwError::InvalidJson("duplicate JSON object key"));

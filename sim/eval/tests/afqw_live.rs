@@ -400,6 +400,21 @@ fn holdout_and_invalid_bundles_fail_closed_before_any_disk_read() {
         },
     );
     assert!(matches!(err, Err(AfqwEvalError::HoldoutForbidden)));
+    let err_ext = gr_sim_eval::benchmark_camera_profile_pareto_with_afqw_ext(
+        &profiles::REF_COMPACT_CDAF,
+        1,
+        10_000,
+        &ProfileEvalOptions::default(),
+        &ProfileAfqwOptions {
+            bundle: &bundle,
+            data_dir: Some(std::path::Path::new("/nonexistent/holdout")),
+            split: ParetoSplit::Holdout,
+            threads: 1,
+        },
+        &[gr_af_core::PreS1ParkMode::ExpectedTravel],
+        true,
+    );
+    assert!(matches!(err_ext, Err(AfqwEvalError::HoldoutForbidden)));
 }
 
 #[test]

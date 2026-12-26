@@ -20,9 +20,9 @@ use super::{log_mix, BayesPosterior1D, BAYES_GRID_BINS};
 use super::controller::{BayesAfController, VelocityTracker};
 #[cfg(feature = "alloc")]
 use super::{
-    pre_trigger_move_energy, AfFrameObs, MotorDir, PreTriggerMotorCmd, GYRO_PAN_GATE_RAD_S,
-    PRE_TRIGGER_DUTY_WINDOW_MS, PRE_TRIGGER_MAX_DUTY, PRE_TRIGGER_MIN_PERIOD_MS,
-    PRE_TRIGGER_MIN_STABLE_MS,
+    pre_trigger_move_energy, AfFrameObs, AfStatus, FrameAfCommand, MotorDir, PreTriggerMotorCmd,
+    GYRO_PAN_GATE_RAD_S, PRE_TRIGGER_DUTY_WINDOW_MS, PRE_TRIGGER_MAX_DUTY,
+    PRE_TRIGGER_MIN_PERIOD_MS, PRE_TRIGGER_MIN_STABLE_MS,
 };
 
 /// Strict upper bound on any on-S1 calibrated-`sigma` acceptance gate (`< 160 µm`,
@@ -559,7 +559,7 @@ struct SoftPrior {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct AfqwFusionState {
     pub(super) cfg: AfqwFusionConfig,
-    staged_pre_s1: Option<AfqwObservation>,
+    pub(super) staged_pre_s1: Option<AfqwObservation>,
     staged_on_s1: [Option<AfqwObservation>; 3],
     staged_scene_sig: Option<AfqwSceneSignature>,
     last_scene_sig: Option<AfqwSceneSignature>,
@@ -570,6 +570,12 @@ pub(super) struct AfqwFusionState {
     pub(super) pre_s1_flushed: bool,
     neural_guide: Option<(f64, f64)>,
     neural_hop_used: bool,
+    neural_hops_taken: u8,
+    pub(super) guard: Option<NeuralCommitGuard>,
+    staged_policy: Option<NeuralPolicyHint>,
+    policy_defers_used: u8,
+    pre_s1_neural_moves: u8,
+    pub(super) guard_stats: NeuralGuardStats,
     pub(super) stats: AfqwFusionStats,
 }
 
@@ -589,12 +595,20 @@ impl AfqwFusionState {
             pre_s1_flushed: false,
             neural_guide: None,
             neural_hop_used: false,
+            neural_hops_taken: 0,
+            guard: None,
+            staged_policy: None,
+            policy_defers_used: 0,
+            pre_s1_neural_moves: 0,
+            guard_stats: NeuralGuardStats::default(),
             stats: AfqwFusionStats::default(),
         }
     }
 
     pub(super) fn reset_episode(&mut self) {
+        let guard = self.guard;
         *self = Self::new(self.cfg);
+        self.guard = guard;
     }
 
     fn clear_prior_only(&mut self, reason: AfqwFusionDecision) {
@@ -650,10 +664,14 @@ impl BayesAfController {
     /// Stages a causal phase-free scene signature to be checked on the next
     /// `observe_pre_s1`, `on_s1`, or `step` call.
     pub fn stage_afqw_scene_signature(&mut self, sig: AfqwSceneSignature) {
+        if !sig.is_finite() {
+            return;
+        }
         if let Some(ref mut st) = self.afqw {
-            if sig.is_finite() {
-                st.staged_scene_sig = Some(sig);
-            }
+            st.staged_scene_sig = Some(sig);
+        }
+        if let Some(ref mut st) = self.park {
+            st.staged_sig = Some(sig);
         }
     }
 
@@ -735,17 +753,24 @@ impl BayesAfController {
             return;
         };
         if had_state {
-            self.pre_s1.stable_ms = 0.0;
-            let (z0, z1) = (self.posterior.z_min_um(), self.posterior.z_max_um());
-            self.posterior.reset(z0, z1);
-            self.cdaf_len = 0;
-            self.phase_hits = 0;
-            self.phase_misses = 0;
-            self.prev_phase = None;
-            self.vel = VelocityTracker::NEW;
-            self.sub_mean_um = 0.0;
-            self.sub_prec = 0.0;
+            self.reset_pre_s1_posterior_on_flush();
         }
+        if let Some(ref mut dc) = self.dr_cal {
+            dc.clear_prev();
+        }
+    }
+
+    pub(super) fn reset_pre_s1_posterior_on_flush(&mut self) {
+        self.pre_s1.stable_ms = 0.0;
+        let (z0, z1) = (self.posterior.z_min_um(), self.posterior.z_max_um());
+        self.posterior.reset(z0, z1);
+        self.cdaf_len = 0;
+        self.phase_hits = 0;
+        self.phase_misses = 0;
+        self.prev_phase = None;
+        self.vel = VelocityTracker::NEW;
+        self.sub_mean_um = 0.0;
+        self.sub_prec = 0.0;
     }
 
     /// Checks gyro + brightness/EV + `4x4` scene signature continuity against
@@ -989,23 +1014,53 @@ impl BayesAfController {
             }
         }
 
+        let (cmd, dec) = self.eval_pre_s1_laplace_move(LaplaceMoveReq {
+            target_z_um: target_z,
+            b_eff_um: b_eff,
+            min_snr_dz: cfg.pre_s1_min_snr_dz,
+            min_deadband_dof: cfg.pre_s1_min_deadband_dof,
+            min_saved_ms_per_extra_mwh: cfg.pre_s1_min_saved_ms_per_extra_mwh,
+            seat_max_sigma_dof: cfg.pre_s1_seat_max_sigma_dof,
+            has_pd,
+            t_ms,
+            frame_dt_ms,
+        });
+        if cmd.is_some() {
+            if let Some(ref mut st) = self.afqw {
+                st.pre_s1_moved_by_afqw = true;
+            }
+        }
+        self.record_pre_s1_decision(cmd, dec)
+    }
+
+    /// Shared Laplace expected-distance-gain vs net-extra-`mWh` deadband,
+    /// `<= 2.5%` rolling 10 s duty-cap check, and open-loop pre-S1 move commit
+    /// used by both neural `H3_scene` and zero-ML [`super::PreS1ParkMode`].
+    pub(super) fn eval_pre_s1_laplace_move(
+        &mut self,
+        req: LaplaceMoveReq,
+    ) -> (Option<PreTriggerMotorCmd>, AfqwFusionDecision) {
+        let z_min = self.posterior.z_min_um();
+        let z_max = self.posterior.z_max_um();
+        let cur_z = self.opt_z_um();
+        let target_z = req.target_z_um;
+        let b_eff = req.b_eff_um;
         let d_um = (target_z - cur_z).abs();
-        let min_d =
-            (cfg.pre_s1_min_deadband_dof * self.r_crit_um).max(cfg.pre_s1_min_snr_dz * b_eff);
+        let min_d = (req.min_deadband_dof * self.r_crit_um).max(req.min_snr_dz * b_eff);
         if d_um < min_d {
-            return self.record_pre_s1_decision(None, AfqwFusionDecision::BelowEnergyDeadband);
+            return (None, AfqwFusionDecision::BelowEnergyDeadband);
         }
 
-        // Skip anti-backlash pullback seating when monocular uncertainty dominates
+        // Skip anti-backlash pullback seating when prior uncertainty dominates
         // backlash (`b_eff > seat_max_sigma_dof * r_crit_um`) to save slew mWh & duty.
         let max_pps = self.max_slew_sps();
         let want_seat = self.lash_nom() > 0
             && target_z < cur_z
-            && b_eff <= cfg.pre_s1_seat_max_sigma_dof * self.r_crit_um;
+            && b_eff <= req.seat_max_sigma_dof * self.r_crit_um;
         let max_duty_ms = PRE_TRIGGER_MAX_DUTY * PRE_TRIGGER_DUTY_WINDOW_MS - 0.5;
         let used_ms = self
             .pre_s1
-            .used_in_window_ms(t_ms, PRE_TRIGGER_DUTY_WINDOW_MS);
+            .used_in_window_ms(req.t_ms, PRE_TRIGGER_DUTY_WINDOW_MS);
         let avail_ms = (max_duty_ms - used_ms).max(0.0);
         let (via_cand, tgt_cand) = self.plan_move_to_z(target_z, want_seat);
         let (via, tgt, active_ms, move_mwh) = if let Some(vp) = via_cand {
@@ -1028,10 +1083,10 @@ impl BayesAfController {
         };
 
         if tgt == self.last_cmd_pulse || active_ms <= 0.0 {
-            return self.record_pre_s1_decision(None, AfqwFusionDecision::BelowEnergyDeadband);
+            return (None, AfqwFusionDecision::BelowEnergyDeadband);
         }
         if active_ms > avail_ms {
-            return self.record_pre_s1_decision(None, AfqwFusionDecision::DutyBudgetExceeded);
+            return (None, AfqwFusionDecision::DutyBudgetExceeded);
         }
 
         // Principled posterior-gain vs net-extra-mWh slew-energy gate:
@@ -1041,9 +1096,9 @@ impl BayesAfController {
         let gain_um = expected_laplace_dist_gain_um(d_um, b_eff);
         let v_um_per_ms = (f64::from(max_pps) * 1e-3 * self.um_per_step).max(0.1);
         let slew_saved_ms = gain_um / v_um_per_ms;
-        let scan_saved_ms = if !has_pd {
+        let scan_saved_ms = if !req.has_pd {
             let stride_um = (2.25 * self.r_crit_um).max(3.5 * self.um_per_step);
-            (gain_um / stride_um) * frame_dt_ms.clamp(2.5, 16.7)
+            (gain_um / stride_um) * req.frame_dt_ms.clamp(2.5, 16.7)
         } else {
             0.0
         };
@@ -1054,9 +1109,9 @@ impl BayesAfController {
         let waste_frac = (1.0 - gain_um / d_um.max(1e-6)).clamp(0.0, 1.0);
         let expected_extra_mwh = (move_mwh * waste_frac).max(overhead_mwh);
         if expected_extra_mwh > 0.0
-            && expected_saved_ms < cfg.pre_s1_min_saved_ms_per_extra_mwh * expected_extra_mwh
+            && expected_saved_ms < req.min_saved_ms_per_extra_mwh * expected_extra_mwh
         {
-            return self.record_pre_s1_decision(None, AfqwFusionDecision::BelowEnergyDeadband);
+            return (None, AfqwFusionDecision::BelowEnergyDeadband);
         }
 
         // Commit open-loop pose; keep posterior clean/unbiased for post-S1 verification.
@@ -1078,12 +1133,9 @@ impl BayesAfController {
         self.sub_mean_um = 0.0;
         self.sub_prec = 0.0;
         self.pre_s1
-            .record_move(t_ms, active_ms, PRE_TRIGGER_DUTY_WINDOW_MS);
+            .record_move(req.t_ms, active_ms, PRE_TRIGGER_DUTY_WINDOW_MS);
         self.pre_s1.moved_this_cycle = true;
-        if let Some(ref mut st) = self.afqw {
-            st.pre_s1_moved_by_afqw = true;
-        }
-        self.record_pre_s1_decision(
+        (
             Some(PreTriggerMotorCmd {
                 via_pulse: via,
                 target_pulse: tgt,
@@ -1177,8 +1229,15 @@ impl BayesAfController {
         } else {
             self.pose_lash_sigma_um()
         };
+        let guard = self.afqw.as_ref().and_then(|s| s.guard);
         let b_eff = obs.sigma_cal_um.hypot(lash_sig);
-        let gate = cfg.on_s1_sigma_gate_um(obs.head, self.r_crit_um, self.cfg.alpha);
+        let base_gate = cfg.on_s1_sigma_gate_um(obs.head, self.r_crit_um, self.cfg.alpha);
+        let gate = match guard {
+            Some(g) if g.on_s1_guide_cap_dof > 0.0 => {
+                base_gate.max(g.on_s1_guide_cap_dof * self.r_crit_um)
+            }
+            _ => base_gate,
+        };
         if gate <= 0.0 || b_eff >= gate {
             return finish(self, AfqwFusionDecision::SigmaTooWide);
         }
@@ -1226,9 +1285,35 @@ impl BayesAfController {
             let p_new = self.sub_prec + p_add;
             self.sub_mean_um = (self.sub_prec * self.sub_mean_um + p_add * z_meas) / p_new;
             self.sub_prec = p_new;
+        } else if let Some(g) = guard {
+            // Opt-in dark/wide-defocus H1 rescue: when classical PDAF missed
+            // (`phase_hits == 0`), seed `sub_mean_um`/`sub_prec` from a calibrated
+            // split-pupil estimate (never bumps `phase_hits` to 2, so Bayes still
+            // enforces `p_fl <= p_fl_max` before locking).
+            if obs.head == AfqwHeadKind::SplitPupil
+                && g.h1_seed_max_dof > 0.0
+                && self.phase_hits == 0
+                && b_eff <= g.h1_seed_max_dof * self.r_crit_um
+            {
+                let sig = obs
+                    .likelihood
+                    .equiv_sigma_um(scale_eff)
+                    .max(0.75 * self.r_crit_um);
+                self.sub_mean_um = z_meas;
+                self.sub_prec = (base_w * taper) / (sig * sig);
+                self.phase_hits = 1;
+                if let Some(ref mut st) = self.afqw {
+                    st.guard_stats.h1_seeds = st.guard_stats.h1_seeds.saturating_add(1);
+                }
+            }
         }
         if let Some(ref mut st) = self.afqw {
-            let better = st.neural_guide.is_none_or(|(_, prev_b)| b_eff <= prev_b);
+            let better = if st.guard.is_some() {
+                st.neural_guide
+                    .is_none_or(|(_, prev_b)| b_eff <= 1.15 * prev_b)
+            } else {
+                st.neural_guide.is_none_or(|(_, prev_b)| b_eff <= prev_b)
+            };
             if better {
                 st.neural_guide = Some((z_meas, b_eff));
             }
@@ -1236,22 +1321,37 @@ impl BayesAfController {
         finish(self, AfqwFusionDecision::Accepted)
     }
 
-    /// Returns at most one guided EIG CDAF hop per episode when a calibrated
-    /// neural guide is strictly tighter than the adaptive on-S1 gate and far
-    /// outside its own uncertainty ball (never traps the lens on a bad hint).
+    /// Returns a guided EIG CDAF hop when a calibrated neural guide is strictly
+    /// tighter than the adaptive on-S1 gate and outside its uncertainty ball
+    /// (at most 1 hop when `NeuralCommitGuard` is `None`, matching `b18c852`).
     pub(super) fn take_afqw_guided_hop(&mut self, cur_z_um: f64, w_hi_um: f64) -> Option<f64> {
-        let (z_g, b_g, gate) = {
+        let (z_g, b_g, gate, min_snr, consume) = {
             let st = self.afqw.as_ref()?;
-            if st.neural_hop_used || self.cdaf_len > 3 {
-                return None;
-            }
-            let (z_g, b_g) = st.neural_guide?;
-            let gate =
+            let base_gate =
                 st.cfg
                     .on_s1_sigma_gate_um(AfqwHeadKind::Defocus, self.r_crit_um, self.cfg.alpha);
-            (z_g, b_g, gate)
+            if let Some(g) = st.guard {
+                if st.neural_hops_taken >= g.max_guided_hops
+                    || self.cdaf_len > usize::from(g.max_guided_cdaf_len)
+                {
+                    return None;
+                }
+                let (z_g, b_g) = st.neural_guide?;
+                let gate = if g.on_s1_guide_cap_dof > 0.0 {
+                    base_gate.max(g.on_s1_guide_cap_dof * self.r_crit_um)
+                } else {
+                    base_gate
+                };
+                (z_g, b_g, gate, g.guided_hop_min_snr.max(0.25), true)
+            } else {
+                if st.neural_hop_used || self.cdaf_len > 3 {
+                    return None;
+                }
+                let (z_g, b_g) = st.neural_guide?;
+                (z_g, b_g, base_gate, 1.5, false)
+            }
         };
-        if b_g >= gate || (z_g - cur_z_um).abs() <= 1.5 * b_g {
+        if b_g >= gate || (z_g - cur_z_um).abs() <= min_snr * b_g {
             return None;
         }
         if self.visited_within(z_g, 0.8 * w_hi_um) {
@@ -1259,6 +1359,10 @@ impl BayesAfController {
         }
         if let Some(ref mut st) = self.afqw {
             st.neural_hop_used = true;
+            st.neural_hops_taken = st.neural_hops_taken.saturating_add(1);
+            if consume {
+                st.neural_guide = None;
+            }
             st.stats.guided_hops = st.stats.guided_hops.saturating_add(1);
         }
         Some(z_g.clamp(self.posterior.z_min_um(), self.posterior.z_max_um()))
@@ -1304,5 +1408,459 @@ impl BayesAfController {
         } else {
             MotorDir::Far
         })
+    }
+}
+
+/// Parameters for [`BayesAfController::eval_pre_s1_laplace_move`].
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct LaplaceMoveReq {
+    pub target_z_um: f64,
+    pub b_eff_um: f64,
+    pub min_snr_dz: f64,
+    pub min_deadband_dof: f64,
+    pub min_saved_ms_per_extra_mwh: f64,
+    pub seat_max_sigma_dof: f64,
+    pub has_pd: bool,
+    pub t_ms: f64,
+    pub frame_dt_ms: f64,
+}
+
+/// Camera-agnostic, opt-in multi-hop neural guidance, pre-S1 tracking, and
+/// `alpha`-scheduled false-lock commit guard (all lengths in `r_crit_um` DoF
+/// multiples; `None` preserves bit-exact `b18c852` behavior).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NeuralCommitGuard {
+    /// On-S1 soft-fusion & guide acceptance cap in `r_crit_um` multiples
+    /// (`0.0` keeps `AFQW_ON_S1_SIGMA_HARD_CAP_UM`).
+    pub on_s1_guide_cap_dof: f64,
+    /// Maximum guided CDAF hops per episode (e.g. `Scene -> D2 -> D3`).
+    pub max_guided_hops: u8,
+    /// Maximum `cdaf_len` at which a guided hop may still fire.
+    pub max_guided_cdaf_len: u8,
+    /// Minimum `|z_guide - cur_z| / b_eff` required for a guided hop.
+    pub guided_hop_min_snr: f64,
+    /// When `> 0`, allows a calibrated `SplitPupil` observation with
+    /// `b_eff <= h1_seed_max_dof * r_crit_um` to seed `phase_hits = 1` when
+    /// classical PDAF missed (`phase_hits == 0`).
+    pub h1_seed_max_dof: f64,
+    /// Maximum pre-S1 neural moves (initial slew + trim) within the `<= 2.5%`
+    /// rolling 10 s duty budget.
+    pub max_pre_s1_moves: u8,
+    /// When `true`, allows a valid post-pre-S1-move classical PDAF frame at S1
+    /// (on an unflushed scene) to confirm a pre-S1 neural move under the normal
+    /// `p_fl <= p_fl_max` gate.
+    pub allow_pre_s1_pdaf_confirm: bool,
+    /// Multiplicative scale on `BayesAfController`'s `alpha`-scheduled
+    /// `p_fl_max` (`< 1.0` tightens false-lock protection).
+    pub fl_guard_scale: f64,
+    /// Optional `alpha`-scheduled `PolicyNet` `p_fl_lock` veto at `alpha = 0`.
+    pub policy_fl_veto_alpha0: f64,
+    /// Optional `alpha`-scheduled `PolicyNet` `p_fl_lock` veto at `alpha = 1`.
+    pub policy_fl_veto_alpha1: f64,
+    /// Minimum `p_hit_verify - p_hit_lock` to request 1 verification frame
+    /// instead of locking immediately when `p_fl_lock > 0.5 * veto(alpha)`.
+    pub policy_verify_gain_min: f64,
+    /// Maximum `PolicyNet`-triggered verification deferrals per episode.
+    pub max_policy_defers: u8,
+    /// When `true`, a commit exceeding `veto(alpha)` with no deferrals left is
+    /// downgraded to `AfStatus::SnapFallback` (honest amber abstain) once
+    /// `alpha >= policy_abstain_min_alpha`.
+    pub policy_abstain_on_veto: bool,
+    /// Minimum `alpha` at which `policy_abstain_on_veto` downgrades a vetoed
+    /// lock to `AfStatus::SnapFallback` (below this, `PolicyNet` only defers).
+    #[serde(default)]
+    pub policy_abstain_min_alpha: f64,
+    /// Hard posterior `mass_outside_fl` cap at `alpha = 1` (`>= 1.0` disables);
+    /// interpolated exponentially from `1.0` at `alpha = 0` to this value at `1`.
+    pub post_fl_cap_alpha1: f64,
+    /// When `true`, allows a tight calibrated `Defocus` or `SplitPupil`
+    /// observation to suppress the blind `EV <= -1.5` 2-probe abort while a
+    /// guided hop remains.
+    pub keep_dark_guided_probe: bool,
+}
+
+impl Default for NeuralCommitGuard {
+    fn default() -> Self {
+        Self {
+            on_s1_guide_cap_dof: 10.0,
+            max_guided_hops: 3,
+            max_guided_cdaf_len: 6,
+            guided_hop_min_snr: 0.9,
+            h1_seed_max_dof: 4.0,
+            max_pre_s1_moves: 2,
+            allow_pre_s1_pdaf_confirm: true,
+            fl_guard_scale: 0.75,
+            policy_fl_veto_alpha0: 0.45,
+            policy_fl_veto_alpha1: 0.08,
+            policy_verify_gain_min: 0.06,
+            max_policy_defers: 1,
+            policy_abstain_on_veto: true,
+            policy_abstain_min_alpha: 0.0,
+            post_fl_cap_alpha1: 1.0,
+            keep_dark_guided_probe: true,
+        }
+    }
+}
+
+impl NeuralCommitGuard {
+    /// Smooth exponential `PolicyNet` false-lock veto threshold for `alpha ∈ [0, 1]`.
+    #[inline]
+    pub fn policy_fl_veto(&self, alpha: f64) -> f64 {
+        let a = alpha.clamp(0.0, 1.0);
+        let lo = self.policy_fl_veto_alpha0.clamp(1e-4, 1.0);
+        let hi = self.policy_fl_veto_alpha1.clamp(1e-4, 1.0);
+        lo * (a * (hi / lo).ln()).exp()
+    }
+}
+
+/// Calibrated probabilities decoded from an external stopping-policy head
+/// (e.g. `PolicyNetS8` 6-D output).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct NeuralPolicyHint {
+    pub p_hit_lock: f64,
+    pub p_fl_lock: f64,
+    pub p_hit_verify: f64,
+    pub p_fl_verify: f64,
+    pub pred_verify_dt_ms: f64,
+}
+
+impl NeuralPolicyHint {
+    #[inline]
+    pub fn is_valid(&self) -> bool {
+        [
+            self.p_hit_lock,
+            self.p_fl_lock,
+            self.p_hit_verify,
+            self.p_fl_verify,
+            self.pred_verify_dt_ms,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+            && (0.0..=1.0).contains(&self.p_hit_lock)
+            && (0.0..=1.0).contains(&self.p_fl_lock)
+            && (0.0..=1.0).contains(&self.p_hit_verify)
+            && (0.0..=1.0).contains(&self.p_fl_verify)
+    }
+}
+
+/// Per-episode telemetry for [`NeuralCommitGuard`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeuralGuardStats {
+    pub h1_seeds: u16,
+    pub policy_defers: u16,
+    pub policy_abstains: u16,
+    pub pre_s1_trims: u16,
+}
+
+/// Strictly observable snapshot of [`BayesAfController`]'s current belief state
+/// (zero hidden ground-truth or plant-tolerance fields).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BayesBeliefSnapshot {
+    pub opt_z_um: f64,
+    pub map_z_um: f64,
+    pub local_sigma_um: f64,
+    pub mass_in_crit: f64,
+    pub mass_outside_fl: f64,
+    pub r_crit_um: f64,
+    pub r_fl_um: f64,
+    pub um_per_step: f64,
+    pub phase_hits: u16,
+    pub cdaf_len: usize,
+    pub first_cdaf_fv: f64,
+    pub best_cdaf_fv: f64,
+    pub seated_flank: i8,
+    pub gain_est: f64,
+    pub lash_delta_steps: f64,
+}
+
+#[cfg(feature = "alloc")]
+impl BayesAfController {
+    /// Attaches or clears the opt-in [`NeuralCommitGuard`] (requires
+    /// [`Self::set_afqw_fusion`] to be enabled first).
+    pub fn set_neural_commit_guard(&mut self, guard: Option<NeuralCommitGuard>) {
+        if let Some(ref mut st) = self.afqw {
+            st.guard = guard;
+        }
+    }
+
+    /// Returns current [`NeuralGuardStats`] if neural fusion is attached.
+    #[inline]
+    pub fn neural_guard_stats(&self) -> Option<NeuralGuardStats> {
+        self.afqw.as_ref().map(|s| s.guard_stats)
+    }
+
+    /// Stages a validated [`NeuralPolicyHint`] for the next `on_s1` or `step`.
+    pub fn stage_neural_policy_hint(&mut self, hint: NeuralPolicyHint) -> bool {
+        if !hint.is_valid() {
+            return false;
+        }
+        if let Some(ref mut st) = self.afqw {
+            st.staged_policy = Some(hint);
+            return true;
+        }
+        false
+    }
+
+    /// Returns a strictly observable snapshot of the current Bayesian belief.
+    pub fn belief_snapshot(&self) -> BayesBeliefSnapshot {
+        let s = self.posterior_summary();
+        let (map_z_um, local_sigma_um) = if self.sub_prec > 0.0 {
+            (self.sub_mean_um, (1.0 / self.sub_prec).sqrt())
+        } else {
+            (s.map_um, s.local_sigma_um)
+        };
+        let mut first_fv = 1e-9_f64;
+        let mut best_fv = 1e-9_f64;
+        for (i, rec) in self.cdaf_hist.iter().enumerate().take(self.cdaf_len) {
+            let fv = (rec.sig_hi + 0.25 * rec.sig_lo).max(1e-9);
+            if i == 0 {
+                first_fv = fv;
+            }
+            if fv > best_fv {
+                best_fv = fv;
+            }
+        }
+        let (gain_est, lash_delta_steps) = self
+            .dr_cal
+            .as_ref()
+            .map_or((1.0, 0.0), |dc| (dc.gain_est(), dc.lash_delta_steps()));
+        BayesBeliefSnapshot {
+            opt_z_um: self.opt_z_um(),
+            map_z_um,
+            local_sigma_um,
+            mass_in_crit: s.mass_in_crit,
+            mass_outside_fl: s.mass_outside_fl,
+            r_crit_um: self.r_crit_um,
+            r_fl_um: self.r_fl_um,
+            um_per_step: self.um_per_step,
+            phase_hits: u16::from(self.phase_hits),
+            cdaf_len: self.cdaf_len,
+            first_cdaf_fv: first_fv,
+            best_cdaf_fv: best_fv,
+            seated_flank: self.seated_flank,
+            gain_est,
+            lash_delta_steps,
+        }
+    }
+
+    /// Evaluates an opt-in pre-S1 neural slew or trim (`Scene`, `SplitPupil`
+    /// only inside PDAF, or phase-free `Defocus`) through the exact Laplace
+    /// gain-vs-`mWh` deadband and `<= 2.5%` rolling 10 s coil-duty budget.
+    pub fn observe_pre_s1_neural_move(
+        &mut self,
+        obs: &AfqwObservation,
+        fobs: &AfFrameObs,
+        min_snr_dz: f64,
+        min_deadband_dof: f64,
+        record_soft_prior: bool,
+    ) -> (Option<PreTriggerMotorCmd>, AfqwFusionDecision) {
+        let Some((cfg, guard, n_mv)) = self
+            .afqw
+            .as_ref()
+            .and_then(|s| s.guard.map(|g| (s.cfg, g, s.pre_s1_neural_moves)))
+        else {
+            return (None, AfqwFusionDecision::Disabled);
+        };
+        if !self.cfg.pre_s1_enabled() {
+            return (None, AfqwFusionDecision::PreS1Disabled);
+        }
+        if n_mv >= guard.max_pre_s1_moves {
+            return (None, AfqwFusionDecision::AlreadyMoved);
+        }
+        if !obs.head.allows_phase() && obs.uses_phase {
+            return (None, AfqwFusionDecision::PhaseLeakage);
+        }
+        let has_pd_hw = self.profile.phase_detect().is_present();
+        if obs.head == AfqwHeadKind::SplitPupil && (!has_pd_hw || !obs.in_pdaf_region) {
+            return (None, AfqwFusionDecision::NoPdafCoverage);
+        }
+        if !obs.is_valid() {
+            return (None, AfqwFusionDecision::InvalidValue);
+        }
+        let omega = if self.profile.imu().present {
+            fobs.gyro_omega_rad_s()
+        } else {
+            0.0
+        };
+        if let Some(reason) =
+            self.check_afqw_scene_continuity(omega, fobs.obs.ev, fobs.obs.cdaf.luma, obs.scene_sig)
+        {
+            return (None, reason);
+        }
+        self.sync_pose(fobs.obs.commanded_pulse, fobs.obs.motor_dir);
+        let lash_sig = if self.seated_flank > 0 {
+            0.0
+        } else {
+            self.pose_lash_sigma_um()
+        };
+        let b_eff = obs.sigma_cal_um.hypot(lash_sig);
+        if b_eff > cfg.pre_s1_max_sigma_um {
+            return (None, AfqwFusionDecision::SigmaTooWide);
+        }
+        let z_min = self.posterior.z_min_um();
+        let z_max = self.posterior.z_max_um();
+        let target_z = (self.opt_z_um() + obs.mu_defocus_um).clamp(z_min, z_max);
+        if let Some(ref mut st) = self.afqw {
+            if record_soft_prior && cfg.retain_pre_s1_soft_prior {
+                st.pre_s1_prior = Some(SoftPrior {
+                    z_um: target_z,
+                    b_eff_um: b_eff,
+                    scale_um: obs.scale_um.hypot(lash_sig),
+                    likelihood: obs.likelihood,
+                });
+                st.pre_s1_flushed = false;
+            }
+            if let Some(sig) = obs.scene_sig {
+                st.last_scene_sig = Some(sig);
+            }
+            if fobs.obs.ev.is_finite() {
+                st.last_pre_s1_ev = Some(fobs.obs.ev);
+            }
+            if fobs.obs.cdaf.luma.is_finite() {
+                st.last_pre_s1_luma = Some(fobs.obs.cdaf.luma);
+            }
+        }
+        let (cmd, dec) = self.eval_pre_s1_laplace_move(LaplaceMoveReq {
+            target_z_um: target_z,
+            b_eff_um: b_eff,
+            min_snr_dz,
+            min_deadband_dof,
+            min_saved_ms_per_extra_mwh: cfg.pre_s1_min_saved_ms_per_extra_mwh,
+            seat_max_sigma_dof: cfg.pre_s1_seat_max_sigma_dof,
+            has_pd: has_pd_hw && obs.in_pdaf_region,
+            t_ms: fobs.obs.timestamp_ms,
+            frame_dt_ms: fobs.obs.frame_dt_ms.clamp(2.0, 200.0),
+        });
+        if cmd.is_some() {
+            if let Some(ref mut st) = self.afqw {
+                st.pre_s1_moved_by_afqw = true;
+                if st.pre_s1_neural_moves > 0 {
+                    st.guard_stats.pre_s1_trims = st.guard_stats.pre_s1_trims.saturating_add(1);
+                }
+                st.pre_s1_neural_moves = st.pre_s1_neural_moves.saturating_add(1);
+            }
+        }
+        self.record_pre_s1_decision(cmd, dec)
+    }
+
+    #[inline]
+    pub(super) fn has_dark_guided_hop_left(&self) -> bool {
+        self.afqw.as_ref().is_some_and(|st| {
+            st.guard.is_some_and(|g| {
+                g.keep_dark_guided_probe
+                    && st.neural_guide.is_some()
+                    && st.neural_hops_taken < g.max_guided_hops
+                    && self.cdaf_len <= usize::from(g.max_guided_cdaf_len)
+            })
+        })
+    }
+
+    /// Applies [`NeuralCommitGuard`] using a post-assimilation [`NeuralPolicyHint`]
+    /// computed from the freshly updated [`Self::belief_snapshot`].
+    pub fn guard_commit_with_policy(
+        &mut self,
+        cmd: FrameAfCommand,
+        elapsed_ms: f64,
+        hint: NeuralPolicyHint,
+    ) -> FrameAfCommand {
+        if !self.stage_neural_policy_hint(hint) {
+            return cmd;
+        }
+        self.apply_neural_commit_guard(cmd, elapsed_ms)
+    }
+
+    /// Applies the opt-in `alpha`-scheduled [`NeuralCommitGuard`] + staged
+    /// [`NeuralPolicyHint`] to a candidate `FrameAfCommand` (no-op when `None`).
+    pub(super) fn apply_neural_commit_guard(
+        &mut self,
+        cmd: FrameAfCommand,
+        elapsed_ms: f64,
+    ) -> FrameAfCommand {
+        let Some((guard, hint, defers_used)) = self.afqw.as_mut().and_then(|st| {
+            let h = st.staged_policy.take();
+            st.guard.map(|g| (g, h, st.policy_defers_used))
+        }) else {
+            return cmd;
+        };
+        let is_lock = matches!(
+            cmd,
+            FrameAfCommand::Finish(AfStatus::Locked)
+                | FrameAfCommand::MoveAndFinish {
+                    status: AfStatus::Locked,
+                    ..
+                }
+        );
+        if !is_lock {
+            return cmd;
+        }
+        let a = self.cfg.alpha.clamp(0.0, 1.0);
+        let (_, _, _, budget_ms, _) = self.decision_thresholds();
+        let veto = guard.policy_fl_veto(a);
+        let mut hard_veto = false;
+        let mut want_verify = false;
+        if guard.post_fl_cap_alpha1 < 1.0 {
+            let cap = (a * guard.post_fl_cap_alpha1.clamp(1e-4, 1.0).ln()).exp();
+            if self.posterior_summary().mass_outside_fl > cap {
+                hard_veto = true;
+            }
+        }
+        if let Some(h) = hint {
+            if h.p_fl_lock > veto {
+                hard_veto = true;
+            } else if h.p_fl_lock > 0.5 * veto
+                && (h.p_hit_verify - h.p_hit_lock) >= guard.policy_verify_gain_min
+                && elapsed_ms + h.pred_verify_dt_ms.clamp(8.0, 120.0) < budget_ms
+            {
+                want_verify = true;
+            }
+        }
+        if !hard_veto && !want_verify {
+            return cmd;
+        }
+        let can_defer = defers_used < guard.max_policy_defers && elapsed_ms + 18.0 < budget_ms;
+        if can_defer {
+            if let Some(ref mut st) = self.afqw {
+                st.policy_defers_used = st.policy_defers_used.saturating_add(1);
+                st.guard_stats.policy_defers = st.guard_stats.policy_defers.saturating_add(1);
+            }
+            return match cmd {
+                FrameAfCommand::MoveAndFinish {
+                    via_pulse: Some(via),
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => FrameAfCommand::MoveVia {
+                    via_pulse: via,
+                    target_pulse,
+                    max_pps,
+                    mode_req: None,
+                },
+                FrameAfCommand::MoveAndFinish {
+                    via_pulse: None,
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => FrameAfCommand::MoveTo {
+                    target_pulse,
+                    max_pps,
+                    flyby: false,
+                    in_motion_read: false,
+                    mode_req: None,
+                },
+                _ => FrameAfCommand::WaitFrames {
+                    mode_req: None,
+                    coadd_frames: 1,
+                    discard_inflight: false,
+                },
+            };
+        }
+        if hard_veto && guard.policy_abstain_on_veto && a >= guard.policy_abstain_min_alpha {
+            if let Some(ref mut st) = self.afqw {
+                st.guard_stats.policy_abstains = st.guard_stats.policy_abstains.saturating_add(1);
+            }
+            return FrameAfCommand::Finish(AfStatus::SnapFallback);
+        }
+        cmd
     }
 }

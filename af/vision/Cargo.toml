@@ -26,5 +26,9 @@ required-features = ["std"]
 name = "afqw_verify"
 required-features = ["std"]
 
+[[example]]
+name = "gr4w_verify"
+required-features = ["std"]
+
 [lints]
 workspace = true

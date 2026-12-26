@@ -1130,14 +1130,22 @@ mod afqw;
 mod controller;
 #[cfg(feature = "alloc")]
 mod frame;
+mod park;
 
 pub use afqw::{
     expected_laplace_dist_gain_um, AfqwFusionConfig, AfqwFusionDecision, AfqwFusionStats,
-    AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation, AfqwSceneSignature, HeteroscedasticUpdate,
+    AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation, AfqwSceneSignature, BayesBeliefSnapshot,
+    HeteroscedasticUpdate, NeuralCommitGuard, NeuralGuardStats, NeuralPolicyHint,
     AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS,
 };
 #[cfg(feature = "alloc")]
 pub use controller::BayesAfController;
+#[cfg(feature = "alloc")]
+pub use park::PreS1ParkObs;
+pub use park::{
+    OnlineDrCal, OnlineDrCalSnapshot, OnlineDrCalStep, PreS1ParkMode, PreS1ParkPrior,
+    PreS1ParkStats,
+};
 
 /// Fast `#![no_std]` central Gaussian probability `P(|Z| <= z) = erf(z / sqrt(2))`
 /// (Abramowitz & Stegun 7.1.26, max error `< 1.5e-7`).

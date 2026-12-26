@@ -865,7 +865,10 @@ pub struct ProfileParetoReport {
 
 #[path = "profile_afqw.rs"]
 mod profile_afqw;
-pub use profile_afqw::{benchmark_camera_profile_pareto_with_afqw, ProfileAfqwOptions};
+pub use profile_afqw::{
+    benchmark_camera_profile_pareto_with_afqw, benchmark_camera_profile_pareto_with_afqw_ext,
+    ProfileAfqwOptions,
+};
 
 fn summarize_profile_family(
     family_id: &str,

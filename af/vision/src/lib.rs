@@ -16,6 +16,7 @@ extern crate alloc;
 pub mod afnn;
 pub mod afqw;
 pub mod decode;
+pub mod gr4w;
 pub mod models;
 /// Target-specific ARM NEON execution backends (`cortex_a7`).
 pub mod neon {

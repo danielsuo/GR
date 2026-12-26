@@ -159,7 +159,7 @@ impl BayesAfController {
             } else {
                 0.0
             });
-        let slope_tol = if self.gain_adapted { 0.025 } else { 0.069 };
+        let mut slope_tol = if self.gain_adapted { 0.025 } else { 0.069 };
 
         let mut pex = self.extract_frame_phase(fobs, cur_z, k_pd);
 
@@ -204,6 +204,25 @@ impl BayesAfController {
                             / (1.0 / obs_var + 1.0 / prior_var);
                         self.gain_est = post_g.clamp(0.82, 1.22);
                         self.gain_adapted = true;
+                    }
+                }
+            }
+            if self.dr_cal.is_some()
+                && !pex.periodic_alias
+                && !pex.bimodal_fg_bg
+                && pex.snr >= 2.8
+                && self.vel.confident_vel().abs() < 0.06
+                && omega <= GYRO_PAN_GATE_RAD_S
+            {
+                let min_span = (1.5 * self.r_crit_um).max(6.0 * self.um_per_step);
+                let cmd_p = self.last_cmd_pulse;
+                let fl = self.seated_flank;
+                if let Some(ref mut dc) = self.dr_cal {
+                    let (ug, _) = dc.observe(cmd_p, pex.defocus_um, pex.sigma_um, fl, min_span);
+                    if ug || dc.has_gain_update() {
+                        self.gain_est = dc.gain_est();
+                        self.gain_adapted = true;
+                        slope_tol = dc.gain_sigma().clamp(0.020, 0.069);
                     }
                 }
             }
@@ -1641,6 +1660,7 @@ impl BayesAfController {
             && self.cdaf_len >= 2
             && cur_snr_hi < 2.2
             && cur_snr_lo < 2.4
+            && !self.has_dark_guided_hop_left()
         {
             return FrameAfCommand::Finish(AfStatus::SnapFallback);
         }
@@ -1774,6 +1794,7 @@ impl FrameAfController for BayesAfController {
     fn supports_pre_s1_mode0(&self) -> bool {
         self.cfg.pre_s1_enabled()
             && (self.profile.phase_detect().is_present()
+                || self.park.is_some()
                 || self
                     .afqw
                     .as_ref()
@@ -1843,7 +1864,46 @@ impl FrameAfController for BayesAfController {
                     return Some(cmd);
                 }
             }
-            return self.try_pre_s1_scene_after_classical(fobs, has_pd_hw);
+            let had_staged = self
+                .afqw
+                .as_ref()
+                .is_some_and(|s| s.staged_pre_s1.is_some());
+            if let Some(cmd) = self.try_pre_s1_scene_after_classical(fobs, has_pd_hw) {
+                return Some(cmd);
+            }
+            if self.park.is_some() {
+                return self.try_pre_s1_park_after_classical(fobs, has_pd_hw || had_staged);
+            }
+            return None;
+        }
+        if self.park.is_some() {
+            let omega = if self.profile.imu().present {
+                fobs.gyro_omega_rad_s()
+            } else {
+                0.0
+            };
+            if self
+                .check_park_continuity(omega, fobs.obs.ev, fobs.obs.cdaf.luma, None)
+                .is_some()
+            {
+                if omega > GYRO_PAN_GATE_RAD_S && self.profile.phase_detect().is_present() {
+                    let _ = self.observe_pre_s1_classical(fobs);
+                } else {
+                    self.pre_s1.last_frame_t_ms = Some(fobs.obs.timestamp_ms);
+                    self.pre_s1.stable_ms = 0.0;
+                }
+                return None;
+            }
+            if !self.supports_pre_s1_mode0() || self.pre_s1.moved_this_cycle {
+                return None;
+            }
+            let has_pd_hw = self.profile.phase_detect().is_present();
+            if has_pd_hw {
+                if let Some(cmd) = self.observe_pre_s1_classical(fobs) {
+                    return Some(cmd);
+                }
+            }
+            return self.try_pre_s1_park_after_classical(fobs, has_pd_hw);
         }
         self.observe_pre_s1_classical(fobs)
     }
@@ -1858,6 +1918,16 @@ impl FrameAfController for BayesAfController {
                 };
                 let _ =
                     self.check_afqw_scene_continuity(omega, fobs.obs.ev, fobs.obs.cdaf.luma, None);
+            }
+        }
+        if self.park.is_some() {
+            if let Some(fobs) = cached_lv {
+                let omega = if self.profile.imu().present {
+                    fobs.gyro_omega_rad_s()
+                } else {
+                    0.0
+                };
+                let _ = self.check_park_continuity(omega, fobs.obs.ev, fobs.obs.cdaf.luma, None);
             }
         }
         // When pre-S1 tracking observed idle LiveView without moving (e.g. outer-37% CDAF-only,
@@ -1892,6 +1962,9 @@ impl FrameAfController for BayesAfController {
             if self.afqw.is_some() {
                 self.invalidate_afqw_pre_s1(AfqwFusionDecision::GyroPan);
             }
+            if let Some(ref mut dc) = self.dr_cal {
+                dc.clear_prev();
+            }
             // Fast camera pan right before S1: discard the blurred/biased in-flight exposure and
             // integrate a clean post-S1 frame (`SM=23` 5.0 ms in bright light!).
             let want_pdaf = self.profile.phase_detect().is_present()
@@ -1906,10 +1979,15 @@ impl FrameAfController for BayesAfController {
         }
         // Baseline B0 without pre-S1 fast scheduling acts directly on cached frame or fresh VD.
         let classical_pre_move = self.pre_s1.moved_this_cycle
+            && self.afqw.as_ref().is_none_or(|s| {
+                !s.pre_s1_flushed
+                    && (!s.pre_s1_moved_by_afqw
+                        || s.guard.is_some_and(|g| g.allow_pre_s1_pdaf_confirm))
+            })
             && self
-                .afqw
+                .park
                 .as_ref()
-                .is_none_or(|s| !s.pre_s1_moved_by_afqw && !s.pre_s1_flushed);
+                .is_none_or(|s| !s.moved_by_park && !s.flushed);
         if pex.valid && classical_pre_move {
             // Post-pre-S1-move cached LV frame confirmed sub-CoC alignment -> immediate `Finish(Locked)`!
             self.phase_hits = self.phase_hits.saturating_add(1);
@@ -1918,7 +1996,12 @@ impl FrameAfController for BayesAfController {
         if self.afqw.is_some() {
             self.drain_afqw_on_s1(cur_z, true);
         }
-        self.decide_frame_command(fobs, pex, cur_z, true)
+        let cmd = self.decide_frame_command(fobs, pex, cur_z, true);
+        if self.afqw.is_some() {
+            self.apply_neural_commit_guard(cmd, 0.0)
+        } else {
+            cmd
+        }
     }
 
     fn step(&mut self, fobs: &AfFrameObs) -> FrameAfCommand {
@@ -1935,7 +2018,12 @@ impl FrameAfController for BayesAfController {
         if self.afqw.is_some() {
             self.drain_afqw_on_s1(cur_z, false);
         }
-        self.decide_frame_command(fobs, pex, cur_z, false)
+        let cmd = self.decide_frame_command(fobs, pex, cur_z, false);
+        if self.afqw.is_some() {
+            self.apply_neural_commit_guard(cmd, fobs.obs.timestamp_ms.max(0.0))
+        } else {
+            cmd
+        }
     }
 }
 
@@ -1968,6 +2056,9 @@ impl BayesAfController {
             self.vel = VelocityTracker::NEW;
             self.sub_mean_um = 0.0;
             self.sub_prec = 0.0;
+            if let Some(ref mut dc) = self.dr_cal {
+                dc.clear_prev();
+            }
             return None;
         }
         self.pre_s1.stable_ms += dt;

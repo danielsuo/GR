@@ -373,6 +373,10 @@ pub struct BayesAfController {
     pub(super) sub_prec: f64,
     /// Optional, fail-closed `AFQW v1` neural fusion state (`None` = exact zero-ML `d5b03e0`).
     pub(super) afqw: Option<super::afqw::AfqwFusionState>,
+    /// Optional zero-ML optics-derived pre-S1 resting park (`None` = bit-exact `b18c852`).
+    pub(super) park: Option<super::park::PreS1ParkState>,
+    /// Optional 2-step observable phase-gain/backlash updater (`None` = bit-exact `b18c852`).
+    pub(super) dr_cal: Option<super::park::OnlineDrCal>,
 }
 
 impl BayesAfController {
@@ -432,6 +436,8 @@ impl BayesAfController {
             sub_mean_um: 0.0,
             sub_prec: 0.0,
             afqw: None,
+            park: None,
+            dr_cal: None,
         };
         s.init_for_context(&ControllerContext::new(profile), false);
         s
@@ -586,6 +592,17 @@ impl BayesAfController {
         if let Some(ref mut st) = self.afqw {
             st.reset_episode();
         }
+        if let Some(ref mut st) = self.park {
+            st.reset_episode();
+        }
+        if self.dr_cal.is_some() {
+            let ln = self.lash_nom();
+            let lm = self.lash_margin();
+            let ups = self.um_per_step;
+            if let Some(ref mut dc) = self.dr_cal {
+                dc.reset(ln, lm, ups);
+            }
+        }
     }
 
     /// Thin-lens normal vs macro active CDAF/window-hop scan ceiling (`µm`): `f^2 / (d_min - f)`
@@ -656,6 +673,12 @@ impl BayesAfController {
         let l = self.lash_nom();
         if l == 0 || self.seated_flank > 0 {
             0.0
+        } else if let Some(ref dc) = self.dr_cal {
+            if self.seated_flank < 0 {
+                dc.lash_sigma_steps() * self.um_per_step
+            } else {
+                0.26 * f64::from(l) * self.um_per_step
+            }
         } else {
             0.26 * f64::from(l) * self.um_per_step
         }
@@ -738,7 +761,13 @@ impl BayesAfController {
 
     #[inline]
     pub(super) fn opt_z_um(&self) -> f64 {
-        f64::from(self.opt_nom_pulse - self.inf_pulse) * self.um_per_step
+        let base = f64::from(self.opt_nom_pulse - self.inf_pulse) * self.um_per_step;
+        if let Some(ref dc) = self.dr_cal {
+            if self.seated_flank < 0 {
+                return base + dc.lash_delta_steps() * self.um_per_step;
+            }
+        }
+        base
     }
 
     #[inline]
@@ -909,7 +938,10 @@ impl BayesAfController {
         // - alpha = 0.75..0.90: strict high-accuracy (`hit_crit` ceiling, `FL <= 1..2%`)
         // - alpha = 0.95..1.00: certified green-box (`FL < 1%`, honest amber fallback on split/noise)
         let p_crit_req = 0.16 + 0.73 * a.powf(0.82);
-        let p_fl_max = 0.42 * (0.0025_f64 / 0.42).powf(a.powf(0.90));
+        let mut p_fl_max = 0.42 * (0.0025_f64 / 0.42).powf(a.powf(0.90));
+        if let Some(g) = self.afqw.as_ref().and_then(|s| s.guard) {
+            p_fl_max = (p_fl_max * g.fl_guard_scale.clamp(0.05, 4.0)).clamp(1e-4, 0.95);
+        }
         let min_llr_lock = 1.05 + 3.95 * a.powf(1.15);
         let base_budget = if self.cfg.low_power {
             110.0 + 280.0 * a
@@ -2708,6 +2740,9 @@ impl AfController for BayesAfController {
                 self.check_afqw_post_s1_guide(omega);
             }
         }
+        if self.park.is_some() && self.step_idx == 1 {
+            let _ = self.check_park_continuity(omega, obs.ev, obs.cdaf.luma, None);
+        }
         self.ingest_cdaf(&obs.cdaf, cur_z, 0.0, smear_px, obs.coadded_frames, false);
 
         // 2. Ingest multi-zone PDAF if present (`PhaseDetectSpec::None` degrades seamlessly to CDAF).
@@ -2753,6 +2788,25 @@ impl AfController for BayesAfController {
                     }
                 }
                 self.prev_phase = Some((cur_z, pex.defocus_um, pex.sigma_um, self.seated_flank));
+            }
+            if self.dr_cal.is_some()
+                && self.cfg.levers.heavy_tail_phase
+                && !pex.periodic_alias
+                && !pex.bimodal_fg_bg
+                && pex.snr >= 2.8
+                && self.vel.confident_vel().abs() < 0.08
+                && omega <= GYRO_PAN_GATE_RAD_S
+            {
+                let min_span = (2.0 * self.r_crit_um).max(6.0 * self.um_per_step);
+                let cmd_p = self.last_cmd_pulse;
+                let fl = self.seated_flank;
+                if let Some(ref mut dc) = self.dr_cal {
+                    let (ug, _) = dc.observe(cmd_p, pex.defocus_um, pex.sigma_um, fl, min_span);
+                    if ug {
+                        self.gain_est = dc.gain_est();
+                        self.gain_adapted = true;
+                    }
+                }
             }
             let g_inv = 1.0 / self.gain_est.clamp(0.80, 1.25);
             let corr_dz = pex.defocus_um * g_inv;

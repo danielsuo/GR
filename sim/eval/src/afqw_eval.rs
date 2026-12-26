@@ -461,6 +461,7 @@ impl AfqwHeadBundle {
             h1_disabled_no_pdaf,
             geom: CameraFeatureGeom::from_profile(profile),
             power_mw: comp.active_power_mw.max(0.0),
+            sig_lat_ms,
             sig_energy_mwh,
             max_arena,
             infos,
@@ -543,6 +544,7 @@ pub struct AfqwBoundBundle<'a> {
     pub h1_disabled_no_pdaf: bool,
     pub geom: CameraFeatureGeom,
     pub power_mw: f64,
+    pub sig_lat_ms: f64,
     pub sig_energy_mwh: f64,
     pub max_arena: usize,
     pub infos: Vec<AfqwHeadInfo>,
@@ -2079,6 +2081,8 @@ pub struct AfqwVariantReport {
     pub preset: String,
     pub hv: AfqwHvSummary,
     pub sat_union_hv: AfqwHvSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sat_pre2_union_hv: Option<AfqwHvSummary>,
     pub delta_hv50_vs_bayes: f64,
     pub delta_hv_fl5_vs_bayes: f64,
     pub delta_hv95_vs_bayes: f64,
@@ -2126,6 +2130,7 @@ pub(crate) fn build_variant_report(b: VariantBuild<'_>) -> AfqwVariantReport {
         variant_id: b.variant_id,
         uses_pre_s1: b.uses_pre_s1,
         preset: b.preset,
+        sat_pre2_union_hv: None,
         delta_hv50_vs_bayes: hv.hv_2d_p50 - b.bayes_hv.hv_2d_p50,
         delta_hv_fl5_vs_bayes: hv.hv_2d_p50_fl_le_5 - b.bayes_hv.hv_2d_p50_fl_le_5,
         delta_hv95_vs_bayes: hv.hv_2d_p95 - b.bayes_hv.hv_2d_p95,
@@ -2210,6 +2215,8 @@ pub struct AfqwProfileSuiteReport {
     pub sat_s1_hv: AfqwHvSummary,
     pub bayes_pre_s1_hv: AfqwHvSummary,
     pub sat_pre_s1_hv: AfqwHvSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sat_pre2_hv: Option<AfqwHvSummary>,
     pub variants: Vec<AfqwVariantReport>,
     pub diagnostics: Vec<AfqwHeadDiagnostics>,
     pub total_trials_audited: usize,
@@ -2272,9 +2279,56 @@ pub(crate) struct AfqwVariantSpec {
     pub use_h2: bool,
     pub use_h3_on_s1: bool,
     pub preset: AfqwFusionPreset,
+    pub park_mode: gr_af_core::PreS1ParkMode,
+    pub online_dr_cal: bool,
 }
 
 impl AfqwVariantSpec {
+    pub(crate) const fn is_zero_ml(self) -> bool {
+        !self.use_h3_pre && !self.use_h1 && !self.use_h2 && !self.use_h3_on_s1
+    }
+
+    pub(crate) fn classical_ext(
+        park_modes: &[gr_af_core::PreS1ParkMode],
+        online_dr_cal: bool,
+    ) -> Vec<Self> {
+        use gr_af_core::PreS1ParkMode;
+        let mut out = Vec::new();
+        if online_dr_cal {
+            out.push(Self {
+                id: "sat_s1_v2_drcal",
+                uses_pre_s1: false,
+                use_h3_pre: false,
+                use_h1: false,
+                use_h2: false,
+                use_h3_on_s1: false,
+                preset: AfqwFusionPreset::Balanced,
+                park_mode: PreS1ParkMode::Off,
+                online_dr_cal: true,
+            });
+        }
+        for &m in park_modes {
+            let id = match m {
+                PreS1ParkMode::Off => continue,
+                PreS1ParkMode::Hyperfocal => "sat_pre2_park_hyperfocal",
+                PreS1ParkMode::ExpectedTravel => "sat_pre2_park_expected_travel",
+                PreS1ParkMode::LogDistance => "sat_pre2_park_log_distance",
+            };
+            out.push(Self {
+                id,
+                uses_pre_s1: true,
+                use_h3_pre: false,
+                use_h1: false,
+                use_h2: false,
+                use_h3_on_s1: false,
+                preset: AfqwFusionPreset::Balanced,
+                park_mode: m,
+                online_dr_cal: false,
+            });
+        }
+        out
+    }
+
     pub(crate) fn fusion_config(self) -> AfqwFusionConfig {
         let mut c = self.preset.to_config(self.use_h3_pre, self.use_h3_on_s1);
         c.enable_on_s1_split_pupil = self.use_h1;
@@ -2300,6 +2354,8 @@ impl AfqwVariantSpec {
                 use_h2: false,
                 use_h3_on_s1: false,
                 preset: AfqwFusionPreset::Balanced,
+                park_mode: gr_af_core::PreS1ParkMode::Off,
+                online_dr_cal: false,
             });
         }
         if h2 {
@@ -2311,6 +2367,8 @@ impl AfqwVariantSpec {
                 use_h2: true,
                 use_h3_on_s1: false,
                 preset: AfqwFusionPreset::Balanced,
+                park_mode: gr_af_core::PreS1ParkMode::Off,
+                online_dr_cal: false,
             });
         }
         if h3 {
@@ -2322,6 +2380,8 @@ impl AfqwVariantSpec {
                 use_h2: false,
                 use_h3_on_s1: true,
                 preset: AfqwFusionPreset::Balanced,
+                park_mode: gr_af_core::PreS1ParkMode::Off,
+                online_dr_cal: false,
             });
         }
         let n_on = usize::from(h1) + usize::from(h2) + usize::from(h3);
@@ -2334,6 +2394,8 @@ impl AfqwVariantSpec {
                 use_h2: h2,
                 use_h3_on_s1: h3,
                 preset: AfqwFusionPreset::Balanced,
+                park_mode: gr_af_core::PreS1ParkMode::Off,
+                online_dr_cal: false,
             });
         }
         if h3 {
@@ -2354,6 +2416,8 @@ impl AfqwVariantSpec {
                     use_h2: false,
                     use_h3_on_s1: false,
                     preset,
+                    park_mode: gr_af_core::PreS1ParkMode::Off,
+                    online_dr_cal: false,
                 });
             }
             if h1 || h2 {
@@ -2365,6 +2429,8 @@ impl AfqwVariantSpec {
                     use_h2: h2,
                     use_h3_on_s1: false,
                     preset: AfqwFusionPreset::Balanced,
+                    park_mode: gr_af_core::PreS1ParkMode::Off,
+                    online_dr_cal: false,
                 });
             }
         }

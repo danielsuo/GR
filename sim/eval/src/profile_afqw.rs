@@ -490,9 +490,21 @@ fn run_bayes_live_episode(
             .with_ambient_temp_c(ec.opts.ambient_temp_c)
     };
     if let Some(v) = ec.variant {
-        ctrl.set_afqw_fusion(Some(v.fusion_config()));
+        if !v.is_zero_ml() {
+            ctrl.set_afqw_fusion(Some(v.fusion_config()));
+        }
+        if v.park_mode != gr_af_core::PreS1ParkMode::Off {
+            ctrl.set_pre_s1_park(v.park_mode);
+        }
+        if v.online_dr_cal {
+            ctrl.set_online_dr_cal(true);
+        }
     }
     AfController::reset(&mut ctrl, &ctx);
+
+    let park_mode = ec
+        .variant
+        .map_or(gr_af_core::PreS1ParkMode::Off, |v| v.park_mode);
 
     let want_h3_pre = ec
         .variant
@@ -597,6 +609,28 @@ fn run_bayes_live_episode(
                         }
                     }
                 }
+            } else if park_mode != gr_af_core::PreS1ParkMode::Off {
+                let in_pdaf = pre_obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
+                let (pcmd_opt, _) = ctrl.observe_pre_s1_park(&gr_af_core::PreS1ParkObs {
+                    cur_cmd_pulse: pre_obs.commanded_pulse,
+                    cur_dir: pre_obs.motor_dir,
+                    gyro_omega_rad_s: omega_pre,
+                    ev: pre_obs.ev,
+                    mean_luma: pre_obs.cdaf.luma,
+                    timestamp_ms: pre_obs.timestamp_ms,
+                    frame_dt_ms: PRE_TRIGGER_MIN_STABLE_MS,
+                    in_pdaf_region: in_pdaf,
+                    scene_sig: None,
+                });
+                if let Some(pcmd) = pcmd_opt {
+                    let (mv, moved, carry) =
+                        apply_capped_pre_s1_move(&mut plant, pcmd, ec.eff_max_sps, PRE_S1_LEAD_MS);
+                    pre_drive_ms = mv;
+                    pre_carry_ms = carry;
+                    if moved {
+                        tel.pre_s1_moves += 1;
+                    }
+                }
             }
         }
     }
@@ -628,7 +662,7 @@ fn run_bayes_live_episode(
         plant.advance_time_ms(compute_ms);
 
         let mut step_lat_ms = 0.0;
-        let mut sig_mwh = 0.0;
+        let sig_mwh = 0.0;
         if let Some(v) = ec.variant {
             let in_pdaf = obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
             let omega = if profile.imu().present {
@@ -655,7 +689,9 @@ fn run_bayes_live_episode(
                     ctrl.stage_afqw_scene_signature(s);
                 }
                 tel.sig_checks += 1;
-                sig_mwh += ec.bound.sig_energy_mwh;
+                // Fold `sig_lat_ms` into `step_lat_ms` so `bill_ml_step` bills
+                // both latency (incl. `.ceil()` VD slip) and `sig_energy_mwh` once.
+                step_lat_ms += ec.bound.sig_lat_ms;
             }
             if panning {
                 dfd_hist.clear();
@@ -1354,6 +1390,27 @@ where
         }));
     }
 
+    let mut sat_pre2_coords = sat_pre_coords.clone();
+    let mut has_park = false;
+    for vr in &v_reports {
+        if vr.variant_id.starts_with("sat_pre2_park_") {
+            has_park = true;
+            sat_pre2_coords.extend(vr.points.iter().map(|p| p.hv_coord()));
+        }
+    }
+    let sat_pre2_hv = if has_park {
+        for vr in &mut v_reports {
+            if vr.uses_pre_s1 {
+                let mut u = sat_pre2_coords.clone();
+                u.extend(vr.points.iter().map(|p| p.hv_coord()));
+                vr.sat_pre2_union_hv = Some(compute_hv_summary(&u, PROFILE_REF_P95_MS));
+            }
+        }
+        Some(compute_hv_summary(&sat_pre2_coords, PROFILE_REF_P95_MS))
+    } else {
+        None
+    };
+
     Ok(AfqwProfileSuiteReport {
         suite_id: sctx.suite_id.to_owned(),
         frame_source: sctx.frame_source.to_owned(),
@@ -1362,6 +1419,7 @@ where
         sat_s1_hv,
         bayes_pre_s1_hv,
         sat_pre_s1_hv,
+        sat_pre2_hv,
         variants: v_reports,
         diagnostics: summarize_diagnostics(&diags),
         total_trials_audited: total_audited,
@@ -1644,6 +1702,29 @@ pub fn benchmark_camera_profile_pareto_with_afqw(
     opts: &ProfileEvalOptions,
     afqw: &ProfileAfqwOptions<'_>,
 ) -> Result<ProfileParetoReport, AfqwEvalError> {
+    benchmark_camera_profile_pareto_with_afqw_ext(
+        profile,
+        trials_per_scenario,
+        base_seed,
+        opts,
+        afqw,
+        &[],
+        false,
+    )
+}
+
+/// Like [`benchmark_camera_profile_pareto_with_afqw`], additionally appending
+/// opt-in zero-ML `Sat_Pre2` (`PreS1ParkMode`) and/or `Sat_S1_v2` (`OnlineDrCal`)
+/// comparison arms (`train`/`val` only; `holdout` is hard-refused).
+pub fn benchmark_camera_profile_pareto_with_afqw_ext(
+    profile: &CameraProfile,
+    trials_per_scenario: usize,
+    base_seed: u64,
+    opts: &ProfileEvalOptions,
+    afqw: &ProfileAfqwOptions<'_>,
+    park_modes: &[gr_af_core::PreS1ParkMode],
+    online_dr_cal: bool,
+) -> Result<ProfileParetoReport, AfqwEvalError> {
     if afqw.split == ParetoSplit::Holdout {
         return Err(AfqwEvalError::HoldoutForbidden);
     }
@@ -1653,7 +1734,8 @@ pub fn benchmark_camera_profile_pareto_with_afqw(
     // (infinity at pulse 0), unlike multi-rate `Gr4MultiRatePlant` (`image_plane_um_per_step`
     // relative to `INFINITY_POS_STEPS = -130`).
     bound.geom = crate::afqw_features::CameraFeatureGeom::for_single_rate_plant(profile);
-    let variants = AfqwVariantSpec::matrix_for(afqw.bundle);
+    let mut variants = AfqwVariantSpec::matrix_for(afqw.bundle);
+    variants.extend(AfqwVariantSpec::classical_ext(park_modes, online_dr_cal));
     let ap = profile
         .lens
         .clamp_f_number(opts.aperture_f.unwrap_or(profile.lens.min_f_number));

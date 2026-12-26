@@ -5,6 +5,7 @@
 pub mod afqw_eval;
 pub mod afqw_features;
 mod eval2d;
+pub mod gr4w_features;
 mod metrics;
 mod optimize;
 pub mod oracles;
@@ -40,7 +41,8 @@ pub use oracles::{
 pub use pareto::{
     format_pareto_markdown, hypervolume_2d_normalized, hypervolume_3d_normalized,
     hypervolume_4d_normalized, pareto_front_2d_min, pareto_front_3d_min, run_gr4_pareto,
-    BenchmarkParetoReport, FamilyFrontierSummary, FrontierMember, Gr4ParetoReport, Headline67pRow,
+    BenchmarkParetoReport, FamilyFrontierSummary, FrontierMember, Gr4ParetoReport, Gr4wArmSpec,
+    Gr4wFusionTune, Gr4wHv, Gr4wPreMode, Gr4wReport, Gr4wRunPaths, Gr4wSuiteConfig, Headline67pRow,
     HypervolumeRef, LeverAblationRow, ParetoBenchmark, ParetoConfig, ParetoError, ParetoPoint,
     ParetoSplit, RealismGapDecomposition, SliceGapRow, BAYES_CLASSICAL_PRE_S1_ID,
     BAYES_CLASSICAL_S1_ID, BLIND_BAYES_ORACLE_S1_ID, DEFAULT_FALSE_LOCK_CAP_PCT,
@@ -50,10 +52,11 @@ pub use pareto::{
 };
 pub use profile_eval::{
     benchmark_camera_profile, benchmark_camera_profile_pareto,
-    benchmark_camera_profile_pareto_with_afqw, evaluate_profile_controller, phase_detect_tag,
-    run_profile_trial, summarize_profile_trials, ProfileAfqwOptions, ProfileBenchReport,
-    ProfileEvalOptions, ProfileModeRow, ProfileParetoFamily, ProfileParetoReport,
-    ProfileScenarioKind, ProfileScorecard, ProfileTrialOutcome,
+    benchmark_camera_profile_pareto_with_afqw, benchmark_camera_profile_pareto_with_afqw_ext,
+    evaluate_profile_controller, phase_detect_tag, run_profile_trial, summarize_profile_trials,
+    ProfileAfqwOptions, ProfileBenchReport, ProfileEvalOptions, ProfileModeRow,
+    ProfileParetoFamily, ProfileParetoReport, ProfileScenarioKind, ProfileScorecard,
+    ProfileTrialOutcome,
 };
 pub use vision_af::{
     format_vision_af_markdown, human_scene_depth_planes, run_vision_af_benchmark,

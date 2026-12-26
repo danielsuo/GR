@@ -565,6 +565,8 @@ pub enum ParetoError {
     Vision(#[from] VisionAfError),
     #[error(transparent)]
     Afqw(#[from] crate::afqw_eval::AfqwEvalError),
+    #[error("GR4W synthesis error: {0}")]
+    Gr4w(String),
 }
 
 /// Complete configuration for a GR IV Pareto frontier run.
@@ -608,6 +610,9 @@ pub struct ParetoConfig {
     /// Optional `AFQW v1` checkpoints for live pixel-to-pulse closed-loop evaluation
     /// (`train`/`val` only — hard-refused on sealed `holdout`).
     pub afqw: crate::afqw_eval::AfqwPaths,
+    /// Optional `GR4W v2` live synthesis manifest/config/output paths
+    /// (`train`/`val` only — hard-refused on sealed `holdout`).
+    pub gr4w: Gr4wRunPaths,
 }
 
 impl Default for ParetoConfig {
@@ -634,6 +639,7 @@ impl Default for ParetoConfig {
             frozen_preset_names: None,
             include_classical_ablation: false,
             afqw: crate::afqw_eval::AfqwPaths::default(),
+            gr4w: Gr4wRunPaths::default(),
         }
     }
 }
@@ -680,6 +686,11 @@ impl ParetoConfig {
             ));
         }
 
+        if (self.afqw.is_any() || self.gr4w.is_any()) && self.split == ParetoSplit::Holdout {
+            return Err(ParetoError::Afqw(
+                crate::afqw_eval::AfqwEvalError::HoldoutForbidden,
+            ));
+        }
         if self.include_classical_ablation && self.split == ParetoSplit::Holdout {
             return Err(ParetoError::HoldoutSweepForbidden(
                 "--ablate cumulative lever sweeps are prohibited on locked holdout",
@@ -1980,10 +1991,15 @@ const SAT_ZERO_ML_PRE_IDS: [&str; 3] = [
 mod pareto_afqw;
 #[path = "pareto_gap.rs"]
 mod pareto_gap;
+#[path = "pareto_gr4w.rs"]
+mod pareto_gr4w;
 pub use pareto_gap::format_pareto_markdown;
 use pareto_gap::{
     build_gap_decompositions, build_lever_ablations, build_negative_ablations,
     build_regime_three_bucket_row, count_kinematic_undercuts, should_record_s1_sweep,
+};
+pub use pareto_gr4w::{
+    Gr4wArmSpec, Gr4wFusionTune, Gr4wHv, Gr4wPreMode, Gr4wReport, Gr4wRunPaths, Gr4wSuiteConfig,
 };
 
 /// Builds a combined non-dominated front strictly over either `0.0-mJ` S1-only deployable points
@@ -4679,6 +4695,8 @@ fn run_rgbd_2d_pareto(
     let mut sweep_trials: BTreeMap<(PlantRealism, &'static str), Vec<Vec<RawTrial>>> =
         BTreeMap::new();
     let want_afqw = cfg.afqw.is_any();
+    let want_gr4w = cfg.gr4w.is_any();
+    let want_live = want_afqw || want_gr4w;
     let mut pre_sweep_trials: BTreeMap<(PlantRealism, &'static str), Vec<Vec<RawTrial>>> =
         BTreeMap::new();
     let mut kin_s1_map: BTreeMap<PlantRealism, Vec<(f64, f64)>> = BTreeMap::new();
@@ -4734,12 +4752,18 @@ fn run_rgbd_2d_pareto(
                 &trials,
             ));
             if pre_s1 {
-                if want_afqw {
+                if want_live {
                     kin_pre_map.insert(realism, bounds.clone());
+                }
+                if want_gr4w {
+                    pre_sweep_trials
+                        .entry((realism, oid))
+                        .or_default()
+                        .push(trials.clone());
                 }
                 kin_pre_bounds = bounds;
             } else {
-                if want_afqw {
+                if want_live {
                     kin_s1_map.insert(realism, bounds.clone());
                 }
                 kin_s1_bounds = bounds;
@@ -4881,7 +4905,7 @@ fn run_rgbd_2d_pareto(
                                 .or_default()
                                 .push(trials.clone());
                         }
-                        if want_afqw && SAT_ZERO_ML_PRE_IDS.contains(&zfid) {
+                        if want_live && SAT_ZERO_ML_PRE_IDS.contains(&zfid) {
                             pre_sweep_trials
                                 .entry((realism, zfid))
                                 .or_default()
@@ -4932,7 +4956,7 @@ fn run_rgbd_2d_pareto(
                                 .or_default()
                                 .push(ztrials.clone());
                         }
-                        if want_afqw && SAT_ZERO_ML_PRE_IDS.contains(&zfid) {
+                        if want_live && SAT_ZERO_ML_PRE_IDS.contains(&zfid) {
                             pre_sweep_trials
                                 .entry((realism, zfid))
                                 .or_default()
@@ -5010,7 +5034,7 @@ fn run_rgbd_2d_pareto(
                         .or_default()
                         .push(trials.clone());
                 }
-                if want_afqw && SAT_ZERO_ML_PRE_IDS.contains(&fid) {
+                if want_live && SAT_ZERO_ML_PRE_IDS.contains(&fid) {
                     pre_sweep_trials
                         .entry((realism, fid))
                         .or_default()
@@ -5182,6 +5206,12 @@ fn run_rgbd_2d_pareto(
                 ));
                 if should_record_s1_sweep(oid) {
                     sweep_trials
+                        .entry((realism, oid))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                if want_gr4w && pre_s1 {
+                    pre_sweep_trials
                         .entry((realism, oid))
                         .or_default()
                         .push(trials.clone());
@@ -5410,6 +5440,24 @@ fn run_rgbd_2d_pareto(
     } else {
         None
     };
+
+    if want_gr4w {
+        pareto_gr4w::run_rgbd_2d_gr4w(&pareto_gr4w::ParetoGr4wInput {
+            cfg,
+            spec,
+            manifest,
+            cal,
+            scenes: &scenes,
+            mtf_scenes,
+            setups: &setups,
+            op_points,
+            canonical_idx,
+            s1_sweeps: &sweep_trials,
+            pre_sweeps: &pre_sweep_trials,
+            kin_s1: &kin_s1_map,
+            kin_pre: &kin_pre_map,
+        })?;
+    }
 
     Ok((
         BenchmarkParetoReport {

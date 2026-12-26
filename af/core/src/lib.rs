@@ -35,14 +35,16 @@ pub mod profiles;
 pub mod readout;
 pub mod types;
 
-#[cfg(feature = "alloc")]
-pub use bayes::BayesAfController;
 pub use bayes::{
     expected_laplace_dist_gain_um, gauss_band_prob, gauss_central_prob, AfqwFusionConfig,
     AfqwFusionDecision, AfqwFusionStats, AfqwHeadKind, AfqwLikelihoodKind, AfqwObservation,
-    AfqwSceneSignature, BayesAfConfig, BayesLevers, BayesPosterior1D, HeteroscedasticUpdate,
-    PhaseTapUpdate, PosteriorSummary, AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS,
+    AfqwSceneSignature, BayesAfConfig, BayesBeliefSnapshot, BayesLevers, BayesPosterior1D,
+    HeteroscedasticUpdate, NeuralCommitGuard, NeuralGuardStats, NeuralPolicyHint, OnlineDrCal,
+    OnlineDrCalSnapshot, OnlineDrCalStep, PhaseTapUpdate, PosteriorSummary, PreS1ParkMode,
+    PreS1ParkPrior, PreS1ParkStats, AFQW_ON_S1_SIGMA_HARD_CAP_UM, AFQW_SCENE_SIG_CELLS,
 };
+#[cfg(feature = "alloc")]
+pub use bayes::{BayesAfController, PreS1ParkObs};
 #[cfg(feature = "alloc")]
 pub use controller::*;
 pub use frontier::*;

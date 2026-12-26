@@ -20,7 +20,7 @@
 
 mod cost;
 mod infer;
-mod json;
+pub(crate) mod json;
 mod parse;
 
 pub use cost::{

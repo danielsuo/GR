@@ -189,7 +189,7 @@ fn stage_on_s1_heads(
     let in_pdaf = fobs.obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
     let panning = fobs.gyro_omega_rad_s() > ZAF_RING_PAN_INVALIDATE_RAD_S;
     let mut step_lat_ms = 0.0;
-    let mut sig_mwh = 0.0;
+    let sig_mwh = 0.0;
     let mut ycc_rendered = false;
     let mut cur_sig = None;
 
@@ -210,7 +210,10 @@ fn stage_on_s1_heads(
                 m.ctrl.stage_afqw_scene_signature(sig);
             }
             m.tel.sig_checks += 1;
-            sig_mwh += sctx.bound.sig_energy_mwh;
+            // Fold `sig_lat_ms` directly into `step_lat_ms` so `bill_ml_step`
+            // charges both its latency (incl. `.ceil()` VD slip) and its exact
+            // `sig_energy_mwh = power_mw * sig_lat_ms / 3.6e6` without double-billing.
+            step_lat_ms += sctx.bound.sig_lat_ms;
         }
     }
 
@@ -219,7 +222,7 @@ fn stage_on_s1_heads(
         // reset frame histories so post-pan H1/H2 start cleanly.
         m.state.dfd_hist.clear();
         m.state.sp_hist.clear();
-        return Ok((0.0, sig_mwh));
+        return Ok((step_lat_ms, sig_mwh));
     }
 
     if sctx.variant.use_h3_on_s1 && !m.state.h3_done && sctx.bound.scene.is_some() {
@@ -1408,6 +1411,8 @@ pub(super) fn run_rgbd_2d_afqw(
                     use_h2: false,
                     use_h3_on_s1: false,
                     preset,
+                    park_mode: gr_af_core::PreS1ParkMode::Off,
+                    online_dr_cal: false,
                 }),
             ));
         }

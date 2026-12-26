@@ -282,6 +282,18 @@ enum Command {
         #[arg(long)]
         afqw_split_pupil: Option<PathBuf>,
 
+        /// Optional `GR4W v2` manifest JSON for live `GR4W` × `Bayes` synthesis (`train`/`val` only).
+        #[arg(long)]
+        gr4w_manifest: Option<PathBuf>,
+
+        /// Optional `GR4W v2` suite config JSON (`train`/`val` only).
+        #[arg(long)]
+        gr4w_config: Option<PathBuf>,
+
+        /// Optional output JSON path for `GR4W v2` synthesis report (`train`/`val` only).
+        #[arg(long)]
+        gr4w_out: Option<PathBuf>,
+
         /// Optional path to write deterministic JSON Pareto report.
         #[arg(long)]
         out_json: Option<PathBuf>,
@@ -348,6 +360,14 @@ enum Command {
         /// Optional `AFQW v1` `H1_split_pupil` checkpoint for live pixel-to-pulse `--pareto` eval (`train`/`val` only; auto-disabled on zero-PDAF cameras).
         #[arg(long)]
         afqw_split_pupil: Option<PathBuf>,
+
+        /// Also evaluate all 3 zero-ML optics-derived `PreS1ParkMode` (`Sat_Pre2`) arms alongside `--afqw-*` (`train`/`val` only).
+        #[arg(long)]
+        pre_s1_park_all: bool,
+
+        /// Also evaluate the zero-ML 2-step `OnlineDrCal` (`Sat_S1_v2`) arm alongside `--afqw-*` (`train`/`val` only).
+        #[arg(long)]
+        online_dr_cal: bool,
 
         /// Optional `data/` directory to also run the real-image 2D RGB-D live `AFQW` suite per profile.
         #[arg(long)]
@@ -714,6 +734,9 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         afqw_scene,
         afqw_defocus,
         afqw_split_pupil,
+        gr4w_manifest,
+        gr4w_config,
+        gr4w_out,
         out_json,
         out_md,
     } = cmd
@@ -744,8 +767,16 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
             defocus: afqw_defocus,
             split_pupil: afqw_split_pupil,
         },
+        gr4w: gr_sim_eval::Gr4wRunPaths {
+            manifest: gr4w_manifest,
+            config: gr4w_config,
+            out_json: gr4w_out,
+        },
         ..ParetoConfig::default()
     };
+    if (cfg.afqw.is_any() || cfg.gr4w.is_any()) && cfg.split == ParetoSplit::Holdout {
+        return Err(Box::new(gr_sim_eval::AfqwEvalError::HoldoutForbidden));
+    }
 
     let t0 = Instant::now();
     let report = run_gr4_pareto(&cfg)?;
@@ -793,6 +824,8 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         afqw_scene,
         afqw_defocus,
         afqw_split_pupil,
+        pre_s1_park_all,
+        online_dr_cal,
         data_dir,
         split,
         threads,
@@ -846,14 +879,26 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         split_pupil: afqw_split_pupil,
     };
     let afqw_split: ParetoSplit = split.into();
-    if afqw_paths.is_any() {
+    if afqw_paths.is_any() || pre_s1_park_all || online_dr_cal {
         if afqw_split == ParetoSplit::Holdout {
             return Err(Box::new(gr_sim_eval::AfqwEvalError::HoldoutForbidden));
         }
         if !pareto {
-            return Err("--afqw-* on `gr-sim profile` requires --pareto".into());
+            return Err("--afqw-* / --pre-s1-park-all / --online-dr-cal on `gr-sim profile` requires --pareto".into());
+        }
+        if (pre_s1_park_all || online_dr_cal) && !afqw_paths.is_any() {
+            return Err("--pre-s1-park-all / --online-dr-cal on `gr-sim profile` requires at least one --afqw-* head".into());
         }
     }
+    let park_modes: &[gr_af_core::PreS1ParkMode] = if pre_s1_park_all {
+        &[
+            gr_af_core::PreS1ParkMode::Hyperfocal,
+            gr_af_core::PreS1ParkMode::ExpectedTravel,
+            gr_af_core::PreS1ParkMode::LogDistance,
+        ]
+    } else {
+        &[]
+    };
     let afqw_bundle = if afqw_paths.is_any() {
         Some(gr_sim_eval::AfqwHeadBundle::load(&afqw_paths)?)
     } else {
@@ -880,7 +925,7 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         let mut reps = Vec::with_capacity(profiles.len());
         for p in &profiles {
             let r = if let Some(ref bundle) = afqw_bundle {
-                gr_sim_eval::benchmark_camera_profile_pareto_with_afqw(
+                gr_sim_eval::benchmark_camera_profile_pareto_with_afqw_ext(
                     p,
                     trials_per_scenario,
                     start_seed,
@@ -891,6 +936,8 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
                         split: afqw_split,
                         threads,
                     },
+                    park_modes,
+                    online_dr_cal,
                 )?
             } else {
                 gr_sim_eval::benchmark_camera_profile_pareto(
@@ -1015,6 +1062,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             afqw_scene: None,
             afqw_defocus: None,
             afqw_split_pupil: None,
+            pre_s1_park_all: false,
+            online_dr_cal: false,
             data_dir: None,
             split: CliParetoSplit::Val,
             threads: DEFAULT_RGBD_THREADS,
