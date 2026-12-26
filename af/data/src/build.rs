@@ -1189,6 +1189,10 @@ fn sample_phase_stack_v2(req: &PhaseStackReq<'_>, v2_rng: &mut SimRng) -> PhaseS
         sh_r.resize(n_samp, 0.0);
         nl.resize(n_samp, 0.0);
         nr.resize(n_samp, 0.0);
+        // Note: sub-threshold per-slot `cam_dx` drift is omitted (all valid slots
+        // share the same shifted baseline before independent noise draws), which
+        // is strictly optimistic for K > 1 stacking; apply per-slot `cam_dx` if
+        // K > 1 dark stacking is revisited for training.
         shift_rows_1d_clamped(req.base_l, &mut sh_l, req.pw, 0.5 * req.shift_px);
         shift_rows_1d_clamped(req.base_r, &mut sh_r, req.pw, -0.5 * req.shift_px);
     }

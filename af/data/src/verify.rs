@@ -716,7 +716,7 @@ fn verify_one_shard(
                                 let ok_val = if k_req == 0.0 {
                                     k_val == 0.0
                                 } else {
-                                    (1.0..=k_req).contains(&k_val)
+                                    (1.0..=k_req).contains(&k_val) && k_val.fract() == 0.0
                                 };
                                 if !ok_req || !ok_val {
                                     out.errors.push(format!(

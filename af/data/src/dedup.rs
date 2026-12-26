@@ -1321,6 +1321,9 @@ fn ingest_tum_rgbd(raw_dir: &Path, sink: &mut DedupSink<'_>) -> DataResult<()> {
             continue;
         };
         let mut store = BoundedBlobStore::new(sink.tmp_dir, sink.opts.tar_pair_budget);
+        // Per-stream cap: TUM archives group `rgb/` and `depth/` separately, so
+        // each queue holds at most `max_pending_slots` handles (<= 2x total)
+        // while sharing the single `BoundedBlobStore` RAM/spill byte budget.
         let max_slots = sink.opts.tar_pair_budget.max_pending_slots.max(1);
         let mut rgbs: VecDeque<(f64, String, u64)> = VecDeque::new();
         let mut deps: VecDeque<(f64, u64)> = VecDeque::new();
