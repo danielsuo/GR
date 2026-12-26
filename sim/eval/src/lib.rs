@@ -5,6 +5,7 @@
 mod eval2d;
 mod metrics;
 mod optimize;
+pub mod oracles;
 pub mod pareto;
 pub mod profile_eval;
 mod vision_af;
@@ -24,17 +25,25 @@ pub use metrics::{
 pub use optimize::{
     hill_climb, objective_score, HillClimbConfig, HillClimbReport, ObjectiveWeights,
 };
+pub use oracles::{
+    evaluate_kinematic_oracle, KinematicOracleInput, KinematicOracleOutcome,
+    NoisyBayesOracleController, NoisyBayesSideInfo, ThreeBucketGap,
+};
 pub use pareto::{
     format_pareto_markdown, hypervolume_2d_normalized, hypervolume_3d_normalized,
-    pareto_front_2d_min, pareto_front_3d_min, run_gr4_pareto, BenchmarkParetoReport,
-    FamilyFrontierSummary, FrontierMember, Gr4ParetoReport, Headline67pRow, HypervolumeRef,
-    ParetoBenchmark, ParetoConfig, ParetoError, ParetoPoint, ParetoSplit, SliceGapRow,
-    DEFAULT_FALSE_LOCK_CAP_PCT, DEFAULT_REGIME_TOTAL_SEEDS, DEFAULT_T_S2_CAPTURE_OVERHEAD_MS,
-    FROZEN_PRESETS,
+    hypervolume_4d_normalized, pareto_front_2d_min, pareto_front_3d_min, run_gr4_pareto,
+    BenchmarkParetoReport, FamilyFrontierSummary, FrontierMember, Gr4ParetoReport, Headline67pRow,
+    HypervolumeRef, LeverAblationRow, ParetoBenchmark, ParetoConfig, ParetoError, ParetoPoint,
+    ParetoSplit, RealismGapDecomposition, SliceGapRow, BAYES_CLASSICAL_PRE_S1_ID,
+    BAYES_CLASSICAL_S1_ID, BLIND_BAYES_ORACLE_S1_ID, DEFAULT_FALSE_LOCK_CAP_PCT,
+    DEFAULT_REGIME_TOTAL_SEEDS, DEFAULT_T_S2_CAPTURE_OVERHEAD_MS, FROZEN_PRESETS, HV_REF_ENERGY_MJ,
+    KINEMATIC_ORACLE_PRE_S1_ID, KINEMATIC_ORACLE_S1_ID, MWH_TO_MJ, NOISY_BAYES_ORACLE_PRE_S1_ID,
+    NOISY_BAYES_ORACLE_S1_ID,
 };
 pub use profile_eval::{
-    benchmark_camera_profile, evaluate_profile_controller, phase_detect_tag, run_profile_trial,
-    summarize_profile_trials, ProfileBenchReport, ProfileEvalOptions, ProfileModeRow,
+    benchmark_camera_profile, benchmark_camera_profile_pareto, evaluate_profile_controller,
+    phase_detect_tag, run_profile_trial, summarize_profile_trials, ProfileBenchReport,
+    ProfileEvalOptions, ProfileModeRow, ProfileParetoFamily, ProfileParetoReport,
     ProfileScenarioKind, ProfileScorecard, ProfileTrialOutcome,
 };
 pub use vision_af::{

@@ -18,13 +18,18 @@ use crate::eval2d::{
     PreparedRgbdScene, RgbdEvalError, DEFAULT_RGBD_THREADS,
 };
 use crate::metrics::{SeedRange, SeedSplit};
+use crate::oracles::{
+    evaluate_kinematic_oracle, KinematicOracleInput, NoisyBayesOracleController,
+    NoisyBayesSideInfo, ThreeBucketGap,
+};
 use crate::vision_af::{PersonHeadDetector, VisionAfError, DEFAULT_VISION_WEIGHTS_PATH};
 use gr_af_core::{
     decode_vision_seqlock_prior, exposure_time_s, idle_lv_mode, shutter_open_breakdown, AfStatus,
-    FrameAfController, FrameControllerContext, FrontierController, FrontierParams, FrontierRung,
-    FrontierTune, HybridLadderRung, LadderController, MotorDir, SensorReadoutMode, SubjectPrior,
-    VisionSeqlockBox, VisionSeqlockRead, PHASE_WAVE_RING_SLOTS, PRE_TRIGGER_DUTY_WINDOW_MS,
-    PRE_TRIGGER_MAX_DUTY, VISION_SEQLOCK_MAGIC, VISION_SEQLOCK_MAX_BOXES, VISION_SEQLOCK_VERSION,
+    BayesAfConfig, BayesAfController, FrameAfController, FrameControllerContext,
+    FrontierController, FrontierParams, FrontierRung, FrontierTune, HybridLadderRung,
+    LadderController, MotorDir, SensorReadoutMode, SubjectPrior, VisionSeqlockBox,
+    VisionSeqlockRead, PHASE_WAVE_RING_SLOTS, PRE_TRIGGER_DUTY_WINDOW_MS, PRE_TRIGGER_MAX_DUTY,
+    VISION_SEQLOCK_MAGIC, VISION_SEQLOCK_MAX_BOXES, VISION_SEQLOCK_VERSION,
 };
 use gr_af_vision::decode::SubjectClass;
 use gr_fw::{CameraModel, CameraSpec};
@@ -44,7 +49,6 @@ use gr_sim_camera::{
 use gr_sim_world::{load_png_rgb8, DataManifest, DatasetSplit, ScenarioKind};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -68,6 +72,395 @@ pub const HV_REF_P95_MS: f64 = 1_000.0;
 pub const HV_REF_MISS_CRIT_PCT: f64 = 100.0;
 /// Fixed dominated-hypervolume reference nadir for catastrophic false-lock rate (`%`).
 pub const HV_REF_FALSE_LOCK_PCT: f64 = 50.0;
+/// Fixed dominated-hypervolume reference nadir for total AF actuation energy (`mJ`, matches `af/scripts/bench.py`).
+pub const HV_REF_ENERGY_MJ: f64 = 500.0;
+/// Exact SI milliwatt-hour to millijoule conversion (`1 mWh = 1 mW * 3600 s = 3600 mJ`,
+/// matching `af/scripts/af_common.py::MWH_TO_MJ`).
+pub const MWH_TO_MJ: f64 = 3_600.0;
+/// Canonical zero-ML Bayesian classical S1-only controller family ID (`0.0 mWh` pre-S1).
+pub const BAYES_CLASSICAL_S1_ID: &str = "bayes_classical_s1";
+/// Strictly separated zero-ML Bayesian classical opt-in duty-capped (`<= 2.5%`) pre-S1 family ID.
+pub const BAYES_CLASSICAL_PRE_S1_ID: &str = "bayes_classical_pre_s1";
+/// Explicit kinematic/actuator upper-bound oracle family ID (S1-only, `is_oracle: true`).
+pub const KINEMATIC_ORACLE_S1_ID: &str = "kinematic_oracle_s1";
+/// Explicit kinematic/actuator upper-bound oracle family ID (pre-S1 duty-capped, `is_oracle: true`).
+pub const KINEMATIC_ORACLE_PRE_S1_ID: &str = "kinematic_oracle_pre_s1";
+/// Explicit closed-loop noisy-observation Bayesian POMDP oracle family ID (S1-only, `is_oracle: true`).
+pub const NOISY_BAYES_ORACLE_S1_ID: &str = "noisy_bayes_oracle_s1";
+/// Explicit closed-loop noisy-observation Bayesian POMDP oracle family ID (pre-S1, `is_oracle: true`).
+pub const NOISY_BAYES_ORACLE_PRE_S1_ID: &str = "noisy_bayes_oracle_pre_s1";
+/// Blind single-stream Bayesian oracle family ID (S1-only, no semantic/tol side-info, `is_oracle: true`).
+pub const BLIND_BAYES_ORACLE_S1_ID: &str = "blind_bayes_oracle_s1";
+/// Zero-ML `F6` pre-S1 baseline ID (`F6PreS1Mode0` with Core 3 ML `subject_prior` masked off).
+pub const F6_PRES1_ZERO_ML_ID: &str = "frontier_f6_pres1_zero_ml";
+/// Zero-ML `F7` raw-pyramid S1-only baseline ID (`F7RawPyramid` with Core 3 ML `subject_prior` masked off).
+pub const F7_RAW_ZERO_ML_ID: &str = "frontier_f7_raw_pyramid_zero_ml";
+/// Zero-ML `F7` raw-pyramid pre-S1 baseline ID (`F7PreS1Mode0` with Core 3 ML `subject_prior` masked off).
+pub const F7_PRES1_ZERO_ML_ID: &str = "frontier_f7_pres1_zero_ml";
+/// Tested-and-dropped negative-result candidate levers beyond saturated `B6` (measured head-to-head
+/// against `B6` in SI `mJ` when `--ablate` is enabled; refused on sealed `holdout`, excluded from
+/// `points` and `deployable_front_*`, zero dead flags in `af/core`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NegativeLeverKind {
+    /// Replace `MoveVia` reversal flank-seating with direct single-leg `target - 5p` (half of
+    /// GR IV's nominal `10p = 73.2 µm` backlash; brittle to `±4p = ±29.28 µm` unit DR).
+    HalfLashNoVia,
+    /// Tighten assumed through-focus CDAF/DfD noise floor by `0.5x` (over-confident contrast
+    /// likelihood under DR and low-EV photon noise).
+    TightCdafNoiseHalf,
+    /// Gate off `correlate_raw_phase_strips` on bright (`EV >= 6`) frames when 49-tap `PKR >= 2.2`.
+    SkipRawStripHighPkr,
+    /// Force `+1` extra pre-slew stationary coadd frame in `EV <= 2` before first phase move.
+    ExtraPreSlewLowEvCoadd,
+    /// Enforce mandatory post-settle confirmation VD (`confirm_frame = true`) on every final lock.
+    MandatoryConfirmFrame,
+    /// Double `alpha` sweep grid density (`21` points vs `11` points across `[0, 1]`).
+    Dense21AlphaGrid,
+}
+
+impl NegativeLeverKind {
+    const ALL: [Self; 6] = [
+        Self::HalfLashNoVia,
+        Self::TightCdafNoiseHalf,
+        Self::SkipRawStripHighPkr,
+        Self::ExtraPreSlewLowEvCoadd,
+        Self::MandatoryConfirmFrame,
+        Self::Dense21AlphaGrid,
+    ];
+
+    const fn id(self) -> &'static str {
+        match self {
+            Self::HalfLashNoVia => "neg_n1_half_lash_no_via",
+            Self::TightCdafNoiseHalf => "neg_n2_tight_cdaf_noise_0p5x",
+            Self::SkipRawStripHighPkr => "neg_n3_skip_raw_strip_high_pkr",
+            Self::ExtraPreSlewLowEvCoadd => "neg_n4_extra_low_ev_coadd",
+            Self::MandatoryConfirmFrame => "neg_n5_mandatory_confirm_frame",
+            Self::Dense21AlphaGrid => "neg_n6_dense_21_alpha_grid",
+        }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::HalfLashNoVia => {
+                "N1: Nominal half-lash (5p of 10p=73.2um) reversal shortcut without MoveVia"
+            }
+            Self::TightCdafNoiseHalf => {
+                "N2: 0.5x tighter through-focus CDAF/DfD noise floor (over-confident blur fit)"
+            }
+            Self::SkipRawStripHighPkr => {
+                "N3: Gate off raw-strip pyramid correlation when EV>=6 & 49-tap PKR>=2.2"
+            }
+            Self::ExtraPreSlewLowEvCoadd => {
+                "N4: Mandatory +1 pre-slew stationary coadd frame in low light (EV<=2)"
+            }
+            Self::MandatoryConfirmFrame => {
+                "N5: Mandatory post-settle confirmation frame on every MoveAndFinish commit"
+            }
+            Self::Dense21AlphaGrid => {
+                "N6: 21-point dense alpha Pareto grid (step 0.05 vs 11-point canonical grid)"
+            }
+        }
+    }
+}
+
+const DENSE_21_ALPHAS: [f64; 21] = [
+    0.0, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80,
+    0.85, 0.90, 0.93, 0.97, 1.00,
+];
+
+/// Eval-only wrapper enforcing strict zero-ML observability on `F6`/`F7` classical baselines by
+/// disabling `uses_core3_subject_prior()` and stripping any Core 3 ML detection prior.
+struct ZeroMlFrameWrapper<C>(C);
+
+impl<C: gr_af_core::FrameAfController> gr_af_core::FrameAfController for ZeroMlFrameWrapper<C> {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn supports_l1_fast_pdaf(&self) -> bool {
+        self.0.supports_l1_fast_pdaf()
+    }
+    fn phase_strip_stack_cap(&self) -> u8 {
+        self.0.phase_strip_stack_cap()
+    }
+    fn uses_phase_raw_strips(&self) -> bool {
+        self.0.uses_phase_raw_strips()
+    }
+    fn supports_direct_s2_handoff(&self) -> bool {
+        self.0.supports_direct_s2_handoff()
+    }
+    fn uses_core3_subject_prior(&self) -> bool {
+        false
+    }
+    fn supports_pre_s1_mode0(&self) -> bool {
+        self.0.supports_pre_s1_mode0()
+    }
+    fn reset(&mut self, ctx: &FrameControllerContext) {
+        self.0.reset(ctx);
+    }
+    fn observe_pre_s1(
+        &mut self,
+        obs: &gr_af_core::AfFrameObs,
+    ) -> Option<gr_af_core::PreTriggerMotorCmd> {
+        if obs.subject_prior.is_some() || obs.obs.subject_hint.is_some() {
+            let mut clean = obs.clone();
+            clean.subject_prior = None;
+            clean.obs.subject_hint = None;
+            self.0.observe_pre_s1(&clean)
+        } else {
+            self.0.observe_pre_s1(obs)
+        }
+    }
+    fn on_s1(&mut self, cached_lv: Option<&gr_af_core::AfFrameObs>) -> gr_af_core::FrameAfCommand {
+        match cached_lv {
+            Some(obs) if obs.subject_prior.is_some() || obs.obs.subject_hint.is_some() => {
+                let mut clean = obs.clone();
+                clean.subject_prior = None;
+                clean.obs.subject_hint = None;
+                self.0.on_s1(Some(&clean))
+            }
+            other => self.0.on_s1(other),
+        }
+    }
+    fn step(&mut self, obs: &gr_af_core::AfFrameObs) -> gr_af_core::FrameAfCommand {
+        if obs.subject_prior.is_some() || obs.obs.subject_hint.is_some() {
+            let mut clean = obs.clone();
+            clean.subject_prior = None;
+            clean.obs.subject_hint = None;
+            self.0.step(&clean)
+        } else {
+            self.0.step(obs)
+        }
+    }
+}
+
+/// Eval-only perturbation wrapper measuring dropped candidate classical extensions around frozen
+/// `B6` without adding dead options to `gr-af-core`.
+struct NegativeLeverProbe {
+    inner: BayesAfController,
+    kind: NegativeLeverKind,
+    did_extra_coadd: bool,
+}
+
+impl NegativeLeverProbe {
+    fn new(alpha: f64, kind: NegativeLeverKind) -> Self {
+        Self {
+            inner: BayesAfController::new(
+                &gr_af_core::profiles::RICOH_GR4,
+                BayesAfConfig::s1_only(alpha),
+            ),
+            kind,
+            did_extra_coadd: false,
+        }
+    }
+
+    fn filter_obs(&self, obs: &gr_af_core::AfFrameObs) -> Option<gr_af_core::AfFrameObs> {
+        match self.kind {
+            NegativeLeverKind::TightCdafNoiseHalf => {
+                let mut m = obs.clone();
+                m.obs.cdaf.noise_floor_est *= 0.5;
+                if let Some(ref mut d) = m.obs.cdaf.detail {
+                    d.noise_sd_hi_est *= 0.5;
+                    d.noise_sd_lo_est *= 0.5;
+                }
+                Some(m)
+            }
+            NegativeLeverKind::SkipRawStripHighPkr => {
+                // Compute true 49-tap profile peak-to-second prominence ratio
+                // `(best - floor) / (second_non_adj - floor) >= 2.2` (or `PhaseCorrCurve`
+                // `peak_to_second >= 2.2`) on bright `EV >= 6` frames and gate off `zaf_raw`.
+                let pkr49_ge_2p2 = obs.zaf_profile.as_ref().is_some_and(|p| {
+                    let mut floor = f64::INFINITY;
+                    let mut best = f64::NEG_INFINITY;
+                    let mut best_i = 0usize;
+                    let mut n_valid = 0usize;
+                    for (i, &v) in p.taps.iter().enumerate() {
+                        if (p.valid_mask >> i) & 1 != 0 && v.is_finite() {
+                            let vf = f64::from(v);
+                            floor = floor.min(vf);
+                            if vf > best {
+                                best = vf;
+                                best_i = i;
+                            }
+                            n_valid += 1;
+                        }
+                    }
+                    if n_valid < 7 || best - floor <= 0.12 {
+                        return false;
+                    }
+                    let mut sec = floor;
+                    for (i, &v) in p.taps.iter().enumerate() {
+                        if (p.valid_mask >> i) & 1 != 0 && i.abs_diff(best_i) > 2 && v.is_finite() {
+                            sec = sec.max(f64::from(v));
+                        }
+                    }
+                    (best - floor) >= 2.2 * (sec - floor).max(1e-6)
+                });
+                if obs.obs.ev >= 6.0 && obs.zaf_raw.is_some() && pkr49_ge_2p2 {
+                    let mut m = obs.clone();
+                    m.zaf_raw = None;
+                    Some(m)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Post-filters `inner`'s frame command for eval-only `N1`/`N4`/`N5` ablation probes (never
+    /// affects `BayesAfController` or primary fronts). Note: when `inner` returns `MoveVia`,
+    /// `emit_frame_move` has already called `sync_pose(v, via_dir)` before `N1`/`N4` rewrite it.
+    fn filter_cmd(
+        &mut self,
+        obs: Option<&gr_af_core::AfFrameObs>,
+        cmd: gr_af_core::FrameAfCommand,
+    ) -> gr_af_core::FrameAfCommand {
+        use gr_af_core::FrameAfCommand;
+        let act = gr_af_core::profiles::RICOH_GR4.actuator();
+        let half_lash = act.nominal_backlash_steps_i32() / 2; // 5p of 10p (= 36.6 um on GR IV)
+        match self.kind {
+            NegativeLeverKind::HalfLashNoVia => match cmd {
+                FrameAfCommand::MoveVia {
+                    target_pulse,
+                    max_pps,
+                    mode_req,
+                    ..
+                } => FrameAfCommand::MoveTo {
+                    target_pulse: act.clamp_pos(target_pulse - half_lash),
+                    max_pps,
+                    flyby: false,
+                    in_motion_read: false,
+                    mode_req,
+                },
+                FrameAfCommand::MoveAndFinish {
+                    via_pulse: Some(_),
+                    target_pulse,
+                    max_pps,
+                    confirm_frame,
+                    status,
+                } => FrameAfCommand::MoveAndFinish {
+                    via_pulse: None,
+                    target_pulse: act.clamp_pos(target_pulse - half_lash),
+                    max_pps,
+                    confirm_frame,
+                    status,
+                },
+                other => other,
+            },
+            NegativeLeverKind::ExtraPreSlewLowEvCoadd => {
+                if !self.did_extra_coadd
+                    && obs.is_some_and(|o| o.obs.ev <= 2.0)
+                    && matches!(
+                        cmd,
+                        FrameAfCommand::MoveTo { .. }
+                            | FrameAfCommand::MoveVia { .. }
+                            | FrameAfCommand::MoveAndFinish { .. }
+                    )
+                {
+                    self.did_extra_coadd = true;
+                    FrameAfCommand::WaitFrames {
+                        mode_req: None,
+                        coadd_frames: 1,
+                        discard_inflight: false,
+                    }
+                } else {
+                    cmd
+                }
+            }
+            NegativeLeverKind::MandatoryConfirmFrame => match cmd {
+                FrameAfCommand::MoveAndFinish {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                    confirm_frame: false,
+                    status,
+                } => FrameAfCommand::MoveAndFinish {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                    confirm_frame: true,
+                    status,
+                },
+                other => other,
+            },
+            _ => cmd,
+        }
+    }
+}
+
+impl gr_af_core::FrameAfController for NegativeLeverProbe {
+    fn name(&self) -> &str {
+        self.kind.id()
+    }
+    fn supports_l1_fast_pdaf(&self) -> bool {
+        self.inner.supports_l1_fast_pdaf()
+    }
+    fn phase_strip_stack_cap(&self) -> u8 {
+        self.inner.phase_strip_stack_cap()
+    }
+    fn uses_phase_raw_strips(&self) -> bool {
+        self.inner.uses_phase_raw_strips()
+    }
+    fn supports_direct_s2_handoff(&self) -> bool {
+        self.inner.supports_direct_s2_handoff()
+    }
+    fn uses_core3_subject_prior(&self) -> bool {
+        false
+    }
+    fn supports_pre_s1_mode0(&self) -> bool {
+        false
+    }
+    fn reset(&mut self, ctx: &FrameControllerContext) {
+        self.did_extra_coadd = false;
+        self.inner.reset(ctx);
+    }
+    fn on_s1(&mut self, cached_lv: Option<&gr_af_core::AfFrameObs>) -> gr_af_core::FrameAfCommand {
+        let modified = cached_lv.and_then(|o| self.filter_obs(o));
+        let eff = modified.as_ref().or(cached_lv);
+        let cmd = self.inner.on_s1(eff);
+        self.filter_cmd(eff, cmd)
+    }
+    fn step(&mut self, obs: &gr_af_core::AfFrameObs) -> gr_af_core::FrameAfCommand {
+        let modified = self.filter_obs(obs);
+        let eff = modified.as_ref().unwrap_or(obs);
+        let cmd = self.inner.step(eff);
+        self.filter_cmd(Some(eff), cmd)
+    }
+}
+/// Cumulative zero-ML classical ablation rungs `(rung, family_id, label)` (`train`/`val` only).
+pub const BAYES_ABLATION_RUNGS: [(u8, &str, &str); 7] = [
+    (0, "bayes_b0_baseline", "B0: 1D Gauss phase + fixed CDAF"),
+    (
+        1,
+        "bayes_b1_heavy_phase",
+        "B1: +Heavy-tail multimodal 49-tap/raw phase",
+    ),
+    (
+        2,
+        "bayes_b2_lorentz_dfd",
+        "B2: +Dual-band Lorentzian CDAF & 2/3-frame DfD",
+    ),
+    (
+        3,
+        "bayes_b3_multizone_fg",
+        "B3: +Multi-zone foreground depth clustering",
+    ),
+    (
+        4,
+        "bayes_b4_eig_schedule",
+        "B4: +EIG flyby/readout/coadd & backlash control",
+    ),
+    (
+        5,
+        "bayes_b5_motion_imu",
+        "B5: +Constant-vel motion & IMU gyro update",
+    ),
+    (
+        6,
+        "bayes_b6_calib_sprt",
+        "B6: +Calibrated P_CoC & two-sided Wald SPRT",
+    ),
+];
 /// Maximum closed-loop steps per episode (hard termination safety cap).
 const MAX_EPISODE_STEPS: usize = 96;
 /// Default total seeds per synthetic stress regime across the 30/20/50 split (`60 / 40 / 100`).
@@ -207,6 +600,9 @@ pub struct ParetoConfig {
     pub vision_weights_path: PathBuf,
     /// Optional filter of named frozen presets (e.g. `["canonical"]` or all 7 [`FROZEN_PRESETS`]).
     pub frozen_preset_names: Option<Vec<String>>,
+    /// If `true`, evaluates cumulative zero-ML classical lever ablation rungs `B0..=B6`
+    /// (`train`/`val` only — refused on sealed `holdout`).
+    pub include_classical_ablation: bool,
 }
 
 impl Default for ParetoConfig {
@@ -231,6 +627,7 @@ impl Default for ParetoConfig {
             frontier_tune: FrontierTune::DEFAULT,
             vision_weights_path: PathBuf::from(DEFAULT_VISION_WEIGHTS_PATH),
             frozen_preset_names: None,
+            include_classical_ablation: false,
         }
     }
 }
@@ -277,6 +674,11 @@ impl ParetoConfig {
             ));
         }
 
+        if self.include_classical_ablation && self.split == ParetoSplit::Holdout {
+            return Err(ParetoError::HoldoutSweepForbidden(
+                "--ablate cumulative lever sweeps are prohibited on locked holdout",
+            ));
+        }
         if self.tune_selection && self.split != ParetoSplit::Train {
             return Err(ParetoError::HoldoutSweepForbidden(
                 if self.split == ParetoSplit::Holdout {
@@ -412,9 +814,15 @@ impl ParetoPoint {
     pub fn miss_crit_pct(&self) -> f64 {
         (100.0 - self.hit_crit_11_4um_pct).clamp(0.0, 100.0)
     }
+
+    /// Total AF actuation energy per shot in millijoules (`(post_s1 + extra_pre_s1) * 3600.0`).
+    #[inline]
+    pub fn total_energy_mj(&self) -> f64 {
+        ((self.post_s1_mwh_per_shot + self.extra_mwh_per_shot) * MWH_TO_MJ).max(0.0)
+    }
 }
 
-/// Compact coordinate identifying a non-dominated point on a 2D or 3D Pareto frontier.
+/// Compact coordinate identifying a non-dominated point on a 2D, 3D, or 4D Pareto frontier.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrontierMember {
     pub family_id: String,
@@ -429,7 +837,9 @@ pub struct FrontierMember {
     pub median_coc_um: f64,
     pub p95_coc_um: f64,
     pub median_mtf50_ratio: f64,
+    pub post_s1_mwh_per_shot: f64,
     pub extra_mwh_per_shot: f64,
+    pub energy_mj: f64,
     pub max_pre_s1_duty_pct: f64,
 }
 
@@ -448,7 +858,9 @@ impl From<&ParetoPoint> for FrontierMember {
             median_coc_um: p.median_coc_um,
             p95_coc_um: p.p95_coc_um,
             median_mtf50_ratio: p.median_mtf50_ratio,
+            post_s1_mwh_per_shot: p.post_s1_mwh_per_shot,
             extra_mwh_per_shot: p.extra_mwh_per_shot,
+            energy_mj: p.total_energy_mj(),
             max_pre_s1_duty_pct: p.max_pre_s1_duty_pct,
         }
     }
@@ -473,6 +885,18 @@ pub struct FamilyFrontierSummary {
     pub hv_2d_p95_capped: f64,
     /// Exact normalized 3D hypervolume in `(p50_ms / 500, miss_crit / 100, false_lock / 50)`.
     pub hv_3d: f64,
+    /// Exact normalized 3D quality-latency-energy hypervolume in
+    /// `(p50_ms / 500, miss_crit / 100, energy_mj / 500)` (fixed nadir matching `af/scripts/bench.py`).
+    pub hv_3d_qle: f64,
+    /// Exact normalized 4D quality-latency-false_lock-energy hypervolume in
+    /// `(p50_ms / 500, miss_crit / 100, false_lock / 50, energy_mj / 500)`.
+    pub hv_4d: f64,
+    /// Exact normalized 2D `(p50_ms / 500, miss_crit / 100)` hypervolume at `false_lock <= 5.0%`.
+    pub hv_2d_p50_fl_le_5: f64,
+    /// Exact normalized 2D `(p50_ms / 500, miss_crit / 100)` hypervolume at `false_lock <= 2.0%`.
+    pub hv_2d_p50_fl_le_2: f64,
+    /// Exact normalized 2D `(p50_ms / 500, miss_crit / 100)` hypervolume at `false_lock <= 1.0%`.
+    pub hv_2d_p50_fl_le_1: f64,
     /// `%` of `Stock -> Physics(with_pre_s1)` `hv_2d_p50` gap closed.
     pub pct_gap_closed_p50: f64,
     /// `%` of `Stock -> Physics(no_pre_s1)` `hv_2d_p50` gap closed.
@@ -581,8 +1005,124 @@ pub struct BenchmarkParetoReport {
     pub regime_leaderboard: Vec<SliceGapRow>,
     /// Per-EV gap-to-physics breakdown (populated on `2d`).
     pub ev_leaderboard: Vec<SliceGapRow>,
-    /// Total firmware safety-fence violations across all points & trials (must equal `0`).
+    /// Explicit 3-bucket residual Pareto gap decomposition vs noisy-observation Bayesian and
+    /// kinematic/actuator oracles per realism tier (S1-only, zero oracle leakage).
+    pub gap_decomposition: Vec<RealismGapDecomposition>,
+    /// Per-regime / per-zone / per-EV 3-bucket gap matrix comparing Stock v1.21, prior M2D+F7,
+    /// saturated Bayes Classical (S1-only & Pre-S1), Blind Bayes, Noisy-Observation Bayes Oracle
+    /// (`O_obs`), and Kinematic Oracle (`O_kin`).
+    pub regime_gap_matrix: Vec<RegimeThreeBucketRow>,
+    /// Cumulative zero-ML classical lever ablation table (populated when `include_classical_ablation`
+    /// is true; strictly isolated from `points` and `deployable_front_*`).
+    pub lever_ablation: Vec<LeverAblationRow>,
+    /// Head-to-head negative-result candidate lever deltas against frozen `B6` in SI `mJ`
+    /// (populated when `include_classical_ablation` is true; strictly isolated from `points`).
+    pub negative_ablation: Vec<LeverAblationRow>,
+    /// Total firmware safety-fence violations across all non-oracle points, alpha sweeps, and
+    /// ablation rungs (must equal `0`).
     pub total_safety_violations: u32,
+    /// Total per-trial non-false-lock latency undercuts of `O_kin` across all non-oracle points,
+    /// all alpha values, and all ablation rungs (must equal `0`).
+    pub total_kinematic_undercuts: u32,
+    /// Total individual non-oracle trials audited by `count_kinematic_undercuts`.
+    pub total_non_oracle_trials_audited: usize,
+}
+
+/// Per-slice (14 regimes, `central_63_pdaf` vs `outer_37_no_pdaf`, RGB-D tags, and EVs) 3-bucket
+/// gap decomposition anchored on the saturated zero-ML classical S1 envelope (alongside Stock,
+/// zero-ML `M2D+F7`, `Bayes Classical` S1 & Pre-S1, `O_blind`, `O_obs`, and `O_kin`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegimeThreeBucketRow {
+    pub slice_id: String,
+    pub realism: PlantRealism,
+    pub n_trials: usize,
+    pub stock_hit_pct: f64,
+    pub stock_p50_ms: f64,
+    pub stock_p95_ms: f64,
+    pub stock_fl_pct: f64,
+    pub prior_f7_hit_pct: f64,
+    pub prior_f7_p50_ms: f64,
+    pub prior_f7_p95_ms: f64,
+    pub prior_f7_fl_pct: f64,
+    pub prior_f7_mj: f64,
+    pub bayes_s1_hit_pct: f64,
+    pub bayes_s1_p50_ms: f64,
+    pub bayes_s1_p95_ms: f64,
+    pub bayes_s1_fl_pct: f64,
+    pub bayes_s1_mj: f64,
+    /// Best canonical zero-ML S1 classical critical hit rate / p50 / p95 across all deployed
+    /// zero-ML S1 families (`Stock`, `Day-0 L4..L1`, `F1..F4`, zero-ML `F7`, and `Bayes S1`).
+    pub sat_s1_hit_pct: f64,
+    pub sat_s1_p50_ms: f64,
+    pub sat_s1_p95_ms: f64,
+    pub sat_s1_hv3: f64,
+    pub bayes_pres1_hit_pct: f64,
+    pub bayes_pres1_p50_ms: f64,
+    pub bayes_pres1_fl_pct: f64,
+    pub blind_oracle_hit_pct: f64,
+    pub blind_oracle_p50_ms: f64,
+    pub blind_oracle_fl_pct: f64,
+    pub blind_oracle_hv3_raw: f64,
+    pub o_obs_hit_pct: f64,
+    pub o_obs_p50_ms: f64,
+    pub o_obs_p95_ms: f64,
+    pub o_obs_fl_pct: f64,
+    pub o_obs_hv3_raw: f64,
+    pub o_kin_hit_pct: f64,
+    pub o_kin_p50_ms: f64,
+    pub o_kin_p95_ms: f64,
+    pub o_kin_hv3: f64,
+    /// Bucket A (residual classical suboptimality: `max(SatClassical, O_blind) - SatClassical`, >= 0).
+    pub bucket_a_hit_pp: f64,
+    pub bucket_a_p50_ms: f64,
+    pub bucket_a_p95_ms: f64,
+    pub bucket_a_hv3: f64,
+    /// Bucket B (irreducible motor / readout / photon shot-noise floor: `O_kin - eff(O_obs)`, >= 0).
+    pub bucket_b_hit_pp: f64,
+    pub bucket_b_p50_ms: f64,
+    pub bucket_b_p95_ms: f64,
+    pub bucket_b_hv3: f64,
+    /// Bucket C (strictly learnable spatial/semantic/monocular/calibration headroom:
+    /// `eff(O_obs) - eff(max(SatClassical, O_blind))`, >= 0; telescopes `A + B + C == O_kin - eff(Sat)`).
+    pub bucket_c_hit_pp: f64,
+    pub bucket_c_p50_ms: f64,
+    pub bucket_c_p95_ms: f64,
+    pub bucket_c_hv3: f64,
+}
+
+/// Per-realism 3-bucket residual Pareto gap decomposition across 2D, false-lock-capped, 3D
+/// quality-latency-energy, and 4D quality-latency-false_lock-energy hypervolumes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RealismGapDecomposition {
+    pub realism: PlantRealism,
+    pub gaps: Vec<ThreeBucketGap>,
+}
+
+/// Cumulative zero-ML classical lever ablation row with marginal `+ΔHV` and diminishing-returns tracking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeverAblationRow {
+    pub realism: PlantRealism,
+    pub rung: u8,
+    pub family_id: String,
+    pub label: String,
+    pub hv_2d_p50: f64,
+    pub delta_hv_2d_p50: f64,
+    pub hv_2d_p50_fl_le_5: f64,
+    pub delta_hv_2d_p50_fl_le_5: f64,
+    pub hv_2d_p50_fl_le_2: f64,
+    pub hv_2d_p50_fl_le_1: f64,
+    pub delta_hv_2d_p50_fl_le_1: f64,
+    pub hv_2d_p95: f64,
+    pub delta_hv_2d_p95: f64,
+    pub hv_3d_qle: f64,
+    pub delta_hv_3d_qle: f64,
+    pub hv_4d: f64,
+    pub delta_hv_4d: f64,
+    pub canonical_p50_ms: f64,
+    pub canonical_p95_ms: f64,
+    pub canonical_hit_crit_pct: f64,
+    pub canonical_false_lock_pct: f64,
+    pub canonical_energy_mj: f64,
 }
 
 /// Headline `67p` (`0.7 m -> ∞`, `f/2.8`) calibration anchor row vs GR IV v1.21 reference timeline.
@@ -700,6 +1240,7 @@ pub struct HypervolumeRef {
     pub ref_p95_ms: f64,
     pub ref_miss_crit_pct: f64,
     pub ref_false_lock_pct: f64,
+    pub ref_energy_mj: f64,
 }
 
 impl Default for HypervolumeRef {
@@ -709,6 +1250,7 @@ impl Default for HypervolumeRef {
             ref_p95_ms: HV_REF_P95_MS,
             ref_miss_crit_pct: HV_REF_MISS_CRIT_PCT,
             ref_false_lock_pct: HV_REF_FALSE_LOCK_PCT,
+            ref_energy_mj: HV_REF_ENERGY_MJ,
         }
     }
 }
@@ -860,6 +1402,46 @@ pub fn hypervolume_3d_normalized(
     vol_norm.clamp(0.0, 1.0)
 }
 
+/// Exact normalized `[0, 1]` 4D dominated hypervolume for minimization objectives `(x, y, z, w)`
+/// against fixed reference nadir `refs = [ref_x, ref_y, ref_z, ref_w]`.
+pub fn hypervolume_4d_normalized(coords: &[[f64; 4]], refs: [f64; 4]) -> f64 {
+    if refs.iter().any(|&r| !r.is_finite() || r <= 0.0) {
+        return 0.0;
+    }
+    let [rx, ry, rz, rw] = refs;
+    let mut valid: Vec<[f64; 4]> = coords
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.iter().all(|v| v.is_finite()) && p[0] < rx && p[1] < ry && p[2] < rz && p[3] < rw
+        })
+        .map(|p| [p[0].max(0.0), p[1].max(0.0), p[2].max(0.0), p[3].max(0.0)])
+        .collect();
+    if valid.is_empty() {
+        return 0.0;
+    }
+    valid.sort_by(|a, b| a[3].total_cmp(&b[3]));
+    let mut ws: Vec<f64> = valid.iter().map(|p| p[3]).collect();
+    ws.push(rw);
+    ws.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+    let mut vol = 0.0f64;
+    let mut active: Vec<(f64, f64, f64)> = Vec::with_capacity(valid.len());
+    let mut cursor = 0usize;
+    for win in ws.windows(2) {
+        let (w0, w1) = (win[0], win[1]);
+        while cursor < valid.len() && valid[cursor][3] <= w0 + 1e-12 {
+            let p = valid[cursor];
+            active.push((p[0], p[1], p[2]));
+            cursor += 1;
+        }
+        let dw_norm = (w1 - w0) / rw;
+        if dw_norm > 0.0 && !active.is_empty() {
+            vol += dw_norm * hypervolume_3d_normalized(&active, rx, ry, rz);
+        }
+    }
+    vol.clamp(0.0, 1.0)
+}
+
 #[inline]
 fn pct_gap_closed(hv: f64, hv_stock: f64, hv_oracle: f64) -> f64 {
     let denom = hv_oracle - hv_stock;
@@ -984,7 +1566,7 @@ fn build_family_summaries(
     false_lock_cap_pct: f64,
     tune_selection: bool,
 ) -> Vec<FamilyFrontierSummary> {
-    let ordered_ids: [&str; 14] = [
+    let ordered_ids: [&str; 37] = [
         HybridLadderRung::StockV121.id(),
         HybridLadderRung::L4SkipCaf.id(),
         HybridLadderRung::L4L2PreS1.id(),
@@ -995,8 +1577,31 @@ fn build_family_summaries(
         FrontierRung::F4KalmanFlyby.id(),
         FrontierRung::F5VisionPrior.id(),
         FrontierRung::F7RawPyramid.id(),
+        F7_RAW_ZERO_ML_ID,
         FrontierRung::F6PreS1Mode0.id(),
+        F6_PRES1_ZERO_ML_ID,
         FrontierRung::F7PreS1Mode0.id(),
+        F7_PRES1_ZERO_ML_ID,
+        BAYES_ABLATION_RUNGS[0].1,
+        BAYES_ABLATION_RUNGS[1].1,
+        BAYES_ABLATION_RUNGS[2].1,
+        BAYES_ABLATION_RUNGS[3].1,
+        BAYES_ABLATION_RUNGS[4].1,
+        BAYES_ABLATION_RUNGS[5].1,
+        BAYES_ABLATION_RUNGS[6].1,
+        NegativeLeverKind::HalfLashNoVia.id(),
+        NegativeLeverKind::TightCdafNoiseHalf.id(),
+        NegativeLeverKind::SkipRawStripHighPkr.id(),
+        NegativeLeverKind::ExtraPreSlewLowEvCoadd.id(),
+        NegativeLeverKind::MandatoryConfirmFrame.id(),
+        NegativeLeverKind::Dense21AlphaGrid.id(),
+        BAYES_CLASSICAL_S1_ID,
+        BAYES_CLASSICAL_PRE_S1_ID,
+        BLIND_BAYES_ORACLE_S1_ID,
+        NOISY_BAYES_ORACLE_S1_ID,
+        NOISY_BAYES_ORACLE_PRE_S1_ID,
+        KINEMATIC_ORACLE_S1_ID,
+        KINEMATIC_ORACLE_PRE_S1_ID,
         OraclePreS1Mode::NoPreS1.id(),
         OraclePreS1Mode::WithPreS1.id(),
     ];
@@ -1011,7 +1616,20 @@ fn build_family_summaries(
             hv_p95: f64,
             hv_p95_cap: f64,
             hv_3d: f64,
+            hv_3d_qle: f64,
+            hv_4d: f64,
+            hv_fl5: f64,
+            hv_fl2: f64,
+            hv_fl1: f64,
         }
+        let hv_at_cap = |pts: &[&ParetoPoint], cap: f64| -> f64 {
+            let cs: Vec<(f64, f64)> = pts
+                .iter()
+                .filter(|p| p.false_lock_30um_pct <= cap + DOM_EPS)
+                .map(|p| (p.p50_ms, p.miss_crit_pct()))
+                .collect();
+            hypervolume_2d_normalized(&cs, HV_REF_P50_MS, HV_REF_MISS_CRIT_PCT)
+        };
         let mut raws = Vec::new();
         for &fid in &ordered_ids {
             let pts: Vec<&ParetoPoint> = points
@@ -1039,10 +1657,25 @@ fn build_family_summaries(
                 .iter()
                 .map(|p| (p.p50_ms, p.miss_crit_pct(), p.false_lock_30um_pct))
                 .collect();
+            let c_3d_qle: Vec<(f64, f64, f64)> = pts
+                .iter()
+                .map(|p| (p.p50_ms, p.miss_crit_pct(), p.total_energy_mj()))
+                .collect();
+            let c_4d: Vec<[f64; 4]> = pts
+                .iter()
+                .map(|p| {
+                    [
+                        p.p50_ms,
+                        p.miss_crit_pct(),
+                        p.false_lock_30um_pct,
+                        p.total_energy_mj(),
+                    ]
+                })
+                .collect();
 
             raws.push(RawFam {
                 id: fid,
-                pts,
+                pts: pts.clone(),
                 hv_p50: hypervolume_2d_normalized(&c_p50, HV_REF_P50_MS, HV_REF_MISS_CRIT_PCT),
                 hv_p50_cap: hypervolume_2d_normalized(
                     &c_p50_cap,
@@ -1061,6 +1694,24 @@ fn build_family_summaries(
                     HV_REF_MISS_CRIT_PCT,
                     HV_REF_FALSE_LOCK_PCT,
                 ),
+                hv_3d_qle: hypervolume_3d_normalized(
+                    &c_3d_qle,
+                    HV_REF_P50_MS,
+                    HV_REF_MISS_CRIT_PCT,
+                    HV_REF_ENERGY_MJ,
+                ),
+                hv_4d: hypervolume_4d_normalized(
+                    &c_4d,
+                    [
+                        HV_REF_P50_MS,
+                        HV_REF_MISS_CRIT_PCT,
+                        HV_REF_FALSE_LOCK_PCT,
+                        HV_REF_ENERGY_MJ,
+                    ],
+                ),
+                hv_fl5: hv_at_cap(&pts, 5.0),
+                hv_fl2: hv_at_cap(&pts, 2.0),
+                hv_fl1: hv_at_cap(&pts, 1.0),
             });
         }
 
@@ -1190,6 +1841,11 @@ fn build_family_summaries(
                 hv_2d_p95: rf.hv_p95,
                 hv_2d_p95_capped: rf.hv_p95_cap,
                 hv_3d: rf.hv_3d,
+                hv_3d_qle: rf.hv_3d_qle,
+                hv_4d: rf.hv_4d,
+                hv_2d_p50_fl_le_5: rf.hv_fl5,
+                hv_2d_p50_fl_le_2: rf.hv_fl2,
+                hv_2d_p50_fl_le_1: rf.hv_fl1,
                 pct_gap_closed_p50: pct_gap_closed(rf.hv_p50, s_p50, o_p50),
                 pct_gap_closed_p50_no_pre_s1: pct_gap_closed(rf.hv_p50, s_p50, oc_p50),
                 pct_gap_closed_p95: pct_gap_closed(rf.hv_p95, s_p95, o_p95),
@@ -1208,9 +1864,119 @@ fn build_family_summaries(
     out
 }
 
-/// Builds a combined non-dominated front strictly over either `0.0-mWh` deployable points
+#[derive(Clone, Copy)]
+struct EnvelopeHv {
+    hv_2d_p50: f64,
+    hv_2d_p95: f64,
+    hv_fl_le_5: f64,
+    hv_fl_le_2: f64,
+    hv_fl_le_1: f64,
+    hv_3d_qle: f64,
+    hv_4d: f64,
+}
+
+fn envelope_hv_for_ids(points: &[ParetoPoint], realism: PlantRealism, ids: &[&str]) -> EnvelopeHv {
+    let sel: Vec<&ParetoPoint> = points
+        .iter()
+        .filter(|p| p.realism == realism && ids.iter().any(|id| *id == p.family_id))
+        .collect();
+    let hv_cap = |cap: f64| {
+        let cs: Vec<_> = sel
+            .iter()
+            .filter(|p| p.false_lock_30um_pct <= cap + DOM_EPS)
+            .map(|p| (p.p50_ms, p.miss_crit_pct()))
+            .collect();
+        hypervolume_2d_normalized(&cs, HV_REF_P50_MS, HV_REF_MISS_CRIT_PCT)
+    };
+    let c_p50: Vec<_> = sel.iter().map(|p| (p.p50_ms, p.miss_crit_pct())).collect();
+    let c_p95: Vec<_> = sel.iter().map(|p| (p.p95_ms, p.miss_crit_pct())).collect();
+    let c_3d: Vec<_> = sel
+        .iter()
+        .map(|p| (p.p50_ms, p.miss_crit_pct(), p.total_energy_mj()))
+        .collect();
+    let c_4d: Vec<_> = sel
+        .iter()
+        .map(|p| {
+            [
+                p.p50_ms,
+                p.miss_crit_pct(),
+                p.false_lock_30um_pct,
+                p.total_energy_mj(),
+            ]
+        })
+        .collect();
+    EnvelopeHv {
+        hv_2d_p50: hypervolume_2d_normalized(&c_p50, HV_REF_P50_MS, HV_REF_MISS_CRIT_PCT),
+        hv_2d_p95: hypervolume_2d_normalized(&c_p95, HV_REF_P95_MS, HV_REF_MISS_CRIT_PCT),
+        hv_fl_le_5: hv_cap(5.0),
+        hv_fl_le_2: hv_cap(2.0),
+        hv_fl_le_1: hv_cap(1.0),
+        hv_3d_qle: hypervolume_3d_normalized(
+            &c_3d,
+            HV_REF_P50_MS,
+            HV_REF_MISS_CRIT_PCT,
+            HV_REF_ENERGY_MJ,
+        ),
+        hv_4d: hypervolume_4d_normalized(
+            &c_4d,
+            [
+                HV_REF_P50_MS,
+                HV_REF_MISS_CRIT_PCT,
+                HV_REF_FALSE_LOCK_PCT,
+                HV_REF_ENERGY_MJ,
+            ],
+        ),
+    }
+}
+
+/// Strictly zero-ML classical S1-only family IDs (`uses_core3_subject_prior() == false` on all).
+const PRIOR_ZERO_ML_S1_IDS: [&str; 9] = [
+    HybridLadderRung::StockV121.id(),
+    HybridLadderRung::L4SkipCaf.id(),
+    HybridLadderRung::L4L2PreS1.id(),
+    HybridLadderRung::L4L2L1FastVerify.id(),
+    FrontierRung::F1BayesSprt.id(),
+    FrontierRung::F2InfoStack.id(),
+    FrontierRung::F3FlybyCdaf.id(),
+    FrontierRung::F4KalmanFlyby.id(),
+    F7_RAW_ZERO_ML_ID,
+];
+
+/// Saturated zero-ML classical S1-only family IDs (`PRIOR_ZERO_ML_S1_IDS` + `bayes_classical_s1`).
+const SAT_ZERO_ML_S1_IDS: [&str; 10] = [
+    HybridLadderRung::StockV121.id(),
+    HybridLadderRung::L4SkipCaf.id(),
+    HybridLadderRung::L4L2PreS1.id(),
+    HybridLadderRung::L4L2L1FastVerify.id(),
+    FrontierRung::F1BayesSprt.id(),
+    FrontierRung::F2InfoStack.id(),
+    FrontierRung::F3FlybyCdaf.id(),
+    FrontierRung::F4KalmanFlyby.id(),
+    F7_RAW_ZERO_ML_ID,
+    BAYES_CLASSICAL_S1_ID,
+];
+
+/// Strictly zero-ML prior pre-S1 family IDs (`uses_core3_subject_prior() == false` on all).
+const PRIOR_ZERO_ML_PRE_IDS: [&str; 2] = [F6_PRES1_ZERO_ML_ID, F7_PRES1_ZERO_ML_ID];
+
+/// Saturated zero-ML pre-S1 family IDs (`PRIOR_ZERO_ML_PRE_IDS` + `bayes_classical_pre_s1`).
+const SAT_ZERO_ML_PRE_IDS: [&str; 3] = [
+    F6_PRES1_ZERO_ML_ID,
+    F7_PRES1_ZERO_ML_ID,
+    BAYES_CLASSICAL_PRE_S1_ID,
+];
+
+#[path = "pareto_gap.rs"]
+mod pareto_gap;
+pub use pareto_gap::format_pareto_markdown;
+use pareto_gap::{
+    build_gap_decompositions, build_lever_ablations, build_negative_ablations,
+    build_regime_three_bucket_row, count_kinematic_undercuts, should_record_s1_sweep,
+};
+
+/// Builds a combined non-dominated front strictly over either `0.0-mJ` S1-only deployable points
 /// (`want_pre_s1_motor = false`) or opt-in `SetFocusCtrlMode(0)` pre-S1 points (`true`),
-/// guaranteeing pre-S1 motor energy is never mixed into the `0.0-mWh` deployable frontier.
+/// guaranteeing pre-S1 motor energy is never mixed into the S1-only deployable frontier.
 fn partition_fronts(
     points: &[ParetoPoint],
     realism: PlantRealism,
@@ -1220,7 +1986,15 @@ fn partition_fronts(
     let dep: Vec<&ParetoPoint> = points
         .iter()
         .filter(|p| {
-            !p.is_oracle && p.uses_pre_s1_motor == want_pre_s1_motor && p.realism == realism
+            !p.is_oracle
+                && p.uses_pre_s1_motor == want_pre_s1_motor
+                && p.realism == realism
+                && !BAYES_ABLATION_RUNGS
+                    .iter()
+                    .any(|&(_, id, _)| id == p.family_id)
+                && !NegativeLeverKind::ALL
+                    .iter()
+                    .any(|nk| nk.id() == p.family_id)
         })
         .collect();
     let capped: Vec<&ParetoPoint> = dep
@@ -2055,6 +2829,157 @@ fn eval_regime_frontier_trial(
     eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
 }
 
+fn eval_regime_frontier_zero_ml_trial(
+    ts: &RegimeTrialSpec,
+    spec: &CameraSpec,
+    optics: &AnalyticDefocusOptics,
+    rung: FrontierRung,
+    tune: FrontierTune,
+    meta: RegimeEvalMeta,
+) -> RawTrial {
+    let mut ctrl = ZeroMlFrameWrapper(FrontierController::new(FrontierParams::from_alpha_tuned(
+        rung, meta.alpha, tune,
+    )));
+    eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
+}
+
+fn eval_regime_bayes_trial(
+    ts: &RegimeTrialSpec,
+    spec: &CameraSpec,
+    optics: &AnalyticDefocusOptics,
+    bcfg: BayesAfConfig,
+    meta: RegimeEvalMeta,
+) -> RawTrial {
+    let mut ctrl = BayesAfController::new(&gr_af_core::profiles::RICOH_GR4, bcfg);
+    eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
+}
+
+fn eval_regime_kinematic_oracle_trial(
+    ts: &RegimeTrialSpec,
+    spec: &CameraSpec,
+    optics: &AnalyticDefocusOptics,
+    allow_pre_s1_motor: bool,
+    meta: RegimeEvalMeta,
+) -> (RawTrial, (f64, f64)) {
+    let key = mix64(
+        meta.base_seed ^ ts.seed ^ ((ts.kind as u64 + 17).wrapping_mul(0x517c_c1b7_2722_0a95)),
+    );
+    let tol = Gr4PlantTolerance::sample(meta.realism, key);
+    let res = evaluate_kinematic_oracle(&KinematicOracleInput {
+        profile: &gr_af_core::profiles::RICOH_GR4,
+        start_opt_steps: ts.start_opt,
+        start_dir: ts.start_dir,
+        true_backlash_steps: tol.true_backlash_pulses(),
+        target_ext_um_at_s1: ts.scene.subject_extension_um_at_ms(spec, 0.0),
+        target_vel_um_per_ms: ts.scene.subject_ext_vel_um_per_ms(spec),
+        shooting_aperture_f: ts.scene.shooting_aperture_f,
+        coc_crit_um: GR4_COC_CRIT_UM,
+        coc_std_um: GR4_COC_DOF_UM,
+        coc_false_lock_um: GR4_COC_FALSE_LOCK_UM,
+        shutter_lag_ms: 0.0,
+        ambient_temp_c: None,
+        allow_pre_s1_motor,
+        frame_plant_kinematics: true,
+    });
+    let mtf50_ratio = optics
+        .evaluate_sharpness(
+            &spec.optics,
+            ts.scene.shooting_aperture_f,
+            res.residual_defocus_um,
+        )
+        .mtf50_ratio;
+    let s2 = if meta.byte_verified_s2 {
+        shutter_open_breakdown(
+            &gr_af_core::profiles::RICOH_GR4,
+            SensorReadoutMode::Sm9Lv60,
+            0,
+            ts.scene.shooting_aperture_f,
+            true,
+            false,
+        )
+        .total_lock_to_exposure_ms
+    } else {
+        meta.t_s2_ms
+    };
+    (
+        RawTrial {
+            latency_ms: res.latency_ms,
+            shutter_ms: res.latency_ms + s2,
+            locked: true,
+            coc_um: res.coc_um,
+            hit_crit: res.hit_crit,
+            hit_dof: res.hit_std,
+            false_lock: res.false_lock,
+            mtf50_ratio,
+            extra_mwh: res.extra_pre_s1_mwh,
+            pre_s1_duty_pct: res.pre_s1_duty_pct,
+            post_s1_mwh: res.post_s1_mwh,
+            pulses: res.steps_moved,
+            reversals: 0,
+            mode_switches: 0,
+            frames: 0,
+            safety_clean: true,
+        },
+        (res.min_crit_band_ms, res.min_fl_band_ms),
+    )
+}
+
+fn eval_regime_noisy_bayes_trial(
+    ts: &RegimeTrialSpec,
+    spec: &CameraSpec,
+    optics: &AnalyticDefocusOptics,
+    allow_pre_s1: bool,
+    blind: bool,
+    meta: RegimeEvalMeta,
+) -> RawTrial {
+    // Strictly zero `subject_distance_m` / `z*` leakage: only generative observation model & `tol`.
+    let side = if blind {
+        NoisyBayesSideInfo::blind_lorentzian()
+    } else {
+        let key = mix64(
+            meta.base_seed ^ ts.seed ^ ((ts.kind as u64 + 17).wrapping_mul(0x517c_c1b7_2722_0a95)),
+        );
+        let tol = Gr4PlantTolerance::sample(meta.realism, key);
+        const DIST_TILES: [usize; 4] = [0, 2, 6, 8];
+        const SPEC_TILES: [usize; 3] = [2, 1, 5];
+        let mut subj_mask = 0x01ffu16;
+        if ts.scene.distractor_distance_m.is_some() {
+            for &dt in DIST_TILES.iter().take(ts.scene.distractor_tiles.min(4)) {
+                subj_mask &= !(1u16 << dt);
+            }
+        }
+        let mut spec_mask = 0u16;
+        for &st in SPEC_TILES.iter().take(ts.scene.specular_tiles.min(3)) {
+            spec_mask |= 1u16 << st;
+        }
+        NoisyBayesSideInfo {
+            true_backlash_steps: Some(tol.true_backlash_pulses()),
+            true_phase_gain_scale: tol.phase_gain_scale,
+            true_cal_offset_um: tol.cal_offset_pulses
+                * gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
+            true_read_noise_scale: tol.read_noise_scale,
+            subject_tile_mask: subj_mask,
+            specular_tile_mask: spec_mask,
+            true_cdaf_amp_hi: None,
+            true_cdaf_amp_lo: None,
+            cdaf_w_hi_f28_um: 52.0,
+            cdaf_w_lo_f28_um: 52.0 * 2.7,
+            gaussian_cdaf: false,
+            periodic_pitch_um: ts.scene.moire_period_um,
+            true_vel_um_per_ms: Some(ts.scene.subject_ext_vel_um_per_ms(spec)),
+            pre_s1_pan_bias_um: ts.scene.pre_s1_pan_bias_um,
+            ambient_temp_c: None,
+        }
+    };
+    let mut ctrl = NoisyBayesOracleController::new(
+        &gr_af_core::profiles::RICOH_GR4,
+        meta.alpha,
+        allow_pre_s1,
+        side,
+    );
+    eval_regime_controller_trial(ts, spec, optics, &mut ctrl, meta)
+}
+
 fn eval_regime_oracle_trial(
     ts: &RegimeTrialSpec,
     spec: &CameraSpec,
@@ -2179,10 +3104,17 @@ fn run_regimes_pareto(
 
     let optics = AnalyticDefocusOptics::default();
     let mut points = Vec::new();
+    let mut zero_ml_aux_points = Vec::new();
+    let mut ablation_points = Vec::new();
     let mut total_safety_violations = 0u32;
+    let mut total_kinematic_undercuts = 0u32;
+    let mut total_non_oracle_trials_audited = 0usize;
 
-    // Preserve canonical per-trial slices for the 14-regime gap-to-physics leaderboard.
+    // Preserve canonical per-trial slices plus full S1 alpha-sweep trial slices for the 14-regime
+    // 3-bucket gap matrix (including exact per-regime 3D HV Buckets A/B/C).
     let mut canonical_trials: BTreeMap<(PlantRealism, &'static str), Vec<RawTrial>> =
+        BTreeMap::new();
+    let mut sweep_trials: BTreeMap<(PlantRealism, &'static str), Vec<Vec<RawTrial>>> =
         BTreeMap::new();
     let canonical_idx = op_points
         .iter()
@@ -2191,6 +3123,73 @@ fn run_regimes_pareto(
 
     let byte_s2 = cfg.uses_byte_verified_s2();
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
+        // Evaluate kinematic upper-bound oracles first (strictly `is_oracle: true`, never merged
+        // into deployable fronts) so EVERY non-oracle point across ALL alpha values and ablation
+        // rungs is audited per-trial for `O_kin` latency undercuts.
+        let mut kin_s1_bounds: Vec<(f64, f64)> = Vec::new();
+        let mut kin_pre_bounds: Vec<(f64, f64)> = Vec::new();
+        for (oid, olabel, pre_s1) in [
+            (KINEMATIC_ORACLE_S1_ID, "Kinematic Oracle (S1-only)", false),
+            (
+                KINEMATIC_ORACLE_PRE_S1_ID,
+                "Kinematic Oracle (+Pre-S1 <=2.5%)",
+                true,
+            ),
+        ] {
+            let (trials, bounds): (Vec<RawTrial>, Vec<(f64, f64)>) =
+                par_map_indexed(&specs, cfg.threads, |_, ts| {
+                    eval_regime_kinematic_oracle_trial(
+                        ts,
+                        spec,
+                        &optics,
+                        pre_s1,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha: 0.55,
+                            realism,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
+                        },
+                    )
+                })
+                .into_iter()
+                .unzip();
+            points.push(summarize_trials(
+                TrialSummaryMeta {
+                    family_id: oid,
+                    family_label: olabel,
+                    config_name: "canonical",
+                    alpha: 0.55,
+                    realism,
+                    is_oracle: true,
+                    uses_pre_s1_cache: pre_s1,
+                    uses_pre_s1_motor: pre_s1,
+                    uses_l1_fast_pdaf: false,
+                },
+                &trials,
+            ));
+            if pre_s1 {
+                kin_pre_bounds = bounds;
+            } else {
+                kin_s1_bounds = bounds;
+                sweep_trials
+                    .entry((realism, oid))
+                    .or_default()
+                    .push(trials.clone());
+            }
+            canonical_trials.insert((realism, oid), trials);
+        }
+        let mut audit_non_oracle = |trials: &[RawTrial], uses_pre_s1_motor: bool| {
+            let kin_ref = if uses_pre_s1_motor {
+                &kin_pre_bounds
+            } else {
+                &kin_s1_bounds
+            };
+            let (bad, n) = count_kinematic_undercuts(trials, kin_ref);
+            total_kinematic_undercuts += bad;
+            total_non_oracle_trials_audited += n;
+        };
+
         for rung in HybridLadderRung::ALL {
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
                 let eff_alpha = if rung == HybridLadderRung::StockV121 && cname == "canonical" {
@@ -2228,6 +3227,13 @@ fn run_regimes_pareto(
                     &trials,
                 );
                 total_safety_violations += pt.safety_violations;
+                audit_non_oracle(&trials, false);
+                if should_record_s1_sweep(rung.id()) {
+                    sweep_trials
+                        .entry((realism, rung.id()))
+                        .or_default()
+                        .push(trials.clone());
+                }
                 points.push(pt);
                 if pi == canonical_idx {
                     canonical_trials.insert((realism, rung.id()), trials);
@@ -2268,9 +3274,306 @@ fn run_regimes_pareto(
                     &trials,
                 );
                 total_safety_violations += pt.safety_violations;
+                audit_non_oracle(&trials, frung.has_f6());
+                if should_record_s1_sweep(frung.id()) {
+                    sweep_trials
+                        .entry((realism, frung.id()))
+                        .or_default()
+                        .push(trials.clone());
+                }
                 points.push(pt);
                 if pi == canonical_idx {
                     canonical_trials.insert((realism, frung.id()), trials);
+                }
+            }
+        }
+
+        // Strictly zero-ML `F6`/`F7`/`F7+PreS1` reference points (`subject_prior` masked off) for
+        // the zero-ML classical envelopes (`PRIOR_ZERO_ML_*` / `SAT_ZERO_ML_*`), preventing
+        // synthetic Core 3 person-head priors from contaminating the zero-ML classical ceiling.
+        for (frung, zfid, zlabel) in [
+            (
+                FrontierRung::F6PreS1Mode0,
+                F6_PRES1_ZERO_ML_ID,
+                "F6 Pre-S1 (0-ML)",
+            ),
+            (
+                FrontierRung::F7RawPyramid,
+                F7_RAW_ZERO_ML_ID,
+                "F7 Raw-Pyr (0-ML)",
+            ),
+            (
+                FrontierRung::F7PreS1Mode0,
+                F7_PRES1_ZERO_ML_ID,
+                "F7+Pre-S1 (0-ML)",
+            ),
+        ] {
+            for (pi, (cname, alpha)) in op_points.iter().enumerate() {
+                let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
+                    eval_regime_frontier_zero_ml_trial(
+                        ts,
+                        spec,
+                        &optics,
+                        frung,
+                        cfg.frontier_tune,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha: *alpha,
+                            realism,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
+                        },
+                    )
+                });
+                let pt = summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: zfid,
+                        family_label: zlabel,
+                        config_name: cname,
+                        alpha: *alpha,
+                        realism,
+                        is_oracle: false,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: frung.has_f6(),
+                        uses_l1_fast_pdaf: true,
+                    },
+                    &trials,
+                );
+                total_safety_violations += pt.safety_violations;
+                audit_non_oracle(&trials, frung.has_f6());
+                if should_record_s1_sweep(zfid) {
+                    sweep_trials
+                        .entry((realism, zfid))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                zero_ml_aux_points.push(pt);
+                if pi == canonical_idx {
+                    canonical_trials.insert((realism, zfid), trials);
+                }
+            }
+        }
+
+        // Zero-ML camera-agnostic Bayesian classical controller: S1-only (0 pre-S1 actuation)
+        // and strictly separated opt-in duty-capped (`<= 2.5%`) pre-S1 tracking.
+        for (fid, flabel, pre_s1) in [
+            (
+                BAYES_CLASSICAL_S1_ID,
+                "Bayes Classical (S1-only, 0-ML)",
+                false,
+            ),
+            (
+                BAYES_CLASSICAL_PRE_S1_ID,
+                "Bayes Classical (+Pre-S1 <=2.5%, 0-ML)",
+                true,
+            ),
+        ] {
+            for (pi, (cname, alpha)) in op_points.iter().enumerate() {
+                let bcfg = if pre_s1 {
+                    BayesAfConfig::with_pre_s1(*alpha)
+                } else {
+                    BayesAfConfig::s1_only(*alpha)
+                };
+                let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
+                    eval_regime_bayes_trial(
+                        ts,
+                        spec,
+                        &optics,
+                        bcfg,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha: *alpha,
+                            realism,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
+                        },
+                    )
+                });
+                let pt = summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: fid,
+                        family_label: flabel,
+                        config_name: cname,
+                        alpha: *alpha,
+                        realism,
+                        is_oracle: false,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: pre_s1,
+                        uses_l1_fast_pdaf: true,
+                    },
+                    &trials,
+                );
+                total_safety_violations += pt.safety_violations;
+                audit_non_oracle(&trials, pre_s1);
+                if should_record_s1_sweep(fid) {
+                    sweep_trials
+                        .entry((realism, fid))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                points.push(pt);
+                if pi == canonical_idx {
+                    canonical_trials.insert((realism, fid), trials);
+                }
+            }
+        }
+
+        // Optional cumulative zero-ML classical lever ablation (B0..=B6) + head-to-head negative
+        // candidate extensions (N1..=N6): refused on sealed `holdout`, isolated in `ablation_points`
+        // (never pushed to `points` or `deployable_front_*`), and audited per-trial vs `O_kin`.
+        if cfg.include_classical_ablation {
+            for &(arung, afid, alabel) in &BAYES_ABLATION_RUNGS {
+                for (cname, alpha) in op_points {
+                    let bcfg = BayesAfConfig::ablation_s1(arung, *alpha);
+                    let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
+                        eval_regime_bayes_trial(
+                            ts,
+                            spec,
+                            &optics,
+                            bcfg,
+                            RegimeEvalMeta {
+                                base_seed: cfg.base_seed,
+                                alpha: *alpha,
+                                realism,
+                                t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                                byte_verified_s2: byte_s2,
+                            },
+                        )
+                    });
+                    let pt = summarize_trials(
+                        TrialSummaryMeta {
+                            family_id: afid,
+                            family_label: alabel,
+                            config_name: cname,
+                            alpha: *alpha,
+                            realism,
+                            is_oracle: false,
+                            uses_pre_s1_cache: true,
+                            uses_pre_s1_motor: false,
+                            uses_l1_fast_pdaf: bcfg.levers.eig_flyby_schedule,
+                        },
+                        &trials,
+                    );
+                    total_safety_violations += pt.safety_violations;
+                    audit_non_oracle(&trials, false);
+                    ablation_points.push(pt);
+                }
+            }
+            for nk in NegativeLeverKind::ALL {
+                let grid: Vec<(String, f64)> = if nk == NegativeLeverKind::Dense21AlphaGrid {
+                    DENSE_21_ALPHAS
+                        .iter()
+                        .map(|&a| {
+                            let name = if (a - 0.55).abs() < 1e-9 {
+                                "canonical".to_string()
+                            } else {
+                                format!("alpha_{a:.2}")
+                            };
+                            (name, a)
+                        })
+                        .collect()
+                } else {
+                    op_points.iter().map(|(n, a)| (n.clone(), *a)).collect()
+                };
+                for (cname, alpha) in &grid {
+                    let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
+                        let mut ctrl = NegativeLeverProbe::new(*alpha, nk);
+                        eval_regime_controller_trial(
+                            ts,
+                            spec,
+                            &optics,
+                            &mut ctrl,
+                            RegimeEvalMeta {
+                                base_seed: cfg.base_seed,
+                                alpha: *alpha,
+                                realism,
+                                t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                                byte_verified_s2: byte_s2,
+                            },
+                        )
+                    });
+                    let pt = summarize_trials(
+                        TrialSummaryMeta {
+                            family_id: nk.id(),
+                            family_label: nk.label(),
+                            config_name: cname,
+                            alpha: *alpha,
+                            realism,
+                            is_oracle: false,
+                            uses_pre_s1_cache: true,
+                            uses_pre_s1_motor: false,
+                            uses_l1_fast_pdaf: true,
+                        },
+                        &trials,
+                    );
+                    total_safety_violations += pt.safety_violations;
+                    audit_non_oracle(&trials, false);
+                    ablation_points.push(pt);
+                }
+            }
+        }
+
+        // Closed-loop noisy-observation Bayesian oracle (`O_obs`) & blind single-stream sub-oracle
+        // (`O_blind`), strictly `is_oracle: true` and never merged into deployable fronts.
+        for (oid, olabel, pre_s1, blind) in [
+            (
+                BLIND_BAYES_ORACLE_S1_ID,
+                "Blind-Stream Bayes Oracle (S1-only)",
+                false,
+                true,
+            ),
+            (
+                NOISY_BAYES_ORACLE_S1_ID,
+                "Noisy-Observation Bayes Oracle (S1-only)",
+                false,
+                false,
+            ),
+            (
+                NOISY_BAYES_ORACLE_PRE_S1_ID,
+                "Noisy-Observation Bayes Oracle (+Pre-S1)",
+                true,
+                false,
+            ),
+        ] {
+            for (cname, alpha) in op_points {
+                let trials = par_map_indexed(&specs, cfg.threads, |_, ts| {
+                    eval_regime_noisy_bayes_trial(
+                        ts,
+                        spec,
+                        &optics,
+                        pre_s1,
+                        blind,
+                        RegimeEvalMeta {
+                            base_seed: cfg.base_seed,
+                            alpha: *alpha,
+                            realism,
+                            t_s2_ms: cfg.t_s2_capture_overhead_ms,
+                            byte_verified_s2: byte_s2,
+                        },
+                    )
+                });
+                points.push(summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: oid,
+                        family_label: olabel,
+                        config_name: cname,
+                        alpha: *alpha,
+                        realism,
+                        is_oracle: true,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: pre_s1,
+                        uses_l1_fast_pdaf: true,
+                    },
+                    &trials,
+                ));
+                if should_record_s1_sweep(oid) {
+                    sweep_trials
+                        .entry((realism, oid))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                if *cname == "canonical" {
+                    canonical_trials.insert((realism, oid), trials);
                 }
             }
         }
@@ -2321,6 +3624,7 @@ fn run_regimes_pareto(
     }
 
     let mut regime_leaderboard = Vec::new();
+    let mut regime_gap_matrix = Vec::new();
     let per_reg = range.len() as usize;
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
         let mut rows = Vec::with_capacity(ScenarioKind::ALL.len());
@@ -2344,6 +3648,15 @@ fn run_regimes_pareto(
                 (ids[fi], v)
             });
             rows.push(build_slice_row(kind.label(), realism, &slices));
+            if let Some(grow) = build_regime_three_bucket_row(
+                kind.label(),
+                realism,
+                &canonical_trials,
+                &sweep_trials,
+                |v| v[s..e].to_vec(),
+            ) {
+                regime_gap_matrix.push(grow);
+            }
         }
         // Sort descending by remaining latency gap so highest-ROI M2C headroom regimes lead.
         rows.sort_by(|a, b| b.remaining_p50_gap_ms.total_cmp(&a.remaining_p50_gap_ms));
@@ -2386,6 +3699,17 @@ fn run_regimes_pareto(
         cfg.base_seed ^ 0x14,
     );
 
+    let gap_decomposition = build_gap_decompositions(&points, &zero_ml_aux_points, &families);
+    let (lever_ablation, negative_ablation) = if ablation_points.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let ab_fams = build_family_summaries(&ablation_points, cfg.false_lock_cap_pct, false);
+        (
+            build_lever_ablations(&ab_fams),
+            build_negative_ablations(&ab_fams),
+        )
+    };
+
     Ok(BenchmarkParetoReport {
         benchmark_id: "regimes_14".to_string(),
         split: cfg.split,
@@ -2404,7 +3728,13 @@ fn run_regimes_pareto(
         paired_bootstrap_dr,
         regime_leaderboard,
         ev_leaderboard: Vec::new(),
+        gap_decomposition,
+        regime_gap_matrix,
+        lever_ablation,
+        negative_ablation,
         total_safety_violations,
+        total_kinematic_undercuts,
+        total_non_oracle_trials_audited,
     })
 }
 
@@ -2426,6 +3756,8 @@ struct Rgbd2dTrialSetup {
     has_pdaf: bool,
     pdaf_n_eff_px: f64,
     est_contrast: f64,
+    /// Quarantined `NoisyBayesOracle` side-info: 3x3 tiles peaking on target depth layer (no `z*`).
+    oracle_fg_mask: u16,
 }
 
 fn build_rgbd_setups(
@@ -2453,7 +3785,31 @@ fn build_rgbd_setups(
             (sc.subject_z_um / gr_af_core::profiles::ricoh_gr4::UM_PER_STEP).round() as i32;
         let g = sc.renderer.patch().geom();
         let in_focus = sc.renderer.frame_at_pulse(focus_rel);
-        let (_, tile_hv) = compute_cdaf_2d(&in_focus.full, g, &ref_exp, 1);
+        let (in_cdaf, tile_hv) = compute_cdaf_2d(&in_focus.full, g, &ref_exp, 1);
+        let far_frame = sc.renderer.frame_at_pulse((focus_rel - 14).max(0));
+        let (far_cdaf, _) = compute_cdaf_2d(&far_frame.full, g, &ref_exp, 1);
+        let near_frame = sc.renderer.frame_at_pulse((focus_rel + 14).min(240));
+        let (near_cdaf, _) = compute_cdaf_2d(&near_frame.full, g, &ref_exp, 1);
+        let mut oracle_fg_mask = 0u16;
+        if let (Some(d0), Some(df), Some(dn)) =
+            (&in_cdaf.detail, &far_cdaf.detail, &near_cdaf.detail)
+        {
+            let mut fg_cnt = 0usize;
+            for ti in 0..9 {
+                let v0 = (d0.tile_fv_hi[ti] - d0.tile_noise_floor[ti]).max(0.0);
+                let vf = (df.tile_fv_hi[ti] - df.tile_noise_floor[ti]).max(0.0);
+                let vn = (dn.tile_fv_hi[ti] - dn.tile_noise_floor[ti]).max(0.0);
+                if v0 >= 0.92 * vf.max(vn) && v0 > 1e-6 && d0.tile_clipped_frac[ti] < 0.35 {
+                    oracle_fg_mask |= 1u16 << ti;
+                    fg_cnt += 1;
+                }
+            }
+            if fg_cnt == 0 {
+                oracle_fg_mask = 0x01ff;
+            }
+        } else {
+            oracle_fg_mask = 0x01ff;
+        }
         let mean_hv = tile_hv.iter().sum::<f64>() / (tile_hv.len() as f64);
         let pdaf_n_eff_px = if !has_pdaf || mean_hv < 0.04 {
             0.0
@@ -2537,6 +3893,7 @@ fn build_rgbd_setups(
                 has_pdaf,
                 pdaf_n_eff_px,
                 est_contrast,
+                oracle_fg_mask,
             });
         }
     }
@@ -3008,6 +4365,97 @@ fn eval_rgbd_2d_trial(
     }
 }
 
+fn eval_rgbd_2d_kinematic_oracle(
+    setup: &Rgbd2dTrialSetup,
+    scene: &PreparedRgbdScene,
+    mtf_scene: &PreparedRgbdScene,
+    ectx: Rgbd2dEvalCtx<'_>,
+    allow_pre_s1_motor: bool,
+) -> (RawTrial, (f64, f64)) {
+    let Rgbd2dEvalCtx { cfg, realism, .. } = ectx;
+    let tol = Gr4PlantTolerance::sample(realism, setup.trial_seed);
+    let res = evaluate_kinematic_oracle(&KinematicOracleInput {
+        profile: &gr_af_core::profiles::RICOH_GR4,
+        start_opt_steps: setup.start_opt,
+        start_dir: setup.start_dir,
+        true_backlash_steps: tol.true_backlash_pulses(),
+        target_ext_um_at_s1: scene.subject_z_um,
+        target_vel_um_per_ms: 0.0,
+        shooting_aperture_f: cfg.shooting_aperture_f,
+        coc_crit_um: GR4_COC_CRIT_UM,
+        coc_std_um: GR4_COC_DOF_UM,
+        coc_false_lock_um: GR4_COC_FALSE_LOCK_UM,
+        shutter_lag_ms: 0.0,
+        ambient_temp_c: None,
+        allow_pre_s1_motor,
+        frame_plant_kinematics: true,
+    });
+    let rel = res.final_opt_steps - gr_af_core::profiles::ricoh_gr4::INFINITY_POS_STEPS;
+    let mtf50_ratio = mtf_scene.mtf50_ratio_at_pulse(rel, res.coc_um);
+    let s2 = if cfg.uses_byte_verified_s2() {
+        shutter_open_breakdown(
+            &gr_af_core::profiles::RICOH_GR4,
+            SensorReadoutMode::Sm9Lv60,
+            0,
+            cfg.shooting_aperture_f,
+            true,
+            false,
+        )
+        .total_lock_to_exposure_ms
+    } else {
+        cfg.t_s2_capture_overhead_ms
+    };
+    (
+        RawTrial {
+            latency_ms: res.latency_ms,
+            shutter_ms: res.latency_ms + s2,
+            locked: true,
+            coc_um: res.coc_um,
+            hit_crit: res.hit_crit,
+            hit_dof: res.hit_std,
+            false_lock: res.false_lock,
+            mtf50_ratio,
+            extra_mwh: res.extra_pre_s1_mwh,
+            pre_s1_duty_pct: res.pre_s1_duty_pct,
+            post_s1_mwh: res.post_s1_mwh,
+            pulses: res.steps_moved,
+            reversals: 0,
+            mode_switches: 0,
+            frames: 0,
+            safety_clean: true,
+        },
+        (res.min_crit_band_ms, res.min_fl_band_ms),
+    )
+}
+
+fn rgbd_2d_noisy_bayes_side(
+    setup: &Rgbd2dTrialSetup,
+    realism: PlantRealism,
+    blind: bool,
+) -> NoisyBayesSideInfo {
+    if blind {
+        return NoisyBayesSideInfo::blind_lorentzian();
+    }
+    let tol = Gr4PlantTolerance::sample(realism, setup.trial_seed);
+    NoisyBayesSideInfo {
+        true_backlash_steps: Some(tol.true_backlash_pulses()),
+        true_phase_gain_scale: tol.phase_gain_scale,
+        true_cal_offset_um: tol.cal_offset_pulses * gr_af_core::profiles::ricoh_gr4::UM_PER_STEP,
+        true_read_noise_scale: tol.read_noise_scale,
+        subject_tile_mask: setup.oracle_fg_mask,
+        specular_tile_mask: 0,
+        true_cdaf_amp_hi: None,
+        true_cdaf_amp_lo: None,
+        cdaf_w_hi_f28_um: 50.0,
+        cdaf_w_lo_f28_um: 135.0,
+        gaussian_cdaf: false,
+        periodic_pitch_um: None,
+        true_vel_um_per_ms: Some(0.0),
+        pre_s1_pan_bias_um: setup.pre_s1_pan_bias_um,
+        ambient_temp_c: None,
+    }
+}
+
 fn eval_rgbd_2d_oracle(
     setup: &Rgbd2dTrialSetup,
     scene: &PreparedRgbdScene,
@@ -3201,15 +4649,87 @@ fn run_rgbd_2d_pareto(
     let setups = build_rgbd_setups(&scenes, spec, cal, &cfg.ev_ladder, cfg.base_seed);
 
     let mut points = Vec::new();
+    let mut zero_ml_aux_points = Vec::new();
+    let mut ablation_points = Vec::new();
     let mut total_safety_violations = 0u32;
+    let mut total_kinematic_undercuts = 0u32;
+    let mut total_non_oracle_trials_audited = 0usize;
     let mut canonical_trials: BTreeMap<(PlantRealism, &'static str), Vec<RawTrial>> =
+        BTreeMap::new();
+    let mut sweep_trials: BTreeMap<(PlantRealism, &'static str), Vec<Vec<RawTrial>>> =
         BTreeMap::new();
     let canonical_idx = op_points
         .iter()
         .position(|(n, _)| n == "canonical")
         .unwrap_or(op_points.len() / 2);
+    let has_vision_priors = vision_detected > 0;
 
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
+        // Compute kinematic upper-bound oracles first (`is_oracle: true`, quarantined) so EVERY
+        // non-oracle point across ALL alpha values and ablation rungs is audited per-trial.
+        let mut kin_s1_bounds: Vec<(f64, f64)> = Vec::new();
+        let mut kin_pre_bounds: Vec<(f64, f64)> = Vec::new();
+        for (oid, olabel, pre_s1) in [
+            (KINEMATIC_ORACLE_S1_ID, "Kinematic Oracle (S1-only)", false),
+            (
+                KINEMATIC_ORACLE_PRE_S1_ID,
+                "Kinematic Oracle (+Pre-S1 <=2.5%)",
+                true,
+            ),
+        ] {
+            let (trials, bounds): (Vec<RawTrial>, Vec<(f64, f64)>) =
+                par_map_indexed(&setups, cfg.threads, |_, st| {
+                    eval_rgbd_2d_kinematic_oracle(
+                        st,
+                        &scenes[st.scene_idx],
+                        &mtf_scenes[st.scene_idx],
+                        Rgbd2dEvalCtx {
+                            spec,
+                            cal,
+                            cfg,
+                            realism,
+                        },
+                        pre_s1,
+                    )
+                })
+                .into_iter()
+                .unzip();
+            points.push(summarize_trials(
+                TrialSummaryMeta {
+                    family_id: oid,
+                    family_label: olabel,
+                    config_name: "canonical",
+                    alpha: 0.55,
+                    realism,
+                    is_oracle: true,
+                    uses_pre_s1_cache: pre_s1,
+                    uses_pre_s1_motor: pre_s1,
+                    uses_l1_fast_pdaf: false,
+                },
+                &trials,
+            ));
+            if pre_s1 {
+                kin_pre_bounds = bounds;
+            } else {
+                kin_s1_bounds = bounds;
+                sweep_trials
+                    .entry((realism, oid))
+                    .or_default()
+                    .push(trials.clone());
+            }
+            canonical_trials.insert((realism, oid), trials);
+        }
+        let mut audit_non_oracle = |trials: &[RawTrial], uses_pre_s1_motor: bool| {
+            let kin_ref = if uses_pre_s1_motor {
+                &kin_pre_bounds
+            } else {
+                &kin_s1_bounds
+            };
+            let (bad, n) = count_kinematic_undercuts(trials, kin_ref);
+            total_kinematic_undercuts += bad;
+            total_non_oracle_trials_audited += n;
+        };
+
         for rung in HybridLadderRung::ALL {
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
                 let eff_alpha = if rung == HybridLadderRung::StockV121 && cname == "canonical" {
@@ -3249,6 +4769,13 @@ fn run_rgbd_2d_pareto(
                     &trials,
                 );
                 total_safety_violations += pt.safety_violations;
+                audit_non_oracle(&trials, false);
+                if should_record_s1_sweep(rung.id()) {
+                    sweep_trials
+                        .entry((realism, rung.id()))
+                        .or_default()
+                        .push(trials.clone());
+                }
                 points.push(pt);
                 if pi == canonical_idx {
                     canonical_trials.insert((realism, rung.id()), trials);
@@ -3257,6 +4784,12 @@ fn run_rgbd_2d_pareto(
         }
 
         for frung in FrontierRung::ALL {
+            let zero_ml_alias = match frung {
+                FrontierRung::F6PreS1Mode0 => Some((F6_PRES1_ZERO_ML_ID, "F6 Pre-S1 (0-ML)")),
+                FrontierRung::F7RawPyramid => Some((F7_RAW_ZERO_ML_ID, "F7 Raw-Pyr (0-ML)")),
+                FrontierRung::F7PreS1Mode0 => Some((F7_PRES1_ZERO_ML_ID, "F7+Pre-S1 (0-ML)")),
+                _ => None,
+            };
             for (pi, (cname, alpha)) in op_points.iter().enumerate() {
                 let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
                     let mut scratch = ReadoutScratch::default();
@@ -3294,9 +4827,318 @@ fn run_rgbd_2d_pareto(
                     &trials,
                 );
                 total_safety_violations += pt.safety_violations;
+                audit_non_oracle(&trials, frung.has_f6());
+                if should_record_s1_sweep(frung.id()) {
+                    sweep_trials
+                        .entry((realism, frung.id()))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                // Populate strictly zero-ML F6/F7/F7+PreS1 points: when `vision_detected == 0`,
+                // `scene.subject_hint` is already `None` on every scene (bit-identical); when
+                // `vision_detected > 0`, re-run through `ZeroMlFrameWrapper` so Core 3 ML priors
+                // never leak into the zero-ML classical envelopes.
+                if let Some((zfid, zlabel)) = zero_ml_alias {
+                    if !has_vision_priors {
+                        let mut zpt = pt.clone();
+                        zpt.family_id = zfid.to_string();
+                        zpt.family_label = zlabel.to_string();
+                        zero_ml_aux_points.push(zpt);
+                        if should_record_s1_sweep(zfid) {
+                            sweep_trials
+                                .entry((realism, zfid))
+                                .or_default()
+                                .push(trials.clone());
+                        }
+                        if pi == canonical_idx {
+                            canonical_trials.insert((realism, zfid), trials.clone());
+                        }
+                    } else {
+                        let ztrials = par_map_indexed(&setups, cfg.threads, |_, st| {
+                            let mut scratch = ReadoutScratch::default();
+                            let mut ctrl = ZeroMlFrameWrapper(FrontierController::new(
+                                FrontierParams::from_alpha_tuned(frung, *alpha, cfg.frontier_tune),
+                            ));
+                            eval_rgbd_2d_trial(
+                                Rgbd2dEvalCtx {
+                                    spec,
+                                    cal,
+                                    cfg,
+                                    realism,
+                                },
+                                st,
+                                &scenes[st.scene_idx],
+                                &mtf_scenes[st.scene_idx],
+                                &mut scratch,
+                                &mut ctrl,
+                            )
+                        });
+                        let zpt = summarize_trials(
+                            TrialSummaryMeta {
+                                family_id: zfid,
+                                family_label: zlabel,
+                                config_name: cname,
+                                alpha: *alpha,
+                                realism,
+                                is_oracle: false,
+                                uses_pre_s1_cache: true,
+                                uses_pre_s1_motor: frung.has_f6(),
+                                uses_l1_fast_pdaf: true,
+                            },
+                            &ztrials,
+                        );
+                        total_safety_violations += zpt.safety_violations;
+                        audit_non_oracle(&ztrials, frung.has_f6());
+                        if should_record_s1_sweep(zfid) {
+                            sweep_trials
+                                .entry((realism, zfid))
+                                .or_default()
+                                .push(ztrials.clone());
+                        }
+                        zero_ml_aux_points.push(zpt);
+                        if pi == canonical_idx {
+                            canonical_trials.insert((realism, zfid), ztrials);
+                        }
+                    }
+                }
                 points.push(pt);
                 if pi == canonical_idx {
                     canonical_trials.insert((realism, frung.id()), trials);
+                }
+            }
+        }
+
+        // Zero-ML camera-agnostic Bayesian classical controller on real-image 2D RGB-D scenes:
+        // S1-only (0 pre-S1 actuation) and strictly separated opt-in duty-capped pre-S1.
+        for (fid, flabel, pre_s1) in [
+            (
+                BAYES_CLASSICAL_S1_ID,
+                "Bayes Classical (S1-only, 0-ML)",
+                false,
+            ),
+            (
+                BAYES_CLASSICAL_PRE_S1_ID,
+                "Bayes Classical (+Pre-S1 <=2.5%, 0-ML)",
+                true,
+            ),
+        ] {
+            for (pi, (cname, alpha)) in op_points.iter().enumerate() {
+                let bcfg = if pre_s1 {
+                    BayesAfConfig::with_pre_s1(*alpha)
+                } else {
+                    BayesAfConfig::s1_only(*alpha)
+                };
+                let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
+                    let mut scratch = ReadoutScratch::default();
+                    let mut ctrl = BayesAfController::new(&gr_af_core::profiles::RICOH_GR4, bcfg);
+                    eval_rgbd_2d_trial(
+                        Rgbd2dEvalCtx {
+                            spec,
+                            cal,
+                            cfg,
+                            realism,
+                        },
+                        st,
+                        &scenes[st.scene_idx],
+                        &mtf_scenes[st.scene_idx],
+                        &mut scratch,
+                        &mut ctrl,
+                    )
+                });
+                let pt = summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: fid,
+                        family_label: flabel,
+                        config_name: cname,
+                        alpha: *alpha,
+                        realism,
+                        is_oracle: false,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: pre_s1,
+                        uses_l1_fast_pdaf: true,
+                    },
+                    &trials,
+                );
+                total_safety_violations += pt.safety_violations;
+                audit_non_oracle(&trials, pre_s1);
+                if should_record_s1_sweep(fid) {
+                    sweep_trials
+                        .entry((realism, fid))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                points.push(pt);
+                if pi == canonical_idx {
+                    canonical_trials.insert((realism, fid), trials);
+                }
+            }
+        }
+
+        // Cumulative B0..=B6 ablation + head-to-head N1..=N6 negative extensions (isolated from
+        // `points` and `deployable_front_*`, refused on sealed `holdout`, audited vs `O_kin`).
+        if cfg.include_classical_ablation {
+            for &(arung, afid, alabel) in &BAYES_ABLATION_RUNGS {
+                for (cname, alpha) in op_points {
+                    let bcfg = BayesAfConfig::ablation_s1(arung, *alpha);
+                    let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
+                        let mut scratch = ReadoutScratch::default();
+                        let mut ctrl =
+                            BayesAfController::new(&gr_af_core::profiles::RICOH_GR4, bcfg);
+                        eval_rgbd_2d_trial(
+                            Rgbd2dEvalCtx {
+                                spec,
+                                cal,
+                                cfg,
+                                realism,
+                            },
+                            st,
+                            &scenes[st.scene_idx],
+                            &mtf_scenes[st.scene_idx],
+                            &mut scratch,
+                            &mut ctrl,
+                        )
+                    });
+                    let pt = summarize_trials(
+                        TrialSummaryMeta {
+                            family_id: afid,
+                            family_label: alabel,
+                            config_name: cname,
+                            alpha: *alpha,
+                            realism,
+                            is_oracle: false,
+                            uses_pre_s1_cache: true,
+                            uses_pre_s1_motor: false,
+                            uses_l1_fast_pdaf: bcfg.levers.eig_flyby_schedule,
+                        },
+                        &trials,
+                    );
+                    total_safety_violations += pt.safety_violations;
+                    audit_non_oracle(&trials, false);
+                    ablation_points.push(pt);
+                }
+            }
+            for nk in NegativeLeverKind::ALL {
+                let grid: Vec<(String, f64)> = if nk == NegativeLeverKind::Dense21AlphaGrid {
+                    DENSE_21_ALPHAS
+                        .iter()
+                        .map(|&a| {
+                            let name = if (a - 0.55).abs() < 1e-9 {
+                                "canonical".to_string()
+                            } else {
+                                format!("alpha_{a:.2}")
+                            };
+                            (name, a)
+                        })
+                        .collect()
+                } else {
+                    op_points.iter().map(|(n, a)| (n.clone(), *a)).collect()
+                };
+                for (cname, alpha) in &grid {
+                    let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
+                        let mut scratch = ReadoutScratch::default();
+                        let mut ctrl = NegativeLeverProbe::new(*alpha, nk);
+                        eval_rgbd_2d_trial(
+                            Rgbd2dEvalCtx {
+                                spec,
+                                cal,
+                                cfg,
+                                realism,
+                            },
+                            st,
+                            &scenes[st.scene_idx],
+                            &mtf_scenes[st.scene_idx],
+                            &mut scratch,
+                            &mut ctrl,
+                        )
+                    });
+                    let pt = summarize_trials(
+                        TrialSummaryMeta {
+                            family_id: nk.id(),
+                            family_label: nk.label(),
+                            config_name: cname,
+                            alpha: *alpha,
+                            realism,
+                            is_oracle: false,
+                            uses_pre_s1_cache: true,
+                            uses_pre_s1_motor: false,
+                            uses_l1_fast_pdaf: true,
+                        },
+                        &trials,
+                    );
+                    total_safety_violations += pt.safety_violations;
+                    audit_non_oracle(&trials, false);
+                    ablation_points.push(pt);
+                }
+            }
+        }
+
+        // Closed-loop noisy-observation & blind-stream Bayesian oracles (`is_oracle: true`).
+        for (oid, olabel, pre_s1, blind) in [
+            (
+                BLIND_BAYES_ORACLE_S1_ID,
+                "Blind-Stream Bayes Oracle (S1-only)",
+                false,
+                true,
+            ),
+            (
+                NOISY_BAYES_ORACLE_S1_ID,
+                "Noisy-Observation Bayes Oracle (S1-only)",
+                false,
+                false,
+            ),
+            (
+                NOISY_BAYES_ORACLE_PRE_S1_ID,
+                "Noisy-Observation Bayes Oracle (+Pre-S1)",
+                true,
+                false,
+            ),
+        ] {
+            for (cname, alpha) in op_points {
+                let trials = par_map_indexed(&setups, cfg.threads, |_, st| {
+                    let mut scratch = ReadoutScratch::default();
+                    let side = rgbd_2d_noisy_bayes_side(st, realism, blind);
+                    let mut ctrl = NoisyBayesOracleController::new(
+                        &gr_af_core::profiles::RICOH_GR4,
+                        *alpha,
+                        pre_s1,
+                        side,
+                    );
+                    eval_rgbd_2d_trial(
+                        Rgbd2dEvalCtx {
+                            spec,
+                            cal,
+                            cfg,
+                            realism,
+                        },
+                        st,
+                        &scenes[st.scene_idx],
+                        &mtf_scenes[st.scene_idx],
+                        &mut scratch,
+                        &mut ctrl,
+                    )
+                });
+                points.push(summarize_trials(
+                    TrialSummaryMeta {
+                        family_id: oid,
+                        family_label: olabel,
+                        config_name: cname,
+                        alpha: *alpha,
+                        realism,
+                        is_oracle: true,
+                        uses_pre_s1_cache: true,
+                        uses_pre_s1_motor: pre_s1,
+                        uses_l1_fast_pdaf: true,
+                    },
+                    &trials,
+                ));
+                if should_record_s1_sweep(oid) {
+                    sweep_trials
+                        .entry((realism, oid))
+                        .or_default()
+                        .push(trials.clone());
+                }
+                if *cname == "canonical" {
+                    canonical_trials.insert((realism, oid), trials);
                 }
             }
         }
@@ -3362,6 +5204,7 @@ fn run_rgbd_2d_pareto(
     // Per-RGB-D-regime-tag gap-to-physics leaderboard + per-EV breakdown.
     let mut regime_leaderboard = Vec::new();
     let mut ev_leaderboard = Vec::new();
+    let mut regime_gap_matrix = Vec::new();
     for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
         let mut tag_rows = Vec::new();
         for tag in &manifest.required_rgbd_regime_tags {
@@ -3381,6 +5224,15 @@ fn run_rgbd_2d_pareto(
             let slices: [(&str, &[RawTrial]); 10] =
                 std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
             tag_rows.push(build_slice_row(tag, realism, &slices));
+            if let Some(grow) = build_regime_three_bucket_row(
+                tag,
+                realism,
+                &canonical_trials,
+                &sweep_trials,
+                |src| idxs.iter().map(|&i| src[i]).collect(),
+            ) {
+                regime_gap_matrix.push(grow);
+            }
         }
         // Also add explicit outer_37_no_pdaf vs central_63_pdaf geometric split rows.
         for (label, want_pdaf) in [("outer_37_no_pdaf", false), ("central_63_pdaf", true)] {
@@ -3398,6 +5250,15 @@ fn run_rgbd_2d_pareto(
                 let slices: [(&str, &[RawTrial]); 10] =
                     std::array::from_fn(|fi| (ids[fi], bufs[fi].as_slice()));
                 tag_rows.push(build_slice_row(label, realism, &slices));
+                if let Some(grow) = build_regime_three_bucket_row(
+                    label,
+                    realism,
+                    &canonical_trials,
+                    &sweep_trials,
+                    |src| idxs.iter().map(|&i| src[i]).collect(),
+                ) {
+                    regime_gap_matrix.push(grow);
+                }
             }
         }
         tag_rows.sort_by(|a, b| b.remaining_p50_gap_ms.total_cmp(&a.remaining_p50_gap_ms));
@@ -3412,6 +5273,16 @@ fn run_rgbd_2d_pareto(
                 .collect();
             if idxs.is_empty() {
                 continue;
+            }
+            let ev_lbl = format!("EV{ev:+.0}");
+            if let Some(grow) = build_regime_three_bucket_row(
+                &ev_lbl,
+                realism,
+                &canonical_trials,
+                &sweep_trials,
+                |src| idxs.iter().map(|&i| src[i]).collect(),
+            ) {
+                regime_gap_matrix.push(grow);
             }
             let bufs: [Vec<RawTrial>; 10] = std::array::from_fn(|fi| {
                 let src = &canonical_trials[&(realism, ids[fi])];
@@ -3458,6 +5329,17 @@ fn run_rgbd_2d_pareto(
         cfg.base_seed ^ 0x2D,
     );
 
+    let gap_decomposition = build_gap_decompositions(&points, &zero_ml_aux_points, &families);
+    let (lever_ablation, negative_ablation) = if ablation_points.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        let ab_fams = build_family_summaries(&ablation_points, cfg.false_lock_cap_pct, false);
+        (
+            build_lever_ablations(&ab_fams),
+            build_negative_ablations(&ab_fams),
+        )
+    };
+
     Ok((
         BenchmarkParetoReport {
             benchmark_id: "rgbd_2d".to_string(),
@@ -3477,7 +5359,13 @@ fn run_rgbd_2d_pareto(
             paired_bootstrap_dr,
             regime_leaderboard,
             ev_leaderboard,
+            gap_decomposition,
+            regime_gap_matrix,
+            lever_ablation,
+            negative_ablation,
             total_safety_violations,
+            total_kinematic_undercuts,
+            total_non_oracle_trials_audited,
         },
         vision_sha,
         vision_detected,
@@ -3926,6 +5814,11 @@ fn optimize_frontier_tune_on_train(
 
 /// Executes the full Ricoh GR IV (`KB636`, `v1.21`) Pareto frontier evaluation.
 pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError> {
+    if cfg.include_classical_ablation && cfg.split == ParetoSplit::Holdout {
+        return Err(ParetoError::HoldoutSweepForbidden(
+            "--ablate cumulative lever sweeps are forbidden on sealed holdout",
+        ));
+    }
     let op_points = cfg.resolve_operating_points()?;
     let spec = CameraModel::Kb636.spec();
     let mut eff_cfg = cfg.clone();
@@ -4046,279 +5939,6 @@ pub fn run_gr4_pareto(cfg: &ParetoConfig) -> Result<Gr4ParetoReport, ParetoError
     })
 }
 
-/// Renders a self-explaining Markdown report from [`Gr4ParetoReport`].
-pub fn format_pareto_markdown(rep: &Gr4ParetoReport) -> String {
-    let mut s = String::with_capacity(16_384);
-    let _ = writeln!(
-        s,
-        "# Ricoh GR IV (`KB636`, `v1.21`) AF Speed-vs-Accuracy Pareto Frontier (`split = {}`)\n",
-        rep.split.slug()
-    );
-    let _ = writeln!(
-        s,
-        "- **Camera / Baseline:** {} — {}\n\
-         - **Apertures:** AF wide-open `f/{:.1}`, capture CoC evaluated at `f/{:.1}` (`crit <= 11.4 µm`, `DoF <= 19.0 µm`, `false-lock > 30.0 µm`)\n\
-         - **S2 Capture Overhead:** `t_s2_capture_overhead_ms = {:.1} ms` (`{}`)\n\
-         - **False-Lock Cap (2D Fronts):** `false_lock_30um_pct <= {:.1}%` (plus unconstrained 2D `p50`/`p95` and 3D `(p50, miss_crit, false_lock)` fronts)\n\
-         - **Hypervolume Reference Nadir:** `p50 <= {:.0} ms`, `p95 <= {:.0} ms`, `miss_crit <= {:.0}%`, `false_lock <= {:.0}%` (normalized `[0, 1]`; higher is better)\n\
-         - **Domain Randomization:** `±12%` PDAF slope, `±4p` backlash (`6..=14p`), `0.8–1.4×` read noise, `±1.5p` (`±10.98 µm`) zero-point offset",
-        rep.camera_model,
-        rep.firmware_baseline,
-        rep.af_aperture_f,
-        rep.shooting_aperture_f,
-        rep.t_s2_capture_overhead_ms,
-        rep.t_s2_capture_overhead_provenance,
-        rep.false_lock_cap_pct,
-        rep.hypervolume_reference.ref_p50_ms,
-        rep.hypervolume_reference.ref_p95_ms,
-        rep.hypervolume_reference.ref_miss_crit_pct,
-        rep.hypervolume_reference.ref_false_lock_pct,
-    );
-    let _ = writeln!(
-        s,
-        "- **Split Discipline:** `holdout_sealed = {}`, `tune_selection = {}`, `base_seed = {}`{}{}\n",
-            rep.holdout_sealed,
-            rep.tune_selection,
-            rep.base_seed,
-            rep.split_lock_sha256
-                .as_deref()
-                .map_or_else(String::new, |h| {
-                    format!(", `split_lock_sha256 = {}`", &h[..16.min(h.len())])
-                }),
-            rep.vision_weights_sha256
-                .as_deref()
-                .map_or_else(String::new, |h| {
-                    format!(
-                        ", `person_head_nano_sha256 = {}` (`{}` scenes detected)",
-                        &h[..16.min(h.len())],
-                        rep.vision_detected_scenes.unwrap_or(0)
-                    )
-                }),
-        );
-    if let Some(tr) = &rep.tune_report {
-        let _ = writeln!(
-            s,
-            "- **Train-Only Multi-Objective HV Tune:** `{}` evals (`{}` accepted), objective `{:.4} -> {:.4}` (`train_regimes_hv_dr = {:?}`, `train_rgbd_hv_dr = {:?}`)\n",
-            tr.evaluations,
-            tr.accepted_steps,
-            tr.initial_objective,
-            tr.best_objective,
-            tr.train_regimes_hv_p50_dr,
-            tr.train_rgbd_hv_p50_dr,
-        );
-    }
-
-    let _ = writeln!(
-        s,
-        "## 1. Headline `67p` (`0.7 m -> ∞`, `f/2.8`) Calibration Anchor vs GR IV v1.21 Reference Timeline\n"
-    );
-    let _ = writeln!(
-        s,
-        "| EV_100 | Ref Stock | Sim Stock p50 | Δ (ms) | +L4+L2+L1 | **F5 Frontier** | F6 Pre-S1 (opt-in) | S1->Shut Stock -> F5 | Physics (cold / pre-S1) |"
-    );
-    let _ = writeln!(s, "|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
-    for r in &rep.headline_67p_anchor {
-        let _ = writeln!(
-            s,
-            "| `EV {:+.0}` | {:.1} | {:.1} | {:+.2} | {:.1} | **{:.1}** | {:.1} | {:.1} -> **{:.1}** | {:.1} / {:.1} |",
-            r.ev,
-            r.ref_stock_ms,
-            r.sim_stock_p50_ms,
-            r.stock_delta_ms,
-            r.sim_l4_l2_l1_p50_ms,
-            r.sim_frontier_f5_p50_ms,
-            r.sim_frontier_f6_pres1_p50_ms,
-            r.sim_stock_shutter_p50_ms,
-            r.sim_frontier_f5_shutter_p50_ms,
-            r.physics_no_pre_s1_p50_ms,
-            r.physics_with_pre_s1_p50_ms,
-        );
-    }
-    let _ = writeln!(s);
-
-    for (sec_idx, bench) in [&rep.rgbd_2d, &rep.regimes_14]
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        let sec = sec_idx + 2;
-        let title = if bench.benchmark_id == "rgbd_2d" {
-            format!(
-                "Real RGB-D 2D Forward-Optics Benchmark (`{}` scenes, `{}` trials/point)",
-                bench.n_scenes_or_regimes, bench.trials_per_point
-            )
-        } else {
-            format!(
-                "14-Regime Stress Benchmark (`{}` regimes, `{}` trials/point)",
-                bench.n_scenes_or_regimes, bench.trials_per_point
-            )
-        };
-        let _ = writeln!(
-            s,
-            "## {sec}. {title} — Safety Violations: `{}`\n",
-            bench.total_safety_violations
-        );
-
-        let is_pre_s1_fam = |fid: &str| {
-            fid == FrontierRung::F6PreS1Mode0.id() || fid == FrontierRung::F7PreS1Mode0.id()
-        };
-
-        for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
-            let _ = writeln!(
-                s,
-                "### Day-0 + M2C/M2D Frontier Ablation Ladder & Hypervolume (`{}`, zero-pre-S1-motor; opt-in F6/F7+PreS1 separated below)\n",
-                realism.slug()
-            );
-            let _ = writeln!(
-                s,
-                "| Controller Curve | HV(p50) | Gap Closed% | HV(p50,FL<=cap) | HV(p95) | HV(3D) | 3D Gap% | Canon p50 / p95 (ms) | S1->Shut p50 | Hit<11.4% | Hit<19% | FL>30% | Med/p95 CoC (µm) | MTF50 | +mWh (duty%) |"
-            );
-            let _ = writeln!(
-                s,
-                "|:---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
-            );
-            for f in bench
-                .families
-                .iter()
-                .filter(|f| f.realism == realism && !is_pre_s1_fam(&f.family_id))
-            {
-                let c = &f.canonical;
-                let _ = writeln!(
-                    s,
-                    "| {} | {:.4} | {:+.1}% | {:.4} | {:.4} | {:.4} | {:+.1}% | {:.1} / {:.1} | {:.1} | {:.1}% | {:.1}% | {:.2}% | {:.1} / {:.1} | {:.3} | {:.4} ({:.2}%) |",
-                    f.family_label,
-                    f.hv_2d_p50,
-                    f.pct_gap_closed_p50,
-                    f.hv_2d_p50_capped,
-                    f.hv_2d_p95,
-                    f.hv_3d,
-                    f.pct_gap_closed_3d,
-                    c.p50_ms,
-                    c.p95_ms,
-                    c.s1_to_shutter_p50_ms,
-                    c.hit_crit_11_4um_pct,
-                    c.hit_dof_19um_pct,
-                    c.false_lock_30um_pct,
-                    c.median_coc_um,
-                    c.p95_coc_um,
-                    c.median_mtf50_ratio,
-                    c.extra_mwh_per_shot,
-                    c.max_pre_s1_duty_pct,
-                );
-            }
-            for f in bench
-                .families
-                .iter()
-                .filter(|f| f.realism == realism && is_pre_s1_fam(&f.family_id))
-            {
-                let c = &f.canonical;
-                let _ = writeln!(
-                    s,
-                    "| *[Opt-in Pre-S1]* {} | {:.4} | {:+.1}% | {:.4} | {:.4} | {:.4} | {:+.1}% | {:.1} / {:.1} | {:.1} | {:.1}% | {:.1}% | {:.2}% | {:.1} / {:.1} | {:.3} | {:.4} ({:.2}%) |",
-                    f.family_label,
-                    f.hv_2d_p50,
-                    f.pct_gap_closed_p50,
-                    f.hv_2d_p50_capped,
-                    f.hv_2d_p95,
-                    f.hv_3d,
-                    f.pct_gap_closed_3d,
-                    c.p50_ms,
-                    c.p95_ms,
-                    c.s1_to_shutter_p50_ms,
-                    c.hit_crit_11_4um_pct,
-                    c.hit_dof_19um_pct,
-                    c.false_lock_30um_pct,
-                    c.median_coc_um,
-                    c.p95_coc_um,
-                    c.median_mtf50_ratio,
-                    c.extra_mwh_per_shot,
-                    c.max_pre_s1_duty_pct,
-                );
-            }
-            let _ = writeln!(s);
-
-            if !bench.ev_leaderboard.is_empty() {
-                let _ = writeln!(
-                    s,
-                    "#### Per-EV Gap-to-Physics Breakdown (`{}`)\n",
-                    realism.slug()
-                );
-                let _ = writeln!(
-                    s,
-                    "| EV | N | Stock p50 (Hit%) | M2A +L4+L2+L1 p50 (Hit%, FL%) | **M2C F5 p50 / p95 (Hit%, FL%)** | Opt-in F6 p50 (Hit%, +mWh) | Physics pre-S1 | F5 Closed% |"
-                );
-                let _ = writeln!(s, "|:---|---:|---:|---:|---:|---:|---:|---:|");
-                for r in bench.ev_leaderboard.iter().filter(|r| r.realism == realism) {
-                    let _ = writeln!(
-                        s,
-                        "| `{}` | {} | {:.1} ({:.1}%) | {:.1} ({:.1}%, {:.2}%) | **{:.1}** / {:.1} (**{:.1}%**, {:.2}%) | {:.1} ({:.1}%, {:.4}) | {:.1} ({:.1}%) | {:.1}% |",
-                        r.slice_id,
-                        r.n_trials,
-                        r.stock_p50_ms,
-                        r.stock_hit_crit_pct,
-                        r.day0_best_p50_ms,
-                        r.day0_best_hit_crit_pct,
-                        r.day0_best_false_lock_pct,
-                        r.frontier_f5_p50_ms,
-                        r.frontier_f5_p95_ms,
-                        r.frontier_f5_hit_crit_pct,
-                        r.frontier_f5_false_lock_pct,
-                        r.frontier_f6_pres1_p50_ms,
-                        r.frontier_f6_pres1_hit_crit_pct,
-                        r.frontier_f6_pres1_extra_mwh,
-                        r.physics_with_pre_s1_p50_ms,
-                        r.physics_with_pre_s1_hit_crit_pct,
-                        r.frontier_f5_pct_latency_gap_closed,
-                    );
-                }
-                let _ = writeln!(s);
-            }
-
-            let _ = writeln!(
-                s,
-                "#### Per-Regime Gap-to-Physics Leaderboard (`{}`, sorted by remaining latency gap)\n",
-                realism.slug()
-            );
-            let _ = writeln!(
-                s,
-                "| Regime | N | Stock p50 (Hit%, FL%) | M2A +L4+L2+L1 p50 (Hit%, FL%) | **M2C F5 p50 / p95 (Hit%, FL%, MTF50)** | Opt-in F6 p50 (Hit%, +mWh) | Physics pre-S1 | F5 Gap / Closed% |"
-            );
-            let _ = writeln!(s, "|:---|---:|---:|---:|---:|---:|---:|---:|");
-            for r in bench
-                .regime_leaderboard
-                .iter()
-                .filter(|r| r.realism == realism)
-            {
-                let _ = writeln!(
-                    s,
-                    "| `{}` | {} | {:.1} ({:.1}%, {:.1}%) | {:.1} ({:.1}%, {:.2}%) | **{:.1}** / {:.1} (**{:.1}%**, {:.2}%, {:.3}) | {:.1} ({:.1}%, {:.4}) | {:.1} | {:+.1} ms ({:.1}%) |",
-                    r.slice_id,
-                    r.n_trials,
-                    r.stock_p50_ms,
-                    r.stock_hit_crit_pct,
-                    r.stock_false_lock_pct,
-                    r.day0_best_p50_ms,
-                    r.day0_best_hit_crit_pct,
-                    r.day0_best_false_lock_pct,
-                    r.frontier_f5_p50_ms,
-                    r.frontier_f5_p95_ms,
-                    r.frontier_f5_hit_crit_pct,
-                    r.frontier_f5_false_lock_pct,
-                    r.frontier_f5_mtf50,
-                    r.frontier_f6_pres1_p50_ms,
-                    r.frontier_f6_pres1_hit_crit_pct,
-                    r.frontier_f6_pres1_extra_mwh,
-                    r.physics_with_pre_s1_p50_ms,
-                    r.frontier_f5_p50_ms - r.physics_with_pre_s1_p50_ms,
-                    r.frontier_f5_pct_latency_gap_closed,
-                );
-            }
-            let _ = writeln!(s);
-        }
-    }
-    s
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4414,6 +6034,7 @@ mod tests {
         }
         let reg = rep.regimes_14.as_ref().unwrap();
         assert_eq!(reg.total_safety_violations, 0);
+        assert_eq!(reg.total_kinematic_undercuts, 0);
 
         for realism in [PlantRealism::Nominal, PlantRealism::DomainRandomized] {
             let fam = |id: &str| -> &FamilyFrontierSummary {

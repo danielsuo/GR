@@ -266,6 +266,10 @@ enum Command {
         #[arg(long, value_delimiter = ',')]
         presets: Option<Vec<String>>,
 
+        /// Include cumulative zero-ML classical lever ablation rungs `B0..=B6` (`train`/`val` only; refused on `holdout`).
+        #[arg(long)]
+        ablate: bool,
+
         /// Optional path to write deterministic JSON Pareto report.
         #[arg(long)]
         out_json: Option<PathBuf>,
@@ -316,6 +320,10 @@ enum Command {
         /// Evaluate all 6 `OperatingMode` speed-vs-quality presets per profile.
         #[arg(long)]
         all_modes: bool,
+
+        /// Evaluate the zero-ML classical Pareto frontier (`Baseline`, `Hybrid`, `BayesAfController`) + `O_obs` & `O_kin` oracles.
+        #[arg(long)]
+        pareto: bool,
 
         /// Optional path to write deterministic JSON report.
         #[arg(long)]
@@ -666,6 +674,7 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         tune,
         tune_iters,
         presets,
+        ablate,
         out_json,
         out_md,
     } = cmd
@@ -690,6 +699,7 @@ fn run_pareto_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         tune_selection: tune,
         tune_iters,
         frozen_preset_names: presets,
+        include_classical_ablation: ablate,
         ..ParetoConfig::default()
     };
 
@@ -735,6 +745,7 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         trials,
         start_seed,
         all_modes,
+        pareto,
         json_out,
     } = cmd
     else {
@@ -778,6 +789,62 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
         domain_randomization: dr,
         operating_mode: None,
     };
+
+    if pareto {
+        println!(
+            "=== gr-sim profile --pareto | camera={camera} | {trials_per_scenario}/scenario x {n_scen} (seed={start_seed}) | temp={ambient_temp_c:.1}C | nd={nd} | dr={dr} ==="
+        );
+        println!(
+            "{:<24} {:<15} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>18} {:>5}",
+            "Camera",
+            "PD",
+            "Hyb3D",
+            "Bay3D",
+            "Sat3D",
+            "BayFL2",
+            "Bay95",
+            "Okin3D",
+            "Bayes Hit/FL/p50",
+            "Safe"
+        );
+        let mut reps = Vec::with_capacity(profiles.len());
+        for p in &profiles {
+            let r = gr_sim_eval::benchmark_camera_profile_pareto(
+                p,
+                trials_per_scenario,
+                start_seed,
+                &opts,
+            );
+            let c = &r.bayes_classical.canonical;
+            println!(
+                "{:<24} {:<15} {:>7.4} {:>7.4} {:>7.4} {:>7.4} {:>7.4} {:>7.4} {:>5.1}%/{:>4.2}%/{:>4.0}ms {:>2}/{}",
+                r.camera_id,
+                r.phase_detect_kind,
+                r.hybrid_classical.hv_3d_qle,
+                r.bayes_classical.hv_3d_qle,
+                r.saturated_classical.hv_3d_qle,
+                r.bayes_classical.hv_2d_p50_fl_le_2,
+                r.bayes_classical.hv_2d_p95,
+                r.kinematic_oracle.hv_3d_qle,
+                c.hit_crit_pct,
+                c.false_lock_pct,
+                c.p50_lock_ms,
+                r.total_safety_violations,
+                r.total_kinematic_undercuts,
+            );
+            reps.push(r);
+        }
+        if let Some(path) = json_out {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            std::fs::write(&path, serde_json::to_string_pretty(&reps)? + "\n")?;
+            eprintln!("wrote profile Pareto JSON to {}", path.display());
+        }
+        return Ok(());
+    }
 
     println!(
         "=== gr-sim profile | camera={camera} | {trials_per_scenario}/scenario x {n_scen} (seed={start_seed}) | temp={ambient_temp_c:.1}C | nd={nd} | dr={dr} ==="
@@ -859,6 +926,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             trials: args.holdout_trials,
             start_seed: args.holdout_start,
             all_modes: false,
+            pareto: false,
             json_out: args.json_out,
         });
     }

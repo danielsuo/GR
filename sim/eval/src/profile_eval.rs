@@ -7,10 +7,15 @@
 //! [`gr_af_core::ImuSpec`], built-in ND filters, cold-temperature velocity derating, variable zoom
 //! focal lengths, and all six [`OperatingMode`] Pareto presets.
 
+use crate::oracles::{
+    evaluate_kinematic_oracle, KinematicOracleInput, NoisyBayesOracleController, NoisyBayesSideInfo,
+};
+use crate::pareto::{hypervolume_2d_normalized, hypervolume_3d_normalized};
 use gr_af_core::{
     ActuatorKind, AfCommand, AfController, AfObservation, AfStatus, BaselineAfController,
-    CameraProfile, CdafSample, CfaPattern, ComputeIsa, ControllerContext, HybridAfController,
-    MotorDir, MountKind, OperatingMode, PdafZoneSample, PhaseDetectSpec, Stabilization,
+    BayesAfController, CameraProfile, CdafSample, CfaPattern, ComputeIsa, ControllerContext,
+    HybridAfController, MotorDir, MountKind, OperatingMode, PdafZoneSample, PhaseDetectSpec,
+    Stabilization,
 };
 use gr_sim_camera::{
     fw_optics_from_profile, AnalyticDefocusOptics, ForwardOpticsEvaluator, LeadscrewPlant,
@@ -813,5 +818,476 @@ pub fn benchmark_camera_profile(
         baseline,
         hybrid,
         operating_modes,
+    }
+}
+
+/// Normalized Pareto hypervolume & canonical summary for one family on a [`CameraProfile`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileParetoFamily {
+    pub family_id: String,
+    pub is_oracle: bool,
+    pub n_points: usize,
+    pub hv_2d_p50: f64,
+    pub hv_2d_p50_fl_le_5: f64,
+    pub hv_2d_p50_fl_le_2: f64,
+    pub hv_2d_p95: f64,
+    pub hv_3d_qle: f64,
+    pub canonical: ProfileScorecard,
+}
+
+/// Complete camera-agnostic Pareto saturation & oracle comparison report for any [`CameraProfile`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileParetoReport {
+    pub camera_id: String,
+    pub display_name: String,
+    pub phase_detect_kind: &'static str,
+    pub actuator_kind: ActuatorKind,
+    pub backlash_steps: f64,
+    pub aperture_f: f64,
+    pub domain_randomization: bool,
+    pub trials_per_point: usize,
+    pub baseline: ProfileParetoFamily,
+    pub hybrid_classical: ProfileParetoFamily,
+    pub bayes_classical: ProfileParetoFamily,
+    pub saturated_classical: ProfileParetoFamily,
+    pub noisy_bayes_oracle: ProfileParetoFamily,
+    pub kinematic_oracle: ProfileParetoFamily,
+    pub delta_hv3d_vs_hybrid: f64,
+    pub delta_hv_fl2_vs_hybrid: f64,
+    pub delta_hv95_vs_hybrid: f64,
+    pub total_safety_violations: u32,
+    pub total_kinematic_undercuts: u32,
+}
+
+fn summarize_profile_family(
+    family_id: &str,
+    is_oracle: bool,
+    cards: &[ProfileScorecard],
+    canonical_idx: usize,
+) -> ProfileParetoFamily {
+    const REF_P50_MS: f64 = 500.0;
+    const REF_P95_MS: f64 = 1_200.0;
+    const REF_MISS_PCT: f64 = 100.0;
+    const REF_ENERGY_MJ: f64 = crate::pareto::HV_REF_ENERGY_MJ;
+
+    let hv_cap = |cap: f64| {
+        let pts: Vec<_> = cards
+            .iter()
+            .filter(|c| c.false_lock_pct <= cap + 1e-9)
+            .map(|c| (c.p50_lock_ms, 100.0 - c.hit_crit_pct))
+            .collect();
+        hypervolume_2d_normalized(&pts, REF_P50_MS, REF_MISS_PCT)
+    };
+    let c50: Vec<_> = cards
+        .iter()
+        .map(|c| (c.p50_lock_ms, 100.0 - c.hit_crit_pct))
+        .collect();
+    let c95: Vec<_> = cards
+        .iter()
+        .map(|c| (c.p95_lock_ms, 100.0 - c.hit_crit_pct))
+        .collect();
+    let c3d: Vec<_> = cards
+        .iter()
+        .map(|c| (c.p50_lock_ms, 100.0 - c.hit_crit_pct, c.mean_energy_mj))
+        .collect();
+    ProfileParetoFamily {
+        family_id: family_id.to_owned(),
+        is_oracle,
+        n_points: cards.len(),
+        hv_2d_p50: hypervolume_2d_normalized(&c50, REF_P50_MS, REF_MISS_PCT),
+        hv_2d_p50_fl_le_5: hv_cap(5.0),
+        hv_2d_p50_fl_le_2: hv_cap(2.0),
+        hv_2d_p95: hypervolume_2d_normalized(&c95, REF_P95_MS, REF_MISS_PCT),
+        hv_3d_qle: hypervolume_3d_normalized(&c3d, REF_P50_MS, REF_MISS_PCT, REF_ENERGY_MJ),
+        canonical: cards[canonical_idx.min(cards.len() - 1)].clone(),
+    }
+}
+
+fn evaluate_profile_kinematic_oracle(
+    profile: &CameraProfile,
+    trials_per_scenario: usize,
+    base_seed: u64,
+    opts: &ProfileEvalOptions,
+    optics: &dyn ForwardOpticsEvaluator,
+) -> (ProfileScorecard, Vec<ProfileTrialOutcome>) {
+    let aperture_f = profile
+        .lens
+        .clamp_f_number(opts.aperture_f.unwrap_or(profile.lens.min_f_number));
+    let fw_opt = fw_optics_from_profile(profile);
+    let mut out = Vec::with_capacity(ProfileScenarioKind::ALL.len() * trials_per_scenario);
+    for scenario in ProfileScenarioKind::ALL {
+        for idx in 0..trials_per_scenario {
+            let seed = base_seed + idx as u64;
+            let mut rng = SimRng::from_seed(
+                seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ (u64::from(profile.camera_id_u32()) << 17)
+                    ^ (scenario as u64).wrapping_mul(0x517C_C1B7_2722_0A95),
+            );
+            let mut plant_cfg = PlantConfig::from_profile(profile);
+            if opts.domain_randomization {
+                let lash_scale = (profile.actuator().backlash_steps * 0.25).round() as i32;
+                if lash_scale > 0 {
+                    let drift = rng.int_inclusive(-lash_scale, lash_scale);
+                    plant_cfg = plant_cfg.with_backlash_drift(drift);
+                }
+                let _ = rng.uniform(-0.04, 0.04);
+                let _ = rng.normal(0.0, 0.25 * profile.lens.coc_limit_um);
+            }
+            let stroke_um = profile.lens.normal_stroke_um().max(20.0);
+            let mfd_m = profile.lens.min_focus_distance_m();
+            let (base_ev, dist_m, vel_mps) = match scenario {
+                ProfileScenarioKind::DaylightStatic => {
+                    (12.0, rng.uniform((2.2 * mfd_m).max(0.9), 5.0), 0.0)
+                }
+                ProfileScenarioKind::PortraitWideOpen => {
+                    (10.0, rng.uniform((1.8 * mfd_m).max(0.75), 2.2), 0.0)
+                }
+                ProfileScenarioKind::IndoorDim => {
+                    (4.5, rng.uniform((2.0 * mfd_m).max(0.9), 3.5), 0.0)
+                }
+                ProfileScenarioKind::NightLowLight => {
+                    (0.0, rng.uniform((2.5 * mfd_m).max(1.1), 4.5), 0.0)
+                }
+                ProfileScenarioKind::ApproachingSubject => (10.5, rng.uniform(1.6, 3.6), -0.45),
+                ProfileScenarioKind::HorizontalTexture => (9.5, rng.uniform(1.0, 3.5), 0.0),
+                ProfileScenarioKind::ForegroundBusyBg => (10.0, rng.uniform(1.0, 2.0), 0.0),
+                ProfileScenarioKind::CloseFocus => (
+                    9.0,
+                    rng.uniform((1.25 * mfd_m).max(0.25), (2.4 * mfd_m).max(0.75)),
+                    0.0,
+                ),
+                ProfileScenarioKind::HandshakeBurst => (7.5, rng.uniform(1.1, 3.2), 0.0),
+            };
+            let eff_ev = profile.lens.effective_ev(base_ev, opts.nd_engaged);
+            let focus_shift_um = profile.lens.focus_shift_um(aperture_f);
+            let z0 =
+                (profile.lens.extension_um(dist_m) + focus_shift_um).clamp(0.0, stroke_um * 0.96);
+            let z1 = (profile
+                .lens
+                .extension_um((dist_m + vel_mps * 0.05).max(mfd_m * 1.05))
+                + focus_shift_um)
+                .clamp(0.0, stroke_um * 0.96);
+            let vel_um_per_ms = (z1 - z0) / 50.0;
+            let max_pos = profile.actuator().pos_max_steps.max(1);
+            let init_frac = rng.uniform(0.05, 0.72);
+            let init_pos = ((f64::from(max_pos) * init_frac).round() as i32).clamp(0, max_pos);
+            let init_dir = if seed.is_multiple_of(2) {
+                MotorDir::Far
+            } else {
+                MotorDir::Near
+            };
+            let mut plant = LeadscrewPlant::new(plant_cfg, init_pos, init_dir);
+            let first_frame_ms = frame_dt_ms_for_ev(profile, eff_ev);
+            let kin = evaluate_kinematic_oracle(&KinematicOracleInput {
+                profile,
+                start_opt_steps: plant.optical_pulse(),
+                start_dir: init_dir,
+                true_backlash_steps: i32::from(plant_cfg.true_backlash_pulses),
+                target_ext_um_at_s1: z0 + vel_um_per_ms * first_frame_ms,
+                target_vel_um_per_ms: vel_um_per_ms,
+                shooting_aperture_f: aperture_f,
+                coc_crit_um: profile.lens.coc_limit_um,
+                coc_std_um: profile.lens.coc_standard_um,
+                coc_false_lock_um: 1.5 * profile.lens.coc_limit_um,
+                shutter_lag_ms: profile.body.shutter_lag_ms(),
+                allow_pre_s1_motor: false,
+                ambient_temp_c: Some(opts.ambient_temp_c),
+                frame_plant_kinematics: false,
+            });
+            // Execute the exact 1-frame + 1-leg actuator move on `LeadscrewPlant` (identical plant
+            // ramp/settle physics as `run_profile_trial` so per-trial undercut comparison is exact!).
+            plant.advance_time_ms(first_frame_ms);
+            let lash = i32::from(plant_cfg.true_backlash_pulses);
+            let cur_opt = plant.optical_pulse();
+            let act = profile.actuator();
+            let tgt_cmd = if kin.final_opt_steps > cur_opt {
+                kin.final_opt_steps
+            } else if kin.final_opt_steps < cur_opt {
+                (kin.final_opt_steps - lash).max(act.pos_min_steps)
+            } else {
+                init_pos
+            };
+            let eff_max_sps = act
+                .max_velocity_at_temp_sps(Some(opts.ambient_temp_c))
+                .max(1);
+            let act_ms = if tgt_cmd != init_pos {
+                plant.move_to(tgt_cmd, eff_max_sps, false).elapsed_ms
+            } else {
+                0.0
+            };
+            let total_ms = plant.time_ms();
+            let true_z = (z0 + vel_um_per_ms * (total_ms + profile.body.shutter_lag_ms()))
+                .clamp(0.0, stroke_um * 0.96);
+            let abs_err = (true_z - plant.optical_um()).abs();
+            let coc_um = profile.lens.coc_diameter_um(abs_err, aperture_f);
+            let mtf = optics
+                .evaluate_sharpness(&fw_opt, aperture_f, true_z - plant.optical_um())
+                .mtf50_ratio;
+            let hold_ms = (total_ms - act_ms).max(0.0);
+            let energy_mj = (act.drive_power_mw * act_ms
+                + act.hold_power_mw * hold_ms
+                + profile.compute().active_power_mw * (total_ms * 0.15))
+                * 1e-3;
+            out.push(ProfileTrialOutcome {
+                scenario,
+                seed,
+                status: AfStatus::Locked,
+                abs_defocus_um: abs_err,
+                coc_um,
+                mtf50_ratio: mtf,
+                hit_crit: coc_um <= profile.lens.coc_limit_um,
+                hit_std: coc_um <= profile.lens.coc_standard_um,
+                false_lock: coc_um > 1.5 * profile.lens.coc_limit_um,
+                latency_ms: total_ms,
+                active_drive_ms: act_ms,
+                energy_mj,
+                total_steps: plant.total_pulses().min(u64::from(u32::MAX)) as u32,
+                reversals: 0,
+                via_commands: 0,
+                max_phase_sigma_um: 0.0,
+                first_phase_sigma_um: None,
+                safety_violations: 0,
+            });
+        }
+    }
+    (summarize_profile_trials(&out), out)
+}
+
+/// Evaluates the full zero-ML classical Pareto frontier (`Baseline`, `HybridAfController` 6-mode
+/// sweep, `BayesAfController` 11-alpha sweep, joint saturated envelope) plus `O_obs` and `O_kin`
+/// on any validated [`CameraProfile`], verifying zero safety and zero kinematic-undercut violations.
+pub fn benchmark_camera_profile_pareto(
+    profile: &CameraProfile,
+    trials_per_scenario: usize,
+    base_seed: u64,
+    opts: &ProfileEvalOptions,
+) -> ProfileParetoReport {
+    const ALPHAS: [f64; 11] = [
+        0.0, 0.10, 0.20, 0.30, 0.40, 0.55, 0.65, 0.75, 0.85, 0.93, 1.00,
+    ];
+    let optics = AnalyticDefocusOptics::default();
+    let ap = profile
+        .lens
+        .clamp_f_number(opts.aperture_f.unwrap_or(profile.lens.min_f_number));
+    let (kin_card, kin_trials) =
+        evaluate_profile_kinematic_oracle(profile, trials_per_scenario, base_seed, opts, &optics);
+
+    let um_per_step = PlantConfig::from_profile(profile).um_per_pulse.max(0.1);
+    let max_sps_f = f64::from(
+        profile
+            .actuator()
+            .max_velocity_at_temp_sps(Some(opts.ambient_temp_c))
+            .max(1),
+    );
+    let r_crit_steps = (profile.lens.critical_half_dof_um(ap) / um_per_step).ceil();
+    let r_fl_steps = (1.5 * profile.lens.critical_half_dof_um(ap) / um_per_step).ceil();
+    let settle_ms = profile.actuator().settle_ms();
+    let band_crit_ms = 1_000.0 * r_crit_steps / max_sps_f + settle_ms;
+    let band_fl_ms = 1_000.0 * r_fl_steps / max_sps_f + settle_ms;
+    let max_lash_steps = (profile.actuator().backlash_steps
+        * if opts.domain_randomization { 1.25 } else { 1.0 })
+    .ceil();
+    // Audit every non-false-lock locked trial (both `hit_crit` and `coc_limit < coc <= 1.5*coc_limit`,
+    // and including zero-step `total_steps == 0` commits!) against `O_kin`.
+    let count_undercuts = |trials: &[ProfileTrialOutcome]| -> u32 {
+        trials
+            .iter()
+            .zip(kin_trials.iter())
+            .filter(|(t, ok)| {
+                if t.status != AfStatus::Locked || t.false_lock {
+                    return false;
+                }
+                let (r_steps, b_ms) = if t.hit_crit {
+                    (r_crit_steps, band_crit_ms)
+                } else {
+                    (r_fl_steps, band_fl_ms)
+                };
+                ok.total_steps as f64 > r_steps + max_lash_steps + 4.0
+                    && t.latency_ms + 1e-6 < (ok.latency_ms - b_ms).max(0.0)
+            })
+            .count() as u32
+    };
+
+    let mut total_safety = 0u32;
+    let mut total_undercuts = 0u32;
+
+    let mut base_ctrl = BaselineAfController::new();
+    let (base_card, base_tr) = evaluate_profile_controller(
+        profile,
+        trials_per_scenario,
+        base_seed,
+        opts,
+        &optics,
+        &mut base_ctrl,
+    );
+    total_safety += base_card.safety_violations;
+    total_undercuts += count_undercuts(&base_tr);
+
+    let mut hybrid_cards = Vec::with_capacity(OperatingMode::ALL.len());
+    for mode in OperatingMode::ALL {
+        let mut mopts = *opts;
+        mopts.operating_mode = Some(mode);
+        let mut hc = HybridAfController::for_mode(profile, mode);
+        let (sc, tr) = evaluate_profile_controller(
+            profile,
+            trials_per_scenario,
+            base_seed,
+            &mopts,
+            &optics,
+            &mut hc,
+        );
+        total_safety += sc.safety_violations;
+        total_undercuts += count_undercuts(&tr);
+        hybrid_cards.push(sc);
+    }
+
+    let mut bayes_cards = Vec::with_capacity(ALPHAS.len());
+    for &a in &ALPHAS {
+        let mut bc = BayesAfController::for_profile_alpha(profile, a)
+            .with_ambient_temp_c(opts.ambient_temp_c);
+        let (sc, tr) = evaluate_profile_controller(
+            profile,
+            trials_per_scenario,
+            base_seed,
+            opts,
+            &optics,
+            &mut bc,
+        );
+        total_safety += sc.safety_violations;
+        total_undercuts += count_undercuts(&tr);
+        bayes_cards.push(sc);
+    }
+
+    // Quarantined clairvoyant-likelihood noisy-observation Bayes oracle (`O_obs`): receives the
+    // exact same noisy sensor stream and zero ground-truth `z*`, plus per-trial generative nuisance
+    // parameters (foreground zone bitmask, unit backlash/gain/offset under DR, and scene velocity).
+    let oracle_side_for = |scenario: ProfileScenarioKind, seed: u64| -> NoisyBayesSideInfo {
+        let mut rng = SimRng::from_seed(
+            seed.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (u64::from(profile.camera_id_u32()) << 17)
+                ^ (scenario as u64).wrapping_mul(0x517C_C1B7_2722_0A95),
+        );
+        let mut plant_cfg = PlantConfig::from_profile(profile);
+        let (phase_gain, phase_bias_um) = if opts.domain_randomization {
+            let lash_scale = (profile.actuator().backlash_steps * 0.25).round() as i32;
+            if lash_scale > 0 {
+                let drift = rng.int_inclusive(-lash_scale, lash_scale);
+                plant_cfg = plant_cfg.with_backlash_drift(drift);
+            }
+            (
+                1.0 + rng.uniform(-0.04, 0.04),
+                rng.normal(0.0, 0.25 * profile.lens.coc_limit_um),
+            )
+        } else {
+            (1.0, 0.0)
+        };
+        let stroke_um = profile.lens.normal_stroke_um().max(20.0);
+        let mfd_m = profile.lens.min_focus_distance_m();
+        let (dist_m, vel_mps, has_bg): (f64, f64, bool) = match scenario {
+            ProfileScenarioKind::DaylightStatic => {
+                (rng.uniform((2.2 * mfd_m).max(0.9), 5.0), 0.0, false)
+            }
+            ProfileScenarioKind::PortraitWideOpen => {
+                (rng.uniform((1.8 * mfd_m).max(0.75), 2.2), 0.0, false)
+            }
+            ProfileScenarioKind::IndoorDim => {
+                (rng.uniform((2.0 * mfd_m).max(0.9), 3.5), 0.0, false)
+            }
+            ProfileScenarioKind::NightLowLight => {
+                (rng.uniform((2.5 * mfd_m).max(1.1), 4.5), 0.0, false)
+            }
+            ProfileScenarioKind::ApproachingSubject => (rng.uniform(1.6, 3.6), -0.45, false),
+            ProfileScenarioKind::HorizontalTexture => (rng.uniform(1.0, 3.5), 0.0, false),
+            ProfileScenarioKind::ForegroundBusyBg => (rng.uniform(1.0, 2.0), 0.0, true),
+            ProfileScenarioKind::CloseFocus => (
+                rng.uniform((1.25 * mfd_m).max(0.25), (2.4 * mfd_m).max(0.75)),
+                0.0,
+                false,
+            ),
+            ProfileScenarioKind::HandshakeBurst => (rng.uniform(1.1, 3.2), 0.0, false),
+        };
+        let vel_um_per_ms = if vel_mps.abs() > 1e-9 {
+            let focus_shift_um = profile.lens.focus_shift_um(ap);
+            let z0 =
+                (profile.lens.extension_um(dist_m) + focus_shift_um).clamp(0.0, stroke_um * 0.96);
+            let z1 = (profile
+                .lens
+                .extension_um((dist_m + vel_mps * 0.05).max(mfd_m * 1.05))
+                + focus_shift_um)
+                .clamp(0.0, stroke_um * 0.96);
+            (z1 - z0) / 50.0
+        } else {
+            0.0
+        };
+        let mut side = NoisyBayesSideInfo::blind_gaussian();
+        side.ambient_temp_c = Some(opts.ambient_temp_c);
+        side.cdaf_w_hi_f28_um = gr_af_core::NOMINAL_CDAF_SIGMA_HI_UM;
+        side.cdaf_w_lo_f28_um = gr_af_core::NOMINAL_CDAF_SIGMA_LO_UM;
+        // 5-zone `ForegroundBusyBg` puts foreground in zones `0..3` (`0b0111`) and background in
+        // `3..5`; all 4-zone single-depth scenarios keep all 4 valid zones (`0b1111`).
+        side.subject_tile_mask = if has_bg { 0b0000_0111 } else { 0b0000_1111 };
+        side.true_backlash_steps = Some(i32::from(plant_cfg.true_backlash_pulses));
+        side.true_phase_gain_scale = phase_gain;
+        side.true_cal_offset_um = phase_bias_um;
+        side.true_vel_um_per_ms = Some(vel_um_per_ms);
+        side
+    };
+
+    let mut oobs_cards = Vec::with_capacity(ALPHAS.len());
+    for &a in &ALPHAS {
+        let mut out = Vec::with_capacity(ProfileScenarioKind::ALL.len() * trials_per_scenario);
+        for sc in ProfileScenarioKind::ALL {
+            for i in 0..trials_per_scenario {
+                let seed = base_seed + i as u64;
+                let side = oracle_side_for(sc, seed);
+                let mut oc = NoisyBayesOracleController::new(profile, a, false, side);
+                out.push(run_profile_trial(profile, sc, seed, opts, &optics, &mut oc));
+            }
+        }
+        let sc = summarize_profile_trials(&out);
+        total_safety += sc.safety_violations;
+        oobs_cards.push(sc);
+    }
+
+    let mut sat_cards = Vec::with_capacity(1 + hybrid_cards.len() + bayes_cards.len());
+    sat_cards.push(base_card.clone());
+    sat_cards.extend(hybrid_cards.iter().cloned());
+    sat_cards.extend(bayes_cards.iter().cloned());
+    let sat_canon_idx = 1 + hybrid_cards.len() + 5;
+
+    let baseline = summarize_profile_family("baseline", false, &[base_card], 0);
+    let hybrid_classical = summarize_profile_family("hybrid_classical", false, &hybrid_cards, 2);
+    let bayes_classical = summarize_profile_family("bayes_classical_s1", false, &bayes_cards, 5);
+    let saturated_classical =
+        summarize_profile_family("saturated_classical_s1", false, &sat_cards, sat_canon_idx);
+    let noisy_bayes_oracle =
+        summarize_profile_family("noisy_bayes_oracle_s1", true, &oobs_cards, 5);
+    let kinematic_oracle = summarize_profile_family("kinematic_oracle_s1", true, &[kin_card], 0);
+
+    let delta_hv3d_vs_hybrid = saturated_classical.hv_3d_qle - hybrid_classical.hv_3d_qle;
+    let delta_hv_fl2_vs_hybrid =
+        saturated_classical.hv_2d_p50_fl_le_2 - hybrid_classical.hv_2d_p50_fl_le_2;
+    let delta_hv95_vs_hybrid = saturated_classical.hv_2d_p95 - hybrid_classical.hv_2d_p95;
+
+    ProfileParetoReport {
+        camera_id: profile.id.as_str().to_owned(),
+        display_name: profile.display_name.as_str().to_owned(),
+        phase_detect_kind: phase_detect_tag(profile.phase_detect()),
+        actuator_kind: profile.actuator().kind,
+        backlash_steps: profile.actuator().backlash_steps,
+        aperture_f: ap,
+        domain_randomization: opts.domain_randomization,
+        trials_per_point: ProfileScenarioKind::ALL.len() * trials_per_scenario,
+        baseline,
+        hybrid_classical,
+        bayes_classical,
+        saturated_classical,
+        noisy_bayes_oracle,
+        kinematic_oracle,
+        delta_hv3d_vs_hybrid,
+        delta_hv_fl2_vs_hybrid,
+        delta_hv95_vs_hybrid,
+        total_safety_violations: total_safety,
+        total_kinematic_undercuts: total_undercuts,
     }
 }

@@ -21,6 +21,7 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
+pub mod bayes;
 #[cfg(feature = "alloc")]
 pub mod cdaf2d;
 #[cfg(feature = "alloc")]
@@ -34,6 +35,12 @@ pub mod profiles;
 pub mod readout;
 pub mod types;
 
+#[cfg(feature = "alloc")]
+pub use bayes::BayesAfController;
+pub use bayes::{
+    gauss_band_prob, gauss_central_prob, BayesAfConfig, BayesLevers, BayesPosterior1D,
+    PhaseTapUpdate, PosteriorSummary,
+};
 #[cfg(feature = "alloc")]
 pub use controller::*;
 pub use frontier::*;
