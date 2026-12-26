@@ -1245,9 +1245,19 @@ class TestMotivateTraining(unittest.TestCase):
         )
 
     def test_sigma_calibration_and_afqw_v1_compat(self) -> None:
-        self.assertGreater(ac.student_t_mad_factor(4.0), 1.0)
+        self.assertAlmostEqual(ac.student_t_mad_factor(4.0), 1.0, places=12)
+        self.assertAlmostEqual(ac.student_t_mad_factor(2.0), math.sqrt(2.0), places=12)
+        self.assertLess(ac.student_t_mad_factor(100.0), 1.0)
         with self.assertRaises(ValueError):
             ac.student_t_mad_factor(1.0)
+        self.assertEqual(
+            [ac.depth_kind_masks_scalar(d, "metric_plus_rel_aux") for d in (0, 1, 2, 3)],
+            [(False, False), (True, False), (False, True), (True, False)],
+        )
+        self.assertEqual(
+            [ac.depth_kind_masks_scalar(d, "metric_only", include_teacher=False) for d in (0, 1, 2, 3)],
+            [(False, False), (True, False), (False, False), (False, False)],
+        )
         # Non-monotone empirical errors -> PAVA isotonic knots must be non-decreasing.
         b_raw = [5.0 + 0.5 * i for i in range(160)]
         errs = [2.0 * b if (i // 20) % 2 == 0 else 0.8 * b for i, b in enumerate(b_raw)]
