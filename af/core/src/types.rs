@@ -493,6 +493,20 @@ pub fn plan_canonical_near_via(
     }
 }
 
+/// Region-of-interest depth-layer selection priority for multi-zone AF controllers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoiPriority {
+    /// Default wide/auto-area subject priority: promotes a coherent nearer foreground subject
+    /// cluster over a farther background cluster inside the AF box.
+    #[default]
+    AutoArea,
+    /// Explicit user spot/tap priority: locks the depth plane at the tapped ROI center (honoring
+    /// center weighting and per-zone `roi_weight`) so peripheral foreground intrusions at the edge
+    /// of the tap box never hijack a center-on-background tap.
+    SpotTap,
+}
+
 /// Pluggable AF controller seam shared by Rust controllers and the Unicorn ARM32 RTOS harness.
 #[cfg(feature = "alloc")]
 pub trait AfController {

@@ -64,7 +64,8 @@ pub use readout::*;
 pub use types::*;
 pub use whole_system::{
     estimate_two_frame_masked_dfd, fuse_cross_zone_anchors, reduce_masked_contrast,
-    reduce_masked_phase, resolve_multi_peak_phase, AfcFrameInput, AfcOpticalObs, AfcState,
+    reduce_masked_contrast_centered, reduce_masked_phase, reduce_masked_phase_centered,
+    resolve_multi_peak_phase, AfcContrastObs, AfcFrameInput, AfcOpticalObs, AfcState,
     AfcStepOutput, ContinuousAfConfig, ContinuousAfServo, ContinuousAfStats, ContrastCellObs,
     CooperativeFusionInput, CooperativeFusionOutput, CooperativeOpticalFuser,
     CrossZoneFusionResult, CrossZonePhaseAnchor, FullPressSnapConfig, FullPressSnapInput,

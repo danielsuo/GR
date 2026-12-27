@@ -5,15 +5,22 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bayes::{gauss_central_prob, student_t4_central_prob, KpActuatorPose, PreS1ParkMode};
-use crate::math::exp_f64;
+use crate::bayes::{
+    gauss_central_prob, lorentz_peak_um, student_t4_central_prob, KpActuatorPose, PreS1ParkMode,
+};
 #[cfg(not(feature = "std"))]
 use crate::math::FloatExt;
+use crate::math::{exp_f64, ln_f64};
 use crate::profile::{CameraProfile, LensSpec};
-use crate::types::{AfCommand, AfStatus, FocusLimiter, MotorDir};
+use crate::types::{
+    AfCommand, AfStatus, CdafSample, FocusLimiter, MotorDir, NOMINAL_CDAF_SIGMA_HI_UM,
+    NOMINAL_CDAF_SIGMA_LO_UM,
+};
 use serde::{Deserialize, Serialize};
 
-use super::fusion::CooperativeFusionOutput;
+use super::fusion::{
+    CooperativeFusionOutput, FusionSource, MaskedCdafNode, MaskedContrastReduction,
+};
 use super::{
     clamp_ordered, safe_critical_half_dof_um, safe_extension_um, safe_f_number,
     safe_macro_stroke_um, safe_normal_stroke_um, safe_standard_half_dof_um, TrackStatus,
@@ -187,20 +194,474 @@ impl AfcOpticalObs {
     }
 
     /// Builds an AF-C optical observation directly from a Stage-3 [`CooperativeFusionOutput`].
+    ///
+    /// Rejects uncorroborated noise-floor [`FusionSource::MaskedDfd`] cues, and marks unverified
+    /// [`FusionSource::BorrowedInnerPhase`] and slope-only [`FusionSource::MaskedDfd`] estimates
+    /// with `has_optical_support = false` so they can guide an initial blind slew without ever
+    /// asserting false green `is_in_focus` before local contrast or direct phase confirms lock.
     pub fn from_fusion(out: &CooperativeFusionOutput) -> Option<Self> {
         if !out.has_estimate
+            || out.needs_disambig_probe
             || !out.target_z_um.is_finite()
             || !out.sigma_um.is_finite()
             || out.sigma_um <= 0.0
         {
             return None;
         }
+        if out.source == FusionSource::MaskedDfd && !out.has_optical_support {
+            return None;
+        }
+        let verified_support = match out.source {
+            FusionSource::MaskedDfd => false,
+            FusionSource::BorrowedInnerPhase => out.has_optical_support && out.lock_permitted,
+            _ => out.has_optical_support,
+        };
         Some(Self {
             z_meas_um: out.target_z_um,
             sigma_um: out.sigma_um,
             secondary_peak_mass: out.secondary_peak_mass,
-            has_optical_support: out.has_optical_support,
+            has_optical_support: verified_support,
             wide_bump: out.damped_huge_defocus,
+        })
+    }
+}
+
+/// Per-frame contrast and multi-peak disambiguation cue for phase-blind [`ContinuousAfServo`]
+/// acquisition and hold (0% phase-detect bodies, phase-blind outer corners, 1D horizontal blinds,
+/// and periodic-stripe multi-peak probes; `#![no_std]`, zero heap).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AfcContrastObs {
+    /// High-band focus value (`>= 0`).
+    pub fv_hi: f64,
+    /// Low-band (wider capture basin) focus value (`>= 0`).
+    pub fv_lo: f64,
+    /// Estimated high-band baseline noise floor (`>= 0`).
+    pub noise_floor_hi: f64,
+    /// Estimated low-band baseline noise floor (`>= 0`).
+    pub noise_floor_lo: f64,
+    /// Kish effective number of averaged spatial cells (`>= 1.0`).
+    pub effective_cells: f64,
+    /// Optional 1-step multi-peak disambiguation probe extension (`µm`, from
+    /// [`CooperativeFusionOutput::command_z_um`] when `needs_disambig_probe` is `true`).
+    pub disambig_probe_z_um: Option<f64>,
+}
+
+impl AfcContrastObs {
+    /// Constructs a single-band contrast observation `(fv, noise_floor)`.
+    #[inline]
+    #[must_use]
+    pub const fn single_band(fv: f64, noise_floor: f64) -> Self {
+        Self {
+            fv_hi: fv,
+            fv_lo: fv,
+            noise_floor_hi: noise_floor,
+            noise_floor_lo: noise_floor,
+            effective_cells: 1.0,
+            disambig_probe_z_um: None,
+        }
+    }
+
+    /// Constructs a dual-band contrast observation `(fv_hi, fv_lo, noise_floor_hi, noise_floor_lo)`.
+    #[inline]
+    #[must_use]
+    pub const fn dual_band(
+        fv_hi: f64,
+        fv_lo: f64,
+        noise_floor_hi: f64,
+        noise_floor_lo: f64,
+    ) -> Self {
+        Self {
+            fv_hi,
+            fv_lo,
+            noise_floor_hi,
+            noise_floor_lo,
+            effective_cells: 1.0,
+            disambig_probe_z_um: None,
+        }
+    }
+
+    /// Builds an AF-C contrast observation from a standard ROI [`CdafSample`].
+    #[inline]
+    #[must_use]
+    pub const fn from_cdaf(sample: &CdafSample) -> Self {
+        let nf_lo = match sample.detail {
+            Some(ref d) => d.noise_floor_lo_est,
+            None => sample.noise_floor_est,
+        };
+        Self::dual_band(sample.fv_hi, sample.fv_lo, sample.noise_floor_est, nf_lo)
+    }
+
+    /// Builds an AF-C contrast observation from a Stage-3 [`MaskedContrastReduction`].
+    #[inline]
+    #[must_use]
+    pub fn from_masked(red: &MaskedContrastReduction) -> Option<Self> {
+        if !red.valid {
+            return None;
+        }
+        Some(Self {
+            fv_hi: red.fv_hi,
+            fv_lo: red.fv_lo,
+            noise_floor_hi: red.noise_floor_hi,
+            noise_floor_lo: red.noise_floor_lo,
+            effective_cells: if red.effective_cells.is_finite() {
+                red.effective_cells.max(1.0)
+            } else {
+                1.0
+            },
+            disambig_probe_z_um: None,
+        })
+    }
+
+    /// Extracts the contrast and/or multi-peak disambiguation probe channel from a Stage-3
+    /// [`CooperativeFusionOutput`].
+    #[must_use]
+    pub fn from_fusion(out: &CooperativeFusionOutput) -> Option<Self> {
+        let probe = (out.needs_disambig_probe && out.has_estimate && out.command_z_um.is_finite())
+            .then_some(out.command_z_um);
+        match (Self::from_masked(&out.contrast), probe) {
+            (Some(mut c), Some(pz)) => {
+                c.disambig_probe_z_um = Some(pz);
+                Some(c)
+            }
+            (Some(c), None) => Some(c),
+            (None, Some(pz)) => Some(Self {
+                fv_hi: 0.0,
+                fv_lo: 0.0,
+                noise_floor_hi: 0.0,
+                noise_floor_lo: 0.0,
+                effective_cells: 0.0,
+                disambig_probe_z_um: Some(pz),
+            }),
+            (None, None) => None,
+        }
+    }
+}
+
+const MAX_AFC_CDAF_NODES: usize = 12;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CdafServoMode {
+    #[default]
+    Idle,
+    /// Executing a bounded contrast-bracket / 2-frame DfD acquisition or slow-motion re-probe.
+    Acquiring,
+    /// Dead-still contrast hold on a verified 3-point peak (zero stationary dither/wobble).
+    LockedHold,
+    /// Dead-still honest hold on a verified flat zero-texture region (`is_in_focus == false`).
+    FlatHold,
+    /// Dead-still honest hold after exhausting the bounded probe budget on an above-floor but
+    /// flat/non-unimodal contrast field (`is_in_focus == false`; wakes only on a genuine scene
+    /// contrast shift, valid phase support, `track_id` switch, or `reset()`).
+    ExhaustedHold,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct CdafServoTracker {
+    mode: CdafServoMode,
+    nodes: [MaskedCdafNode; MAX_AFC_CDAF_NODES],
+    len: usize,
+    prev_sample: Option<MaskedCdafNode>,
+    scan_dir: i8,
+    last_track_dir: i8,
+    start_z_um: f64,
+    flat_probes: u8,
+    acq_probes: u8,
+    reprobing: bool,
+    settled_adopted: bool,
+    lock_z_um: f64,
+    lock_sig_hi: f64,
+    lock_eff_sd_hi: f64,
+    drop_streak: u8,
+    wake_streak: u8,
+}
+
+impl CdafServoTracker {
+    const fn new() -> Self {
+        Self {
+            mode: CdafServoMode::Idle,
+            nodes: [MaskedCdafNode {
+                z_um: 0.0,
+                sig_hi: 0.0,
+                sd_hi: 0.0,
+                nf_hi: 0.0,
+                sig_lo: 0.0,
+                sd_lo: 0.0,
+                nf_lo: 0.0,
+            }; MAX_AFC_CDAF_NODES],
+            len: 0,
+            prev_sample: None,
+            scan_dir: 0,
+            last_track_dir: 1,
+            start_z_um: 0.0,
+            flat_probes: 0,
+            acq_probes: 0,
+            reprobing: false,
+            settled_adopted: false,
+            lock_z_um: 0.0,
+            lock_sig_hi: 0.0,
+            lock_eff_sd_hi: 1.0,
+            drop_streak: 0,
+            wake_streak: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        let keep_dir = if self.last_track_dir != 0 {
+            self.last_track_dir
+        } else {
+            1
+        };
+        *self = Self::new();
+        self.last_track_dir = keep_dir;
+    }
+
+    fn sanitize_node(z_um: f64, obs: AfcContrastObs) -> Option<MaskedCdafNode> {
+        if !z_um.is_finite()
+            || !obs.effective_cells.is_finite()
+            || obs.effective_cells <= 0.0
+            || !obs.fv_hi.is_finite()
+            || !obs.fv_lo.is_finite()
+            || !obs.noise_floor_hi.is_finite()
+            || !obs.noise_floor_lo.is_finite()
+            || obs.fv_hi > 1e12
+            || obs.fv_lo > 1e12
+        {
+            return None;
+        }
+        let fh = obs.fv_hi.max(0.0);
+        let fl = obs.fv_lo.max(0.0);
+        let nf_hi = obs.noise_floor_hi.clamp(0.0, 1e12);
+        let nf_lo = obs.noise_floor_lo.clamp(0.0, 1e12);
+        let sig_hi = (fh - nf_hi).max(0.0);
+        let sig_lo = (fl - nf_lo).max(0.0);
+        let inv_n = 1.0 / obs.effective_cells.clamp(1.0, 1024.0).sqrt();
+        let sd_hi = ((0.35 * nf_hi + 0.035 * sig_hi) * inv_n).max(1e-6);
+        let sd_lo = ((0.35 * nf_lo + 0.030 * sig_lo) * inv_n).max(1e-6);
+        Some(MaskedCdafNode {
+            z_um,
+            sig_hi,
+            sd_hi,
+            nf_hi,
+            sig_lo,
+            sd_lo,
+            nf_lo,
+        })
+    }
+
+    fn record(&mut self, nd: MaskedCdafNode, merge_um: f64) {
+        for slot in &mut self.nodes[..self.len] {
+            if (slot.z_um - nd.z_um).abs() <= merge_um {
+                slot.z_um = 0.5 * (slot.z_um + nd.z_um);
+                slot.sig_hi = 0.5 * (slot.sig_hi + nd.sig_hi);
+                slot.sd_hi = 0.5 * slot.sd_hi.hypot(nd.sd_hi);
+                slot.nf_hi = 0.5 * (slot.nf_hi + nd.nf_hi);
+                slot.sig_lo = 0.5 * (slot.sig_lo + nd.sig_lo);
+                slot.sd_lo = 0.5 * slot.sd_lo.hypot(nd.sd_lo);
+                slot.nf_lo = 0.5 * (slot.nf_lo + nd.nf_lo);
+                return;
+            }
+        }
+        if self.len < MAX_AFC_CDAF_NODES {
+            self.nodes[self.len] = nd;
+            self.len += 1;
+        } else {
+            let mut worst = 0usize;
+            for i in 1..self.len {
+                if self.nodes[i].sig_hi < self.nodes[worst].sig_hi {
+                    worst = i;
+                }
+            }
+            self.nodes[worst] = nd;
+        }
+        let mut i = 1usize;
+        while i < self.len {
+            let key = self.nodes[i];
+            let mut j = i;
+            while j > 0 && self.nodes[j - 1].z_um > key.z_um {
+                self.nodes[j] = self.nodes[j - 1];
+                j -= 1;
+            }
+            self.nodes[j] = key;
+            i += 1;
+        }
+    }
+
+    fn any_real_signal(&self) -> bool {
+        self.nodes[..self.len].iter().any(|nd| nd.has_real_signal())
+    }
+
+    /// Returns either `Ok((z_pk, sigma_pk, peak_sig_hi, peak_eff_sd_hi))` when a tight bracketed
+    /// (or optical-stop monotone) peak is verified, or `Err(Some(z_refine))` when an interior
+    /// peak has a wide shoulder that needs one tighter probe before locking.
+    fn evaluate_peak(
+        &self,
+        r_crit: f64,
+        ups: f64,
+        bounds: (f64, f64),
+    ) -> Result<(f64, f64, f64, f64), Option<f64>> {
+        if self.len < 3 {
+            return Err(None);
+        }
+        let mut best_i = 0usize;
+        for i in 1..self.len {
+            if self.nodes[i].sig_hi > self.nodes[best_i].sig_hi {
+                best_i = i;
+            }
+        }
+        let mid = self.nodes[best_i];
+        let mid_eff = mid.eff_sd_hi();
+        if mid.sig_hi < 4.8 * mid_eff || (mid.nf_hi > 0.0 && mid.sig_hi < 4.8 * mid.nf_hi) {
+            return Err(None);
+        }
+        let stride = (1.85 * r_crit).max(2.2 * ups);
+        let max_shoulder = (3.4 * r_crit).max(5.0 * ups);
+
+        // Boundary monotone peak pinned against `z_min` or `z_max` (e.g. infinity / close stop).
+        if best_i == 0 && (mid.z_um - bounds.0) <= 0.9 * ups {
+            let r1 = self.nodes[1];
+            let r2 = self.nodes[2];
+            let d1 = (mid.sig_hi - r1.sig_hi) / mid_eff.hypot(r1.eff_sd_hi());
+            let d02 = (mid.sig_hi - r2.sig_hi) / mid_eff.hypot(r2.eff_sd_hi());
+            let d2 = (r1.sig_hi - r2.sig_hi) / r1.eff_sd_hi().hypot(r2.eff_sd_hi());
+            if (r1.z_um - mid.z_um) > max_shoulder && d1 >= 2.0 {
+                return Err(Some(clamp_ordered(mid.z_um + stride, bounds.0, bounds.1)));
+            }
+            if d1 >= 2.1 && d02 >= 2.1 && d2 >= -1.0 {
+                let sig = (0.45 * r_crit).max(0.8 * ups).max(1.5);
+                return Ok((mid.z_um, sig, mid.sig_hi, mid_eff));
+            }
+            return Err(None);
+        }
+        if best_i + 1 == self.len && (bounds.1 - mid.z_um) <= 0.9 * ups {
+            let l1 = self.nodes[best_i - 1];
+            let l2 = self.nodes[best_i - 2];
+            let d1 = (mid.sig_hi - l1.sig_hi) / mid_eff.hypot(l1.eff_sd_hi());
+            let d02 = (mid.sig_hi - l2.sig_hi) / mid_eff.hypot(l2.eff_sd_hi());
+            let d2 = (l1.sig_hi - l2.sig_hi) / l1.eff_sd_hi().hypot(l2.eff_sd_hi());
+            if (mid.z_um - l1.z_um) > max_shoulder && d1 >= 2.0 {
+                return Err(Some(clamp_ordered(mid.z_um - stride, bounds.0, bounds.1)));
+            }
+            if d1 >= 2.1 && d02 >= 2.1 && d2 >= -1.0 {
+                let sig = (0.45 * r_crit).max(0.8 * ups).max(1.5);
+                return Ok((mid.z_um, sig, mid.sig_hi, mid_eff));
+            }
+            return Err(None);
+        }
+        if best_i == 0 || best_i + 1 >= self.len {
+            return Err(None);
+        }
+
+        let left = self.nodes[best_i - 1];
+        let right = self.nodes[best_i + 1];
+        let dl_eff = (mid.sig_hi - left.sig_hi) / mid_eff.hypot(left.eff_sd_hi());
+        let dr_eff = (mid.sig_hi - right.sig_hi) / mid_eff.hypot(right.eff_sd_hi());
+        // Require strict high-contrast shoulders; when one shoulder sits tight against a peak
+        // crest (`< 1.3 * stride`), accept a modest drop paired with a strong opposite shoulder.
+        let shoulders_ok = (dl_eff >= 1.9 && dr_eff >= 1.9)
+            || (dl_eff.min(dr_eff) >= 1.1 && dl_eff.max(dr_eff) >= 3.2);
+        if !shoulders_ok {
+            return Err(None);
+        }
+        let span_l = (mid.z_um - left.z_um).abs();
+        let span_r = (right.z_um - mid.z_um).abs();
+        if span_l > max_shoulder && span_l >= span_r {
+            return Err(Some(clamp_ordered(
+                mid.z_um - stride.min(0.5 * span_l),
+                bounds.0,
+                bounds.1,
+            )));
+        }
+        if span_r > max_shoulder {
+            return Err(Some(clamp_ordered(
+                mid.z_um + stride.min(0.5 * span_r),
+                bounds.0,
+                bounds.1,
+            )));
+        }
+        let floor = mid.sd_hi.max(1e-6);
+        let z_pk = clamp_ordered(
+            lorentz_peak_um(
+                left.z_um,
+                left.sig_hi + floor,
+                mid.z_um,
+                mid.sig_hi + floor,
+                right.z_um,
+                right.sig_hi + floor,
+                0.0,
+            ),
+            bounds.0,
+            bounds.1,
+        );
+        let half_span = 0.5 * (right.z_um - left.z_um).abs();
+        let stat_prom = ((mid.sig_hi - left.sig_hi) / mid.sd_hi.hypot(left.sd_hi).max(1e-6))
+            .min((mid.sig_hi - right.sig_hi) / mid.sd_hi.hypot(right.sd_hi).max(1e-6))
+            .clamp(1.5, 30.0);
+        let sig_pk = (half_span / (1.5 * stat_prom))
+            .hypot(0.14 * half_span)
+            .max(0.22 * r_crit)
+            .max(1.5);
+        Ok((z_pk, sig_pk, mid.sig_hi, mid_eff))
+    }
+
+    /// Two-frame Gaussian DfD estimate from `(a, b)` when real above-floor contrast slope exists.
+    fn two_frame_dfd(
+        a: MaskedCdafNode,
+        b: MaskedCdafNode,
+        aperture_f: f64,
+        bounds: (f64, f64),
+    ) -> Option<(f64, i8)> {
+        let step = b.z_um - a.z_um;
+        if step.abs() < 4.0 {
+            return None;
+        }
+        let ap_scale = (aperture_f / 2.8).clamp(0.4, 8.0);
+        let w_hi = (1.35 * NOMINAL_CDAF_SIGMA_HI_UM * ap_scale).max(18.0);
+        let w_lo = (NOMINAL_CDAF_SIGMA_LO_UM * ap_scale).max(48.0);
+        let mid = 0.5 * (a.z_um + b.z_um);
+        let try_band =
+            |s1: f64, f1: f64, nf1: f64, s2: f64, f2: f64, nf2: f64, w: f64| -> Option<(f64, i8)> {
+                if s1 <= 0.0 || s2 <= 0.0 {
+                    return None;
+                }
+                let s_max = s1.max(s2);
+                let f_max = if s2 >= s1 { f2 } else { f1 };
+                let nf_max = nf1.max(nf2);
+                if s_max < 4.6 * f_max || (nf_max > 0.0 && s_max < 4.6 * nf_max) {
+                    return None;
+                }
+                let d_snr = (s2 - s1) / f1.hypot(f2).max(1e-6);
+                if d_snr.abs() < 2.2 {
+                    return None;
+                }
+                let lr = ln_f64((s2 / s1).clamp(1e-4, 1e4));
+                let cap = (4.0 * w).min(bounds.1 - bounds.0).max(40.0);
+                let off = clamp_ordered(lr * (w * w) / step, -cap, cap);
+                let dir = if (d_snr > 0.0 && step > 0.0) || (d_snr < 0.0 && step < 0.0) {
+                    1
+                } else {
+                    -1
+                };
+                Some((clamp_ordered(mid + off, bounds.0, bounds.1), dir))
+            };
+        try_band(
+            a.sig_hi,
+            a.eff_sd_hi(),
+            a.nf_hi,
+            b.sig_hi,
+            b.eff_sd_hi(),
+            b.nf_hi,
+            w_hi,
+        )
+        .or_else(|| {
+            try_band(
+                a.sig_lo,
+                a.eff_sd_lo(),
+                a.nf_lo,
+                b.sig_lo,
+                b.eff_sd_lo(),
+                b.nf_lo,
+                w_lo,
+            )
         })
     }
 }
@@ -397,6 +858,9 @@ pub struct ContinuousAfServo {
     post_coast_guard: u8,
     /// Last emitted servo move direction (for exact wobble/reversal accounting & hysteresis).
     last_move_sign: i8,
+    /// Phase-blind contrast-bracket / 2-frame DfD / multi-peak-probe state (zero heap; idle when
+    /// `optical` is `Some` or no `AfcContrastObs` is supplied).
+    cdaf: CdafServoTracker,
     stats: ContinuousAfStats,
 }
 
@@ -434,6 +898,7 @@ impl ContinuousAfServo {
             was_moving_pre_coast: false,
             post_coast_guard: 0,
             last_move_sign: 0,
+            cdaf: CdafServoTracker::new(),
             stats: ContinuousAfStats::default(),
         }
     }
@@ -560,6 +1025,38 @@ impl ContinuousAfServo {
 
     /// Processes one causal AF-C frame and returns the next wobble-free, shutter-lag-led command.
     pub fn step(&mut self, inp: &AfcFrameInput) -> AfcStepOutput {
+        self.step_with_contrast(inp, None)
+    }
+
+    /// Processes one causal AF-C frame paired with a Stage-3 [`CooperativeFusionOutput`],
+    /// seamlessly using direct/verified optical estimates when available and falling back to
+    /// bounded multi-peak disambiguation probe, 2-frame DfD, or 3-point contrast bracketing (and
+    /// dead-still flat-wall hold) when direct phase is absent or ambiguous.
+    pub fn step_with_fusion(
+        &mut self,
+        inp: &AfcFrameInput,
+        fusion: &CooperativeFusionOutput,
+    ) -> AfcStepOutput {
+        let mut merged = *inp;
+        if merged.optical.is_none() {
+            merged.optical = AfcOpticalObs::from_fusion(fusion);
+        }
+        self.step_with_contrast(&merged, AfcContrastObs::from_fusion(fusion))
+    }
+
+    /// Processes one causal AF-C frame with an optional phase-blind [`AfcContrastObs`] channel.
+    ///
+    /// When `inp.optical` supplies a valid phase/optical observation, runs the exact Student-t
+    /// Kalman phase servo. When `inp.optical` is `None` (0% phase-detect bodies, phase-blind outer
+    /// corners, 1D horizontal blinds, or ambiguous multi-peak stripes) and `contrast` is `Some`,
+    /// acquires cleanly via 2-frame DfD + 3-point Lorentzian contrast bracketing (or 1-step
+    /// multi-peak probe), holds dead-still with zero wobble once locked or on flat zero-texture
+    /// regions, and re-acquires smoothly when a sustained contrast drop signals target motion.
+    pub fn step_with_contrast(
+        &mut self,
+        inp: &AfcFrameInput,
+        contrast: Option<AfcContrastObs>,
+    ) -> AfcStepOutput {
         self.stats.frames = self.stats.frames.saturating_add(1);
         let act = *self.profile.actuator();
         self.pose.sync(&act, inp.commanded_pulse, inp.motor_dir);
@@ -596,6 +1093,7 @@ impl ContinuousAfServo {
             self.coasted_ms = 0.0;
             self.break_streak = 0;
             self.innov_streak = 0;
+            self.cdaf.clear();
             return self.hold_output(cur_lens_z, lag_ms, false, false);
         }
 
@@ -652,7 +1150,8 @@ impl ContinuousAfServo {
         if !same_track_exit {
             self.post_coast_guard = 0;
         }
-        let switched_track = self.state != AfcState::Uninitialized
+        let switched_track = (self.state != AfcState::Uninitialized
+            || self.cdaf.mode != CdafServoMode::Idle)
             && self.active_track_id != 0
             && inp.track_id != 0
             && inp.track_id != self.active_track_id
@@ -665,6 +1164,7 @@ impl ContinuousAfServo {
         let clean_opt = inp.optical.and_then(|o| self.sanitize_optical(o, bounds));
 
         if switched_track {
+            self.cdaf.clear();
             if let Some(o) = clean_opt {
                 self.init_from_obs(o, inp.timestamp_ms, inp.track_id, cur_lens_z, r_crit, r_std);
                 return self.plan_servo_command(
@@ -675,8 +1175,8 @@ impl ContinuousAfServo {
                     (o.wide_bump, false, false),
                 );
             }
-            // Switched track ID without valid optics yet: drop the old track's `(z, P)` state so
-            // the new subject initializes cleanly on its first optical read without prior bleed.
+            // Switched track ID without valid phase optics yet: drop the old track's `(z, P)` state
+            // and acquire via contrast/probe if supplied (else wait cleanly in `Uninitialized`).
             self.active_track_id = inp.track_id;
             self.vz_um_s = 0.0;
             self.p_zv = 0.0;
@@ -685,16 +1185,89 @@ impl ContinuousAfServo {
             self.has_optical_lock = false;
             self.last_optical_t_ms = None;
             self.state = AfcState::Uninitialized;
+            if let Some(cobs) = contrast.filter(|_| inp.track_status != TrackStatus::Lost) {
+                return self.step_cdaf_channel(
+                    cobs,
+                    (inp.timestamp_ms, inp.track_id, cur_lens_z),
+                    (n, r_crit, r_std, lag_ms),
+                    bounds,
+                    false,
+                );
+            }
             return self.hold_output(cur_lens_z, lag_ms, false, false);
         }
 
-        // 5. First-frame (or post-switch / post-pan) initialization.
+        // 5. Phase-blind contrast / 2-frame DfD / multi-peak disambiguation probe path when direct
+        //    phase `clean_opt` is `None` (or unverified while CDAF is already active) and
+        //    `contrast` is supplied (A7). During active `TrackingMotion` with a fresh phase lock,
+        //    allow a brief 1–2 frame (`<= 60 ms`) velocity-preserving Kalman coast before dropping
+        //    into stationary contrast hold.
+        let has_verified_opt = clean_opt.is_some_and(|o| o.has_optical_support);
+        if clean_opt.is_none() || (!has_verified_opt && self.cdaf.mode != CdafServoMode::Idle) {
+            let brief_motion_dropout = self.cdaf.mode == CdafServoMode::Idle
+                && self.has_optical_lock
+                && self.state == AfcState::TrackingMotion
+                && !same_track_exit
+                && self
+                    .last_optical_t_ms
+                    .is_some_and(|lt| (inp.timestamp_ms - lt) <= 60.0);
+            if let Some(cobs) =
+                contrast.filter(|_| inp.track_status != TrackStatus::Lost && !brief_motion_dropout)
+            {
+                if same_track_exit {
+                    self.coasted_ms = 0.0;
+                    self.post_coast_guard = 0;
+                    self.stats.occlusion_relocks = self.stats.occlusion_relocks.saturating_add(1);
+                    self.state = if self.was_moving_pre_coast {
+                        AfcState::TrackingMotion
+                    } else {
+                        AfcState::StationaryHold
+                    };
+                }
+                return self.step_cdaf_channel(
+                    cobs,
+                    (inp.timestamp_ms, inp.track_id, cur_lens_z),
+                    (n, r_crit, r_std, lag_ms),
+                    bounds,
+                    same_track_exit,
+                );
+            }
+        }
+
+        // 6. First-frame (or post-switch / post-pan) phase/optical initialization.
         if matches!(self.state, AfcState::Uninitialized | AfcState::PanHold)
             || !self.has_optical_lock
         {
             let Some(o) = clean_opt else {
                 return self.hold_output(cur_lens_z, lag_ms, false, false);
             };
+            if o.has_optical_support {
+                self.cdaf.clear();
+            } else if let Some(cobs) = contrast.filter(|_| inp.track_status != TrackStatus::Lost) {
+                // Once local contrast acquisition/hold has started (or the blind first jump has
+                // already landed near `o.z_meas_um`), stay on the contrast channel so a persistent
+                // unverified prior (e.g. `SizeBackup` or uncorroborated `BorrowedInnerPhase`)
+                // never yanks the lens back to `o.z_meas_um` between probes or breaks flat hold.
+                let landed_at_prior = self.state == AfcState::Acquiring
+                    && (o.z_meas_um - cur_lens_z).abs()
+                        <= (1.2 * r_crit).max(1.8 * self.pose.um_per_step);
+                if self.cdaf.mode != CdafServoMode::Idle || landed_at_prior {
+                    return self.step_cdaf_channel(
+                        cobs,
+                        (inp.timestamp_ms, inp.track_id, cur_lens_z),
+                        (n, r_crit, r_std, lag_ms),
+                        bounds,
+                        false,
+                    );
+                }
+                // Record the pre-jump pose once so post-arrival `two_frame_dfd` and 3-point
+                // bracketing keep an uncorrupted baseline without double-recording on arrival.
+                if let Some(nd) = CdafServoTracker::sanitize_node(cur_lens_z, cobs) {
+                    let merge = (0.45 * r_crit).max(1.2 * self.pose.um_per_step);
+                    self.cdaf.record(nd, merge);
+                    self.cdaf.prev_sample = Some(nd);
+                }
+            }
             self.init_from_obs(o, inp.timestamp_ms, inp.track_id, cur_lens_z, r_crit, r_std);
             return self.plan_servo_command(
                 cur_lens_z,
@@ -705,12 +1278,16 @@ impl ContinuousAfServo {
             );
         }
 
-        // 6. Kalman time-update (with physical close-range acceleration + adaptive maneuver boost).
+        if clean_opt.is_some_and(|o| o.has_optical_support) {
+            self.cdaf.clear();
+        }
+
+        // 7. Kalman time-update (with physical close-range acceleration + adaptive maneuver boost).
         if dt_ms > 0.0 {
             self.kalman_predict(dt_ms * 1e-3, r_crit, r_std, bounds);
         }
 
-        // 7. Heavy-tailed Student-t Kalman measurement update.
+        // 8. Heavy-tailed Student-t Kalman measurement update.
         let mut relocked = false;
         let mut rejected_residual = false;
         let mut wide_bump = false;
@@ -782,6 +1359,438 @@ impl ContinuousAfServo {
             bounds,
             (wide_bump, rejected_residual, relocked),
         )
+    }
+
+    /// Phase-blind contrast-bracket / 2-frame DfD / multi-peak disambiguation servo step (A7).
+    fn step_cdaf_channel(
+        &mut self,
+        cobs: AfcContrastObs,
+        (t_ms, track_id, cur_z): (f64, u32, f64),
+        (aperture_f, r_crit, r_std, lag_ms): (f64, f64, f64, f64),
+        bounds: (f64, f64),
+        relocked: bool,
+    ) -> AfcStepOutput {
+        let ups = self.pose.um_per_step.max(0.1);
+        let merge_um = (0.45 * r_crit).max(1.2 * ups);
+        let node_opt = CdafServoTracker::sanitize_node(cur_z, cobs);
+
+        // 1. Explicit 1-step multi-peak disambiguation probe (periodic stripes / 2-peak phase).
+        if let Some(pz) = cobs.disambig_probe_z_um.filter(|v| v.is_finite()) {
+            let tgt = clamp_ordered(pz, bounds.0, bounds.1);
+            if let Some(nd) = node_opt {
+                self.cdaf.record(nd, merge_um);
+                self.cdaf.prev_sample = Some(nd);
+            }
+            if track_id != 0 {
+                self.active_track_id = track_id;
+            }
+            self.cdaf.mode = CdafServoMode::Acquiring;
+            self.state = AfcState::Acquiring;
+            self.z_um = tgt;
+            self.vz_um_s = 0.0;
+            self.p_zv = 0.0;
+            self.p_zz = (3.0 * r_std.max(25.0)).powi(2);
+            self.has_optical_lock = false;
+            let acq_db = (0.55 * r_crit).max(0.85 * ups);
+            if (tgt - cur_z).abs() >= acq_db {
+                return self.emit_move_output(tgt, false, lag_ms, false, relocked);
+            }
+            if node_opt.is_none() {
+                return self.hold_output(cur_z, lag_ms, false, relocked);
+            }
+        }
+
+        let Some(nd) = node_opt else {
+            return self.hold_output(cur_z, lag_ms, false, relocked);
+        };
+
+        // If transitioning from a prior phase lock (`cdaf.mode == Idle && self.has_optical_lock`)
+        // into a phase-blind region (e.g. reframe into outer 37%), seed `LockedHold` at the current
+        // locked plane when texture is sharp so a stationary reframe makes 0 unnecessary probes!
+        if self.cdaf.mode == CdafServoMode::Idle && self.has_optical_lock && nd.has_real_signal() {
+            self.cdaf.mode = CdafServoMode::LockedHold;
+            self.cdaf.settled_adopted = true;
+            self.cdaf.lock_z_um = cur_z;
+            self.cdaf.lock_sig_hi = nd.sig_hi;
+            self.cdaf.lock_eff_sd_hi = nd.eff_sd_hi();
+            self.cdaf.drop_streak = 0;
+            self.state = AfcState::StationaryHold;
+            self.hold_anchor_z_um = cur_z;
+            self.vz_um_s = 0.0;
+            self.p_zv = 0.0;
+            self.last_optical_t_ms = Some(t_ms);
+            self.stats.stationary_suppressed = self.stats.stationary_suppressed.saturating_add(1);
+            return self.hold_output(cur_z, lag_ms, false, relocked);
+        }
+
+        // 2. Flat zero-texture hold: stay 100% dead-still (`is_in_focus == false`) until genuine
+        //    above-noise-floor scene texture enters the ROI for 2 consecutive frames.
+        if self.cdaf.mode == CdafServoMode::FlatHold {
+            if nd.has_real_signal() {
+                self.cdaf.wake_streak = self.cdaf.wake_streak.saturating_add(1);
+                if self.cdaf.wake_streak >= 2 {
+                    self.cdaf.clear();
+                } else {
+                    return self.hold_output(cur_z, lag_ms, false, relocked);
+                }
+            } else {
+                self.cdaf.wake_streak = 0;
+                return self.hold_output(cur_z, lag_ms, false, relocked);
+            }
+        }
+
+        // 2b. Exhausted above-floor hold (z-invariant / non-unimodal contrast): stay dead-still
+        //     (`is_in_focus == false`, zero re-wake hunting) unless stationary scene contrast
+        //     shifts substantially for 3 consecutive frames (or on track switch / phase / reset).
+        if self.cdaf.mode == CdafServoMode::ExhaustedHold {
+            let comb_sd = self.cdaf.lock_eff_sd_hi.hypot(nd.eff_sd_hi());
+            let delta = (nd.sig_hi - self.cdaf.lock_sig_hi).abs();
+            let scene_shifted =
+                delta >= (0.35 * self.cdaf.lock_sig_hi.max(1e-6)).max(4.5 * comb_sd);
+            if scene_shifted && nd.has_real_signal() {
+                self.cdaf.wake_streak = self.cdaf.wake_streak.saturating_add(1);
+                if self.cdaf.wake_streak >= 3 {
+                    self.cdaf.clear();
+                } else {
+                    return self.hold_output(cur_z, lag_ms, false, relocked);
+                }
+            } else {
+                self.cdaf.wake_streak = 0;
+                return self.hold_output(cur_z, lag_ms, false, relocked);
+            }
+        }
+
+        // 3. Stationary contrast-locked hold: 0 dither / 0 wobble moves while contrast stays
+        //    stable; initiate a calm directional re-probe only on sustained contrast loss (target
+        //    drifted out of DoF).
+        if self.cdaf.mode == CdafServoMode::LockedHold {
+            let cur_eff = nd.eff_sd_hi();
+            // Adopt post-move interpolated crest at most once on first settled arrival so
+            // subsequent shot-noise highs cannot ratchet `lock_sig_hi` upward.
+            if !self.cdaf.settled_adopted && (cur_z - self.cdaf.lock_z_um).abs() <= 1.2 * ups {
+                self.cdaf.settled_adopted = true;
+                if nd.sig_hi > self.cdaf.lock_sig_hi && nd.sig_hi <= 1.12 * self.cdaf.lock_sig_hi {
+                    self.cdaf.lock_sig_hi = 0.5 * (self.cdaf.lock_sig_hi + nd.sig_hi);
+                    self.cdaf.lock_eff_sd_hi = cur_eff;
+                }
+            }
+            let comb_sd = self.cdaf.lock_eff_sd_hi.hypot(cur_eff);
+            let dropped = nd.sig_hi < 0.74 * self.cdaf.lock_sig_hi
+                && (self.cdaf.lock_sig_hi - nd.sig_hi) >= 3.0 * comb_sd;
+            if !dropped {
+                self.cdaf.drop_streak = 0;
+                self.vz_um_s = 0.0;
+                self.p_zv = 0.0;
+                self.state = AfcState::StationaryHold;
+                self.last_optical_t_ms = Some(t_ms);
+                self.stats.stationary_suppressed =
+                    self.stats.stationary_suppressed.saturating_add(1);
+                return self.hold_output(cur_z, lag_ms, false, relocked);
+            }
+            self.cdaf.drop_streak = self.cdaf.drop_streak.saturating_add(1);
+            let req_drop = self.cfg.stationary_break_frames.max(3);
+            if self.cdaf.drop_streak < req_drop {
+                self.stats.stationary_suppressed =
+                    self.stats.stationary_suppressed.saturating_add(1);
+                return self.hold_output(cur_z, lag_ms, false, relocked);
+            }
+            // Sustained contrast drop confirmed -> drop stale lock confidence and begin calm
+            // directional re-probe from `cur_z` (preserving `prev_lock_z` for direction memory).
+            let prev_lock_z = self.cdaf.lock_z_um;
+            let probe_dir = if self.cdaf.last_track_dir != 0 {
+                self.cdaf.last_track_dir
+            } else {
+                1
+            };
+            self.cdaf.clear();
+            self.cdaf.mode = CdafServoMode::Acquiring;
+            self.cdaf.reprobing = true;
+            self.cdaf.lock_z_um = prev_lock_z;
+            self.cdaf.scan_dir = probe_dir;
+            self.cdaf.start_z_um = cur_z;
+            self.has_optical_lock = false;
+            self.vz_um_s = 0.0;
+            self.p_zv = 0.0;
+            self.p_zz = (3.0 * r_std.max(25.0)).powi(2);
+        }
+
+        // 4. Active phase-blind acquisition (or slow-motion re-probe): ingest node, test 3-point
+        //    Lorentzian peak lock, else advance via 2-frame DfD / monotonic bracket / flat-check.
+        if self.cdaf.mode == CdafServoMode::Idle {
+            self.cdaf.mode = CdafServoMode::Acquiring;
+            self.cdaf.start_z_um = cur_z;
+            self.cdaf.flat_probes = 0;
+            // Choose monotonic initial direction: toward infinity/street when starting past
+            // near-street (`> 140 µm`), else Near, avoiding initial boundary reversal.
+            let near_room = bounds.1 - cur_z;
+            let far_room = cur_z - bounds.0;
+            self.cdaf.scan_dir = if cur_z > bounds.0 + 140.0 && far_room >= 2.5 * r_crit {
+                -1
+            } else if near_room >= 2.5 * r_crit {
+                1
+            } else {
+                -1
+            };
+        }
+        if track_id != 0 {
+            self.active_track_id = track_id;
+        }
+
+        let prev_opt = self.cdaf.prev_sample;
+        self.cdaf.record(nd, merge_um);
+        if prev_opt.is_none_or(|p| (nd.z_um - p.z_um).abs() >= merge_um) {
+            self.cdaf.prev_sample = Some(nd);
+        }
+
+        // 4a. Check whether a strict 3-point (or optical-stop monotone) peak is now verified.
+        match self.cdaf.evaluate_peak(r_crit, ups, bounds) {
+            Ok((z_pk, sig_pk, pk_sig, pk_eff)) => {
+                let prev_lock_z = self.cdaf.lock_z_um;
+                let was_reprobe = self.cdaf.reprobing;
+                if was_reprobe && (z_pk - prev_lock_z).abs() > 0.5 * r_crit {
+                    self.cdaf.last_track_dir = if z_pk >= prev_lock_z { 1 } else { -1 };
+                } else if (z_pk - self.cdaf.start_z_um).abs() > 0.5 * r_crit {
+                    self.cdaf.last_track_dir = if z_pk >= self.cdaf.start_z_um { 1 } else { -1 };
+                }
+                self.cdaf.mode = CdafServoMode::LockedHold;
+                self.cdaf.reprobing = false;
+                self.cdaf.acq_probes = 0;
+                self.cdaf.settled_adopted = (z_pk - cur_z).abs() < 0.85 * ups;
+                self.cdaf.lock_z_um = z_pk;
+                self.cdaf.lock_sig_hi = pk_sig;
+                self.cdaf.lock_eff_sd_hi = pk_eff;
+                self.cdaf.drop_streak = 0;
+
+                // Commit crisp verified contrast lock directly into `StationaryHold` (0 wobble).
+                self.z_um = z_pk;
+                self.vz_um_s = 0.0;
+                self.p_zz = (sig_pk * sig_pk).max(1.0);
+                self.p_zv = 0.0;
+                let v0_sd = (2.4 * r_std).max(90.0);
+                self.p_vv = v0_sd * v0_sd;
+                self.meas_sigma_ema = sig_pk;
+                self.last_sec_peak_mass = 0.0;
+                self.last_optical_t_ms = Some(t_ms);
+                self.has_optical_lock = true;
+                self.obs_count = self.obs_count.saturating_add(1);
+                self.break_streak = 0;
+                self.break_sign = 0;
+                self.state = AfcState::StationaryHold;
+
+                let seat = z_pk < cur_z;
+                let out = self.emit_move_output(z_pk, seat, lag_ms, false, relocked);
+                self.hold_anchor_z_um = self.pose.opt_z_um(0.0);
+                return out;
+            }
+            Err(Some(z_refine))
+                if (z_refine - cur_z).abs() >= 0.85 * ups && self.cdaf.acq_probes < 28 =>
+            {
+                self.cdaf.acq_probes = self.cdaf.acq_probes.saturating_add(1);
+                self.state = AfcState::Acquiring;
+                self.z_um = z_refine;
+                self.has_optical_lock = false;
+                self.p_zz = self.p_zz.max((3.0 * r_std.max(25.0)).powi(2));
+                return self.emit_move_output(z_refine, false, lag_ms, false, relocked);
+            }
+            Err(_) => {}
+        }
+
+        // 4b. No real above-floor contrast seen yet: distinguish a genuinely flat wall/sky from an
+        //     out-of-basin target via a minimal monotonic probe, then latch `FlatHold` dead-still.
+        let stride = if self.cdaf.reprobing {
+            (1.75 * r_crit).max(2.2 * ups)
+        } else {
+            (2.05 * r_crit).max(2.5 * ups)
+        };
+        if !self.cdaf.any_real_signal() {
+            self.cdaf.flat_probes = self.cdaf.flat_probes.saturating_add(1);
+            let deep_macro_start = self.cdaf.start_z_um > bounds.0 + 520.0;
+            let max_flat_probes: u8 = if deep_macro_start { 5 } else { 3 };
+            if self.cdaf.flat_probes >= max_flat_probes {
+                self.cdaf.mode = CdafServoMode::FlatHold;
+                self.cdaf.reprobing = false;
+                self.cdaf.wake_streak = 0;
+                self.has_optical_lock = false;
+                self.vz_um_s = 0.0;
+                self.p_zv = 0.0;
+                self.state = AfcState::Uninitialized;
+                return self.hold_output(cur_z, lag_ms, false, relocked);
+            }
+            let dir_f = f64::from(if self.cdaf.scan_dir >= 0 { 1 } else { -1 });
+            let next_z = if self.cdaf.flat_probes == 1 {
+                clamp_ordered(cur_z + dir_f * stride, bounds.0, bounds.1)
+            } else if deep_macro_start && dir_f < 0.0 {
+                // Fast monotonic Far sentinel hops from deep macro (`1800 -> 820 -> 340 -> 110 µm`)
+                // capture street-to-infinity targets in 3 frames with 0 reversals.
+                let hop = (bounds.0 + 0.44 * (cur_z - bounds.0))
+                    .min(cur_z - 2.5 * stride)
+                    .max(bounds.0 + 60.0_f64.min(0.25 * (bounds.1 - bounds.0)));
+                clamp_ordered(hop, bounds.0, bounds.1)
+            } else {
+                // Single bounded medium probe (`~3.8 * r_crit`) in the same direction (0 reversal).
+                clamp_ordered(
+                    cur_z + dir_f * (3.8 * r_crit).max(3.5 * ups),
+                    bounds.0,
+                    bounds.1,
+                )
+            };
+            if (next_z - cur_z).abs() < 0.85 * ups {
+                self.cdaf.mode = CdafServoMode::FlatHold;
+                self.cdaf.reprobing = false;
+                self.cdaf.wake_streak = 0;
+                self.has_optical_lock = false;
+                self.vz_um_s = 0.0;
+                self.p_zv = 0.0;
+                self.state = AfcState::Uninitialized;
+                return self.hold_output(cur_z, lag_ms, false, relocked);
+            }
+            self.state = AfcState::Acquiring;
+            self.z_um = next_z;
+            self.has_optical_lock = false;
+            self.p_zz = self.p_zz.max((3.0 * r_std.max(25.0)).powi(2));
+            return self.emit_move_output(next_z, false, lag_ms, false, relocked);
+        }
+
+        // 4c. Real optical contrast present: use 2-frame DfD direction & distance inside basin,
+        //     closing a clean 3-point bracket around the highest-contrast pose (bounded to `<= 28`
+        //     probes so pathological/non-unimodal contrast fields always halt cleanly).
+        self.cdaf.flat_probes = 0;
+        self.cdaf.acq_probes = self.cdaf.acq_probes.saturating_add(1);
+        let next_z = if self.cdaf.acq_probes > 28 {
+            cur_z
+        } else {
+            self.next_cdaf_acq_target(nd, prev_opt, aperture_f, stride, ups, bounds)
+        };
+        if (next_z - cur_z).abs() < 0.85 * ups {
+            // Exhausted probe budget on an above-floor contrast field without a valid peak ->
+            // latch `ExhaustedHold` dead-still (never re-waking into an infinite sweep).
+            self.cdaf.mode = CdafServoMode::ExhaustedHold;
+            self.cdaf.reprobing = false;
+            self.cdaf.wake_streak = 0;
+            self.cdaf.lock_sig_hi = nd.sig_hi;
+            self.cdaf.lock_eff_sd_hi = nd.eff_sd_hi();
+            self.has_optical_lock = false;
+            self.vz_um_s = 0.0;
+            self.p_zv = 0.0;
+            self.state = AfcState::Uninitialized;
+            return self.hold_output(cur_z, lag_ms, false, relocked);
+        }
+        self.state = AfcState::Acquiring;
+        self.z_um = next_z;
+        self.has_optical_lock = false;
+        self.p_zz = self.p_zz.max((3.0 * r_std.max(25.0)).powi(2));
+        self.emit_move_output(next_z, false, lag_ms, false, relocked)
+    }
+
+    fn next_cdaf_acq_target(
+        &mut self,
+        cur: MaskedCdafNode,
+        prev_opt: Option<MaskedCdafNode>,
+        aperture_f: f64,
+        stride: f64,
+        ups: f64,
+        bounds: (f64, f64),
+    ) -> f64 {
+        let cur_z = cur.z_um;
+        let len = self.cdaf.len;
+        let dir_f = f64::from(if self.cdaf.scan_dir >= 0 { 1 } else { -1 });
+        if len <= 1 {
+            let fwd = cur_z + dir_f * stride;
+            if fwd >= bounds.0 && fwd <= bounds.1 {
+                return fwd;
+            }
+            self.cdaf.scan_dir = -self.cdaf.scan_dir;
+            return clamp_ordered(cur_z - dir_f * stride, bounds.0, bounds.1);
+        }
+
+        // Locate highest high-band pose (with low-band fallback while riding the wide outer tail).
+        let (mut best_hi, mut best_lo) = (0usize, 0usize);
+        for i in 1..len {
+            if self.cdaf.nodes[i].sig_hi > self.cdaf.nodes[best_hi].sig_hi {
+                best_hi = i;
+            }
+            if self.cdaf.nodes[i].sig_lo > self.cdaf.nodes[best_lo].sig_lo {
+                best_lo = i;
+            }
+        }
+        let hi_node = self.cdaf.nodes[best_hi];
+        // Stay on the wide, smooth low-band capture basin while riding the far `1/dz^2` Lorentzian
+        // tail (`sig_hi << sig_lo`), switching to tight high-band bracketing once inside the crest.
+        let hi_active = hi_node.sig_hi >= 4.6 * hi_node.eff_sd_hi()
+            && (hi_node.nf_hi <= 0.0 || hi_node.sig_hi >= 4.5 * hi_node.nf_hi)
+            && (hi_node.sig_lo <= 0.0
+                || hi_node.sig_hi >= 0.35 * hi_node.sig_lo
+                || (hi_node.nf_hi > 0.0 && hi_node.sig_hi >= 14.0 * hi_node.nf_hi));
+        let best_i = if hi_active { best_hi } else { best_lo };
+        let best = self.cdaf.nodes[best_i];
+
+        // When the highest node sits on the boundary, let 2-frame DfD accelerate long basin climbs
+        // (e.g. `160 -> 26.8 µm` or `297 -> 150 µm`) in 1 damped move instead of many tiny ticks.
+        let dfd_hint = prev_opt
+            .filter(|p| (cur.z_um - p.z_um).abs() >= 0.5 * stride)
+            .and_then(|p| CdafServoTracker::two_frame_dfd(p, cur, aperture_f, bounds));
+
+        if best_i == 0 && best.z_um > bounds.0 + 0.85 * ups {
+            self.cdaf.scan_dir = -1;
+            if let Some((z_dfd, -1)) = dfd_hint {
+                let jump = best.z_um - (0.85 * (best.z_um - z_dfd)).max(stride);
+                if best.z_um - z_dfd > 1.6 * stride && !self.cdaf.reprobing {
+                    return clamp_ordered(jump, bounds.0, bounds.1);
+                }
+            }
+            let step = if hi_active { stride } else { 2.2 * stride };
+            return clamp_ordered(best.z_um - step, bounds.0, bounds.1);
+        }
+        if best_i + 1 == len && best.z_um < bounds.1 - 0.85 * ups {
+            self.cdaf.scan_dir = 1;
+            if let Some((z_dfd, 1)) = dfd_hint {
+                let jump = best.z_um + (0.85 * (z_dfd - best.z_um)).max(stride);
+                if z_dfd - best.z_um > 1.6 * stride && !self.cdaf.reprobing {
+                    return clamp_ordered(jump, bounds.0, bounds.1);
+                }
+            }
+            let step = if hi_active { stride } else { 2.2 * stride };
+            return clamp_ordered(best.z_um + step, bounds.0, bounds.1);
+        }
+
+        // Highest is pinned at a bound (`best_i == 0` at `z_min` or `best_i == len - 1` at `z_max`)
+        // or interior with shallow shoulders: widen once or insert the needed neighbor.
+        if best_i == 0 {
+            let next_right = self.cdaf.nodes[len - 1].z_um + stride;
+            return if len < 5 && next_right <= bounds.1 {
+                next_right
+            } else {
+                cur_z
+            };
+        }
+        if best_i + 1 == len {
+            let next_left = self.cdaf.nodes[0].z_um - stride;
+            return if len < 5 && next_left >= bounds.0 {
+                next_left
+            } else {
+                cur_z
+            };
+        }
+        let left = self.cdaf.nodes[best_i - 1];
+        let right = self.cdaf.nodes[best_i + 1];
+        let (dl, dr) = if hi_active {
+            (best.sig_hi - left.sig_hi, best.sig_hi - right.sig_hi)
+        } else {
+            (best.sig_lo - left.sig_lo, best.sig_lo - right.sig_lo)
+        };
+        let step = if hi_active { stride } else { 1.8 * stride };
+        // Probe further past the shallower/unconfirmed shoulder so a noisy sample on a long rising
+        // slope never halts before reaching the true contrast peak (still strictly bounded by
+        // `acq_probes`).
+        if dr <= dl && self.cdaf.nodes[len - 1].z_um + 0.85 * ups < bounds.1 {
+            clamp_ordered(self.cdaf.nodes[len - 1].z_um + step, bounds.0, bounds.1)
+        } else if self.cdaf.nodes[0].z_um - 0.85 * ups > bounds.0 {
+            clamp_ordered(self.cdaf.nodes[0].z_um - step, bounds.0, bounds.1)
+        } else if self.cdaf.nodes[len - 1].z_um + 0.85 * ups < bounds.1 {
+            clamp_ordered(self.cdaf.nodes[len - 1].z_um + step, bounds.0, bounds.1)
+        } else {
+            cur_z
+        }
     }
 
     fn step_occlusion_coast(

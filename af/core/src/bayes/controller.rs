@@ -3,6 +3,12 @@
 //! [`AfController`] implementation across all [`CameraProfile`] classes.
 
 use super::*;
+use crate::types::RoiPriority;
+
+/// Smooth Gaussian 3×3 spot-tap kernel for [`RoiPriority::SpotTap`] (center = `1.0`, cardinals =
+/// `0.36`, corners = `0.08`), keeping the tapped center dominant over corner foreground intrusions.
+const SPOT_TAP_CENTRALITY: [f64; MAX_ZONE_TILES] =
+    [0.08, 0.36, 0.08, 0.36, 1.00, 0.36, 0.08, 0.36, 0.08];
 
 /// Normalizes `pkr` across `[0, 1]` correlation uniqueness and `[1, 4]` peak-ratio conventions.
 #[inline]
@@ -275,6 +281,9 @@ pub struct BayesAfController {
     pub(super) sweep_decline_cnt: u8,
     /// Tracks whether the ROI had zero in-box PDAF zones (`PhaseDetectSpec::None` or outer-37%).
     pub(super) roi_no_pdaf: bool,
+    /// True when the ROI lies inside hardware PDAF geometry in normal mode at `EV >= 3.5` (so zero
+    /// phase hits + 4 flat CDAF poses indicates blank wall/sky rather than outer-37% or low light).
+    pub(super) bright_in_pdaf_cov: bool,
     /// Macro mode flag.
     pub(super) macro_mode: bool,
     /// True once online 2-frame same-flank Bayesian slope update tightened `gain_est`.
@@ -296,6 +305,9 @@ pub struct BayesAfController {
     pub(super) sub_mean_um: f64,
     /// Continuous sub-grid conjugate Gaussian precision (`µm^-2`; `0.0` before first phase update).
     pub(super) sub_prec: f64,
+    /// Region-of-interest depth-layer priority (`AutoArea` default = byte-identical foreground
+    /// promotion; `SpotTap` = center-weighted tapped plane without peripheral foreground hijack).
+    pub(super) roi_priority: RoiPriority,
     /// Optional, fail-closed `AFQW v1` neural fusion state (`None` = exact zero-ML `d5b03e0`).
     pub(super) afqw: Option<super::afqw::AfqwFusionState>,
     /// Optional zero-ML optics-derived pre-S1 resting park (`None` = bit-exact `b18c852`).
@@ -353,6 +365,7 @@ impl BayesAfController {
             sweep_min_sig: f64::INFINITY,
             sweep_decline_cnt: 0,
             roi_no_pdaf: !profile.phase_detect().is_present(),
+            bright_in_pdaf_cov: false,
             macro_mode: false,
             gain_adapted: false,
             svr_shifts: 0,
@@ -363,6 +376,7 @@ impl BayesAfController {
             layer_conflict: 0.0,
             sub_mean_um: 0.0,
             sub_prec: 0.0,
+            roi_priority: RoiPriority::AutoArea,
             afqw: None,
             park: None,
             dr_cal: None,
@@ -390,6 +404,55 @@ impl BayesAfController {
     pub fn with_ambient_temp_c(mut self, temp_c: f64) -> Self {
         self.cfg.ambient_temp_c = temp_c.is_finite().then_some(temp_c);
         self
+    }
+
+    /// Configures multi-zone ROI depth-layer priority ([`RoiPriority::AutoArea`] default vs.
+    /// [`RoiPriority::SpotTap`] user-tap center priority; preserved across `reset`).
+    #[inline]
+    #[must_use]
+    pub const fn with_roi_priority(mut self, priority: RoiPriority) -> Self {
+        self.roi_priority = priority;
+        self
+    }
+
+    /// Updates multi-zone ROI depth-layer priority in place (preserved across `reset`).
+    #[inline]
+    pub fn set_roi_priority(&mut self, priority: RoiPriority) {
+        self.roi_priority = priority;
+    }
+
+    /// Returns the active multi-zone [`RoiPriority`].
+    #[inline]
+    #[must_use]
+    pub const fn roi_priority(&self) -> RoiPriority {
+        self.roi_priority
+    }
+
+    #[inline]
+    pub(super) const fn auto_foreground_enabled(&self) -> bool {
+        self.cfg.levers.multizone_foreground && matches!(self.roi_priority, RoiPriority::AutoArea)
+    }
+
+    /// Returns `true` under [`RoiPriority::SpotTap`] when a pooled CDAF crest is driven by sharp
+    /// peripheral outer-ring tiles (`ti != 4`, corners or cardinals) while the unclipped center
+    /// tile `4` stays hollow (e.g. foreground branch/edge intruding into a background tap).
+    #[inline]
+    fn is_hollow_spot_peripheral_peak(&self, pk: &CdafRecord) -> bool {
+        if !matches!(self.roi_priority, RoiPriority::SpotTap)
+            || !pk.has_tiles
+            || pk.tile_clip[4] >= 0.05
+        {
+            return false;
+        }
+        let c4 = f64::from(pk.tile_sig_hi[4]).max(0.0);
+        let sd4 = f64::from(pk.tile_sd_hi[4]).max(1e-12);
+        let mut periph_max = 0.0_f64;
+        for ti in 0..MAX_ZONE_TILES {
+            if ti != 4 && pk.tile_clip[ti] < 0.05 {
+                periph_max = periph_max.max(f64::from(pk.tile_sig_hi[ti]).max(0.0));
+            }
+        }
+        periph_max > 8.0 * sd4 && c4 < 0.22 * periph_max
     }
 
     /// Read-only access to the controller's active configuration.
@@ -509,6 +572,7 @@ impl BayesAfController {
         self.sweep_min_sig = f64::INFINITY;
         self.sweep_decline_cnt = 0;
         self.roi_no_pdaf = !self.profile.phase_detect().is_present();
+        self.bright_in_pdaf_cov = false;
         self.gain_adapted = false;
         self.svr_shifts = 0;
         self.oow_hops = 0;
@@ -894,6 +958,10 @@ impl BayesAfController {
             let mut clean_nf = 0.0f64;
             let mut clean_w = 0.0f64;
             let mut clipped_cnt = 0usize;
+            let spot_tap = matches!(self.roi_priority, RoiPriority::SpotTap);
+            let spot_lo_ratio = (nf_lo / nf_hi.max(1e-12)).clamp(0.25, 4.0);
+            let (mut spot_hi, mut spot_lo, mut spot_nf, mut spot_w, mut spot_w2) =
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
             for ti in 0..MAX_ZONE_TILES {
                 let cf = det.tile_clipped_frac[ti].clamp(0.0, 1.0);
                 t_clip[ti] = cf as f32;
@@ -904,12 +972,28 @@ impl BayesAfController {
                     .max(1e-12);
                 t_sig[ti] = (tex_raw * luma_sq) as f32;
                 t_sd[ti] = (tsd_raw * luma_sq).max(1e-12) as f32;
+                if spot_tap {
+                    // Constant 9-tile smooth Gaussian tap domain (zero mid-sweep discontinuity if
+                    // a single tile crosses `SPECULAR_TILE_CLIP_GATE` while `clipped_fraction < 0.42`).
+                    let sw = SPOT_TAP_CENTRALITY[ti];
+                    spot_hi += sw * (det.tile_fv_hi[ti] - tnf);
+                    spot_lo += sw * (det.tile_fv_lo[ti] - tnf * spot_lo_ratio);
+                    spot_nf += sw * tnf;
+                    spot_w += sw;
+                    spot_w2 += sw * sw;
+                }
                 if cf >= SPECULAR_TILE_CLIP_GATE {
                     clipped_cnt += 1;
                 } else {
-                    let w = ZONE_CENTRALITY[ti] * (1.0 - 1.5 * cf).clamp(0.2, 1.0);
+                    let tile_c = if spot_tap {
+                        SPOT_TAP_CENTRALITY[ti]
+                    } else {
+                        ZONE_CENTRALITY[ti]
+                    };
+                    let w = tile_c * (1.0 - 1.5 * cf).clamp(0.2, 1.0);
+                    let tnf_lo = if spot_tap { tnf * spot_lo_ratio } else { tnf };
                     clean_hi += w * (det.tile_fv_hi[ti] - tnf);
-                    clean_lo += w * (det.tile_fv_lo[ti] - tnf);
+                    clean_lo += w * (det.tile_fv_lo[ti] - tnf_lo);
                     clean_nf += w * tnf;
                     clean_w += w;
                 }
@@ -918,7 +1002,8 @@ impl BayesAfController {
             // Keep a constant full-ROI spatial integration domain across `z` so sharpening a single
             // bright tile past `SPECULAR_TILE_CLIP_GATE` (or crossing an H/V SNR threshold) never
             // introduces a mid-sweep step discontinuity; drop saturated tiles only on genuinely
-            // blown-out frames (`clipped_fraction >= 0.42`).
+            // blown-out frames (`clipped_fraction >= 0.42`). Under `RoiPriority::SpotTap`, use the
+            // constant 9-tile center-weighted sum below `0.42` clip (leaving `AutoArea` untouched).
             if self.cfg.levers.lorentz_dfd_cdaf
                 && clipped_cnt > 0
                 && det.clipped_fraction >= 0.42
@@ -928,6 +1013,14 @@ impl BayesAfController {
                 let sl = (clean_lo / clean_w) * luma_sq;
                 let cnf = (clean_nf / clean_w).max(1e-12);
                 let scale = (9.0 / ((9 - clipped_cnt).max(1) as f64)).sqrt();
+                let sdh = (det.noise_sd_hi_est.max(0.02 * cnf) * scale * luma_sq).max(1e-12);
+                let sdl = (det.noise_sd_lo_est.max(0.03 * cnf) * scale * luma_sq).max(1e-12);
+                (sh, sdh, sl, sdl, true, t_sig, t_sd, t_clip)
+            } else if self.cfg.levers.lorentz_dfd_cdaf && spot_tap && spot_w > 1.2 {
+                let sh = (spot_hi / spot_w) * luma_sq;
+                let sl = (spot_lo / spot_w) * luma_sq;
+                let cnf = (spot_nf / spot_w).max(1e-12);
+                let scale = (9.0 * spot_w2 / (spot_w * spot_w)).sqrt();
                 let sdh = (det.noise_sd_hi_est.max(0.02 * cnf) * scale * luma_sq).max(1e-12);
                 let sdl = (det.noise_sd_lo_est.max(0.03 * cnf) * scale * luma_sq).max(1e-12);
                 (sh, sdh, sl, sdl, true, t_sig, t_sd, t_clip)
@@ -1108,7 +1201,8 @@ impl BayesAfController {
 
         // Multi-zone per-tile foreground peak check: if >= 2 center/cardinal unclipped tiles have
         // an interior peak strictly closer (larger z) than the global peak, select the foreground peak!
-        if self.cfg.levers.multizone_foreground && self.cdaf_hist[0].has_tiles {
+        // Disabled under `RoiPriority::SpotTap` so edge foreground tiles never hijack a bg tap.
+        if self.auto_foreground_enabled() && self.cdaf_hist[0].has_tiles {
             if let Some((fz, fs, fp)) = self.find_tiled_cdaf_foreground_peak(idx) {
                 let last_fl = self.cdaf_hist[self.cdaf_len - 1].flank;
                 return Some(Self::peak_flank_tuple(fz, fs, fp, last_fl));
@@ -1291,8 +1385,13 @@ impl BayesAfController {
         {
             return None;
         }
-        // Foreground-still-rising guard (`multizone_foreground`).
-        if self.cfg.levers.multizone_foreground && pk.has_tiles {
+        // Under `RoiPriority::SpotTap`, reject a hollow peripheral-corner peak where center tile 4
+        // (unclipped) sits far below the corner tiles that generated the pooled contrast crest.
+        if self.is_hollow_spot_peripheral_peak(pk) {
+            return None;
+        }
+        // Foreground-still-rising guard (`multizone_foreground`, disabled for `SpotTap`).
+        if self.auto_foreground_enabled() && pk.has_tiles {
             let rightmost = &self.cdaf_hist[idx[idx.len() - 1]];
             if rightmost.has_tiles
                 && rightmost.z_um > pk.z_um + 0.5 * pk.w_hi_um
@@ -1563,7 +1662,19 @@ impl BayesAfController {
             };
             let sig = (z.sigma_um / (clip_w_fac * pkr_fac).sqrt()).clamp(1.2, 650.0);
             let zi = (z.zone_id as usize).min(MAX_ZONE_TILES - 1);
-            let cent = if zones.len() == MAX_ZONE_TILES {
+            let spot_tap = matches!(self.roi_priority, RoiPriority::SpotTap);
+            let cent = if spot_tap {
+                let rw = if z.roi_weight.is_finite() {
+                    z.roi_weight.clamp(0.12, 1.0)
+                } else {
+                    0.5
+                };
+                if zones.len() == MAX_ZONE_TILES {
+                    SPOT_TAP_CENTRALITY[zi] * rw * rw
+                } else {
+                    rw * rw
+                }
+            } else if zones.len() == MAX_ZONE_TILES {
                 ZONE_CENTRALITY[zi]
             } else {
                 z.roi_weight.clamp(0.35, 1.0)
@@ -1576,7 +1687,11 @@ impl BayesAfController {
                 centrality: cent,
                 snr,
                 pkr,
-                zone_idx: (idx.min(8)) as u8,
+                zone_idx: if spot_tap && zones.len() == MAX_ZONE_TILES {
+                    zi as u8
+                } else {
+                    (idx.min(8)) as u8
+                },
             };
             n += 1;
         }
@@ -1602,6 +1717,29 @@ impl BayesAfController {
 
         // Cluster zones into depth layers to reject isolated Barankin outliers AND separate
         // foreground subject layers from higher-contrast far-background distractor layers.
+        // Under `RoiPriority::SpotTap`, anchor clustering on the clean tapped center zone so
+        // sharper peripheral edge foreground tiles never hijack a center-on-background tap, while
+        // keeping default `RoiPriority::AutoArea` literally byte-identical.
+        let spot_anchor = if matches!(self.roi_priority, RoiPriority::SpotTap) {
+            let mut best_c = None;
+            for (k, mk) in meas[..n].iter().enumerate() {
+                if mk.snr < 2.4 || mk.pkr < 0.28 {
+                    continue;
+                }
+                let is_3x3_center = zones.len() == MAX_ZONE_TILES && mk.zone_idx == 4;
+                let score = if is_3x3_center {
+                    mk.centrality + 1.0
+                } else {
+                    mk.centrality
+                };
+                if best_c.is_none_or(|(_, bs)| score > bs) {
+                    best_c = Some((k, score));
+                }
+            }
+            best_c.map(|(k, _)| k)
+        } else {
+            None
+        };
         let mut best_w = 0.0f64;
         let mut best_mask = 0u16;
         for i in 0..n {
@@ -1616,8 +1754,13 @@ impl BayesAfController {
                     sw += mj.weight;
                 }
             }
-            if sw > best_w {
-                best_w = sw;
+            let rank_w = if spot_anchor.is_some_and(|ak| ((m >> ak) & 1) != 0) {
+                2.5 * sw
+            } else {
+                sw
+            };
+            if rank_w > best_w {
+                best_w = rank_w;
                 best_mask = m;
             }
         }
@@ -1634,7 +1777,7 @@ impl BayesAfController {
         }
 
         let sec_est = (1.0 - dom_pkr).clamp(0.0, 1.0);
-        if !self.cfg.levers.multizone_foreground {
+        if !self.auto_foreground_enabled() {
             return PhaseExtract {
                 valid: true,
                 defocus_um: dom_dz,
@@ -2018,6 +2161,40 @@ impl BayesAfController {
             }
         }
 
+        // Under `RoiPriority::SpotTap`, if the initial sweep arm just passed a rejected hollow
+        // corner-only crest on one side of `first_z`, reverse immediately to probe the unvisited
+        // side of `first_z` instead of sweeping the rest of that arm away from target.
+        if !rev_once && best_k + 1 < m {
+            let pk = self.cdaf_hist[best_k];
+            let first_z = self.cdaf_hist[0].z_um;
+            let unvisited_opp = (dir == MotorDir::Near
+                && pk.z_um > first_z
+                && min_z >= first_z - 0.5 * s0
+                && first_z > z_min + s0)
+                || (dir == MotorDir::Far
+                    && pk.z_um < first_z
+                    && max_z <= first_z + 0.5 * s0
+                    && first_z < z_soft - s0);
+            if unvisited_opp
+                && last.sig_hi < 0.65 * pk.sig_hi
+                && self.is_hollow_spot_peripheral_peak(&pk)
+            {
+                let opp = if dir == MotorDir::Near {
+                    MotorDir::Far
+                } else {
+                    MotorDir::Near
+                };
+                let alt = (first_z + f64::from(opp.sign()) * s0).clamp(z_min, z_soft);
+                if (alt - first_z).abs() >= 2.2 * self.um_per_step {
+                    self.phase = SearchPhase::FlybySweep {
+                        dir: opp,
+                        reversed_once: true,
+                    };
+                    return alt;
+                }
+            }
+        }
+
         let hi_bound = if (dir == MotorDir::Near && rising_now)
             || (rev_once && dir == MotorDir::Near && min_z <= z_min + 0.8 * s0 && net < 4.2 * esd)
         {
@@ -2291,12 +2468,57 @@ impl BayesAfController {
         {
             return true;
         }
+        // In bright/indoor light (`EV >= 3.5`) with the ROI inside active PDAF coverage, if >= 4
+        // distinct poses confirm flat, non-rising noise-only contrast AND zero phase hits (blank
+        // sky or featureless wall), abort cleanly to `SnapFallback` rather than racking ~2,800 µm
+        // across the stroke. Excluded for dim light (`EV < 3.5`), outer-37% phase-blind ROIs, and
+        // pure-CDAF bodies (`PhaseDetectSpec::None`) so close-up/dim CDAF sweeps never abort early.
+        if self.bright_in_pdaf_cov
+            && ev >= 3.5
+            && self.cdaf_len >= 4
+            && max_hi_snr < 2.25
+            && max_lo_snr < 2.35
+            && s.peak_llr_nats < 1.30
+        {
+            let hist = &self.cdaf_hist[..self.cdaf_len];
+            let (mut z_lo, mut z_hi) = (hist[0].z_um, hist[0].z_um);
+            let (mut hi_min, mut hi_max) = (hist[0], hist[0]);
+            let (mut lo_min, mut lo_max) = (hist[0], hist[0]);
+            for &r in &hist[1..] {
+                z_lo = z_lo.min(r.z_um);
+                z_hi = z_hi.max(r.z_um);
+                if r.sig_hi < hi_min.sig_hi {
+                    hi_min = r;
+                }
+                if r.sig_hi > hi_max.sig_hi {
+                    hi_max = r;
+                }
+                if r.sig_lo < lo_min.sig_lo {
+                    lo_min = r;
+                }
+                if r.sig_lo > lo_max.sig_lo {
+                    lo_max = r;
+                }
+            }
+            let hi_mod =
+                (hi_max.sig_hi - hi_min.sig_hi) / hi_max.sd_hi.hypot(hi_min.sd_hi).max(1e-12);
+            let lo_mod =
+                (lo_max.sig_lo - lo_min.sig_lo) / lo_max.sd_lo.hypot(lo_min.sd_lo).max(1e-12);
+            let last = hist[self.cdaf_len - 1];
+            let prev = hist[self.cdaf_len - 2];
+            let rising_tail = (last.sig_lo - prev.sig_lo) > 1.6 * last.sd_lo.hypot(prev.sd_lo)
+                || (last.sig_hi - prev.sig_hi) > 1.6 * last.sd_hi.hypot(prev.sd_hi);
+            if (z_hi - z_lo) >= (3.5 * self.r_crit_um).max(90.0)
+                && !rising_tail
+                && hi_mod < 2.8
+                && lo_mod < 2.8
+            {
+                return true;
+            }
+        }
         // At any EV, if we have sampled >= 8 poses spanning the stroke and contrast never rose above
         // noise, abort cleanly rather than false-locking on white noise.
-        if self.cdaf_len >= 8 && max_hi_snr < 2.4 && max_lo_snr < 2.5 && s.peak_llr_nats < 1.4 {
-            return true;
-        }
-        false
+        self.cdaf_len >= 8 && max_hi_snr < 2.4 && max_lo_snr < 2.5 && s.peak_llr_nats < 1.4
     }
 }
 
@@ -2437,6 +2659,17 @@ impl BayesAfController {
             return None;
         }
         let hi_peak = b.sig_hi > 0.55 * b.sig_lo.max(1e-9) && b_snr_hi >= 8.0;
+        let spot_tap = matches!(self.roi_priority, RoiPriority::SpotTap);
+        let two_sided_b = !spot_tap || {
+            let has_lower = self.cdaf_hist[..n]
+                .iter()
+                .any(|r| r.z_um < b.z_um - 0.85 * self.um_per_step);
+            let has_higher = self.cdaf_hist[..n]
+                .iter()
+                .any(|r| r.z_um > b.z_um + 0.85 * self.um_per_step);
+            (has_lower || b.z_um <= z_min + 1.1 * self.um_per_step)
+                && (has_higher || b.z_um >= z_max - 1.1 * self.um_per_step)
+        };
         let mut best: Option<(f64, f64, bool, i8)> = None;
         for j in 0..n {
             if j == best_i {
@@ -2452,14 +2685,32 @@ impl BayesAfController {
             let dz = b.z_um - o.z_um;
             let sep = dz.abs();
             let o_snr_hi = o.sig_hi / o.sd_hi.max(1e-9);
-            if b_snr_hi >= 7.0 && o_snr_hi >= 4.8 && sep >= 0.28 * w_hi && sep <= 3.5 * w_hi {
+            // Reject flat zero-slope far-tail pedestal pairs (`b.sig_hi == o.sig_hi` with low
+            // `hi/lo` ratio) without discarding symmetric crest-straddling pairs.
+            let hi_flat_pedestal = !hi_peak && (b.sig_hi - o.sig_hi) < 1.2 * b.sd_hi.hypot(o.sd_hi);
+            if !hi_flat_pedestal
+                && b_snr_hi >= 7.0
+                && o_snr_hi >= 4.8
+                && sep >= 0.28 * w_hi
+                && sep <= 3.5 * w_hi
+            {
                 let ratio = (b.sig_hi / o.sig_hi).ln();
-                let zh = 0.5 * (b.z_um + o.z_um) + (w_hi * w_hi / dz) * ratio;
+                let mid = 0.5 * (b.z_um + o.z_um);
+                let zh = mid + (w_hi * w_hi / dz) * ratio;
                 if zh.is_finite() && zh >= z_min - 0.5 * w_hi && zh <= z_max + 0.5 * w_hi {
                     // Residual flicker after luma normalization is `< 0.7%`; propagate exact Cramér-Rao sd.
                     let rel_sd = (1.0 / b_snr_hi).hypot(1.0 / o_snr_hi).hypot(0.010);
-                    let zs = ((w_hi * w_hi / sep) * rel_sd).hypot(lash_pen).max(0.7);
-                    let ok_hi = hi_peak && same_flank;
+                    let width_pen = if two_sided_b {
+                        0.0
+                    } else {
+                        0.35 * (zh - mid).abs()
+                    };
+                    let zs = ((w_hi * w_hi / sep) * rel_sd)
+                        .hypot(lash_pen)
+                        .hypot(width_pen)
+                        .max(0.7);
+                    let ok_hi =
+                        hi_peak && same_flank && (two_sided_b || b.sig_hi <= 1.22 * o.sig_hi);
                     if best
                         .is_none_or(|(_, bs, bhi, _)| (ok_hi && !bhi) || (ok_hi == bhi && zs < bs))
                     {
@@ -2468,7 +2719,9 @@ impl BayesAfController {
                 }
             } else if b_snr_lo >= 5.5 && sep >= 0.22 * w_lo && sep <= 3.5 * w_lo {
                 let o_snr_lo = o.sig_lo / o.sd_lo.max(1e-9);
-                if o_snr_lo >= 4.2 {
+                let lo_flat_pedestal = (b.sig_lo - o.sig_lo) < 1.8 * b.sd_lo.hypot(o.sd_lo)
+                    && b.sig_hi < 0.50 * b.sig_lo;
+                if o_snr_lo >= 4.2 && !lo_flat_pedestal {
                     let ratio = (b.sig_lo / o.sig_lo).ln();
                     let zh = 0.5 * (b.z_um + o.z_um) + (w_lo * w_lo / dz) * ratio;
                     if zh.is_finite() && zh >= z_min - 0.5 * w_lo && zh <= z_max + 0.5 * w_lo {
@@ -2497,7 +2750,17 @@ impl BayesAfController {
         let last = self.cdaf_hist[self.cdaf_len - 1];
         let w_lo = last.w_lo_um.max(36.0);
         let snr_lo = last.sig_lo / last.sd_lo.max(1e-9);
-        if snr_lo >= 5.5 {
+        // Check if a neighboring pose already confirmed a flat pedestal (e.g. far Gaussian tail
+        // with small non-zero background offset): skip tiny local steps and sweep into the peak!
+        let local_pedestal_flat = self.cdaf_len >= 2
+            && self.cdaf_hist[..self.cdaf_len - 1].iter().any(|rec| {
+                let sep = (last.z_um - rec.z_um).abs();
+                sep >= 0.20 * w_lo
+                    && sep <= 1.50 * w_lo
+                    && (last.sig_lo - rec.sig_lo).abs() < 2.2 * last.sd_lo.hypot(rec.sd_lo)
+                    && (last.sig_hi - rec.sig_hi).abs() < 2.2 * last.sd_hi.hypot(rec.sd_hi)
+            });
+        if snr_lo >= 5.5 && !local_pedestal_flat {
             let step = (0.82 * w_lo).max(2.0 * self.um_per_step);
             let fwd = cur_z_um + step;
             if fwd <= z_max && !self.visited_within(fwd, 0.30 * w_lo) {
@@ -2508,9 +2771,23 @@ impl BayesAfController {
                 return bwd;
             }
         }
+        // When every sample so far is pure low-SNR noise in bright/indoor light inside active PDAF
+        // coverage (yet zero phase hits), use a bounded local probe stride first so blank sky and
+        // flat walls abort cleanly within a few hundred µm instead of racking ~2,800 µm, while
+        // outer-37% phase-blind ROIs, dim scenes, and CDAF-only bodies keep the full `2.85 * w_lo`
+        // wide-basin capture stride across the stroke.
+        let all_noise_so_far = self.bright_in_pdaf_cov
+            && self.cdaf_len <= 3
+            && self.cdaf_hist[..self.cdaf_len].iter().all(|r| {
+                r.sig_hi < 2.25 * r.sd_hi.max(1e-9) && r.sig_lo < 2.35 * r.sd_lo.max(1e-9)
+            });
         // Wide-basin capture sweep (`2.85 * w_lo` guarantees >= 1 sample inside `±1.425 * w_lo`,
         // where `exp(-0.5 * 1.425^2) = 0.36` of peak amplitude, covering full stroke in <= 8 frames).
-        let stride = (2.85 * w_lo).max(3.0 * self.um_per_step);
+        let stride = if all_noise_so_far {
+            (1.25 * w_lo).min(170.0).max(3.0 * self.um_per_step)
+        } else {
+            (2.85 * w_lo).max(3.0 * self.um_per_step)
+        };
         let dir = match self.phase {
             SearchPhase::FlybySweep { dir, .. } => dir,
             _ => {
@@ -2552,6 +2829,88 @@ impl BayesAfController {
         } else {
             (lo_v - stride).max(z_min)
         }
+    }
+
+    /// Selects an unvisited flanking verification pose closing a two-sided 3-point bracket around
+    /// the strongest observed CDAF sample whenever a nominal DfD/EIG target quantizes to the
+    /// already-commanded pulse before lock confidence is satisfied (prevents premature frame-4/5
+    /// `SnapFallback` on clean textured CDAF-only taps).
+    pub(super) fn choose_cdaf_flanking_probe(&self, cur_z_um: f64) -> Option<f64> {
+        if self.cdaf_len == 0 {
+            return None;
+        }
+        let z_min = self.posterior.z_min_um();
+        let z_max = self.posterior.z_max_um();
+        let mut best = self.cdaf_hist[0];
+        let mut min_z = best.z_um;
+        let mut max_z = best.z_um;
+        for &r in &self.cdaf_hist[1..self.cdaf_len] {
+            if r.sig_hi + 0.45 * r.sig_lo > best.sig_hi + 0.45 * best.sig_lo {
+                best = r;
+            }
+            min_z = min_z.min(r.z_um);
+            max_z = max_z.max(r.z_um);
+        }
+        if best.sig_hi < 3.2 * best.sd_hi.max(1e-9) && best.sig_lo < 3.8 * best.sd_lo.max(1e-9) {
+            return None;
+        }
+        let flank = (1.6 * self.r_crit_um)
+            .max(0.65 * best.w_hi_um)
+            .max(2.0 * self.um_per_step);
+        let tol = (0.85 * self.um_per_step).max(0.28 * flank);
+        let has_left = self.cdaf_hist[..self.cdaf_len]
+            .iter()
+            .any(|r| r.z_um < best.z_um - tol);
+        let has_right = self.cdaf_hist[..self.cdaf_len]
+            .iter()
+            .any(|r| r.z_um > best.z_um + tol);
+        let left_cand = (best.z_um - flank).max(z_min);
+        let right_cand = (best.z_um + flank).min(z_max);
+        let mut near_l = z_min;
+        let mut near_l_v = 0.0_f64;
+        let mut near_r = z_max;
+        let mut near_r_v = 0.0_f64;
+        for &r in &self.cdaf_hist[..self.cdaf_len] {
+            if r.z_um < best.z_um - 0.85 * self.um_per_step && r.z_um >= near_l {
+                near_l = r.z_um;
+                near_l_v = r.sig_hi + 0.35 * r.sig_lo;
+            }
+            if r.z_um > best.z_um + 0.85 * self.um_per_step && r.z_um <= near_r {
+                near_r = r.z_um;
+                near_r_v = r.sig_hi + 0.35 * r.sig_lo;
+            }
+        }
+        let (mid_1, mid_2) = if near_l_v >= near_r_v {
+            (0.5 * (best.z_um + near_l), 0.5 * (best.z_um + near_r))
+        } else {
+            (0.5 * (best.z_um + near_r), 0.5 * (best.z_um + near_l))
+        };
+        // Prefer the open unbracketed side of `best.z_um` first, then bisect the sharper shoulder!
+        let cands = if !has_left && has_right {
+            [
+                left_cand,
+                z_min,
+                mid_1,
+                right_cand,
+                mid_2,
+                (max_z + 2.2 * best.w_lo_um.max(36.0)).min(z_max),
+                (min_z - 2.2 * best.w_lo_um.max(36.0)).max(z_min),
+            ]
+        } else {
+            [
+                right_cand,
+                left_cand,
+                mid_1,
+                mid_2,
+                z_min,
+                (max_z + 2.2 * best.w_lo_um.max(36.0)).min(z_max),
+                (min_z - 2.2 * best.w_lo_um.max(36.0)).max(z_min),
+            ]
+        };
+        let min_step = (1.15 * self.um_per_step).max(0.22 * flank);
+        cands.into_iter().find(|&c| {
+            (c - cur_z_um).abs() >= 0.85 * self.um_per_step && !self.visited_within(c, min_step)
+        })
     }
 }
 
@@ -2622,6 +2981,14 @@ impl AfController for BayesAfController {
         let has_pd = self.profile.phase_detect().is_present()
             && obs.pdaf_zones.iter().any(|z| z.in_pdaf_region);
         self.roi_no_pdaf = !has_pd;
+        self.bright_in_pdaf_cov = obs.ev.is_finite()
+            && obs.ev >= 3.5
+            && !self.macro_mode
+            && self.profile.phase_detect().array().is_some_and(|arr| {
+                obs.roi_norm[0].is_finite()
+                    && obs.roi_norm[1].is_finite()
+                    && arr.contains_normalized(obs.roi_norm[0], obs.roi_norm[1])
+            });
         let k_pd = self
             .profile
             .phase_detect()
@@ -3047,24 +3414,31 @@ impl AfController for BayesAfController {
             } else {
                 32.0
             };
+            let plus = zp + 0.65 * w_hi;
+            let minus = (zp - 0.65 * w_hi).max(self.posterior.z_min_um());
             if !self.visited_within(zp, 0.35 * w_hi) {
                 zp
-            } else if !hi_confirmed || !self.visited_within(zp + 0.65 * w_hi, 0.30 * w_hi) {
-                let plus = zp + 0.65 * w_hi;
-                if plus <= self.posterior.z_max_um() {
+            } else if !hi_confirmed || !self.visited_within(plus, 0.30 * w_hi) {
+                if plus <= self.posterior.z_max_um() && !self.visited_within(plus, 0.30 * w_hi) {
                     plus
+                } else if !self.visited_within(minus, 0.30 * w_hi) {
+                    minus
                 } else {
-                    (zp - 0.65 * w_hi).max(self.posterior.z_min_um())
+                    self.choose_cdaf_flanking_probe(cur_z)
+                        .unwrap_or_else(|| self.choose_profile_cdaf_probe(cur_z, &s))
                 }
+            } else if !self.visited_within(minus, 0.30 * w_hi) {
+                minus
             } else {
-                (zp - 0.65 * w_hi).max(self.posterior.z_min_um())
+                self.choose_cdaf_flanking_probe(cur_z)
+                    .unwrap_or_else(|| self.choose_profile_cdaf_probe(cur_z, &s))
             }
         } else {
             self.choose_profile_cdaf_probe(cur_z, &s)
         };
         let seat_cdaf =
             self.lash_nom() > 0 && cdaf_dfd.is_some() && (next_z < cur_z || self.seated_flank <= 0);
-        let (via, tgt) = self.plan_move_to_z(next_z, seat_cdaf);
+        let (mut via, mut tgt) = self.plan_move_to_z(next_z, seat_cdaf);
         let scan_pps = if self.cfg.levers.eig_flyby_schedule && !self.cfg.low_power {
             max_pps
         } else {
@@ -3075,7 +3449,19 @@ impl AfController for BayesAfController {
             if s.peak_llr_nats >= min_llr && s.mass_outside_fl <= p_fl_max {
                 return AfCommand::Finish(AfStatus::Locked);
             }
-            return AfCommand::Finish(AfStatus::SnapFallback);
+            if obs.timestamp_ms + 1.5 * obs.frame_dt_ms < cam_budget_ms && self.step_idx < 30 {
+                if let Some(fz) = self.choose_cdaf_flanking_probe(cur_z) {
+                    let seat_fl = self.lash_nom() > 0 && (fz < cur_z || self.seated_flank <= 0);
+                    let (fv, ft) = self.plan_move_to_z(fz, seat_fl);
+                    if fv.is_some() || ft != self.last_cmd_pulse {
+                        via = fv;
+                        tgt = ft;
+                    }
+                }
+            }
+            if via.is_none() && tgt == self.last_cmd_pulse {
+                return AfCommand::Finish(AfStatus::SnapFallback);
+            }
         }
         self.emit_af_move(via, tgt, scan_pps, true)
     }

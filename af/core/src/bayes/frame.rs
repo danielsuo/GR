@@ -128,6 +128,14 @@ impl BayesAfController {
         if fobs.pdaf_enabled && !fobs.obs.pdaf_zones.is_empty() {
             self.roi_no_pdaf = !any_in_box;
         }
+        self.bright_in_pdaf_cov = fobs.obs.ev.is_finite()
+            && fobs.obs.ev >= 3.5
+            && !self.macro_mode
+            && self.profile.phase_detect().array().is_some_and(|arr| {
+                fobs.obs.roi_norm[0].is_finite()
+                    && fobs.obs.roi_norm[1].is_finite()
+                    && arr.contains_normalized(fobs.obs.roi_norm[0], fobs.obs.roi_norm[1])
+            });
 
         // 1. Assimilate dual-band / directional / tiled CDAF observation.
         self.ingest_cdaf(
@@ -523,7 +531,7 @@ impl BayesAfController {
             if let Some(raw_strips) = raw {
                 if raw_strips.stack_n > 0 && raw_strips.in_box_mask != 0 {
                     raw_evaluated = true;
-                    let mode = if self.cfg.levers.multizone_foreground {
+                    let mode = if self.auto_foreground_enabled() {
                         RAW_PYR_FULL
                     } else {
                         RAW_PYR_MULTISCALE
@@ -682,7 +690,7 @@ impl BayesAfController {
             // 3x3 near-cluster detector (`rnear`) instead of single-scale unbinned `zaf_profile`
             // secondary-peak noise in low light.
             let periodic = rper;
-            if rnear && self.cfg.levers.multizone_foreground {
+            if rnear && self.auto_foreground_enabled() {
                 return PhaseExtract {
                     valid: true,
                     defocus_um: rdz,
@@ -1679,7 +1687,7 @@ impl BayesAfController {
         }
         let keep_pdaf = !self.roi_no_pdaf && !horiz_blind && self.phase_misses <= 2 && ev >= 1.5;
         let next_z = self.choose_eig_cdaf_target(cur_z, &s);
-        let (via, tgt) = self.plan_move_to_z(next_z, false);
+        let (mut via, mut tgt) = self.plan_move_to_z(next_z, false);
         let mreq = self.select_readout_mode(ev, keep_pdaf, omega);
         let cur_m = SensorModeRequest::new(fobs.sensor_mode, fobs.svr);
         let opt_m = (mreq.normalized() != cur_m.normalized()).then_some(mreq);
@@ -1697,6 +1705,22 @@ impl BayesAfController {
             self.scan_sps()
         };
         self.slew_count = self.slew_count.saturating_add(1);
+        if via.is_none()
+            && tgt == self.last_cmd_pulse
+            && self.phase_hits == 0
+            && matches!(self.roi_priority, crate::types::RoiPriority::SpotTap)
+            && elapsed + 1.5 * fobs.obs.frame_dt_ms < max_budget_ms
+            && self.step_idx < 28
+        {
+            if let Some(fz) = self.choose_cdaf_flanking_probe(cur_z) {
+                let seat_fl = self.lash_nom() > 0 && (fz < cur_z || self.seated_flank <= 0);
+                let (fv, ft) = self.plan_move_to_z(fz, seat_fl);
+                if fv.is_some() || ft != self.last_cmd_pulse {
+                    via = fv;
+                    tgt = ft;
+                }
+            }
+        }
         if via.is_none() && tgt == self.last_cmd_pulse {
             // Pure-CDAF rail termination without a bracketed crest MUST emit honest `SnapFallback`!
             if self.phase_hits > 0

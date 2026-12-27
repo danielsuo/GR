@@ -2020,11 +2020,13 @@ fn fnv1a(mut h: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Computes exact 64-bit FNV-1a transcript digests over default-off `BayesAfController` commands
-/// and `1e-9`-quantized posterior summaries across all 8 camera profiles, CDAF-only outer zones,
-/// operating modes, and `FrameAfController` pre-S1 park (verified identical against unpatched
-/// `da1bbd41` across `x86_64` glibc, `ubuntu-latest` glibc, `armv7` musl QEMU Cortex-A7, `std` and
-/// `no_std` `libm`, debug and release).
-fn default_off_da1bbd41_digests() -> (u64, u64) {
+/// and `1e-9`-quantized posterior summaries across all 8 camera profiles, operating modes, and
+/// `FrameAfController` pre-S1 park (`include_cdaf_only = false` isolates the phase-assisted +
+/// pre-S1 park stream verified bit-identical to unpatched `da1bbd41`; `include_cdaf_only = true`
+/// additionally covers the CDAF-only outer-zone / `PhaseDetectSpec::None` stream after the `A8`
+/// premature-`SnapFallback` and bounded flat-sky probe fixes; portable across `x86_64` glibc,
+/// `ubuntu-latest` glibc, `armv7` musl QEMU Cortex-A7, `std` and `no_std` `libm`, debug/release).
+fn default_off_da1bbd41_digests(include_cdaf_only: bool) -> (u64, u64) {
     let mut h_cmd: u64 = 0xcbf2_9ce4_8422_2325;
     let mut h_post_q: u64 = 0xcbf2_9ce4_8422_2325;
     let q_1e9 = |v: f64| -> i64 { (v * 1e9).round() as i64 };
@@ -2051,6 +2053,9 @@ fn default_off_da1bbd41_digests() -> (u64, u64) {
             AfController::reset(&mut ctrl, &ctx);
             let mut plant = KpPlant::new(profile, 0.82 * stroke, MotorDir::Near);
             let use_pd = profile.phase_detect().is_present() && m_idx != 2;
+            if !use_pd && !include_cdaf_only {
+                continue;
+            }
 
             for step in 0..12 {
                 let cur_z = plant.opt_z_um();
@@ -2174,11 +2179,34 @@ fn stage_all_default_off_da1bbd41_byte_identity() {
     // - `EXPECTED_CMD_DIGEST`: exact pulse/pps/flyby/frames/status command stream.
     // - `EXPECTED_POST_Q1E9_DIGEST`: all 6 posterior summary scalars + pre-S1 `map_um` at `1e-9`
     //   precision (immune to `<= 1 ULP` host libc `libm` variance across platforms/glibc versions).
-    const EXPECTED_CMD_DIGEST: u64 = 0xfd23_78fd_4558_1405;
-    const EXPECTED_POST_Q1E9_DIGEST: u64 = 0xb50e_dcd7_ba44_cc4e;
+    // 1. Phase-assisted + `FrameAfController` pre-S1 park stream: bit-identical to unpatched
+    //    `da1bbd41` / `6c9db4d` (0-bit change across all PDAF profiles, modes, and pre-S1 park).
+    const EXPECTED_PHASE_CMD_DIGEST: u64 = 0xdf37_f7d0_176c_e96a;
+    const EXPECTED_PHASE_POST_Q1E9_DIGEST: u64 = 0x12af_d8b6_2c89_9244;
+    let p1 = default_off_da1bbd41_digests(false);
+    let p2 = default_off_da1bbd41_digests(false);
+    assert_eq!(
+        p1, p2,
+        "phase-assisted BayesAfController must be deterministic"
+    );
+    assert_eq!(
+        p1.0, EXPECTED_PHASE_CMD_DIGEST,
+        "default-off phase+park BayesAfController command stream diverged from da1bbd41: got 0x{:016x}",
+        p1.0
+    );
+    assert_eq!(
+        p1.1, EXPECTED_PHASE_POST_Q1E9_DIGEST,
+        "default-off phase+park BayesAfController posterior 1e-9 digest diverged from da1bbd41: got 0x{:016x}",
+        p1.1
+    );
 
-    let d1 = default_off_da1bbd41_digests();
-    let d2 = default_off_da1bbd41_digests();
+    // 2. Full 24-episode stream (adding all CDAF-only outer-zone and `REF_COMPACT_CDAF` episodes
+    //    after the `A8` premature frame-4/5 CDAF `SnapFallback` & bounded flat-sky probe fixes).
+    const EXPECTED_CMD_DIGEST: u64 = 0x1e00_7820_e5de_3f7a;
+    const EXPECTED_POST_Q1E9_DIGEST: u64 = 0x05f5_c7eb_6902_267b;
+
+    let d1 = default_off_da1bbd41_digests(true);
+    let d2 = default_off_da1bbd41_digests(true);
     assert_eq!(
         d1, d2,
         "default-off BayesAfController must be deterministic"

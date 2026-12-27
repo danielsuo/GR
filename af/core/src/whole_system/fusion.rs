@@ -1414,11 +1414,85 @@ fn weighted_median(buf: &mut [(f64, f64)], len: usize) -> f64 {
     buf[len - 1].0
 }
 
+/// Common-mode noise-floor-calibrated 1-sigma uncertainty for a reduced contrast band.
+///
+/// Accounts for ROI-wide read-noise floor estimation tolerance and frame-to-frame exposure/shot
+/// fluctuation that does not average down as `1 / sqrt(N_cells)` on uniform flat walls or sky.
+#[inline]
+pub(crate) fn contrast_floor_sd(sig: f64, sd: f64, noise_floor: f64) -> f64 {
+    let s = if sig.is_finite() { sig.max(0.0) } else { 0.0 };
+    let d = if sd.is_finite() { sd.max(0.0) } else { 0.0 };
+    let nf = if noise_floor.is_finite() {
+        noise_floor.max(0.0)
+    } else {
+        0.0
+    };
+    d.hypot(0.65 * nf + 0.035 * s).max(1e-6)
+}
+
+/// Sanitizes an optional normalized user-tap center `[cx, cy]` inside `[0.0, 1.0]^2`.
+#[inline]
+fn sanitize_tap_center(center: [f64; 2]) -> [f64; 2] {
+    let cx = if center[0].is_finite() {
+        center[0].clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let cy = if center[1].is_finite() {
+        center[1].clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    [cx, cy]
+}
+
+/// Smooth isotropic 2D Gaussian user-tap center weight in `[0.12, 1.0]` for cell `idx` on a
+/// `rows × cols` ROI grid (`1.0` everywhere when `tap_center` is `None`, keeping default non-tap
+/// reductions bit-identical).
+#[inline]
+fn tap_center_cell_weight(rows: u8, cols: u8, idx: usize, tap_center: Option<[f64; 2]>) -> f64 {
+    let Some(raw) = tap_center else {
+        return 1.0;
+    };
+    let [cx, cy] = sanitize_tap_center(raw);
+    let cols_u = usize::from(cols.max(1));
+    let r = idx / cols_u;
+    let c = idx % cols_u;
+    let u = (c as f64 + 0.5) / (cols_u as f64);
+    let v = (r as f64 + 0.5) / f64::from(rows.max(1));
+    let dx = 2.0 * (u - cx);
+    let dy = 2.0 * (v - cy);
+    exp_f64(-1.5 * (dx * dx + dy * dy)).clamp(0.12, 1.0)
+}
+
 /// Reduces per-cell phase observations using strict `subject_weight * (1 - obstacle_ignore)`
 /// masking, confidence-weighted outlier trimming, and graceful low-effective-area fallback.
 pub fn reduce_masked_phase(
     mask: &MaskWeights,
     cells: &[PhaseCellObs],
+    cfg: &Stage3FusionConfig,
+) -> MaskedPhaseReduction {
+    reduce_masked_phase_inner(mask, cells, None, cfg)
+}
+
+/// Reduces per-cell phase observations for an explicit user tap, combining strict
+/// `subject_weight * (1 - obstacle_ignore)` masking with smooth Gaussian tap-center weighting
+/// around `tap_center_norm` (`[0.5, 0.5]` for a centered tap box) so peripheral foreground
+/// intrusions near the box edge cannot hijack a center-on-background tap.
+#[must_use]
+pub fn reduce_masked_phase_centered(
+    mask: &MaskWeights,
+    cells: &[PhaseCellObs],
+    tap_center_norm: [f64; 2],
+    cfg: &Stage3FusionConfig,
+) -> MaskedPhaseReduction {
+    reduce_masked_phase_inner(mask, cells, Some(tap_center_norm), cfg)
+}
+
+fn reduce_masked_phase_inner(
+    mask: &MaskWeights,
+    cells: &[PhaseCellObs],
+    tap_center: Option<[f64; 2]>,
     cfg: &Stage3FusionConfig,
 ) -> MaskedPhaseReduction {
     let cfg = cfg.sanitized();
@@ -1483,15 +1557,17 @@ pub fn reduce_masked_phase(
         let pkr_fac = ((c.pkr.max(1.0) - 0.85) / 1.15).clamp(0.25, 1.0);
         let sig = c.sigma_um.clamp(1.0, 50_000.0);
         let qual = conf * hv_fac * clip_fac * pkr_fac;
-        // Weight robust median slightly superlinearly in `mw` so clean interior subject cells
-        // always dominate partial border-bleed coarse tiles.
-        let prec = (mw * qual) / (sig * sig);
+        let cw = tap_center_cell_weight(mask.rows(), mask.cols(), i, tap_center);
+        let ew = mw * cw;
+        // Weight robust median slightly superlinearly in `ew` so clean interior/tap-center cells
+        // always dominate partial border-bleed coarse tiles or peripheral edge intrusions.
+        let prec = (ew * qual) / (sig * sig);
         if !prec.is_finite() || prec <= 0.0 {
             continue;
         }
         d_arr[m] = clamp_ordered(c.defocus_um, -100_000.0, 100_000.0);
         s_arr[m] = sig;
-        mw_arr[m] = mw;
+        mw_arr[m] = if tap_center.is_some() { ew } else { mw };
         conf_arr[m] = qual;
         prec_arr[m] = prec;
         valid_mw_sum += mw;
@@ -1665,6 +1741,29 @@ pub fn reduce_masked_contrast(
     cells: &[ContrastCellObs],
     cfg: &Stage3FusionConfig,
 ) -> MaskedContrastReduction {
+    reduce_masked_contrast_inner(mask, cells, None, cfg)
+}
+
+/// Reduces per-cell multi-band directional contrast for an explicit user tap, combining strict
+/// `subject_weight * (1 - obstacle_ignore)` masking with smooth Gaussian tap-center weighting
+/// around `tap_center_norm` (`[0.5, 0.5]` for a centered tap box) so peripheral foreground
+/// contrast spikes near the ROI edge cannot hijack a center-on-background tap.
+#[must_use]
+pub fn reduce_masked_contrast_centered(
+    mask: &MaskWeights,
+    cells: &[ContrastCellObs],
+    tap_center_norm: [f64; 2],
+    cfg: &Stage3FusionConfig,
+) -> MaskedContrastReduction {
+    reduce_masked_contrast_inner(mask, cells, Some(tap_center_norm), cfg)
+}
+
+fn reduce_masked_contrast_inner(
+    mask: &MaskWeights,
+    cells: &[ContrastCellObs],
+    tap_center: Option<[f64; 2]>,
+    cfg: &Stage3FusionConfig,
+) -> MaskedContrastReduction {
     let cfg = cfg.sanitized();
     let n = mask.cell_count();
     if n == 0 {
@@ -1721,9 +1820,11 @@ pub fn reduce_masked_contrast(
         if !hi.is_finite() || !lo.is_finite() || hi > 1e12 || lo > 1e12 {
             continue;
         }
+        let cw = tap_center_cell_weight(mask.rows(), mask.cols(), i, tap_center);
+        let ew = if tap_center.is_some() { mw * cw } else { mw };
         idxs[m] = i;
-        mw_arr[m] = mw;
-        w_arr[m] = mw * spec_w;
+        mw_arr[m] = ew;
+        w_arr[m] = ew * spec_w;
         hi_arr[m] = hi;
         lo_arr[m] = lo;
         m += 1;
@@ -1758,6 +1859,7 @@ pub fn reduce_masked_contrast(
 
     let mut sum_w = 0.0_f64;
     let mut sum_w2 = 0.0_f64;
+    let mut raw_kept_w = 0.0_f64;
     let mut acc_hi_h = 0.0_f64;
     let mut acc_hi_v = 0.0_f64;
     let mut acc_lo_h = 0.0_f64;
@@ -1769,7 +1871,12 @@ pub fn reduce_masked_contrast(
     let mut kept = 0usize;
 
     for k in 0..m {
-        let is_partial = mw_arr[k] < cfg.contrast_border_trim_max_w;
+        let trim_max_w = if tap_center.is_some() {
+            cfg.contrast_border_trim_max_w.max(0.72)
+        } else {
+            cfg.contrast_border_trim_max_w
+        };
+        let is_partial = mw_arr[k] < trim_max_w;
         if is_partial && (hi_arr[k] > hi_cap || lo_arr[k] > lo_cap) {
             trimmed = trimmed.saturating_add(1);
             continue;
@@ -1778,6 +1885,7 @@ pub fn reduce_masked_contrast(
         let c = &cells[idxs[k]];
         sum_w += w;
         sum_w2 += w * w;
+        raw_kept_w += mask.effective_weight(idxs[k]);
         acc_hi_h += w * c.fv_hi_h.max(0.0);
         acc_hi_v += w * c.fv_hi_v.max(0.0);
         acc_lo_h += w * c.fv_lo_h.max(0.0);
@@ -1804,7 +1912,12 @@ pub fn reduce_masked_contrast(
         0.0
     };
     let area = (sum_w / (n as f64)).clamp(0.0, 1.0);
-    if kept < req_cnt || sum_w < 0.85 * req_sum || n_eff < 1.3 {
+    let support_w = if tap_center.is_some() {
+        raw_kept_w
+    } else {
+        sum_w
+    };
+    if kept < req_cnt || sum_w <= 1e-12 || support_w < 0.85 * req_sum || n_eff < 1.3 {
         return MaskedContrastReduction::invalid(
             MaskSupportStatus::InsufficientEffectiveArea,
             n_eff,
@@ -1893,33 +2006,95 @@ pub fn estimate_two_frame_masked_dfd(
     }
     let max_span = stroke_um.clamp(200.0, 1e7);
 
-    let band_est = |s1: f64, sd1: f64, s2: f64, sd2: f64, w: f64| -> Option<(f64, f64, f64)> {
-        if !s1.is_finite()
-            || !s2.is_finite()
-            || !sd1.is_finite()
-            || !sd2.is_finite()
-            || s1 <= 0.0
-            || s2 <= 0.0
-            || sd1 < 0.0
-            || sd2 < 0.0
-            || s1 > 1e12
-            || s2 > 1e12
-            || sd1 > 1e12
-            || sd2 > 1e12
-        {
+    // Common-mode floor-calibrated change z-score per band (rejects flat-wall read-noise drift).
+    let band_delta_snr =
+        |s1: f64, sd1: f64, nf1: f64, s2: f64, sd2: f64, nf2: f64| -> Option<f64> {
+            if !s1.is_finite()
+                || !s2.is_finite()
+                || !sd1.is_finite()
+                || !sd2.is_finite()
+                || !nf1.is_finite()
+                || !nf2.is_finite()
+                || s1 < 0.0
+                || s2 < 0.0
+                || sd1 < 0.0
+                || sd2 < 0.0
+                || nf1 < 0.0
+                || nf2 < 0.0
+                || s1 > 1e12
+                || s2 > 1e12
+                || sd1 > 1e12
+                || sd2 > 1e12
+                || nf1 > 1e12
+                || nf2 > 1e12
+            {
+                return None;
+            }
+            let f1 = contrast_floor_sd(s1, sd1, nf1);
+            let f2 = contrast_floor_sd(s2, sd2, nf2);
+            Some((s2 - s1) / f1.hypot(f2).max(1e-6))
+        };
+    let d_hi_floor = band_delta_snr(
+        c1.sig_hi,
+        c1.noise_sd_hi,
+        c1.noise_floor_hi,
+        c2.sig_hi,
+        c2.noise_sd_hi,
+        c2.noise_floor_hi,
+    );
+    let d_lo_floor = band_delta_snr(
+        c1.sig_lo,
+        c1.noise_sd_lo,
+        c1.noise_floor_lo,
+        c2.sig_lo,
+        c2.noise_sd_lo,
+        c2.noise_floor_lo,
+    );
+    let dual_coherent = match (d_hi_floor, d_lo_floor) {
+        (Some(dh), Some(dl)) => {
+            dh * dl > 0.0 && dh.abs() >= 1.75 && dl.abs() >= 1.75 && dh.hypot(dl) >= 2.95
+        }
+        _ => false,
+    };
+
+    let band_est = |pair: ((f64, f64, f64), (f64, f64, f64)),
+                    other_d: Option<f64>,
+                    w: f64|
+     -> Option<(f64, f64, f64)> {
+        let ((s1, sd1, nf1), (s2, sd2, nf2)) = pair;
+        let d_snr = band_delta_snr(s1, sd1, nf1, s2, sd2, nf2)?;
+        if s1 <= 0.0 || s2 <= 0.0 {
             return None;
         }
         let min_snr = 2.4;
         if s1 < min_snr * sd1 || s2 < min_snr * sd2 {
             return None;
         }
-        let d_snr = (s2 - s1) / sd1.hypot(sd2).max(1e-6);
-        if d_snr.abs() < 1.35 {
+        // Require real optical contrast above the baseline noise floor on the sharper frame.
+        let (s_max, f_max, nf_max) = if s2 >= s1 {
+            (s2, contrast_floor_sd(s2, sd2, nf2), nf2.max(nf1))
+        } else {
+            (s1, contrast_floor_sd(s1, sd1, nf1), nf1.max(nf2))
+        };
+        if s_max < 3.4 * f_max || (nf_max > 0.0 && s_max < 4.8 * nf_max) {
             return None;
         }
+        let min_d_snr = if dual_coherent { 1.75 } else { 2.75 };
+        if d_snr.abs() < min_d_snr {
+            return None;
+        }
+        // Reject single-band noise spikes when the companion band dropped significantly in the
+        // opposite direction (physical optical defocus moves both frequency bands coherently).
+        if let Some(od) = other_d {
+            if od * d_snr < 0.0 && od.abs() >= 0.90 {
+                return None;
+            }
+        }
+        let f1 = contrast_floor_sd(s1, sd1, nf1);
+        let f2 = contrast_floor_sd(s2, sd2, nf2);
         let lr = ln_f64((s2 / s1).clamp(1e-4, 1e4));
         let offset = clamp_ordered(lr * (w * w) / step, -max_span, max_span);
-        let lr_sd = (sd1 / s1).hypot(sd2 / s2);
+        let lr_sd = (f1 / s1).hypot(f2 / s2);
         // Include width-model uncertainty (`±28%` scene spatial-frequency dispersion).
         let stat_sig = lr_sd * (w * w) / step.abs();
         let model_sig = 0.35 * offset.abs() + 0.25 * w;
@@ -1927,10 +2102,27 @@ pub fn estimate_two_frame_masked_dfd(
         Some((mid + offset, sig, d_snr))
     };
 
-    let hi = band_est(c1.sig_hi, c1.noise_sd_hi, c2.sig_hi, c2.noise_sd_hi, w_hi);
-    let lo = band_est(c1.sig_lo, c1.noise_sd_lo, c2.sig_lo, c2.noise_sd_lo, w_lo);
+    let hi = band_est(
+        (
+            (c1.sig_hi, c1.noise_sd_hi, c1.noise_floor_hi),
+            (c2.sig_hi, c2.noise_sd_hi, c2.noise_floor_hi),
+        ),
+        d_lo_floor,
+        w_hi,
+    );
+    let lo = band_est(
+        (
+            (c1.sig_lo, c1.noise_sd_lo, c1.noise_floor_lo),
+            (c2.sig_lo, c2.noise_sd_lo, c2.noise_floor_lo),
+        ),
+        d_hi_floor,
+        w_lo,
+    );
     let (z_raw, sig, d_snr) = match (hi, lo) {
         (Some((zh, sh, dh)), Some((zl, sl, dl))) => {
+            if dh * dl < 0.0 {
+                return None;
+            }
             let ph = 1.0 / (sh * sh);
             let pl = 1.0 / (sl * sl);
             let z = (ph * zh + pl * zl) / (ph + pl);
@@ -2681,13 +2873,38 @@ pub struct CooperativeFusionOutput {
     pub dfd: Option<MaskedDfdEstimate>,
 }
 
+/// Shared `#![no_std]` dual-band contrast node used by both Stage-3 [`CooperativeOpticalFuser`]
+/// and Stage-4 phase-blind [`super::servo::ContinuousAfServo`] bracketing.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct MaskedCdafNode {
-    z_um: f64,
-    sig_hi: f64,
-    sd_hi: f64,
-    sig_lo: f64,
-    sd_lo: f64,
+pub(super) struct MaskedCdafNode {
+    pub(super) z_um: f64,
+    pub(super) sig_hi: f64,
+    pub(super) sd_hi: f64,
+    pub(super) nf_hi: f64,
+    pub(super) sig_lo: f64,
+    pub(super) sd_lo: f64,
+    pub(super) nf_lo: f64,
+}
+
+impl MaskedCdafNode {
+    #[inline]
+    pub(super) fn eff_sd_hi(self) -> f64 {
+        contrast_floor_sd(self.sig_hi, self.sd_hi, self.nf_hi)
+    }
+
+    #[inline]
+    pub(super) fn eff_sd_lo(self) -> f64 {
+        contrast_floor_sd(self.sig_lo, self.sd_lo, self.nf_lo)
+    }
+
+    #[inline]
+    pub(super) fn has_real_signal(self) -> bool {
+        let hi_ok = self.sig_hi >= 4.6 * self.eff_sd_hi()
+            && (self.nf_hi <= 0.0 || self.sig_hi >= 4.5 * self.nf_hi);
+        let lo_ok = self.sig_lo >= 4.6 * self.eff_sd_lo()
+            && (self.nf_lo <= 0.0 || self.sig_lo >= 4.5 * self.nf_lo);
+        hi_ok || lo_ok
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -2763,8 +2980,12 @@ pub struct CooperativeOpticalFuser {
     direct_phase_ch: Option<(f64, f64, bool)>,
     prev_direct_sample: Option<(f64, f64, f64, i8)>,
     episode_gain_est: f64,
-    /// Current-episode borrowed inner-PDAF channel `(z_um, sigma_um, verified_or_refuted)`.
+    /// Current-episode borrowed inner-PDAF channel `(z_um, sigma_um)` and local contrast/DfD
+    /// corroboration status (blocks premature false lock on mislinked same-color foreground).
     borrowed_ch: Option<(f64, f64)>,
+    borrowed_verified: bool,
+    borrowed_visited: bool,
+    borrowed_approach_sign: i8,
     /// Refuted borrowed plane (`µm`) when post-jump masked subject contrast contradicted it.
     refuted_borrowed_z: Option<f64>,
     /// Periodic-stripe candidate mode (`µm`) visited and refuted by flat masked contrast, plus
@@ -2777,13 +2998,24 @@ pub struct CooperativeOpticalFuser {
     reframe_ch: Option<(f64, f64)>,
     /// Current-episode replaceable wide heavy-tailed size backup `(z_um, sigma_um, conf)`.
     size_ch: Option<(f64, f64, f64)>,
-    /// Current-episode masked 2-frame DfD estimate.
+    /// Current-episode masked 2-frame DfD estimate (non-sticky: cleared on uncorroborated steps
+    /// or stationary staleness; `dfd_support_verified` gates `has_optical_support`).
     dfd_ch: Option<MaskedDfdEstimate>,
+    dfd_support_verified: bool,
+    dfd_stale_frames: u8,
     /// Previous masked contrast frame `(z_um, MaskedContrastReduction)` for 2-frame DfD.
     prev_contrast: Option<(f64, MaskedContrastReduction)>,
     /// Masked through-focus contrast pose table for 3-point Lorentzian peak verification.
     cdaf_nodes: [MaskedCdafNode; MAX_MASKED_CDAF_POSES],
     cdaf_len: usize,
+    /// Latched once `>= 3` contrast probes confirm a flat, zero-modulation region; holds bracket
+    /// dead-still until scene contrast rises genuinely above noise floor (or episode resets).
+    flat_hold_latched: bool,
+    /// Last critical half-DoF (`µm`) observed, for flat-response abstention checks.
+    last_r_crit_um: f64,
+    /// Optional normalized user-tap center `[cx, cy]` in `[0, 1]^2` inside the active mask ROI
+    /// (enables smooth Gaussian center weighting & strict cross-zone tap verification).
+    user_tap_center: Option<[f64; 2]>,
     /// Steady-hold dim-light masked-phase stacker (`K <= 4`).
     dark_stack: DarkPhaseStack,
 }
@@ -2792,6 +3024,8 @@ impl CooperativeOpticalFuser {
     /// Creates a new Stage-3 fuser for `profile` and sanitized `cfg`.
     pub fn new(profile: &CameraProfile, cfg: Stage3FusionConfig) -> Self {
         let stroke = safe_normal_stroke_um(&profile.lens);
+        let n0 = safe_f_number(&profile.lens, profile.lens.min_f_number);
+        let rc0 = safe_critical_half_dof_um(&profile.lens, n0);
         Self {
             profile: *profile,
             cfg: cfg.sanitized(),
@@ -2802,6 +3036,9 @@ impl CooperativeOpticalFuser {
             prev_direct_sample: None,
             episode_gain_est: 1.0,
             borrowed_ch: None,
+            borrowed_verified: false,
+            borrowed_visited: false,
+            borrowed_approach_sign: 0,
             refuted_borrowed_z: None,
             vetoed_mode_z: None,
             last_ambig_modes: [0.0; MAX_PHASE_PEAKS],
@@ -2810,11 +3047,67 @@ impl CooperativeOpticalFuser {
             reframe_ch: None,
             size_ch: None,
             dfd_ch: None,
+            dfd_support_verified: false,
+            dfd_stale_frames: 0,
             prev_contrast: None,
             cdaf_nodes: [MaskedCdafNode::default(); MAX_MASKED_CDAF_POSES],
             cdaf_len: 0,
+            flat_hold_latched: false,
+            last_r_crit_um: rc0,
+            user_tap_center: None,
             dark_stack: DarkPhaseStack::default(),
         }
+    }
+
+    /// Configures user-tap center priority (`Some([cx, cy])` in normalized `[0, 1]^2` ROI
+    /// coordinates, e.g. `Some([0.5, 0.5])` for a centered tap box; `None` restores default
+    /// auto-subject weighting).
+    #[must_use]
+    pub fn with_user_tap(mut self, tap_center_norm: Option<[f64; 2]>) -> Self {
+        self.set_user_tap(tap_center_norm);
+        self
+    }
+
+    /// Sets or clears active user-tap center weighting (`Some([cx, cy])` in `[0, 1]^2`, or `None`
+    /// for default auto-subject fusion). Preserved across [`Self::reset_episode`] and cleared by
+    /// [`Self::reset_all`].
+    #[inline]
+    pub fn set_user_tap(&mut self, tap_center_norm: Option<[f64; 2]>) {
+        let next = tap_center_norm.map(sanitize_tap_center);
+        if next != self.user_tap_center {
+            self.user_tap_center = next;
+            if next.is_some() {
+                self.borrowed_verified = false;
+            }
+        }
+    }
+
+    /// Returns the active normalized user-tap center `[cx, cy]` in `[0, 1]^2`, if set.
+    #[inline]
+    #[must_use]
+    pub const fn user_tap(&self) -> Option<[f64; 2]> {
+        self.user_tap_center
+    }
+
+    /// Returns `true` once the lens has already visited an unverified cross-zone borrowed plane
+    /// (so a local bracket closes both shoulders instead of bouncing back onto `zb`).
+    #[cfg(feature = "alloc")]
+    #[inline]
+    pub(super) const fn borrowed_needs_local_bracket(&self) -> bool {
+        self.borrowed_ch.is_some() && self.borrowed_visited && !self.borrowed_verified
+    }
+
+    /// Returns `true` when recent phase-blind masked-contrast probes confirmed a flat,
+    /// zero-modulation region (blank wall/sky) where further CDAF bracketing should hold still
+    /// and abstain cleanly rather than hunt.
+    #[inline]
+    #[must_use]
+    pub fn low_contrast_abstain(&self) -> bool {
+        self.direct_phase_ch.is_none()
+            && self.borrowed_ch.is_none()
+            && self.reframe_ch.is_none()
+            && !self.dfd_support_verified
+            && (self.flat_hold_latched || self.is_low_contrast_flat(self.last_r_crit_um))
     }
 
     /// Resets per-episode optical channels for a new AF-S cycle while preserving persistent
@@ -2833,6 +3126,9 @@ impl CooperativeOpticalFuser {
         self.prev_direct_sample = None;
         self.episode_gain_est = 1.0;
         self.borrowed_ch = None;
+        self.borrowed_verified = false;
+        self.borrowed_visited = false;
+        self.borrowed_approach_sign = 0;
         self.refuted_borrowed_z = None;
         self.vetoed_mode_z = None;
         self.last_ambig_modes = [0.0; MAX_PHASE_PEAKS];
@@ -2841,8 +3137,11 @@ impl CooperativeOpticalFuser {
         self.reframe_ch = None;
         self.size_ch = None;
         self.dfd_ch = None;
+        self.dfd_support_verified = false;
+        self.dfd_stale_frames = 0;
         self.prev_contrast = None;
         self.cdaf_len = 0;
+        self.flat_hold_latched = false;
         self.dark_stack.clear();
         self.reframe.begin_episode();
     }
@@ -2851,6 +3150,7 @@ impl CooperativeOpticalFuser {
     pub fn reset_all(&mut self) {
         let stroke = safe_normal_stroke_um(&self.profile.lens);
         self.reset_episode(0.0, stroke);
+        self.user_tap_center = None;
         self.reframe.clear();
     }
 
@@ -2903,6 +3203,7 @@ impl CooperativeOpticalFuser {
 
         let n = safe_f_number(&self.profile.lens, inp.aperture_f);
         let r_crit = safe_critical_half_dof_um(&self.profile.lens, n);
+        self.last_r_crit_um = r_crit;
         let r_std = safe_standard_half_dof_um(&self.profile.lens, n);
         let r_fl = (2.2 * r_std).max(2.5 * r_crit);
         let cur_z = clamp_ordered(inp.cur_z_um, self.z_min_um, self.z_max_um);
@@ -2938,14 +3239,20 @@ impl CooperativeOpticalFuser {
             self.direct_phase_ch = None;
             self.prev_direct_sample = None;
             self.borrowed_ch = None;
+            self.borrowed_verified = false;
+            self.borrowed_visited = false;
+            self.borrowed_approach_sign = 0;
             self.refuted_borrowed_z = None;
             self.vetoed_mode_z = None;
             self.last_ambig_modes = [0.0; MAX_PHASE_PEAKS];
             self.last_ambig_count = 0;
             self.escalate_stripe_probe = false;
             self.dfd_ch = None;
+            self.dfd_support_verified = false;
+            self.dfd_stale_frames = 0;
             self.prev_contrast = None;
             self.cdaf_len = 0;
+            self.flat_hold_latched = false;
             self.dark_stack.clear();
         }
         if !omega.is_finite() || omega.abs() > GYRO_PAN_GATE_RAD_S {
@@ -3000,14 +3307,20 @@ impl CooperativeOpticalFuser {
 
         // 3. Mask-filtered multi-band contrast, 2-frame masked blur (DfD), & 3-pt peak check.
         let contrast = match inp.masked_contrast {
-            Some((mask, cells)) => reduce_masked_contrast(mask, cells, &self.cfg),
+            Some((mask, cells)) => {
+                reduce_masked_contrast_inner(mask, cells, self.user_tap_center, &self.cfg)
+            }
             None => empty_contrast,
         };
         let mut contrast_trend: Option<(f64, f64, f64, f64, f64)> = None;
         let mut frame_dfd: Option<MaskedDfdEstimate> = None;
+        let probe_min = (0.8 * r_crit).max(2.0 * ups);
+        let near_borrow_tol = (1.6 * r_crit).max(2.2 * ups);
         if contrast.valid {
+            let mut stepped = false;
             if let Some((pz, pc)) = self.prev_contrast {
-                if (cur_z - pz).abs() >= (0.8 * r_crit).max(2.0 * ups) {
+                if (cur_z - pz).abs() >= probe_min {
+                    stepped = true;
                     contrast_trend = Some((
                         pz,
                         pc.sig_hi + 0.35 * pc.sig_lo,
@@ -3018,31 +3331,101 @@ impl CooperativeOpticalFuser {
                     frame_dfd =
                         estimate_two_frame_masked_dfd(pz, &pc, cur_z, &contrast, n, self.z_max_um);
                     if let Some(d) = frame_dfd {
+                        // Gate `has_optical_support` on genuine above-noise-floor optical contrast
+                        // modulation; clear immediately whenever subsequent steps fail DfD.
+                        let f_hi_max = contrast_floor_sd(
+                            contrast.sig_hi,
+                            contrast.noise_sd_hi,
+                            contrast.noise_floor_hi,
+                        );
+                        let f_hi_prev =
+                            contrast_floor_sd(pc.sig_hi, pc.noise_sd_hi, pc.noise_floor_hi);
+                        let f_lo_max = contrast_floor_sd(
+                            contrast.sig_lo,
+                            contrast.noise_sd_lo,
+                            contrast.noise_floor_lo,
+                        );
+                        let f_lo_prev =
+                            contrast_floor_sd(pc.sig_lo, pc.noise_sd_lo, pc.noise_floor_lo);
+                        let nf_hi_max = contrast.noise_floor_hi.max(pc.noise_floor_hi);
+                        let nf_lo_max = contrast.noise_floor_lo.max(pc.noise_floor_lo);
+                        let hi_peak_ok = (contrast.sig_hi / f_hi_max).max(pc.sig_hi / f_hi_prev)
+                            >= 5.2
+                            && (nf_hi_max <= 0.0
+                                || contrast.sig_hi.max(pc.sig_hi) >= 5.5 * nf_hi_max);
+                        let lo_peak_ok = (contrast.sig_lo / f_lo_max).max(pc.sig_lo / f_lo_prev)
+                            >= 5.2
+                            && (nf_lo_max <= 0.0
+                                || contrast.sig_lo.max(pc.sig_lo) >= 5.5 * nf_lo_max);
                         self.dfd_ch = Some(d);
-                        // Refute an unverified borrowed anchor if local subject contrast fell
-                        // sharply when stepping toward it.
-                        if let Some((bz, bs)) = self.borrowed_ch {
-                            let approached = (bz - cur_z).abs() + r_crit < (bz - pz).abs();
-                            let d_sig = contrast.sig_hi - pc.sig_hi;
-                            let sd = pc.noise_sd_hi.hypot(contrast.noise_sd_hi).max(1e-6);
-                            if approached
-                                && d_sig < -2.5 * sd
-                                && (d.z_est_um - bz).abs() > 2.5 * bs.hypot(d.sigma_um)
-                            {
-                                self.refuted_borrowed_z = Some(bz);
-                                self.borrowed_ch = None;
-                            }
-                        }
+                        self.dfd_support_verified =
+                            (hi_peak_ok || lo_peak_ok) && d.delta_snr >= 2.2;
+                        self.dfd_stale_frames = 0;
+                    } else {
+                        // Non-sticky `dfd_ch`: stepping across poses without significant DfD slope
+                        // immediately expires any prior 2-frame slope cue.
+                        self.dfd_ch = None;
+                        self.dfd_support_verified = false;
+                        self.dfd_stale_frames = 0;
                     }
+
+                    // Corroborate or refute an unverified cross-zone borrowed inner-phase plane
+                    // against local on-target masked contrast & 2-frame DfD (A5).
+                    self.evaluate_borrowed_against_contrast(
+                        (pz, &pc),
+                        (cur_z, &contrast),
+                        frame_dfd,
+                        (r_crit, r_std, near_borrow_tol),
+                        inp.cross_zone_anchors,
+                    );
+                }
+            }
+            if !stepped && self.dfd_ch.is_some() {
+                self.dfd_stale_frames = self.dfd_stale_frames.saturating_add(1);
+                if self.dfd_stale_frames >= 2 {
+                    self.dfd_ch = None;
+                    self.dfd_support_verified = false;
+                    self.dfd_stale_frames = 0;
+                }
+            }
+            if let Some((zb, _)) = self.borrowed_ch {
+                if (cur_z - zb).abs() <= near_borrow_tol {
+                    self.borrowed_visited = true;
                 }
             }
             if self
                 .prev_contrast
-                .is_none_or(|(pz, _)| (cur_z - pz).abs() >= (0.8 * r_crit).max(2.0 * ups))
+                .is_none_or(|(pz, _)| (cur_z - pz).abs() >= probe_min)
             {
                 self.prev_contrast = Some((cur_z, contrast));
             }
             self.record_cdaf_node(cur_z, &contrast, (0.55 * r_crit).max(1.5 * ups));
+            let f_hi_c = contrast_floor_sd(
+                contrast.sig_hi,
+                contrast.noise_sd_hi,
+                contrast.noise_floor_hi,
+            );
+            let f_lo_c = contrast_floor_sd(
+                contrast.sig_lo,
+                contrast.noise_sd_lo,
+                contrast.noise_floor_lo,
+            );
+            let real_scene_tex = (contrast.sig_hi >= 5.2 * f_hi_c
+                && (contrast.noise_floor_hi <= 0.0
+                    || contrast.sig_hi >= 5.2 * contrast.noise_floor_hi))
+                || (contrast.sig_lo >= 5.2 * f_lo_c
+                    && (contrast.noise_floor_lo <= 0.0
+                        || contrast.sig_lo >= 5.2 * contrast.noise_floor_lo));
+            if real_scene_tex {
+                self.flat_hold_latched = false;
+            } else if self.is_low_contrast_flat(r_crit) {
+                self.flat_hold_latched = true;
+            }
+            if self.flat_hold_latched {
+                self.dfd_ch = None;
+                self.dfd_support_verified = false;
+                self.dfd_stale_frames = 0;
+            }
             // Check whether `cur_z` just visited a previously ambiguous stripe candidate mode and
             // found flat low-SNR high-band contrast (refuting that false harmonic immediately), or
             // whether a small probe stayed outside both contrast basins (escalate to mode visit).
@@ -3074,6 +3457,15 @@ impl CooperativeOpticalFuser {
                     self.escalate_stripe_probe = true;
                 }
             }
+        } else if self.dfd_ch.is_some() {
+            // Also age out `dfd_ch` across dropped/invalid contrast frames so a stale 2-frame slope
+            // cue never stays latched indefinitely when contrast disappears.
+            self.dfd_stale_frames = self.dfd_stale_frames.saturating_add(1);
+            if self.dfd_stale_frames >= 2 {
+                self.dfd_ch = None;
+                self.dfd_support_verified = false;
+                self.dfd_stale_frames = 0;
+            }
         }
         let cdaf_peak = self.find_bracketed_contrast_peak(r_crit);
 
@@ -3081,7 +3473,9 @@ impl CooperativeOpticalFuser {
         //    never double-counts `masked_phase` and `multi_peak` on the same frame).
         let phase_red = if self.profile.phase_detect().is_present() {
             match inp.masked_phase {
-                Some((mask, cells)) => reduce_masked_phase(mask, cells, &self.cfg),
+                Some((mask, cells)) => {
+                    reduce_masked_phase_inner(mask, cells, self.user_tap_center, &self.cfg)
+                }
                 None => empty_phase,
             }
         } else {
@@ -3273,7 +3667,7 @@ impl CooperativeOpticalFuser {
         };
         if cz_res.valid {
             if let Some(ref_z) = self.refuted_borrowed_z {
-                if (cz_res.z_est_um - ref_z).abs() <= 2.0 * cz_res.sigma_um.max(r_std) {
+                if (cz_res.z_est_um - ref_z).abs() <= (2.5 * cz_res.sigma_um).max(2.0 * r_std) {
                     cz_res.valid = false;
                     cz_res.rejected_outliers = cz_res
                         .rejected_outliers
@@ -3283,14 +3677,34 @@ impl CooperativeOpticalFuser {
             }
         }
         if cz_res.valid {
+            if let Some((prev_bz, prev_bs)) = self.borrowed_ch {
+                if (cz_res.z_est_um - prev_bz).abs() > 2.2 * prev_bs.max(r_std) {
+                    self.borrowed_verified = false;
+                    self.borrowed_visited = false;
+                    self.borrowed_approach_sign = 0;
+                }
+            } else {
+                self.borrowed_verified = false;
+                self.borrowed_visited =
+                    (cur_z - cz_res.z_est_um).abs() <= near_borrow_tol && contrast.valid;
+                let dz_b = cz_res.z_est_um - cur_z;
+                self.borrowed_approach_sign = if dz_b > 0.5 * r_crit {
+                    1
+                } else if dz_b < -0.5 * r_crit {
+                    -1
+                } else {
+                    0
+                };
+            }
             self.borrowed_ch = Some((cz_res.z_est_um, cz_res.sigma_um));
         }
         // If a verified 3-point local masked contrast peak strongly contradicts an earlier stored
         // borrowed anchor, refute that mislinked background anchor immediately so it cannot linger.
         if let (Some((z_pk, s_pk)), Some((zb, sb))) = (cdaf_peak, self.borrowed_ch) {
             if (zb - z_pk).abs() > 3.0 * s_pk.max(1.0).hypot(sb.max(1.0)) {
-                self.refuted_borrowed_z = Some(zb);
-                self.borrowed_ch = None;
+                self.refute_borrowed(zb);
+            } else if (zb - z_pk).abs() <= 2.0 * s_pk.max(1.0).hypot(sb.max(1.0)) {
+                self.borrowed_verified = true;
             }
         }
 
@@ -3506,16 +3920,25 @@ impl CooperativeOpticalFuser {
                 z_f
             };
             let (p_crit, p_std, p_fl) = calibrated_probs(s_f, c.r_crit, c.r_std, c.r_fl, 0.0);
-            // Allow direct lock when high-confidence borrowed/reframed estimate is already sharp
-            // within DoF (fresh center->edge reframe or high-conf contiguous torso inner phase).
-            let high_conf_cz =
-                src != FusionSource::BorrowedInnerPhase || c.cz_res.confidence >= 0.70;
-            let lock_ok =
-                !huge && high_conf_cz && p_crit >= self.cfg.min_lock_in_dof_prob && p_fl <= 0.08;
+            // Never permit direct green lock on an uncorroborated `BorrowedInnerPhase` (e.g. an
+            // outer-zone 12.5 m background tap with a same-color 1.1–2.1 m inner foreground
+            // anchor): allow it to guide the first jump cleanly (`command_z_um`), and unlock only
+            // once corroborated by same-track `ReframeMemory` or verified local contrast/DfD.
+            let borrow_corroborated = src != FusionSource::BorrowedInnerPhase
+                || self.reframe_ch.is_some()
+                || (self.borrowed_verified && (c.cz_res.confidence >= 0.70 || !c.cz_res.valid));
+            let borrow_opt_support = src != FusionSource::BorrowedInnerPhase
+                || self.reframe_ch.is_some()
+                || self.borrowed_verified
+                || self.user_tap_center.is_none();
+            let lock_ok = !huge
+                && borrow_corroborated
+                && p_crit >= self.cfg.min_lock_in_dof_prob
+                && p_fl <= 0.08;
             return CooperativeFusionOutput {
                 source: src,
                 has_estimate: true,
-                has_optical_support: true,
+                has_optical_support: borrow_opt_support,
                 target_z_um: z_f,
                 command_z_um: cmd_z,
                 sigma_um: s_f,
@@ -3539,7 +3962,8 @@ impl CooperativeOpticalFuser {
         }
 
         // Case E: 2-frame masked blur (DfD) direction & scale (guides short CDAF bracket; waits
-        // for 3-point peak before green lock).
+        // for 3-point peak before green lock, and asserts `has_optical_support` only when backed
+        // by genuine above-noise-floor contrast modulation).
         if let Some(d) = self.dfd_ch {
             let (z_f, s_f, size_used) =
                 blend_optional_size_prior(d.z_est_um, d.sigma_um, self.size_ch);
@@ -3547,7 +3971,7 @@ impl CooperativeOpticalFuser {
             return CooperativeFusionOutput {
                 source: FusionSource::MaskedDfd,
                 has_estimate: true,
-                has_optical_support: true,
+                has_optical_support: self.dfd_support_verified,
                 target_z_um: z_f,
                 command_z_um: clamp_ordered(z_f, self.z_min_um, self.z_max_um),
                 sigma_um: s_f,
@@ -3619,6 +4043,201 @@ impl CooperativeOpticalFuser {
         Self::uninformative_output(c.phase_red, c.contrast, c.cz_res, c.flushed)
     }
 
+    #[inline]
+    fn refute_borrowed(&mut self, zb: f64) {
+        self.refuted_borrowed_z = Some(zb);
+        self.borrowed_ch = None;
+        self.borrowed_verified = false;
+        self.borrowed_visited = false;
+        self.borrowed_approach_sign = 0;
+    }
+
+    /// Evaluates a stored `borrowed_ch` against a real multi-pose masked-contrast transition
+    /// `(pz, pc) -> (cur_z, cur)` and optional 2-frame `frame_dfd` (A5).
+    ///
+    /// Refutes any borrowed plane where stepping toward `zb` reduced contrast, stepping away from
+    /// `zb` increased contrast, `frame_dfd` pointed away from `zb`, or probing around `zb` found a
+    /// flat/out-of-focus tail rather than a crisp focus peak. Corroborates a high-confidence
+    /// contiguous-subject borrow once approaching directly onto `zb` yields a sharp, high-SNR
+    /// high-frequency contrast crest (requiring full two-sided peak bracketing on explicit user
+    /// taps or wider-offset anchors).
+    fn evaluate_borrowed_against_contrast(
+        &mut self,
+        (pz, pc): (f64, &MaskedContrastReduction),
+        (cur_z, cur): (f64, &MaskedContrastReduction),
+        frame_dfd: Option<MaskedDfdEstimate>,
+        (r_crit, r_std, near_tol): (f64, f64, f64),
+        anchors: &[CrossZonePhaseAnchor],
+    ) {
+        let Some((zb, sb)) = self.borrowed_ch else {
+            return;
+        };
+        let d_prev = (zb - pz).abs();
+        let d_cur = (zb - cur_z).abs();
+        let approached = d_cur + 0.75 * r_crit < d_prev;
+        let receded = d_cur > d_prev + 0.75 * r_crit;
+
+        let f_hi = contrast_floor_sd(pc.sig_hi, pc.noise_sd_hi, pc.noise_floor_hi).hypot(
+            contrast_floor_sd(cur.sig_hi, cur.noise_sd_hi, cur.noise_floor_hi),
+        );
+        let f_lo = contrast_floor_sd(pc.sig_lo, pc.noise_sd_lo, pc.noise_floor_lo).hypot(
+            contrast_floor_sd(cur.sig_lo, cur.noise_sd_lo, cur.noise_floor_lo),
+        );
+        let d_hi = cur.sig_hi - pc.sig_hi;
+        let d_lo = cur.sig_lo - pc.sig_lo;
+        let cur_f_hi = contrast_floor_sd(cur.sig_hi, cur.noise_sd_hi, cur.noise_floor_hi);
+        let prev_f_hi = contrast_floor_sd(pc.sig_hi, pc.noise_sd_hi, pc.noise_floor_hi);
+        let cur_hi_snr = cur.sig_hi / cur_f_hi;
+        let prev_hi_snr = pc.sig_hi / prev_f_hi;
+
+        // (a) Moving toward `zb` blurred the tapped patch, or moving away from `zb` sharpened it.
+        let fell_on_approach =
+            approached && (d_hi < -2.0 * f_hi || (cur_hi_snr < 4.5 && d_lo < -1.9 * f_lo));
+        let rose_on_retreat =
+            receded && (d_hi > 2.0 * f_hi || (prev_hi_snr < 4.5 && d_lo > 1.9 * f_lo));
+        if fell_on_approach || rose_on_retreat {
+            self.refute_borrowed(zb);
+            return;
+        }
+
+        // (b) 2-frame masked DfD points strongly away from `zb` (never refuting an unvisited `zb`
+        //     while a coarse long-range DfD slope is still pointing monotonically toward `zb`).
+        if let Some(d) = frame_dfd {
+            let gap = (d.z_est_um - zb).abs();
+            let visited_pair = d_cur <= near_tol || d_prev <= near_tol;
+            let moving_toward_zb = !visited_pair
+                && d.direction_sign != 0
+                && (zb - cur_z) * f64::from(d.direction_sign) > 0.0;
+            let wrong_side_after_visit = visited_pair && gap > (2.4 * r_std).max(1.4 * d.sigma_um);
+            if (!moving_toward_zb && gap > 2.4 * sb.hypot(d.sigma_um)) || wrong_side_after_visit {
+                self.refute_borrowed(zb);
+                return;
+            }
+        }
+
+        // (c) Probed off a previously visited `zb` and found flat response or pure blurred low-freq
+        //     tail at `zb` (no high-frequency contrast peak at the borrowed distance).
+        if self.borrowed_visited && d_prev <= near_tol && receded {
+            let prev_f_lo = contrast_floor_sd(pc.sig_lo, pc.noise_sd_lo, pc.noise_floor_lo);
+            let flat_at_zb = (-d_hi) < 2.2 * f_hi && prev_hi_snr < 4.8;
+            let blurred_tail_at_zb = pc.sig_lo >= 4.5 * prev_f_lo && pc.sig_hi < 0.40 * pc.sig_lo;
+            if flat_at_zb || blurred_tail_at_zb {
+                self.refute_borrowed(zb);
+                return;
+            }
+        }
+
+        // (d) Direct arrival corroboration for a high-confidence, tight-angle contiguous-subject
+        //     cross-zone borrow (disabled on explicit `user_tap`, which waits for two-sided local
+        //     contrast bracketing).
+        if self.user_tap_center.is_none() && approached && d_cur <= r_crit.max(0.6 * near_tol) {
+            let agree_tol = 2.0 * sb.max(r_crit);
+            let tight_high_conf = anchors.iter().take(MAX_CROSS_ZONE_ANCHORS).any(|a| {
+                if !(a.defocus_um.is_finite()
+                    && a.sigma_um.is_finite()
+                    && a.sigma_um > 0.0
+                    && a.same_object_conf.is_finite()
+                    && a.angular_offset_rad.is_finite()
+                    && a.depth_ratio.is_finite()
+                    && (0.25..=4.0).contains(&a.depth_ratio)
+                    && a.same_object_conf >= 0.84
+                    && a.angular_offset_rad.abs() <= 0.09)
+                {
+                    return false;
+                }
+                let z_raw = clamp_ordered(cur_z + a.defocus_um, self.z_min_um, self.z_max_um);
+                project_extension_by_depth_ratio(
+                    &self.profile.lens,
+                    z_raw,
+                    a.depth_ratio,
+                    self.z_max_um,
+                )
+                .is_some_and(|zp| {
+                    (zp - zb).abs() <= agree_tol.max(2.0 * a.sigma_um.min(4.0 * r_crit))
+                })
+            });
+            let sharp_hi_crest = cur_hi_snr >= 10.0
+                && d_hi >= 5.0 * f_hi
+                && cur.sig_hi >= 2.2 * pc.sig_hi.max(prev_f_hi)
+                && cur.sig_hi >= 0.82 * cur.sig_lo.max(1e-9);
+            let dfd_agrees =
+                frame_dfd.is_none_or(|d| (d.z_est_um - zb).abs() <= 1.8 * sb.hypot(d.sigma_um));
+            if tight_high_conf && sharp_hi_crest && dfd_agrees {
+                self.borrowed_verified = true;
+            }
+        }
+    }
+
+    /// Returns `true` when `>= 3` recorded contrast poses across `>= 2.6 * r_crit_um` show a flat,
+    /// non-monotonic, near-noise-floor response (blank wall or featureless sky).
+    fn is_low_contrast_flat(&self, r_crit_um: f64) -> bool {
+        if self.cdaf_len < 3 {
+            return false;
+        }
+        let rc = if r_crit_um.is_finite() {
+            r_crit_um.max(1.0)
+        } else {
+            14.0
+        };
+        let nodes = &self.cdaf_nodes[..self.cdaf_len];
+        let span = (nodes[self.cdaf_len - 1].z_um - nodes[0].z_um).abs();
+        if span < 2.6 * rc || self.find_bracketed_contrast_peak(rc).is_some() {
+            return false;
+        }
+
+        let (mut min_hi, mut max_hi) = (nodes[0], nodes[0]);
+        let (mut min_lo, mut max_lo) = (nodes[0], nodes[0]);
+        let mut max_hi_snr = 0.0_f64;
+        let mut max_lo_snr = 0.0_f64;
+        for &nd in nodes {
+            if nd.sig_hi < min_hi.sig_hi {
+                min_hi = nd;
+            }
+            if nd.sig_hi > max_hi.sig_hi {
+                max_hi = nd;
+            }
+            if nd.sig_lo < min_lo.sig_lo {
+                min_lo = nd;
+            }
+            if nd.sig_lo > max_lo.sig_lo {
+                max_lo = nd;
+            }
+            max_hi_snr = max_hi_snr.max(nd.sig_hi / nd.eff_sd_hi());
+            max_lo_snr = max_lo_snr.max(nd.sig_lo / nd.eff_sd_lo());
+        }
+        let hi_range_snr =
+            (max_hi.sig_hi - min_hi.sig_hi) / max_hi.eff_sd_hi().hypot(min_hi.eff_sd_hi());
+        let lo_range_snr =
+            (max_lo.sig_lo - min_lo.sig_lo) / max_lo.eff_sd_lo().hypot(min_lo.eff_sd_lo());
+        let first = nodes[0];
+        let last = nodes[self.cdaf_len - 1];
+        let mono_hi = nodes.windows(2).all(|w| w[1].sig_hi >= w[0].sig_hi)
+            || nodes.windows(2).all(|w| w[1].sig_hi <= w[0].sig_hi);
+        let mono_lo = nodes.windows(2).all(|w| w[1].sig_lo >= w[0].sig_lo)
+            || nodes.windows(2).all(|w| w[1].sig_lo <= w[0].sig_lo);
+        let end_hi_snr =
+            (last.sig_hi - first.sig_hi).abs() / last.eff_sd_hi().hypot(first.eff_sd_hi());
+        let end_lo_snr =
+            (last.sig_lo - first.sig_lo).abs() / last.eff_sd_lo().hypot(first.eff_sd_lo());
+        if (mono_hi && end_hi_snr >= 2.2) || (mono_lo && end_lo_snr >= 2.2) {
+            return false;
+        }
+        let max_snr = max_hi_snr.max(max_lo_snr);
+        let max_range = hi_range_snr.max(lo_range_snr);
+        let hi_above_floor =
+            max_hi_snr >= 5.0 && (max_hi.nf_hi <= 0.0 || max_hi.sig_hi >= 4.8 * max_hi.nf_hi);
+        let lo_above_floor =
+            max_lo_snr >= 5.0 && (max_lo.nf_lo <= 0.0 || max_lo.sig_lo >= 4.8 * max_lo.nf_lo);
+        let any_real_signal = hi_above_floor || lo_above_floor;
+        if !any_real_signal && max_snr < 3.8 && max_range < 2.5 {
+            return true;
+        }
+        if self.cdaf_len >= 4 && span >= 3.8 * rc && !any_real_signal && max_range < 4.2 {
+            return true;
+        }
+        self.cdaf_len >= 5 && !any_real_signal
+    }
+
     fn record_cdaf_node(&mut self, z_um: f64, c: &MaskedContrastReduction, merge_um: f64) {
         // Merge repeated captures at the same pose (averaging without unbounded proliferation).
         for node in &mut self.cdaf_nodes[..self.cdaf_len] {
@@ -3626,8 +4245,10 @@ impl CooperativeOpticalFuser {
                 node.z_um = 0.5 * (node.z_um + z_um);
                 node.sig_hi = 0.5 * (node.sig_hi + c.sig_hi);
                 node.sd_hi = 0.5 * node.sd_hi.hypot(c.noise_sd_hi);
+                node.nf_hi = 0.5 * (node.nf_hi + c.noise_floor_hi);
                 node.sig_lo = 0.5 * (node.sig_lo + c.sig_lo);
                 node.sd_lo = 0.5 * node.sd_lo.hypot(c.noise_sd_lo);
+                node.nf_lo = 0.5 * (node.nf_lo + c.noise_floor_lo);
                 return;
             }
         }
@@ -3635,8 +4256,10 @@ impl CooperativeOpticalFuser {
             z_um,
             sig_hi: c.sig_hi,
             sd_hi: c.noise_sd_hi,
+            nf_hi: c.noise_floor_hi,
             sig_lo: c.sig_lo,
             sd_lo: c.noise_sd_lo,
+            nf_lo: c.noise_floor_lo,
         };
         if self.cdaf_len < MAX_MASKED_CDAF_POSES {
             self.cdaf_nodes[self.cdaf_len] = fresh;
@@ -3673,7 +4296,9 @@ impl CooperativeOpticalFuser {
     }
 
     /// Proposes the next short masked-contrast probe closing a strict two-sided 3-point bracket
-    /// around the highest observed masked contrast node without boundary oscillation.
+    /// around the highest observed masked contrast node without boundary oscillation or flat-wall
+    /// ping-pong (returns `cur_z_um` clamped to episode bounds once flat low-modulation contrast
+    /// is detected so the lens holds dead-still).
     pub fn next_contrast_bracket_z(
         &self,
         cur_z_um: f64,
@@ -3691,16 +4316,96 @@ impl CooperativeOpticalFuser {
         } else {
             1.0
         };
+        let cur_clamped = clamp_ordered(cur_z_um, self.z_min_um, self.z_max_um);
         let stride = (2.1 * rc).max(2.5 * ups);
         let dir = if preferred_sign >= 0.0 { 1.0 } else { -1.0 };
-        if self.cdaf_len >= 2 {
-            let mut best_i = 0usize;
-            for i in 1..self.cdaf_len {
-                if self.cdaf_nodes[i].sig_hi > self.cdaf_nodes[best_i].sig_hi {
-                    best_i = i;
+
+        // If sitting near an unverified borrowed cross-zone candidate, probe its unvisited flanking
+        // shoulders (`zb + cont * stride` first to avoid reversal, then `zb - cont * stride` to
+        // close a two-sided 3-point bracket — skipping any already-sampled shoulder so starting
+        // near `zb` never ping-pongs `zb <-> zb + stride`).
+        let visit_tol = (0.45 * stride).max(1.2 * ups);
+        if let Some((zb, _)) = self.borrowed_ch.filter(|_| !self.borrowed_verified) {
+            if !self.flat_hold_latched
+                && (cur_clamped - zb).abs() <= (stride + 1.2 * rc).max(3.5 * ups)
+            {
+                let cont = if self.borrowed_approach_sign != 0 {
+                    f64::from(self.borrowed_approach_sign)
+                } else {
+                    dir
+                };
+                let fwd = clamp_ordered(zb + cont * stride, self.z_min_um, self.z_max_um);
+                let bwd = clamp_ordered(zb - cont * stride, self.z_min_um, self.z_max_um);
+                let unvisited = |cand: f64| -> bool {
+                    (cand - cur_clamped).abs() >= 0.85 * ups
+                        && (cand - zb).abs() >= 0.85 * ups
+                        && !self.cdaf_nodes[..self.cdaf_len]
+                            .iter()
+                            .any(|nd| (nd.z_um - cand).abs() <= visit_tol)
+                };
+                if unvisited(fwd) {
+                    return fwd;
+                }
+                if unvisited(bwd) {
+                    return bwd;
                 }
             }
-            let bz = self.cdaf_nodes[best_i].z_um;
+        }
+
+        // Flat zero-modulation hold (A6): stop probing and hold still once `>= 3` poses confirm
+        // blank wall / featureless sky noise (zero back-and-forth ping-pong).
+        if self.flat_hold_latched || self.is_low_contrast_flat(rc) {
+            return cur_clamped;
+        }
+
+        if self.cdaf_len == 2 {
+            // Keep the 3-pose flat-check monotonic in `dir` whenever the two initial samples are
+            // statistically indistinguishable (avoids an unnecessary reversal on blank walls while
+            // still bracketing real peaks immediately).
+            let n0 = self.cdaf_nodes[0];
+            let n1 = self.cdaf_nodes[1];
+            let comb_sd = n0.eff_sd_hi().hypot(n1.eff_sd_hi());
+            if (n1.sig_hi - n0.sig_hi).abs() < 1.8 * comb_sd {
+                let mono = if dir >= 0.0 {
+                    n1.z_um + stride
+                } else {
+                    n0.z_um - stride
+                };
+                if mono >= self.z_min_um && mono <= self.z_max_um {
+                    return mono;
+                }
+            }
+        }
+
+        if self.cdaf_len >= 2 {
+            // Rank nodes by `sig_hi` with low-band tie-breaker when high-band is flat in the far
+            // defocus tail (guides brackets cleanly back from a refuted borrowed foreground plane).
+            let mut best_hi_i = 0usize;
+            let mut min_hi_i = 0usize;
+            let mut best_lo_i = 0usize;
+            for i in 1..self.cdaf_len {
+                if self.cdaf_nodes[i].sig_hi > self.cdaf_nodes[best_hi_i].sig_hi {
+                    best_hi_i = i;
+                }
+                if self.cdaf_nodes[i].sig_hi < self.cdaf_nodes[min_hi_i].sig_hi {
+                    min_hi_i = i;
+                }
+                if self.cdaf_nodes[i].sig_lo > self.cdaf_nodes[best_lo_i].sig_lo {
+                    best_lo_i = i;
+                }
+            }
+            let hi_mod = (self.cdaf_nodes[best_hi_i].sig_hi - self.cdaf_nodes[min_hi_i].sig_hi)
+                / self.cdaf_nodes[best_hi_i]
+                    .eff_sd_hi()
+                    .hypot(self.cdaf_nodes[min_hi_i].eff_sd_hi());
+            let best_lo = self.cdaf_nodes[best_lo_i];
+            let best_i = if hi_mod < 1.8 && best_lo.sig_lo >= 4.5 * best_lo.eff_sd_lo() {
+                best_lo_i
+            } else {
+                best_hi_i
+            };
+            let best = self.cdaf_nodes[best_i];
+            let bz = best.z_um;
             if best_i + 1 == self.cdaf_len && bz + 0.8 * ups < self.z_max_um {
                 return clamp_ordered(bz + stride, self.z_min_um, self.z_max_um);
             }
@@ -3708,33 +4413,43 @@ impl CooperativeOpticalFuser {
                 return clamp_ordered(bz - stride, self.z_min_um, self.z_max_um);
             }
             // Highest is interior: if either side has a wide gap (`> 1.5 * stride`, e.g. from the
-            // initial pre-jump pose), tighten that gap at `bz ± stride`; otherwise widen the
-            // shallower shoulder so noise cannot mask a real peak.
+            // initial pre-jump pose), tighten that gap at `bz ± stride`; otherwise expand one side
+            // monotonically (or hold once `>= 6` poses have still found no significant shoulder).
             if best_i > 0 && best_i + 1 < self.cdaf_len {
                 let left = self.cdaf_nodes[best_i - 1];
                 let right = self.cdaf_nodes[best_i + 1];
                 let span_l = (bz - left.z_um).abs();
                 let span_r = (right.z_um - bz).abs();
-                let dl = self.cdaf_nodes[best_i].sig_hi - left.sig_hi;
-                let dr = self.cdaf_nodes[best_i].sig_hi - right.sig_hi;
-                let sd = self.cdaf_nodes[best_i].sd_hi.max(1e-6);
-                let raw = if span_l > 1.5 * stride && dl > 2.2 * sd && span_l >= span_r {
+                let dl = best.sig_hi - left.sig_hi;
+                let dr = best.sig_hi - right.sig_hi;
+                let sd_l = best.eff_sd_hi().hypot(left.eff_sd_hi());
+                let sd_r = best.eff_sd_hi().hypot(right.eff_sd_hi());
+                if self.cdaf_len >= 6 && dl < 2.2 * sd_l && dr < 2.2 * sd_r {
+                    return cur_clamped;
+                }
+                let raw = if span_l > 1.5 * stride && dl > 2.2 * sd_l && span_l >= span_r {
                     bz - stride.min(0.5 * span_l)
-                } else if span_r > 1.5 * stride && dr > 2.2 * sd {
+                } else if span_r > 1.5 * stride && dr > 2.2 * sd_r {
                     bz + stride.min(0.5 * span_r)
-                } else if dr <= dl {
-                    right.z_um + stride
+                } else if dr <= dl
+                    && self.cdaf_nodes[self.cdaf_len - 1].z_um + 0.8 * ups < self.z_max_um
+                {
+                    self.cdaf_nodes[self.cdaf_len - 1].z_um + stride
+                } else if self.cdaf_nodes[0].z_um - 0.8 * ups > self.z_min_um {
+                    self.cdaf_nodes[0].z_um - stride
+                } else if self.cdaf_nodes[self.cdaf_len - 1].z_um + 0.8 * ups < self.z_max_um {
+                    self.cdaf_nodes[self.cdaf_len - 1].z_um + stride
                 } else {
-                    left.z_um - stride
+                    return cur_clamped;
                 };
                 return clamp_ordered(raw, self.z_min_um, self.z_max_um);
             }
         }
-        let fwd = cur_z_um + dir * stride;
+        let fwd = cur_clamped + dir * stride;
         if fwd >= self.z_min_um && fwd <= self.z_max_um {
             fwd
         } else {
-            clamp_ordered(cur_z_um - dir * stride, self.z_min_um, self.z_max_um)
+            clamp_ordered(cur_clamped - dir * stride, self.z_min_um, self.z_max_um)
         }
     }
 
@@ -3758,10 +4473,36 @@ impl CooperativeOpticalFuser {
         let left = self.cdaf_nodes[best_i - 1];
         let mid = self.cdaf_nodes[best_i];
         let right = self.cdaf_nodes[best_i + 1];
+        // Require a local two-sided shoulder (rejects fitting an asymmetric 3-point curve against
+        // a far pre-jump pose > 6 DoF away before the near flanking shoulder has been sampled).
+        let rc = if r_crit_um.is_finite() && r_crit_um > 0.0 {
+            r_crit_um
+        } else {
+            14.0
+        };
+        let arm_l = (mid.z_um - left.z_um).abs();
+        let arm_r = (right.z_um - mid.z_um).abs();
+        let max_arm = (6.0 * rc).max(2.6 * arm_l.min(arm_r).max(rc));
+        if arm_l > max_arm || arm_r > max_arm {
+            return None;
+        }
         let snr_peak = mid.sig_hi / mid.sd_hi.max(1e-6);
         let drop_l = (mid.sig_hi - left.sig_hi) / mid.sd_hi.hypot(left.sd_hi).max(1e-6);
         let drop_r = (mid.sig_hi - right.sig_hi) / mid.sd_hi.hypot(right.sd_hi).max(1e-6);
         if snr_peak < 5.0 || drop_l < 2.2 || drop_r < 2.2 {
+            return None;
+        }
+        // Reject noise-floor fluctuations on uniform flat walls/sky where `sig_hi` has not risen
+        // meaningfully above the common-mode baseline floor.
+        let mid_eff = mid.eff_sd_hi();
+        let snr_eff = mid.sig_hi / mid_eff;
+        let drop_l_eff = (mid.sig_hi - left.sig_hi) / mid_eff.hypot(left.eff_sd_hi());
+        let drop_r_eff = (mid.sig_hi - right.sig_hi) / mid_eff.hypot(right.eff_sd_hi());
+        if snr_eff < 5.0
+            || (mid.nf_hi > 0.0 && mid.sig_hi < 4.8 * mid.nf_hi)
+            || drop_l_eff < 2.1
+            || drop_r_eff < 2.1
+        {
             return None;
         }
         let floor = mid.sd_hi.max(1e-6);

@@ -29,18 +29,20 @@ use serde::{Deserialize, Serialize};
 
 pub use fusion::{
     estimate_two_frame_masked_dfd, fuse_cross_zone_anchors, reduce_masked_contrast,
-    reduce_masked_phase, resolve_multi_peak_phase, ContrastCellObs, CooperativeFusionInput,
-    CooperativeFusionOutput, CooperativeOpticalFuser, CrossZoneFusionResult, CrossZonePhaseAnchor,
-    FusionSource, MaskSupportStatus, MaskWeights, MaskedContrastReduction, MaskedDfdEstimate,
+    reduce_masked_contrast_centered, reduce_masked_phase, reduce_masked_phase_centered,
+    resolve_multi_peak_phase, ContrastCellObs, CooperativeFusionInput, CooperativeFusionOutput,
+    CooperativeOpticalFuser, CrossZoneFusionResult, CrossZonePhaseAnchor, FusionSource,
+    MaskSupportStatus, MaskWeights, MaskedContrastReduction, MaskedDfdEstimate,
     MaskedPhaseReduction, MultiPeakContext, MultiPeakPhaseObs, MultiPeakResolution, PhaseCellObs,
     PhasePeakCandidate, ReframeMemory, ReframeProjection, SizeDistanceBackup, Stage3FusionConfig,
     MASK_GRID_MAX_CELLS, MASK_GRID_MAX_SIDE, MAX_CROSS_ZONE_ANCHORS, MAX_MASKED_DARK_STACK,
     MAX_PHASE_PEAKS,
 };
 pub use servo::{
-    AfcFrameInput, AfcOpticalObs, AfcState, AfcStepOutput, ContinuousAfConfig, ContinuousAfServo,
-    ContinuousAfStats, FullPressSnapConfig, FullPressSnapInput, FullPressSnapResolver,
-    SnapDecisionKind, SnapFallbackReason, SnapResolution, TrackedSnapEstimate,
+    AfcContrastObs, AfcFrameInput, AfcOpticalObs, AfcState, AfcStepOutput, ContinuousAfConfig,
+    ContinuousAfServo, ContinuousAfStats, FullPressSnapConfig, FullPressSnapInput,
+    FullPressSnapResolver, SnapDecisionKind, SnapFallbackReason, SnapResolution,
+    TrackedSnapEstimate,
 };
 pub use wake_rest::{
     IdlePowerMode, WakeRestConfig, WakeRestDecision, WakeRestEnergyLedger, WakeRestGate,
@@ -325,14 +327,18 @@ mod controller_bridge {
                 // Move toward damped huge-defocus jump, 2-peak disambiguation probe, borrowed/reframe
                 // plane, 2-frame masked DfD estimate, or coarse size-backup first jump (never locking!).
                 let (r_crit, ups) = self.crit_dof_and_step_um();
-                // Once inside the local contrast peak basin on pure CDAF (`>= 2` poses recorded),
-                // close the two-sided 3-point bracket directly instead of bouncing on interior DfD.
-                let cmd_z = if matches!(
+                // Once inside the local contrast peak basin on pure CDAF (or after visiting an
+                // unverified borrowed cross-zone plane), close the two-sided 3-point bracket
+                // directly instead of bouncing on interior DfD or back onto `zb`.
+                let local_bracket_src = matches!(
                     out.source,
                     FusionSource::MaskedContrastPeak
                         | FusionSource::MaskedDfd
                         | FusionSource::SizeBackup
-                ) && fuser.cdaf_pose_count() >= 2
+                ) || (out.source == FusionSource::BorrowedInnerPhase
+                    && fuser.borrowed_needs_local_bracket());
+                let cmd_z = if local_bracket_src
+                    && fuser.cdaf_pose_count() >= 2
                     && (out.command_z_um - cur_z).abs() <= 4.5 * r_crit.max(ups)
                 {
                     let dir_sign = out.dfd.map_or(1.0, |d| f64::from(d.direction_sign));
@@ -364,6 +370,12 @@ mod controller_bridge {
                 {
                     return (AfCommand::Capture { frames: 1 }, out);
                 }
+                // If repeated contrast probes already confirmed a flat zero-modulation region
+                // (e.g. blank wall with a coarse `SizeBackup` prior), abstain cleanly instead of
+                // spinning in zero-delta `Capture { frames: 1 }`.
+                if fuser.low_contrast_abstain() {
+                    return (AfCommand::Finish(AfStatus::SnapFallback), out);
+                }
                 if out.contrast.valid {
                     let dir_sign = out.dfd.map_or(
                         if self.current_seated_flank() < 0 {
@@ -377,6 +389,12 @@ mod controller_bridge {
                     let cmd = self.emit_whole_system_slew(next_z, false, true);
                     return (cmd, out);
                 }
+            }
+
+            // If repeated Stage-3 contrast probes already confirmed a flat zero-modulation region
+            // (blank wall/sky), abstain cleanly without triggering a full-stroke classical sweep.
+            if fuser.low_contrast_abstain() {
+                return (AfCommand::Finish(AfStatus::SnapFallback), out);
             }
 
             // Fallback: substitute mask-filtered CDAF (when valid) into the classical controller
@@ -397,10 +415,21 @@ mod controller_bridge {
             servo: &mut ContinuousAfServo,
             inp: &AfcFrameInput,
         ) -> AfcStepOutput {
+            self.step_continuous_af_with_contrast(servo, inp, None)
+        }
+
+        /// Executes one Stage-4 wobble-free Continuous AF step with an optional phase-blind
+        /// [`AfcContrastObs`] channel, synchronizing profile bounds, slew cap, and KP pose.
+        pub fn step_continuous_af_with_contrast(
+            &mut self,
+            servo: &mut ContinuousAfServo,
+            inp: &AfcFrameInput,
+            contrast: Option<AfcContrastObs>,
+        ) -> AfcStepOutput {
             let (inf_p, ups) = self.calibrated_pose_geometry();
             servo.sync_geometry(inf_p, ups);
             self.sync_pose(inp.commanded_pulse, inp.motor_dir);
-            let out = servo.step(inp);
+            let out = servo.step_with_contrast(inp, contrast);
             match out.command {
                 AfCommand::MoveTo { target_pulse, .. } => {
                     self.commit_planned_move(None, target_pulse);
