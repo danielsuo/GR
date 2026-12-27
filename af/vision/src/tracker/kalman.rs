@@ -770,11 +770,32 @@ impl KalmanBox2D {
                 raw_k_vel as i128
             };
 
+            // Guard against partial-occlusion leading-edge clipping (e.g. a face sliding behind a
+            // vertical pillar, pole, or crossing person): when width drops >= 25% in one step while
+            // height holds within 25% (unlike isotropic depth retreat), the clipped centroid jumps
+            // backward against true motion — preserve `vx_q16_s` instead of reversing it.
+            let clip_hold_x = !mode.non_semantic
+                && mode.fixed_size_q16.is_none()
+                && meas_dt_us <= 200_000
+                && innov_w * 4 <= -prev_w
+                && innov_h * 4 >= -prev_h
+                && self.vx_q16_s != 0
+                && (raw_innov_x > 0) != (self.vx_q16_s > 0);
+            let clip_hold_y = !mode.non_semantic
+                && mode.fixed_size_q16.is_none()
+                && meas_dt_us <= 200_000
+                && innov_h * 4 <= -prev_h
+                && innov_w * 4 >= -prev_w
+                && self.vy_q16_s != 0
+                && (raw_innov_y > 0) != (self.vy_q16_s > 0);
+
             // X-axis velocity update with border-clamp absorption, sub-pixel deadband, and
             // consecutive-sign excitation gating on non-semantic / low-uniqueness updates.
             if clamped_x {
                 self.vx_q16_s = 0;
                 self.vel_streak[0] = 0;
+            } else if clip_hold_x {
+                // Retain pre-occlusion velocity through the leading-edge clip.
             } else if raw_innov_x.abs() <= vel_db || (mode.non_semantic && mode.uniqueness_q8 < 48)
             {
                 self.vel_streak[0] = 0;
@@ -804,6 +825,8 @@ impl KalmanBox2D {
             if clamped_y {
                 self.vy_q16_s = 0;
                 self.vel_streak[1] = 0;
+            } else if clip_hold_y {
+                // Retain pre-occlusion velocity through the leading-edge clip.
             } else if raw_innov_y.abs() <= vel_db || (mode.non_semantic && mode.uniqueness_q8 < 48)
             {
                 self.vel_streak[1] = 0;

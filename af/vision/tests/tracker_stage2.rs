@@ -2972,3 +2972,294 @@ fn mask_embed_head_moe_negative_parse_cases_and_owned_equivalence() {
     assert!(MaskEmbedHead::from_bytes(&bad_exp1_w, MASK_HEAD_MAX_SRAM_BYTES).is_err());
     assert!(OwnedMaskEmbedHead::from_bytes(bad_exp1_w, MASK_HEAD_MAX_SRAM_BYTES).is_err());
 }
+
+#[test]
+fn isoluminant_fence_detection_mask_realignment_and_guard_band() {
+    // Periodic isoluminant galvanized vertical slats ([186, 192, 196], |dY| ~ 14 vs fair skin
+    // [212, 162, 132], large chroma gap) crossing a moving portrait on a 128x96 live-view frame.
+    let render = |cx: f64| {
+        let mut c = RgbCanvas::new(128, 96, [82, 92, 104]);
+        c.draw_portrait(cx, 0.42, 0.16, 0.18, [38, 62, 108]);
+        for x in (4..128).step_by(8) {
+            c.fill_rect_px(x, 0, x + 2, 96, [186, 192, 196]);
+        }
+        for y in (4..96).step_by(8) {
+            c.fill_rect_px(0, y, 128, y + 1, [186, 192, 196]);
+        }
+        c
+    };
+    let optics = apsc_optics(18.3, Some(inner_63_pdaf()));
+    let mut backend = ClassicalMaskBackend::new();
+    let mut tracker = SubjectTracker::new(TrackerConfig::DEFAULT).unwrap();
+
+    // Frame-0 detection locks directly onto the face behind the periodic fence mesh.
+    let f0 = render(0.40);
+    let o0 = tracker
+        .step(
+            &f0.view(),
+            &optics,
+            GyroSample::stationary(16_667),
+            &mut backend,
+        )
+        .unwrap();
+    assert_eq!(o0.state, TrackState::Locked);
+    assert_eq!(o0.target_kind, Some(TargetKind::Face));
+    assert!(
+        o0.mask.mean_obstacle_q8() >= 48,
+        "isoluminant fence slats must be flagged as obstacles, got {}",
+        o0.mask.mean_obstacle_q8()
+    );
+
+    // Advance the portrait horizontally across several frames so Kalman builds positive velocity,
+    // then inspect an inter-detection fast-propagation frame (`!ran_detection`): the mask must
+    // stay aligned with the stationary fence bars (zero subject weight on bar cells) under 0.05 ms.
+    let mut checked_fast = false;
+    for fi in 1..=10 {
+        let cx = 0.40 + (fi as f64) * 0.008;
+        let frame = render(cx);
+        let fv = frame.view();
+        let o = tracker
+            .step(&fv, &optics, GyroSample::stationary(16_667), &mut backend)
+            .unwrap();
+        assert!(o.state.has_active_track(), "lost track at frame {fi}");
+        if fi >= 5 && !o.ran_detection && o.state == TrackState::Locked {
+            assert!(
+                o.cost.latency_ms < 0.05,
+                "fast realign step exceeded 0.05 ms: {}",
+                o.cost.latency_ms
+            );
+            let roi = o.target_box;
+            let mut bar_cells = 0usize;
+            for r in 2..14usize {
+                let py = (u32::from(roi.y0_q16)
+                    + (u32::from(roi.height_q16()) * (2 * r as u32 + 1)) / 32)
+                    as u16;
+                for col in 2..14usize {
+                    let px = (u32::from(roi.x0_q16)
+                        + (u32::from(roi.width_q16()) * (2 * col as u32 + 1)) / 32)
+                        as u16;
+                    let (ix, iy) = fv.q16_to_px(px, py);
+                    let on_bar = (ix >= 4 && (ix - 4) % 8 < 2) || (iy >= 4 && (iy - 4) % 8 == 0);
+                    if on_bar {
+                        bar_cells += 1;
+                        assert_eq!(
+                            o.mask.subject_at(r, col),
+                            0,
+                            "stationary bar cell ({r},{col}) leaked subject weight on frame {fi}"
+                        );
+                    }
+                }
+            }
+            assert!(
+                bar_cells > 0,
+                "expected fence bar cells inside ROI on frame {fi}"
+            );
+            checked_fast = true;
+        }
+    }
+    assert!(
+        checked_fast,
+        "expected at least one fast-propagation frame after velocity ramp"
+    );
+}
+
+#[test]
+fn occlusion_reacquisition_snaps_off_occluder_and_clip_preserves_velocity() {
+    let optics = apsc_optics(18.3, Some(inner_63_pdaf()));
+    let mut backend = ClassicalMaskBackend::new();
+    let mut tracker = SubjectTracker::new(every_frame_cfg()).unwrap();
+    let dt = 33_333u32;
+
+    // Walk smoothly rightward toward a vertical pole at x in [0.46, 0.56].
+    let mut last_vx = 0i32;
+    for fi in 0..6 {
+        let cx = 0.30 + (fi as f64) * 0.02;
+        let mut c = RgbCanvas::new(128, 96, [75, 85, 95]);
+        c.draw_portrait(cx, 0.42, 0.12, 0.14, [40, 68, 120]);
+        let bbox = RectQ16::from_norm(cx - 0.06, 0.35, cx + 0.06, 0.49).unwrap();
+        let cand = SubjectCandidate::new(TargetKind::Face, bbox, 52_000);
+        let o = tracker
+            .step_with_candidates(
+                &c.view(),
+                &[cand],
+                &optics,
+                GyroSample::stationary(dt),
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(o.state, TrackState::Locked);
+        last_vx = o.velocity_q16_per_s[0];
+    }
+    assert!(
+        last_vx > 10_000,
+        "expected positive rightward vx, got {last_vx}"
+    );
+
+    // Leading-edge partial clip (width drops 50% while height stays constant, pulling centroid
+    // backward) must NOT reverse or collapse the positive pre-occlusion velocity.
+    let mut clipped = RgbCanvas::new(128, 96, [75, 85, 95]);
+    clipped.draw_portrait(0.42, 0.42, 0.12, 0.14, [40, 68, 120]);
+    clipped.fill_rect_norm(0.42, 0.0, 0.56, 1.0, [118, 120, 124]);
+    let clip_box = RectQ16::from_norm(0.36, 0.35, 0.42, 0.49).unwrap();
+    let clip_out = tracker
+        .step_with_candidates(
+            &clipped.view(),
+            &[SubjectCandidate::new(TargetKind::Face, clip_box, 52_000)],
+            &optics,
+            GyroSample::stationary(dt),
+            &mut backend,
+        )
+        .unwrap();
+    assert_eq!(clip_out.state, TrackState::Locked);
+    assert!(
+        clip_out.velocity_q16_per_s[0] >= last_vx * 4 / 5,
+        "leading-edge clip reversed/dropped vx: before={last_vx}, after={}",
+        clip_out.velocity_q16_per_s[0]
+    );
+
+    // Full occlusion behind the pole enters `CoastingOccluded`.
+    let mut occ = RgbCanvas::new(128, 96, [75, 85, 95]);
+    occ.fill_rect_norm(0.34, 0.0, 0.56, 1.0, [118, 120, 124]);
+    let occ_out = tracker
+        .step_with_candidates(
+            &occ.view(),
+            &[],
+            &optics,
+            GyroSample::stationary(dt),
+            &mut backend,
+        )
+        .unwrap();
+    assert_eq!(occ_out.state, TrackState::CoastingOccluded);
+
+    // Re-emergence on the right side of the pole must snap `target_box` directly onto the verified
+    // observation (never blending back onto the solid pole `[0.34, 0.56]`).
+    let mut re = RgbCanvas::new(128, 96, [75, 85, 95]);
+    re.draw_portrait(0.60, 0.42, 0.12, 0.14, [40, 68, 120]);
+    re.fill_rect_norm(0.34, 0.0, 0.54, 1.0, [118, 120, 124]);
+    let re_box = RectQ16::from_norm(0.55, 0.35, 0.65, 0.49).unwrap();
+    let re_out = tracker
+        .step_with_candidates(
+            &re.view(),
+            &[SubjectCandidate::new(TargetKind::Face, re_box, 52_000)],
+            &optics,
+            GyroSample::stationary(dt),
+            &mut backend,
+        )
+        .unwrap();
+    assert_eq!(re_out.state, TrackState::Locked);
+    assert_eq!(re_out.target_box, re_box);
+}
+
+#[test]
+fn warm_clutter_rejection_lateral_tail_trim_and_nyquist_eye_gate() {
+    let mut backend = ClassicalMaskBackend::new();
+    let mut cands = [SubjectCandidate::EMPTY; gr_af_vision::tracker::MAX_CANDIDATES];
+
+    // (a) Warm beige wall with a slightly brighter skin-toned patch over a full-width dark floor
+    //     (no laterally-bounded torso, no bilateral eyes) must not emit a false portrait candidate
+    //     or false-promote a static tap to `SemanticTap`.
+    let mut wall = RgbCanvas::new(128, 96, [188, 152, 124]);
+    wall.fill_rect_norm(0.42, 0.30, 0.56, 0.46, [206, 160, 128]);
+    wall.fill_rect_norm(0.0, 0.47, 1.0, 1.0, [68, 60, 54]);
+    let (n_wall, _) = backend
+        .detect_candidates(&wall.view(), None, &mut cands)
+        .unwrap();
+    assert_eq!(
+        n_wall, 0,
+        "warm wall over full-width floor must not false-detect"
+    );
+    let optics = apsc_optics(18.3, Some(inner_63_pdaf()));
+    let mut tracker = SubjectTracker::new(TrackerConfig::DEFAULT).unwrap();
+    let tap = tracker
+        .select_tap(
+            &wall.view(),
+            TapRequest::point(PointQ16::from_norm(0.49, 0.38).unwrap()),
+            &optics,
+            &mut backend,
+        )
+        .unwrap();
+    assert_ne!(
+        tap.tap_regime,
+        gr_af_vision::tracker::TapRegime::SemanticTap
+    );
+
+    // (b) Thin horizontal skin-toned appendage (e.g. neighbor's shaded neck/collar) bridged across
+    //     a 1-cell gap beside a portrait face is trimmed so the face keeps its tight box & torso.
+    let mut side = RgbCanvas::new(128, 96, [108, 118, 128]);
+    side.draw_portrait(0.42, 0.44, 0.18, 0.24, [145, 32, 70]);
+    side.fill_rect_norm(0.53, 0.42, 0.64, 0.46, [208, 158, 128]);
+    let (n_side, _) = backend
+        .detect_candidates(&side.view(), None, &mut cands)
+        .unwrap();
+    assert_eq!(n_side, 1, "expected trimmed portrait with attached torso");
+    let b = cands[0].bbox.to_norm_f64();
+    assert!(b[2] < 0.54, "lateral thin appendage was not trimmed: {b:?}");
+    assert!(cands[0].person_box.is_some());
+
+    // (c) Nyquist 24x20 classical eye gate: compact 18x16 px face suppresses sub-resolution eyes,
+    //     while a resolved 32x28 px face detects crisp eyes.
+    let mut small = RgbCanvas::new(128, 96, [70, 80, 92]);
+    small.draw_portrait(0.50, 0.38, 0.14, 0.16, [36, 68, 124]);
+    let (ns, _) = backend
+        .detect_candidates(&small.view(), None, &mut cands)
+        .unwrap();
+    assert_eq!(ns, 1);
+    assert!(cands[0].left_eye.is_none() && cands[0].right_eye.is_none());
+
+    let mut large = RgbCanvas::new(160, 120, [70, 80, 92]);
+    large.draw_portrait(0.50, 0.36, 0.24, 0.28, [36, 68, 124]);
+    let (nl, _) = backend
+        .detect_candidates(&large.view(), None, &mut cands)
+        .unwrap();
+    assert_eq!(nl, 1);
+    assert!(cands[0].left_eye.is_some() || cands[0].right_eye.is_some());
+}
+
+#[test]
+fn occlusion_coast_horizon_is_rate_invariant_30_to_240hz_and_sram_bounded() {
+    assert!(SubjectTracker::state_sram_bytes() <= 2_560);
+    let optics = apsc_optics(18.3, Some(inner_63_pdaf()));
+    let mut vis = RgbCanvas::new(128, 96, [70, 80, 92]);
+    vis.draw_portrait(0.50, 0.40, 0.16, 0.18, [36, 68, 124]);
+    let blank = RgbCanvas::new(128, 96, [120, 122, 126]);
+    let cfg = TrackerConfig::DEFAULT;
+    let max_us = u64::from(cfg.max_coast_ms) * 1_000;
+
+    for dt_us in [33_333u32, 16_667, 8_333, 4_167] {
+        let mut backend = ClassicalMaskBackend::new();
+        let mut tr = SubjectTracker::new(cfg).unwrap();
+        let init = tr
+            .step(
+                &vis.view(),
+                &optics,
+                GyroSample::stationary(dt_us),
+                &mut backend,
+            )
+            .unwrap();
+        assert_eq!(init.state, TrackState::Locked);
+
+        let mut coast_us = 0u64;
+        let mut lost = false;
+        for _ in 0..400 {
+            let o = tr
+                .step(
+                    &blank.view(),
+                    &optics,
+                    GyroSample::stationary(dt_us),
+                    &mut backend,
+                )
+                .unwrap();
+            if o.state == TrackState::CoastingOccluded {
+                coast_us += u64::from(dt_us);
+            } else if o.state == TrackState::Lost {
+                lost = true;
+                break;
+            }
+        }
+        assert!(lost, "dt_us={dt_us} never transitioned to Lost");
+        assert!(
+            coast_us + u64::from(dt_us) * 2 >= max_us && coast_us <= max_us + u64::from(dt_us),
+            "dt_us={dt_us}: coast_us={coast_us} drifted from max_coast_us={max_us}"
+        );
+    }
+}

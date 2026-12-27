@@ -3630,12 +3630,28 @@ impl AfSystemInstance {
                 self.fusion_source = FusionSource::MaskedDfd;
                 self.last_confidence = dither_obs.confidence;
                 let target_z = (est_lens_z + dither_obs.defocus_um).clamp(0.0, max_z);
+                let is_vernier =
+                    matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim);
+                // `dither_obs.defocus_um` is referenced to `est_lens_z` (including active axial
+                // shift `center_z`); in vernier mode measure residual from the combined plane so
+                // damping never shrinks an already-applied axial offset back toward `est_lens_z`.
+                let cur_z = if is_vernier {
+                    est_lens_z + self.shift.z_um
+                } else {
+                    est_lens_z
+                };
+                let lock_resid_um =
+                    if is_vernier && (target_z - est_lens_z).abs() <= self.shift.axial_limit_um() {
+                        (target_z - cur_z).abs()
+                    } else {
+                        dither_obs.defocus_um.abs()
+                    };
                 let lock_tol = crit_half.max(16.0) * 0.88;
-                if dither_obs.defocus_um.abs() <= lock_tol
+                if lock_resid_um <= lock_tol
                     && dither_obs.confidence >= 0.25
                     && masked_c.fv_hi > masked_c.noise_floor_hi * 2.2
                 {
-                    if matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim) {
+                    if is_vernier {
                         self.shift.apply_vernier_trim(target_z - est_lens_z, dt_ms);
                     } else {
                         self.shift.recenter_axial(dt_ms);
@@ -3647,10 +3663,8 @@ impl AfSystemInstance {
                 // Damped residual step from combined plane `est_lens_z + shift.z_um` for monotone settle.
                 self.dfd_jumps = self.dfd_jumps.saturating_add(1);
                 let gain = if self.dfd_jumps >= 5 { 0.62 } else { 0.85 };
-                let step_z = (est_lens_z + gain * dither_obs.defocus_um).clamp(0.0, max_z);
-                if matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim)
-                    && (step_z - est_lens_z).abs() <= self.shift.axial_limit_um()
-                {
+                let step_z = (cur_z + gain * (target_z - cur_z)).clamp(0.0, max_z);
+                if is_vernier && (step_z - est_lens_z).abs() <= self.shift.axial_limit_um() {
                     let (need_lens, lz) = self
                         .shift
                         .plan_vernier_split(step_z, est_lens_z, dt_ms, true);

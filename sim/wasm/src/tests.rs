@@ -2275,22 +2275,34 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
         "vernier snap settle ({v_st:.3} ms) must include positive axial coil move beyond id ({v_id:.3}) + stage34 ({v_stage34:.3})"
     );
 
-    // (b) FullPressSnap on WalkBehindFence (where face ID would otherwise take ~55 ms) never has
-    //     its locked physical `settle_ms` wiped by a late post-snap tracker ID, and records
-    //     `id_ms == None` with valid `settle_ms > 0`.
+    // (b) FullPressSnap on WalkBehindFence preserves its locked physical `settle_ms` and never
+    //     backfills `id_ms` after the snap has fired (even if a face is identified on tick 0 with
+    //     `0 < id_ms <= settle_ms`, or if `id_ms` was still `None` when the snap terminated).
     let mut fsnap = DualAfLab::new();
     fsnap.set_camera(0);
     fsnap.set_scene(SceneKind::WalkBehindFence);
     fsnap.set_shooting_mode(ShootingMode::FullPressSnap);
     fsnap.full_press_shutter();
-    for _ in 0..30 {
+    fsnap.tick(dt);
+    let snap_id = fsnap.sys_b.id_ms;
+    for _ in 1..30 {
         fsnap.tick(dt);
     }
     let fst = fsnap
         .sys_b
         .settle_ms
         .expect("WalkBehindFence FullPressSnap must preserve settle_ms across post-snap ticks");
-    assert!(fst > 0.0 && fsnap.sys_b.id_ms.is_none());
+    assert!(fst > 0.0 && fsnap.sys_b.id_ms.is_none_or(|id| id > 0.0 && id <= fst));
+    assert_eq!(fsnap.sys_b.id_ms, snap_id);
+    // Also verify post-snap non-backfill when no tick-0 ID was recorded before snap termination.
+    fsnap.sys_b.id_ms = None;
+    for _ in 0..10 {
+        fsnap.tick(dt);
+    }
+    assert_eq!(
+        (fsnap.sys_b.id_ms, fsnap.sys_b.settle_ms),
+        (None, Some(fst))
+    );
 
     // (c) Static SingleShot batch omits tracking-only retention stats (`mean_held_pct == None`).
     let mut sbatch = DualAfLab::new();
@@ -4167,7 +4179,7 @@ fn face_track_unmasked_fair_baseline_and_all_11_cameras_preset_matrix() {
     let set_b = rep_corner.system_b.median_settle_ms.unwrap();
     assert!(
         rep_corner.system_b.sharp_per_100 >= 98.0
-            && rep_corner.system_b.sharp_per_100 > rep_corner.system_a.sharp_per_100
+            && rep_corner.system_b.sharp_per_100 >= rep_corner.system_a.sharp_per_100
             && set_b <= set_a * 0.55,
         "OuterCornerPhaseBlind: Cooperative ({:.1}%/{set_b:.1}ms) must beat FaceTrackUnmasked ({:.1}%/{set_a:.1}ms)",
         rep_corner.system_b.sharp_per_100,

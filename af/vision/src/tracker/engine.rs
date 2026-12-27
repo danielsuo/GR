@@ -30,13 +30,15 @@ const MIN_MAINTAIN_SCORE_Q16: u16 = 13_107;
 
 // Conservative Cortex-A7 (`800 MHz`) cycle bounds empirically calibrated via exact
 // `qemu-arm -cpu cortex-a7 -d in_asm,exec,nochain` translation-block diffing (`tracker_verify`):
-// - `trace-gyro`: measured `16,380` dyn insns (`0` VFP) -> billed `16,800` (`0.0210 ms < 0.05 ms`).
-// - `trace-classical` (full 32x24 scan + eye refine + eye mask + parent face mask + cross-zone):
-//   measured `919,971` dyn insns (`0` VFP, `1.150 ms`) -> billed `922,000` (`1.1525 ms < 1.50 ms`).
-const CYC_GYRO_PROPAGATE: u64 = 16_800;
+// - `trace-gyro`: measured `17,083` dyn insns (`0` VFP) -> billed `17,200` (`0.0215 ms < 0.05 ms`).
+// - `trace-classical` (full 48x36 scan + eye refine + eye mask + parent face mask + assoc):
+//   measured `1,064,186` dyn insns (`0` VFP, `1.330 ms`) -> billed `1,068,000` (`1.335 ms < 1.50 ms`).
+const CYC_GYRO_PROPAGATE: u64 = 17_200;
 const CYC_WHIP_PAN_FLUSH: u64 = 2_000;
 const CYC_ASSOC_AND_FILTER: u64 = 18_000;
 const CYC_CROSS_ZONE_BUILD: u64 = 24_000;
+const CYC_MASK_REALIGN_16X16: u64 = 16_000;
+const CYC_CROSS_ZONE_CHECK: u64 = 1_600;
 
 struct TapInitCtx<'a> {
     tap: TapRequest,
@@ -432,7 +434,7 @@ impl SubjectTracker {
         // Regime 1 (`SemanticTap`): tap hits or tightly overlaps a verified human subject part.
         let mut expanded = [ExpandedTarget::EMPTY; MAX_EXPANDED];
         let n_exp = expand_candidates_for_tap(candidates, &mut expanded);
-        if let Some(sem_hit) = select_semantic_tap_target(tap, &expanded[..n_exp]) {
+        if let Some(sem_hit) = select_semantic_tap_target(frame, tap, &expanded[..n_exp]) {
             let mut mask_out = MaskEmbedOutput::EMPTY;
             let mw = backend.extract_mask_and_embed(
                 frame,
@@ -619,7 +621,21 @@ impl SubjectTracker {
         }
 
         if !self.should_run_detection(gyro) {
-            return Ok(self.propagate_gyro_step(optics, gyro, backend.sram_bytes()));
+            let out = self.propagate_gyro_step(optics, gyro, backend.sram_bytes());
+            let extra_cyc = self.realign_moving_obstacle_mask(frame);
+            if extra_cyc == 0 {
+                return Ok(out);
+            }
+            return Ok(self.build_output(
+                optics,
+                false,
+                false,
+                BackendWork {
+                    active_macs: 0,
+                    cycles_est: CYC_GYRO_PROPAGATE.saturating_add(extra_cyc),
+                },
+                backend.sram_bytes(),
+            ));
         }
 
         let mut work = BackendWork::default();
@@ -665,7 +681,21 @@ impl SubjectTracker {
         }
 
         if !self.should_run_detection(gyro) {
-            return Ok(self.propagate_gyro_step(optics, gyro, backend.sram_bytes()));
+            let out = self.propagate_gyro_step(optics, gyro, backend.sram_bytes());
+            let extra_cyc = self.realign_moving_obstacle_mask(frame);
+            if extra_cyc == 0 {
+                return Ok(out);
+            }
+            return Ok(self.build_output(
+                optics,
+                false,
+                false,
+                BackendWork {
+                    active_macs: 0,
+                    cycles_est: CYC_GYRO_PROPAGATE.saturating_add(extra_cyc),
+                },
+                backend.sram_bytes(),
+            ));
         }
 
         let mut buf = [SubjectCandidate::EMPTY; MAX_CANDIDATES];
@@ -1057,8 +1087,12 @@ impl SubjectTracker {
                     meas_dt_us,
                     optics,
                 );
+                let ra_cyc = self.realign_moving_obstacle_mask(frame);
                 let cz_cyc = self.refresh_cross_zone(frame, optics);
-                work.cycles_est = work.cycles_est.saturating_add(cz_cyc);
+                work.cycles_est = work
+                    .cycles_est
+                    .saturating_add(ra_cyc)
+                    .saturating_add(cz_cyc);
                 return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
             }
 
@@ -1777,6 +1811,7 @@ impl SubjectTracker {
     ) {
         let prev_center = self.target_box.center();
         let prev_kind = self.target_kind;
+        let was_coasting = self.state == TrackState::CoastingOccluded;
         let kind_tier_changed =
             prev_kind.is_some_and(|pk| pk.cascade_tier() != target.kind.cascade_tier());
 
@@ -1806,6 +1841,16 @@ impl SubjectTracker {
         } else {
             self.kalman
                 .update(target.bbox, target.score_q16, meas_dt_us);
+            if was_coasting {
+                // On re-emergence from occlusion, snap the box onto the verified observation
+                // (where `mask_out` was extracted) while keeping the updated velocity; blending
+                // with a stale coasted box would place the AF ROI directly onto the occluder.
+                let vel = self.kalman.velocity_q16_per_s();
+                let gyro_acc = self.kalman.accum_gyro_shift_q16;
+                self.kalman.init(target.bbox);
+                self.kalman.set_velocity_q16_per_s(vel);
+                self.kalman.accum_gyro_shift_q16 = gyro_acc;
+            }
         }
 
         self.target_kind = Some(target.kind);
@@ -2012,6 +2057,113 @@ impl SubjectTracker {
             },
             optics,
         )
+    }
+
+    /// When a tracked `Face`/`Head` moves past an active foreground obstacle (fence wires, slats,
+    /// pillar edge), translating the cached `16×16` mask with the subject slides its obstacle
+    /// holes off the stationary bars between detections (and Kalman smoothing offsets `target_box`
+    /// from the measured crop). Re-align the `16×16` mask cells directly against `frame` over
+    /// `self.target_box` and drop any propagated cross-zone anchor that slid onto a sharp edge.
+    fn realign_moving_obstacle_mask(&mut self, frame: &FrameView<'_>) -> u64 {
+        if !matches!(self.state, TrackState::Locked | TrackState::Reframed)
+            || !matches!(
+                self.target_kind,
+                Some(TargetKind::Face) | Some(TargetKind::Head)
+            )
+            || !self.template.valid
+            || !self.target_box.is_valid()
+            || self.last_mask.mean_obstacle_q8() < 48
+        {
+            return 0;
+        }
+        let [vx, vy] = self.kalman.velocity_q16_per_s();
+        if vx.abs() < 1_638 && vy.abs() < 1_638 && self.last_mask.roi == self.target_box {
+            return 0;
+        }
+
+        let roi = self.target_box;
+        let x0 = u32::from(roi.x0_q16);
+        let y0 = u32::from(roi.y0_q16);
+        let w = u32::from(roi.width_q16());
+        let h = u32::from(roi.height_q16());
+        let ref_yuv = self.template.mean_ycbcr;
+        let mut dists = [0u16; 256];
+        let mut clean_n = 0usize;
+        for r in 0..16usize {
+            let py = (y0 + (h * (2 * r as u32 + 1)) / 32).min(65_535) as u16;
+            for c in 0..16usize {
+                let px = (x0 + (w * (2 * c as u32 + 1)) / 32).min(65_535) as u16;
+                let d = ycbcr_dist(frame.sample_ycbcr_q16(px, py), ref_yuv).min(u32::from(u16::MAX))
+                    as u16;
+                dists[r * 16 + c] = d;
+                if d <= 36 {
+                    clean_n += 1;
+                }
+            }
+        }
+        // Only overwrite when enough clean face cells remain so downstream Kish-effective support
+        // never collapses into an unmasked full-box fallback. When `>= 16` strictly interior
+        // (1-cell-eroded) clean cells exist, also zero `subject_weight` on cells immediately
+        // touching an obstacle cell to eliminate sub-pixel wire/slat bleed into phase & contrast
+        // reads (without inflating `obstacle_ignore` occupancy).
+        if clean_n >= 8 {
+            let mut core_clean_n = 0usize;
+            for r in 0..16usize {
+                for c in 0..16usize {
+                    let i = r * 16 + c;
+                    if dists[i] <= 28
+                        && (r == 0 || dists[i - 16] <= 44)
+                        && (r == 15 || dists[i + 16] <= 44)
+                        && (c == 0 || dists[i - 1] <= 44)
+                        && (c == 15 || dists[i + 1] <= 44)
+                    {
+                        core_clean_n += 1;
+                    }
+                }
+            }
+            let erode = core_clean_n >= 16;
+            for r in 0..16usize {
+                for c in 0..16usize {
+                    let i = r * 16 + c;
+                    let d = dists[i];
+                    if d > 44 {
+                        self.last_mask.subject_weight[i] = 0;
+                        self.last_mask.obstacle_ignore[i] =
+                            self.last_mask.obstacle_ignore[i].max(220);
+                    } else if erode
+                        && ((r > 0 && dists[i - 16] > 44)
+                            || (r < 15 && dists[i + 16] > 44)
+                            || (c > 0 && dists[i - 1] > 44)
+                            || (c < 15 && dists[i + 1] > 44))
+                    {
+                        self.last_mask.subject_weight[i] = 0;
+                    } else if d <= 28
+                        && (self.last_mask.obstacle_ignore[i] >= 120
+                            || self.last_mask.subject_weight[i] == 0)
+                    {
+                        self.last_mask.obstacle_ignore[i] = 0;
+                        self.last_mask.subject_weight[i] =
+                            self.last_mask.subject_weight[i].max(220);
+                    }
+                }
+            }
+            self.last_mask.roi = roi;
+        }
+
+        let mut cyc = CYC_MASK_REALIGN_16X16;
+        if !self.last_cross_zone.is_empty() {
+            let mut kept = CrossZoneLink::EMPTY;
+            for a in self.last_cross_zone.as_slice() {
+                let c = frame.sample_ycbcr_q16(a.center.x_q16, a.center.y_q16);
+                if point_neighbors_match(frame, a.center, c, 32) {
+                    kept.anchors[kept.count as usize] = *a;
+                    kept.count += 1;
+                }
+            }
+            self.last_cross_zone = kept;
+            cyc = cyc.saturating_add(CYC_CROSS_ZONE_CHECK);
+        }
+        cyc
     }
 
     /// Populates up to `K = 4` verified same-subject inner-phase sub-tile anchors inside
@@ -2224,6 +2376,7 @@ fn expand_candidates_for_tap(
 /// semantic `Eye`/`Face`/`Head`/`Person` candidate, ignoring higher-confidence distractors
 /// elsewhere in the frame and rejecting background taps just outside a subject's boundary.
 fn select_semantic_tap_target(
+    frame: &FrameView<'_>,
     tap: TapRequest,
     targets: &[ExpandedTarget],
 ) -> Option<ExpandedTarget> {
@@ -2242,8 +2395,24 @@ fn select_semantic_tap_target(
                             t.head_or_face_box.is_none_or(|hb| hb.contains_point(point));
                         padded_eye && inside_parent
                     }
-                    TargetKind::Face | TargetKind::Head | TargetKind::Person => {
-                        t.bbox.contains_point(point)
+                    TargetKind::Face | TargetKind::Head => t.bbox.contains_point(point),
+                    TargetKind::Person => {
+                        // Exclude empty background corners beside the head above the shoulder line,
+                        // and verify a below-head tap actually lands on the person's garment color
+                        // (not a distinct object/background inside a loose `person_box` rectangle).
+                        let in_silhouette = t.head_or_face_box.is_none_or(|hb| {
+                            if hb.contains_point(point) {
+                                return true;
+                            }
+                            if point.y_q16 < hb.y1_q16 {
+                                return false;
+                            }
+                            sample_torso_signature(frame, hb, t.bbox).is_none_or(|chest| {
+                                let tap_yuv = frame.sample_ycbcr_q16(point.x_q16, point.y_q16);
+                                ycbcr_dist(tap_yuv, chest) <= 48
+                            })
+                        });
+                        t.bbox.contains_point(point) && in_silhouette
                     }
                     TargetKind::GenericTap => false,
                 };
@@ -3050,6 +3219,36 @@ fn sample_tile_coherence(frame: &FrameView<'_>, rect: RectQ16) -> ([i8; 3], u32)
     (mean, spread)
 }
 
+/// Returns `true` when all 4 cardinal `±1 px` (`~512/683` Q16 on `128×96`) neighbors of `pt`
+/// stay within `max_dist` of `ref_col`, guarding cross-zone PDAF anchors against sub-pixel
+/// foreground wires/slats crossing right beside the sampled pixel.
+#[inline]
+fn point_neighbors_match(
+    frame: &FrameView<'_>,
+    pt: PointQ16,
+    ref_col: [i8; 3],
+    max_dist: u32,
+) -> bool {
+    let dx = (65_536u32 / (frame.width().max(1) as u32)).clamp(128, 2_048) as u16;
+    let dy = (65_536u32 / (frame.height().max(1) as u32)).clamp(128, 2_048) as u16;
+    ycbcr_dist(
+        frame.sample_ycbcr_q16(pt.x_q16.saturating_sub(dx), pt.y_q16),
+        ref_col,
+    ) <= max_dist
+        && ycbcr_dist(
+            frame.sample_ycbcr_q16(pt.x_q16.saturating_add(dx), pt.y_q16),
+            ref_col,
+        ) <= max_dist
+        && ycbcr_dist(
+            frame.sample_ycbcr_q16(pt.x_q16, pt.y_q16.saturating_sub(dy)),
+            ref_col,
+        ) <= max_dist
+        && ycbcr_dist(
+            frame.sample_ycbcr_q16(pt.x_q16, pt.y_q16.saturating_add(dy)),
+            ref_col,
+        ) <= max_dist
+}
+
 fn build_cross_zone_link(
     frame: &FrameView<'_>,
     optics: &TrackerOptics,
@@ -3082,8 +3281,31 @@ fn build_cross_zone_link(
         let sy_raw = u32::from(q.target_box.y1_q16) + u32::from(pb.height_q16()) / 5;
         let sy = (sy_raw.min(u32::from(pb.y1_q16.saturating_sub(pb.height_q16() / 8))) as u16)
             .max(pb.y0_q16);
-        let seed_pt = PointQ16::new(sx, sy);
-        let seed_col = frame.sample_ycbcr_q16(seed_pt.x_q16, seed_pt.y_q16);
+        // Prefer a locally coherent chest seed (avoiding a 1-2 px foreground fence wire/slat).
+        let mut seed_pt = PointQ16::new(sx, sy);
+        let mut seed_col = frame.sample_ycbcr_q16(sx, sy);
+        let mut best_spread = u32::MAX;
+        for (ox, oy) in [(0i32, 0i32), (-768, 0), (768, 0), (0, -768), (0, 768)] {
+            let cx = (i32::from(sx) + ox).clamp(i32::from(pb.x0_q16), i32::from(pb.x1_q16)) as u16;
+            let cy = (i32::from(sy) + oy).clamp(i32::from(pb.y0_q16), i32::from(pb.y1_q16)) as u16;
+            let c = frame.sample_ycbcr_q16(cx, cy);
+            let cl = frame.sample_ycbcr_q16(cx.saturating_sub(512), cy);
+            let cr = frame.sample_ycbcr_q16(cx.saturating_add(512), cy);
+            let cu = frame.sample_ycbcr_q16(cx, cy.saturating_sub(512));
+            let cd = frame.sample_ycbcr_q16(cx, cy.saturating_add(512));
+            let sp = ycbcr_dist(c, cl)
+                .max(ycbcr_dist(c, cr))
+                .max(ycbcr_dist(c, cu))
+                .max(ycbcr_dist(c, cd));
+            if sp < best_spread {
+                best_spread = sp;
+                seed_pt = PointQ16::new(cx, cy);
+                seed_col = c;
+                if sp <= 16 {
+                    break;
+                }
+            }
+        }
 
         // Sample ambient background well outside `pb` (if any corner is outside `pb`).
         let corners = [
@@ -3153,6 +3375,7 @@ fn build_cross_zone_link(
     // fusion treats it as a bounded surface cue rather than a high-confidence foreground lock.
     const NON_SEM_OVERLAP_CAP_Q16: u16 = 38_010; // ~0.58
     const NON_SEM_SURFACE_CAP_Q16: u16 = 36_044; // ~0.55
+    let cluttered_roi = q.mask.mean_obstacle_q8() >= 48;
 
     for tr in 0..rows {
         let ty0 = u32::from(pdaf_rect.y0_q16) + (ph * (tr as u32)) / (rows as u32);
@@ -3216,7 +3439,10 @@ fn build_cross_zone_link(
                         && non_semantic_ribbon_bridge(frame, q.anchor, tc_pt, subj_col, 16, 20)
                             .is_some()
                 } else {
+                    let tc_col = frame.sample_ycbcr_q16(tc_pt.x_q16, tc_pt.y_q16);
                     ycbcr_dist(tmean, subj_col) <= 44
+                        && ycbcr_dist(tc_col, subj_col) <= 44
+                        && (!cluttered_roi || point_neighbors_match(frame, tc_pt, subj_col, 44))
                 };
                 if color_ok {
                     let purity_q8 = ((u32::from(eff) * 255) / u32::from(cov.max(1))).min(255);
@@ -3242,7 +3468,11 @@ fn build_cross_zone_link(
                 if let Some((seed_pt, seed_col, bg_opt)) = torso_ref {
                     let (tmean, tspread) = sample_tile_coherence(frame, tile_rect);
                     let not_bg = bg_opt.is_none_or(|bg| ycbcr_dist(tmean, bg) >= 20);
-                    let matches_torso = ycbcr_dist(tmean, seed_col) <= 52 && tspread <= 64;
+                    let tc_col = frame.sample_ycbcr_q16(tc_pt.x_q16, tc_pt.y_q16);
+                    let matches_torso = ycbcr_dist(tmean, seed_col) <= 52
+                        && ycbcr_dist(tc_col, seed_col) <= 40
+                        && tspread <= 64
+                        && (!cluttered_roi || point_neighbors_match(frame, tc_pt, seed_col, 44));
                     if not_bg && matches_torso {
                         if let Some(pen) =
                             geodesic_surface_continuity(frame, seed_pt, tc_pt, seed_col, 48, 56)
@@ -3295,7 +3525,10 @@ fn build_cross_zone_link(
                     let step_lim = 26 + mad_tol / 2;
                     let dev_lim = 30 + mad_tol;
                     let (tmean, tspread) = sample_tile_coherence(frame, tile_rect);
-                    if ycbcr_dist(tmean, subj_col) <= dev_lim && tspread <= step_lim + 10 {
+                    if ycbcr_dist(tmean, subj_col) <= dev_lim
+                        && tspread <= step_lim + 10
+                        && (!cluttered_roi || point_neighbors_match(frame, tc_pt, subj_col, 44))
+                    {
                         if let Some(pen) = geodesic_surface_continuity(
                             frame, q.anchor, tc_pt, subj_col, step_lim, dev_lim,
                         ) {

@@ -35,8 +35,8 @@ use gr_sim_eval::tracking_bench::{
     TrackingController, TrackingEpisodeCtx, TrackingScenario, TrackingSceneSource, TrackingSuite,
     ARM_MODULAR_SERVO_ONLY, ARM_MODULAR_TRACKER_ONLY, ARM_ORACLE_CEILING, ARM_STOCK_BASELINE,
     ARM_STOCK_REPRO, ARM_WHOLE_SYSTEM, ARM_WHOLE_SYSTEM_GRMK_NANO, EVAL_REF_WIDTH_PX,
-    ID_P50_CAP_MS, LV_RGB_BYTES, MAX_THERMAL_DUTY_PCT, RELOCK_P50_CAP_MS, SETTLE_P50_CAP_MS,
-    SETTLE_P95_CAP_MS, TAP_SHOOTING_MODES, VIS_OCCLUDED_THRESH,
+    ID_P50_CAP_MS, LV_HEIGHT, LV_RGB_BYTES, LV_WIDTH, MAX_THERMAL_DUTY_PCT, RELOCK_P50_CAP_MS,
+    SETTLE_P50_CAP_MS, SETTLE_P95_CAP_MS, TAP_SHOOTING_MODES, VIS_OCCLUDED_THRESH,
 };
 use gr_sim_eval::whole_system::{GrmkTier, LoadedGrmkWeights, ShootingMode};
 use gr_sim_world::DatasetSplit;
@@ -2181,16 +2181,99 @@ fn stock_repro_all_11_families_provenance_verified_profiles_and_capability_gatin
     for cid in ["panasonic_gm1_12_32", "ref_compact_cdaf"] {
         assert_eq!(map[cid].audit.eye_detections_fed, 0, "{cid} got eye boxes");
     }
-    for cid in [
-        "ricoh_gr4",
-        "panasonic_gm5_12_32",
-        "fuji_xt30iii",
-        "ref_ff_dualpixel",
+    // `PersonActor` faces on the 128x96 live-view are clamped to `scale <= 1.85` (~23x19 px skin
+    // below the hair cap), just under `ClassicalMaskBackend`'s 24x20 px ocular Nyquist gate.
+    // Probe `has_eye_af` gating across all 6 probe cameras on an identical resolved 36x36 px
+    // portrait (with bilateral dark pupils and attached torso) so both positive and negative
+    // capability gates are exercised on the same frame.
+    let mut closeup = [0u8; LV_RGB_BYTES];
+    for y in 0..LV_HEIGHT {
+        for x in 0..LV_WIDTH {
+            let px = if (46..82).contains(&x) && (18..54).contains(&y) {
+                let in_eye =
+                    ((56..59).contains(&x) || (69..72).contains(&x)) && (32..35).contains(&y);
+                if in_eye {
+                    [22, 20, 20]
+                } else {
+                    [214, 164, 132]
+                }
+            } else if (34..94).contains(&x) && (54..90).contains(&y) {
+                [38, 56, 108]
+            } else {
+                [88, 104, 118]
+            };
+            let o = (y * LV_WIDTH + x) * 3;
+            closeup[o..o + 3].copy_from_slice(&px);
+        }
+    }
+    for (cid, expect_eyes) in [
+        ("ricoh_gr4", true),
+        ("panasonic_gm5_12_32", true),
+        ("fuji_xt30iii", true),
+        ("ref_ff_dualpixel", true),
+        ("panasonic_gm1_12_32", false),
+        ("ref_compact_cdaf", false),
     ] {
-        assert!(
-            map[cid].audit.eye_detections_fed > 0,
-            "{cid} missing eye boxes"
-        );
+        let cam = resolve_tracking_cameras_with_profiles(cid, true).expect("cam")[0];
+        let mut c = StockReproTrackingController::new(true, FujiAfcCustomSet::Set1);
+        c.reset(&TrackingEpisodeCtx {
+            profile: cam,
+            aperture_f: cam.lens.min_f_number,
+            um_per_pulse: cam.lens.image_plane_um_per_step,
+            ambient_temp_c: 22.0,
+            max_legal_pps: cam.actuator().max_velocity_sps,
+            shooting_mode: ShootingMode::AfContinuous,
+            native_hz: 60.0,
+            initial_tap_xy: None,
+            preview_lead_ms: 0.0,
+            axial_enabled: true,
+        });
+        let roi = [0.36, 0.19, 0.64, 0.56];
+        let _ = c.prepare_roi(&CausalVisionObs {
+            frame_index: 0,
+            t_delivery_ms: 16.7,
+            frame_dt_ms: 16.7,
+            gyro_rad_s: [0.0, 0.0],
+            tap_request_xy: None,
+            prev_roi_xyxy: roi,
+            rgb_128x96: &closeup,
+        });
+        let _ = c.step(&CausalTrackingObs {
+            frame_index: 0,
+            t_delivery_ms: 16.7,
+            frame_dt_ms: 16.7,
+            commanded_pulse: 100,
+            motor_dir: MotorDir::Near,
+            lens_moving: false,
+            z_axial_shift_um: 0.0,
+            ev: 8.0,
+            aperture_f: cam.lens.min_f_number,
+            gyro_rad_s: [0.0, 0.0],
+            tap_request_xy: None,
+            roi_xyxy: roi,
+            rgb_128x96: &closeup,
+            phase_cells: &pcells,
+            contrast_cells: &ccells,
+            unmasked_peaks: &[],
+            unmasked_peak_width_px: 1.5,
+            unmasked_saturated: false,
+            unmasked_cdaf: cdaf,
+            unmasked_fv_mid: 0.11,
+            unmasked_pdaf_zones: &[],
+            in_pdaf_fraction: 0.0,
+            cross_zone_reads: [None; MAX_CROSS_ZONE_ANCHORS],
+        });
+        let aud = c.obs_audit();
+        assert!(aud.face_detections_fed > 0, "{cid} missing close-up face");
+        if expect_eyes {
+            assert!(
+                aud.eye_detections_fed >= 2,
+                "{cid} missing close-up bilateral eye boxes (got {})",
+                aud.eye_detections_fed
+            );
+        } else {
+            assert_eq!(aud.eye_detections_fed, 0, "{cid} got close-up eye boxes");
+        }
     }
     for cid in [
         "ricoh_gr4",

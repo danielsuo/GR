@@ -53,8 +53,8 @@ const MCYC_GEMV_I8: u64 = 608;
 // Empirically calibrated Cortex-A7 (`800 MHz`) cycle constants (strict upper bound on measured
 // `qemu-arm -cpu cortex-a7 -d in_asm,exec,nochain` dynamic instructions in `tracker_verify`):
 const CYC_ROI_32X32_EXTRACT: u64 = 175_000;
-const CYC_CLASSICAL_MASK_EMBED: u64 = 235_000;
-const CYC_CLASSICAL_DETECT_32X24: u64 = 52_000;
+const CYC_CLASSICAL_MASK_EMBED: u64 = 240_000;
+const CYC_CLASSICAL_DETECT_48X36: u64 = 188_000;
 const CYC_CLASSICAL_EYE_REFINE: u64 = 32_000;
 const CYC_CLASSICAL_ROI_REFINE: u64 = 115_000;
 const CYC_TAP_TRACKABILITY_GATE: u64 = 48_000;
@@ -1333,14 +1333,32 @@ fn extract_roi_patch32(frame: &FrameView<'_>, roi: RectQ16) -> RoiPatch32 {
     let stride = frame.stride_bytes();
     match frame.format() {
         super::types::PixelFormat::RgbU8 => {
+            let mut prev_sy = usize::MAX;
             for v in 0..N {
                 let sy = ((((ry0_64 + rh * (2 * v as u64 + 1)) * fh) >> 22) as usize).min(max_y);
-                let src = &data[sy * stride..];
                 let row = v * N;
+                if sy == prev_sy {
+                    p.y.copy_within(row - N..row, row);
+                    p.cb.copy_within(row - N..row, row);
+                    p.cr.copy_within(row - N..row, row);
+                    continue;
+                }
+                prev_sy = sy;
+                let src = data[sy * stride..sy * stride + (max_x + 1) * 3]
+                    .as_chunks::<3>()
+                    .0;
+                let mut prev_sx = usize::MAX;
+                let mut prev_yuv = [0i8; 3];
                 for (u, &sx) in xs.iter().enumerate() {
-                    let o = sx * 3;
-                    let yuv =
-                        crate::preprocess::rgb_pixel_to_ycbcr_i8(src[o], src[o + 1], src[o + 2]);
+                    let yuv = if sx == prev_sx {
+                        prev_yuv
+                    } else {
+                        let px = src[sx];
+                        let yv = crate::preprocess::rgb_pixel_to_ycbcr_i8(px[0], px[1], px[2]);
+                        prev_sx = sx;
+                        prev_yuv = yv;
+                        yv
+                    };
                     p.y[row + u] = yuv[0];
                     p.cb[row + u] = yuv[1];
                     p.cr[row + u] = yuv[2];
@@ -1414,6 +1432,9 @@ fn extract_roi_patch32(frame: &FrameView<'_>, roi: RectQ16) -> RoiPatch32 {
 #[inline]
 fn luma_ridge_q8(c: i32, l: i32, r: i32) -> u8 {
     let dl = c - l;
+    if dl.wrapping_add(19) as u32 <= 38 {
+        return 0;
+    }
     let dr = c - r;
     if (dl ^ dr) >= 0 {
         let prom = dl.abs().min(dr.abs());
@@ -1640,7 +1661,68 @@ fn summarize_cells16(p: &RoiPatch32) -> CellStats16 {
                 .max(bipolar_ridge_q8(cur, cell(rm1 + cp1), cell(rp1 + cm1)));
         }
     }
+
+    // 3. Alias-free `d=2` YCbCr ridge for 2-cell-wide iso-luminant bars, slats, and chain-link
+    // wires (e.g. galvanized wire on fair skin or dark wire on dark skin). Requiring one immediate
+    // neighbor to match its outer flank guarantees a 3-cell gap between 1-cell bars never aliases.
+    for r in 0..MASK_SIDE {
+        let row = r * MASK_SIDE;
+        let in_r = (2..MASK_SIDE - 2).contains(&r);
+        for c in 0..MASK_SIDE {
+            let idx = row + c;
+            let in_c = (2..MASK_SIDE - 2).contains(&c);
+            if !in_r && !in_c {
+                continue;
+            }
+            let cur = [cs.y[idx], cs.cb[idx], cs.cr[idx]];
+            if in_c {
+                let rh2 = wide_ridge_step(&cs, cur, idx, 1);
+                if rh2 > cs.ridge_h[idx] {
+                    cs.ridge_h[idx] = rh2;
+                }
+            }
+            if in_r {
+                let rv2 = wide_ridge_step(&cs, cur, idx, MASK_SIDE);
+                if rv2 > cs.ridge_v[idx] {
+                    cs.ridge_v[idx] = rv2;
+                }
+                if in_c {
+                    let rd1 = wide_ridge_step(&cs, cur, idx, MASK_SIDE + 1);
+                    let rd2 = wide_ridge_step(&cs, cur, idx, MASK_SIDE - 1);
+                    cs.ridge_d[idx] = cs.ridge_d[idx].max(rd1).max(rd2);
+                }
+            }
+        }
+    }
     cs
+}
+
+#[inline(always)]
+fn wide_ridge_step(cs: &CellStats16, cur: [i8; 3], idx: usize, step: usize) -> u8 {
+    let i_l2 = idx - 2 * step;
+    let l2 = [cs.y[i_l2], cs.cb[i_l2], cs.cr[i_l2]];
+    let dl = ycbcr_dist(cur, l2);
+    if dl < 36 {
+        return 0;
+    }
+    let i_r2 = idx + 2 * step;
+    let r2 = [cs.y[i_r2], cs.cb[i_r2], cs.cr[i_r2]];
+    let dr = ycbcr_dist(cur, r2);
+    if dr < 36 {
+        return 0;
+    }
+    let i_l1 = idx - step;
+    let l1 = [cs.y[i_l1], cs.cb[i_l1], cs.cr[i_l1]];
+    if ycbcr_dist(l1, l2) * 2 <= dl {
+        return bipolar_ridge_q8(cur, l2, r2);
+    }
+    let i_r1 = idx + step;
+    let r1 = [cs.y[i_r1], cs.cb[i_r1], cs.cr[i_r1]];
+    if ycbcr_dist(r1, r2) * 2 <= dr {
+        bipolar_ridge_q8(cur, l2, r2)
+    } else {
+        0
+    }
 }
 
 /// Computes thin foreground clutter ignore weights (`0..=255`) for periodic bars/fences,
@@ -1748,9 +1830,10 @@ fn detect_thin_obstacles(cs: &CellStats16, kind: TargetKind) -> [u8; MASK_CELLS]
                 score = score.max(s);
             }
 
-            // Diagonal wire / chain-link / branch / curved glasses rim.
+            // Diagonal wire / chain-link / branch / curved glasses rim (a diagonal wire also
+            // produces H/V ridge responses; `dsup >= 4` distinguishes it from a compact 2D pupil).
             let rd = u32::from(cs.ridge_d[idx]);
-            if rd >= 64 && cs.ridge_h[idx] < 52 && cs.ridge_v[idx] < 52 {
+            if rd >= 64 {
                 let mut dsup1 = 0usize;
                 let mut dsup2 = 0usize;
                 for k in -2i32..=2 {
@@ -1771,7 +1854,7 @@ fn detect_thin_obstacles(cs: &CellStats16, kind: TargetKind) -> [u8; MASK_CELLS]
                     }
                 }
                 if dsup1.max(dsup2) >= 4 {
-                    score = score.max(rd * 5 / 4 + 16);
+                    score = score.max(rd * 5 / 4 + 24);
                 }
             }
 
@@ -1897,6 +1980,11 @@ fn flag_temporal_occluders(
 
     let mut core_occ = 0u32;
     let mut core_tot = 0u32;
+    let mut core_thin = 0u32;
+    let is_clean_mean = |rr: usize, cc: usize| -> bool {
+        let i = rr * MASK_SIDE + cc;
+        ycbcr_dist([cs.y[i], cs.cb[i], cs.cr[i]], tpl.mean_ycbcr) <= global_tol
+    };
 
     for r in 0..MASK_SIDE {
         for c in 0..MASK_SIDE {
@@ -1911,14 +1999,28 @@ fn flag_temporal_occluders(
 
             let is_core = (3..13).contains(&r) && (3..13).contains(&c);
             if is_core && pw >= 64 {
-                core_tot += u32::from(pw);
                 if d_patch > patch_tol && d_mean > global_tol {
                     let excess = (d_patch - patch_tol).min(128);
                     let intruder_q8 = (144 + excess).min(255) as u8;
                     mask.obstacle_ignore[idx] = mask.obstacle_ignore[idx].max(intruder_q8);
                     mask.subject_weight[idx] =
                         combine_subject_obstacle_q8(mask.subject_weight[idx], intruder_q8);
-                    core_occ += u32::from(pw);
+                    // Distinguish a thin see-through wire/slat (flanked on both sides within 2
+                    // cells by subject-matching pixels) from a solid pillar/pole/passerby: still
+                    // mask it out of AF weights, but do not count it as opaque occlusion unless
+                    // the remaining visible core collapses.
+                    let thin_h = (is_clean_mean(r, c - 1) || is_clean_mean(r, c - 2))
+                        && (is_clean_mean(r, c + 1) || is_clean_mean(r, c + 2));
+                    let thin_v = (is_clean_mean(r - 1, c) || is_clean_mean(r - 2, c))
+                        && (is_clean_mean(r + 1, c) || is_clean_mean(r + 2, c));
+                    if thin_h || thin_v {
+                        core_thin += u32::from(pw);
+                    } else {
+                        core_tot += u32::from(pw);
+                        core_occ += u32::from(pw);
+                    }
+                } else {
+                    core_tot += u32::from(pw);
                 }
             } else if pw >= 96 && d_patch > patch_tol + 24 && d_mean > global_tol + 24 {
                 let intruder_q8 = (128 + (d_patch - patch_tol).min(110)) as u8;
@@ -1929,9 +2031,165 @@ fn flag_temporal_occluders(
         }
     }
 
+    // If thin slats leave < 25% of the core visible, fold them back into opaque occlusion.
+    if core_tot * 3 < core_thin {
+        core_tot += core_thin;
+        core_occ += core_thin;
+    }
+
     (core_occ * 255 + core_tot / 2)
         .checked_div(core_tot)
         .map_or(0, |q| q.min(255) as u8)
+}
+
+/// Orientation-free suppression of border-connected non-skin foreground intruders (fences,
+/// diagonal chain-link meshes, branches, pole/pillar edges, and background corners) on color
+/// `Face`/`Head` ROIs. Enclosed facial features (eyes, brows, lips) are surrounded by skin and
+/// stay untouched. Outer ellipse corners are marked in the returned suppression bitmap (zeroing
+/// `subject_weight` without inflating `obstacle_ignore` on clean faces), while cells that
+/// penetrate the interior face ellipse also raise `obstacle_ignore`.
+fn flag_face_border_intruders(
+    cs: &CellStats16,
+    obstacle: &mut [u8; MASK_CELLS],
+) -> Option<([i8; 3], [u8; 3], [bool; MASK_CELLS])> {
+    let mut sy = 0i32;
+    let mut scb = 0i32;
+    let mut scr = 0i32;
+    let mut sn = 0i32;
+    for r in 2..14usize {
+        for c in 2..14usize {
+            let i = r * MASK_SIDE + c;
+            let yuv = [cs.y[i], cs.cb[i], cs.cr[i]];
+            if is_skin_ycbcr(yuv) {
+                sy += i32::from(yuv[0]);
+                scb += i32::from(yuv[1]);
+                scr += i32::from(yuv[2]);
+                sn += 1;
+            }
+        }
+    }
+    if sn < 16 {
+        return None;
+    }
+    let mean = [(sy / sn) as i8, (scb / sn) as i8, (scr / sn) as i8];
+
+    // Refine MAD over coherent skin cells so outlier warm wires/lips cannot bloat `scale`.
+    let mut dy_s = 0u32;
+    let mut dcb_s = 0u32;
+    let mut dcr_s = 0u32;
+    let mut dn = 0u32;
+    for r in 2..14usize {
+        for c in 2..14usize {
+            let i = r * MASK_SIDE + c;
+            let yuv = [cs.y[i], cs.cb[i], cs.cr[i]];
+            if ycbcr_dist(yuv, mean) <= 44 {
+                dy_s += u32::from(yuv[0].abs_diff(mean[0]));
+                dcb_s += u32::from(yuv[1].abs_diff(mean[1]));
+                dcr_s += u32::from(yuv[2].abs_diff(mean[2]));
+                dn += 1;
+            }
+        }
+    }
+    if dn < 12 {
+        return None;
+    }
+    let mad = [
+        (dy_s / dn).clamp(6, 48) as u8,
+        (dcb_s / dn).clamp(5, 32) as u8,
+        (dcr_s / dn).clamp(5, 32) as u8,
+    ];
+
+    let mut visited = [false; MASK_CELLS];
+    let mut queue = [0u8; MASK_CELLS];
+    let mut qh = 0usize;
+    let mut qt = 0usize;
+    let skin_thr = 46u32;
+    for r in 0..MASK_SIDE {
+        for c in 0..MASK_SIDE {
+            if r == 0 || r + 1 == MASK_SIDE || c == 0 || c + 1 == MASK_SIDE {
+                let i = r * MASK_SIDE + c;
+                if ycbcr_dist([cs.y[i], cs.cb[i], cs.cr[i]], mean) >= skin_thr {
+                    visited[i] = true;
+                    queue[qt] = i as u8;
+                    qt += 1;
+                }
+            }
+        }
+    }
+    let mut core_intruders = 0usize;
+    while qh < qt {
+        let cur = queue[qh] as usize;
+        qh += 1;
+        let cur_yuv = [cs.y[cur], cs.cb[cur], cs.cr[cur]];
+        let cr = (cur / MASK_SIDE) as i32;
+        let cc = (cur % MASK_SIDE) as i32;
+        let ny = 2 * cr - 15;
+        let nx = 2 * cc - 15;
+        if nx * nx + ny * ny <= 110 {
+            core_intruders += 1;
+        }
+        for dr in -1i32..=1 {
+            for dc in -1i32..=1 {
+                if dr == 0 && dc == 0 {
+                    continue;
+                }
+                let nr = cr + dr;
+                let nc = cc + dc;
+                if !(0..MASK_SIDE as i32).contains(&nr) || !(0..MASK_SIDE as i32).contains(&nc) {
+                    continue;
+                }
+                let ni = nr as usize * MASK_SIDE + nc as usize;
+                if visited[ni] {
+                    continue;
+                }
+                let nyuv = [cs.y[ni], cs.cb[ni], cs.cr[ni]];
+                if ycbcr_dist(nyuv, mean) >= skin_thr && ycbcr_dist(nyuv, cur_yuv) <= 48 {
+                    visited[ni] = true;
+                    queue[qt] = ni as u8;
+                    qt += 1;
+                }
+            }
+        }
+    }
+    // Only elevate `obstacle_ignore` when border-connected non-skin cells genuinely penetrate the
+    // inner face core (fence, chain-link mesh, branch, pole/pillar edge); on a clean elliptical
+    // face, outer background/hair corners are simply zeroed in `subject_weight`.
+    if core_intruders >= 12 {
+        for r in 0..MASK_SIDE {
+            let ny = 2 * (r as i32) - 15;
+            for c in 0..MASK_SIDE {
+                let i = r * MASK_SIDE + c;
+                let nx = 2 * (c as i32) - 15;
+                if visited[i] && nx * nx + ny * ny <= 180 {
+                    let d_skin = ycbcr_dist([cs.y[i], cs.cb[i], cs.cr[i]], mean);
+                    let obs_q8 = (180 + (d_skin.saturating_sub(skin_thr) * 2)).min(248) as u8;
+                    obstacle[i] = obstacle[i].max(obs_q8);
+                }
+            }
+        }
+    }
+    // Also suppress partially-blended 2x2 boundary cells immediately touching a flooded intruder
+    // (e.g. half-wire/half-skin cells on a distant face) provided >= 12 clean cells remain.
+    let mut suppress = visited;
+    let mut clean_left = 0usize;
+    for r in 0..MASK_SIDE {
+        for c in 0..MASK_SIDE {
+            let i = r * MASK_SIDE + c;
+            if visited[i] {
+                continue;
+            }
+            let touches = (r > 0 && visited[i - MASK_SIDE])
+                || (r + 1 < MASK_SIDE && visited[i + MASK_SIDE])
+                || (c > 0 && visited[i - 1])
+                || (c + 1 < MASK_SIDE && visited[i + 1]);
+            if touches && ycbcr_dist([cs.y[i], cs.cb[i], cs.cr[i]], mean) >= 28 {
+                suppress[i] = true;
+            } else {
+                clean_left += 1;
+            }
+        }
+    }
+    Some((mean, mad, if clean_left >= 12 { suppress } else { visited }))
 }
 
 /// Builds the dual `16×16` subject + obstacle mask classically from `cells`.
@@ -1942,7 +2200,19 @@ fn build_classical_dual_mask(
     prior: Option<&AppearanceTemplate>,
 ) -> (SubjectMaskGrid, u8) {
     let mut obstacle = detect_thin_obstacles(cs, kind);
-    let (mean, mad) = estimate_interior_appearance(cs, &obstacle, prior);
+    let mut face_suppress = [false; MASK_CELLS];
+    let mut has_face_skin = false;
+    let (mean, mad) = if matches!(kind, TargetKind::Face | TargetKind::Head) {
+        if let Some((m, md, sup)) = flag_face_border_intruders(cs, &mut obstacle) {
+            face_suppress = sup;
+            has_face_skin = true;
+            (m, md)
+        } else {
+            estimate_interior_appearance(cs, &obstacle, prior)
+        }
+    } else {
+        estimate_interior_appearance(cs, &obstacle, prior)
+    };
     let scale = (u32::from(mad[0]) * 2 + (u32::from(mad[1]) + u32::from(mad[2])) * 3 + 36).max(36);
 
     let mut raw_subj = [0u8; MASK_CELLS];
@@ -1982,13 +2252,30 @@ fn build_classical_dual_mask(
                 255 - ((r2 - 160) as u32 * 207) / 360
             };
 
-            let s = ((color_aff * spatial_q8 + 127) / 255).min(255);
+            let s = if face_suppress[idx] {
+                0
+            } else {
+                let base = ((color_aff * spatial_q8 + 127) / 255).min(255);
+                // Preserve crisp enclosed facial features (eyes, brows, lips) for CDAF/DfD focus.
+                if has_face_skin
+                    && (3..13).contains(&r)
+                    && (3..13).contains(&c)
+                    && obstacle[idx] < 120
+                {
+                    base.max(160)
+                } else {
+                    base
+                }
+            };
             raw_subj[idx] = s as u8;
 
             // High-contrast background border bleed near ROI margins (windows, bright sky,
             // busy background edges intruding into a rectangular AF box).
             let on_border = !(2..14).contains(&r) || !(2..14).contains(&c);
-            if on_border && color_aff <= 72 {
+            if on_border
+                && color_aff <= 72
+                && (!face_suppress[idx] || cs.y[idx] >= 80 || cs.grad[idx] >= 48)
+            {
                 let bleed = if cs.grad[idx] >= 28 || d >= scale * 2 {
                     (160 + (72 - color_aff) * 4 / 3).min(250)
                 } else {
@@ -2354,8 +2641,17 @@ fn fit_tight_mask_box(mask: &SubjectMaskGrid) -> Option<RectQ16> {
     .ok()
 }
 
-/// Localizes compact dark-iris / high-local-contrast bilateral eye keypoints in the upper-middle
-/// band of a `Face` or `Head` ROI while strictly excluding elongated fence bars & glasses rims.
+/// Nyquist resolution gate for classical ocular keypoint detection: the `32×32` `±2` ring kernel
+/// spans `1/16` of the face crop and an emitted eye box is `22% × 14%` of the face, so require at
+/// least `24×20` source pixels (`>= 5×2.8 px` eye box, `>= 1.25 px` ring radius) to avoid
+/// upsampling single-pixel shot noise or thin-wire gaps into flickering sub-resolution eye boxes.
+#[inline]
+fn face_resolves_eyes(frame: &FrameView<'_>, roi: RectQ16) -> bool {
+    let w_px = (u64::from(roi.width_q16()) * frame.width() as u64) >> 16;
+    let h_px = (u64::from(roi.height_q16()) * frame.height() as u64) >> 16;
+    w_px >= 24 && h_px >= 20
+}
+
 /// Fast zero-heap ocular-band (`rows 6..22` of `32×32`) luma eye-keypoint finder for candidate
 /// refinement. Requires all 4 cardinal annulus offsets (`±2` horiz and `±2` vert) + `>= 7/8`
 /// total ring samples to be brighter than the core by `>= 24`, rejecting 1D bars, fences,
@@ -3986,56 +4282,161 @@ pub(super) fn refine_landmark_anchored(
     )
 }
 
-/// Lightweight deterministic `32×24` skin-tone portrait head + torso detector used when
-/// `PersonHead-Nano` weights are not attached (zero blobs, zero heap, `< 0.25 ms` @ 800 MHz).
+/// Standard BT.601 human skin chrominance locus across Fitzpatrick I–VI and dim lighting
+/// (`Y >= 40`), rejecting clipped white highlights and pure yellow/amber hues (`Cr < 0.6 |Cb|`).
+#[inline]
+fn is_skin_ycbcr(yuv: [i8; 3]) -> bool {
+    (-88..=112).contains(&yuv[0])
+        && (-48..=-5).contains(&yuv[1])
+        && (8..=54).contains(&yuv[2])
+        && i16::from(yuv[2]) * 5 + i16::from(yuv[1]) * 3 >= 0
+}
+
+/// Lightweight deterministic `48×36` anti-aliased skin-tone portrait head + torso detector used
+/// when `PersonHead-Nano` weights are not attached (zero blobs, zero heap, `~0.25 ms` @ 800 MHz).
+/// Returns `(candidate_count, dark_sparse_skin)` where `dark_sparse_skin` indicates a low-light
+/// scene (`mean Y < 80`) with `<= 4%` skin-chroma area (or a single isolated close-up face
+/// `<= 20%` with `<= 2%` other skin) in which a dark coat blends into shadow.
 fn detect_skin_portraits_classical(
     frame: &FrameView<'_>,
     out: &mut [SubjectCandidate; MAX_CANDIDATES],
-) -> usize {
-    // Only color frames carry BT.601 skin-chroma (`Cb in [-48, -6], Cr in [8, 52]`).
+) -> (usize, bool) {
+    // Only color frames carry BT.601 skin-chroma.
     if frame.format() == PixelFormat::LumaU8 {
-        return 0;
+        return (0, false);
     }
-    const GW: usize = 32;
-    const GH: usize = 24;
+    const GW: usize = 48;
+    const GH: usize = 36;
+    let fw = frame.width();
+    let fh = frame.height();
+    let dual_tap = fw >= GW * 2 && fh >= GH * 2;
     let mut skin = [false; GW * GH];
+    let mut skin_alt = [false; GW * GH];
     let mut y_grid = [0i8; GW * GH];
     let mut cb_grid = [0i8; GW * GH];
     let mut cr_grid = [0i8; GW * GH];
     let mut skin_total = 0usize;
+    let mut frame_y_sum = 0i32;
 
-    for gy in 0..GH {
-        let sy = ((gy * 2 + 1) * frame.height()) / (2 * GH);
-        for gx in 0..GW {
-            let sx = ((gx * 2 + 1) * frame.width()) / (2 * GW);
-            let yuv = frame.sample_ycbcr_i8(sx.min(frame.width() - 1), sy.min(frame.height() - 1));
-            let idx = gy * GW + gx;
-            y_grid[idx] = yuv[0];
-            cb_grid[idx] = yuv[1];
-            cr_grid[idx] = yuv[2];
-            // Standard BT.601 human skin chrominance locus across diverse skin tones (`Y >= 40`).
-            let is_skin = yuv[0] >= -88
-                && (-50..=-5).contains(&yuv[1])
-                && (8..=54).contains(&yuv[2])
-                && i16::from(yuv[2]) + i16::from(yuv[1]) / 2 >= 2;
-            if is_skin {
-                skin[idx] = true;
-                skin_total += 1;
+    let mut sx0_lut = [0usize; GW];
+    let mut sx1_lut = [0usize; GW];
+    for gx in 0..GW {
+        sx0_lut[gx] = (((gx * 4 + 3) * fw) / (4 * GW)).min(fw - 1);
+        sx1_lut[gx] = (((gx * 4 + 1) * fw) / (4 * GW)).min(fw - 1);
+    }
+    if let Some(rgb) = frame.as_tight_rgb() {
+        // Bit-exact fast path for tight RGB: avoids per-pixel format dispatch and skips the
+        // diagonal quarter-cell BT.601 conversion using the exact necessary bound across all
+        // `256^3` RGB triples for `is_skin_ycbcr(rgb_pixel_to_ycbcr_i8(r, g, b))`
+        // (`r >= g + 12 && r >= b + 19`).
+        let stride = fw * 3;
+        let mut prev_rgb = [0u8; 3];
+        let mut prev_yuv = crate::preprocess::rgb_pixel_to_ycbcr_i8(0, 0, 0);
+        let mut prev_hit = false;
+        for gy in 0..GH {
+            let sy0 = (((gy * 4 + 3) * fh) / (4 * GH)).min(fh - 1);
+            let sy1 = (((gy * 4 + 1) * fh) / (4 * GH)).min(fh - 1);
+            let row0 = rgb[sy0 * stride..(sy0 + 1) * stride].as_chunks::<3>().0;
+            let row1 = rgb[sy1 * stride..(sy1 + 1) * stride].as_chunks::<3>().0;
+            let base = gy * GW;
+            for gx in 0..GW {
+                let c0 = row0[sx0_lut[gx]];
+                let (mut yuv, mut hit) = if c0 == prev_rgb {
+                    (prev_yuv, prev_hit)
+                } else {
+                    let yv = crate::preprocess::rgb_pixel_to_ycbcr_i8(c0[0], c0[1], c0[2]);
+                    let h = i32::from(c0[0]) - i32::from(c0[1]) >= 12
+                        && i32::from(c0[0]) - i32::from(c0[2]) >= 19
+                        && is_skin_ycbcr(yv);
+                    prev_rgb = c0;
+                    prev_yuv = yv;
+                    prev_hit = h;
+                    (yv, h)
+                };
+                frame_y_sum += i32::from(yuv[0]);
+                let mut from_alt = false;
+                if !hit && dual_tap {
+                    let c1 = row1[sx1_lut[gx]];
+                    if i32::from(c1[0]) - i32::from(c1[1]) >= 12
+                        && i32::from(c1[0]) - i32::from(c1[2]) >= 19
+                    {
+                        let alt = crate::preprocess::rgb_pixel_to_ycbcr_i8(c1[0], c1[1], c1[2]);
+                        if is_skin_ycbcr(alt) {
+                            yuv = alt;
+                            hit = true;
+                            from_alt = true;
+                        }
+                    }
+                }
+                let idx = base + gx;
+                y_grid[idx] = yuv[0];
+                cb_grid[idx] = yuv[1];
+                cr_grid[idx] = yuv[2];
+                if hit {
+                    skin[idx] = true;
+                    skin_alt[idx] = from_alt;
+                    skin_total += 1;
+                }
+            }
+        }
+    } else {
+        for gy in 0..GH {
+            let sy0 = (((gy * 4 + 3) * fh) / (4 * GH)).min(fh - 1);
+            let sy1 = (((gy * 4 + 1) * fh) / (4 * GH)).min(fh - 1);
+            let base = gy * GW;
+            for gx in 0..GW {
+                let mut yuv = frame.sample_ycbcr_i8(sx0_lut[gx], sy0);
+                frame_y_sum += i32::from(yuv[0]);
+                let mut hit = is_skin_ycbcr(yuv);
+                let mut from_alt = false;
+                // Peek at the diagonal quarter-cell sub-pixel when the primary tap lands on a thin
+                // foreground wire, slat, glasses rim, or distant-face feature so 1-2 px meshes do
+                // not alias out skin without blurring wire chroma into the skin cell.
+                if !hit && dual_tap {
+                    let alt = frame.sample_ycbcr_i8(sx1_lut[gx], sy1);
+                    if is_skin_ycbcr(alt) {
+                        yuv = alt;
+                        hit = true;
+                        from_alt = true;
+                    }
+                }
+                let idx = base + gx;
+                y_grid[idx] = yuv[0];
+                cb_grid[idx] = yuv[1];
+                cr_grid[idx] = yuv[2];
+                if hit {
+                    skin[idx] = true;
+                    skin_alt[idx] = from_alt;
+                    skin_total += 1;
+                }
             }
         }
     }
-    // Reject if absent or if entire frame is warm-toned wall (> 55% of frame).
-    if !(4..=(GW * GH * 55) / 100).contains(&skin_total) {
-        return 0;
+    if skin_total < 5 {
+        return (0, false);
     }
+    let ambient_y = frame_y_sum / ((GW * GH) as i32);
 
-    // Connected-component extraction via tiny fixed-size BFS queue (zero heap).
+    let grid = CoarseYuvGrid {
+        y: &y_grid,
+        cb: &cb_grid,
+        cr: &cr_grid,
+        w: GW,
+        h: GH,
+    };
+
+    // Edge-stopping YCbCr-coherent connected components via fixed-size BFS queue (zero heap).
+    // Prevents merging a face with warm/orange clothing, warm background walls, specular bokeh,
+    // or a crossing person of distinct skin tone, while bridging 1-cell non-skin bars/rims/eyes.
     let mut visited = [false; GW * GH];
     let mut queue = [0u16; GW * GH];
+    let mut ranks = [0u64; MAX_CANDIDATES];
     let mut count = 0usize;
+    let max_w = (GW * 22) / 32;
+    let max_h = (GH * 20) / 24;
 
     for start in 0..(GW * GH) {
-        if !skin[start] || visited[start] || count >= MAX_CANDIDATES {
+        if !skin[start] || visited[start] {
             continue;
         }
         let mut qh = 0usize;
@@ -4047,24 +4448,45 @@ fn detect_skin_portraits_classical(
         let mut x1 = 0usize;
         let mut y0 = GH;
         let mut y1 = 0usize;
-        let mut area = 0usize;
+        let mut qx0 = GW * 4;
+        let mut qx1 = 0usize;
+        let mut qy0 = GH * 4;
+        let mut qy1 = 0usize;
+        let mut sum_y = i32::from(y_grid[start]);
+        let mut sum_cb = i32::from(cb_grid[start]);
+        let mut sum_cr = i32::from(cr_grid[start]);
+        let mut area = 1usize;
 
         while qh < qt {
             let cur = queue[qh] as usize;
             qh += 1;
             let cx = cur % GW;
             let cy = cur / GW;
+            let qoff = if skin_alt[cur] { 1 } else { 3 };
             x0 = x0.min(cx);
             x1 = x1.max(cx);
             y0 = y0.min(cy);
             y1 = y1.max(cy);
-            area += 1;
-            // Allow 1-cell horizontal/vertical bridge across thin fence bars or glasses rims!
+            qx0 = qx0.min(cx * 4 + qoff);
+            qx1 = qx1.max(cx * 4 + qoff);
+            qy0 = qy0.min(cy * 4 + qoff);
+            qy1 = qy1.max(cy * 4 + qoff);
+            let cur_yuv = [y_grid[cur], cb_grid[cur], cr_grid[cur]];
+            let n_i32 = area as i32;
+            let mean_yuv = [
+                (sum_y / n_i32) as i8,
+                (sum_cb / n_i32) as i8,
+                (sum_cr / n_i32) as i8,
+            ];
             for (dx, dy) in [
                 (-1i32, 0),
                 (1, 0),
                 (0, -1),
                 (0, 1),
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
                 (-2, 0),
                 (2, 0),
                 (0, -2),
@@ -4072,59 +4494,240 @@ fn detect_skin_portraits_classical(
             ] {
                 let nx = cx as i32 + dx;
                 let ny = cy as i32 + dy;
-                if (0..GW as i32).contains(&nx) && (0..GH as i32).contains(&ny) {
-                    let ni = ny as usize * GW + nx as usize;
-                    if skin[ni] && !visited[ni] {
-                        visited[ni] = true;
-                        queue[qt] = ni as u16;
-                        qt += 1;
+                if !(0..GW as i32).contains(&nx) || !(0..GH as i32).contains(&ny) {
+                    continue;
+                }
+                let ni = ny as usize * GW + nx as usize;
+                if !skin[ni] || visited[ni] {
+                    continue;
+                }
+                let span = dx.abs().max(dy.abs());
+                if span >= 2 {
+                    let sx = dx.signum();
+                    let sy = dy.signum();
+                    let mut blocked = false;
+                    for step in 1..span {
+                        let mi = (cy as i32 + sy * step) as usize * GW
+                            + (cx as i32 + sx * step) as usize;
+                        if skin[mi] {
+                            blocked = true;
+                            break;
+                        }
                     }
+                    if blocked {
+                        continue;
+                    }
+                }
+                let (nb_tol, mean_tol) = if dx.abs() + dy.abs() == 1 {
+                    (30, 38)
+                } else if span == 1 {
+                    (26, 34)
+                } else {
+                    // Tighter match across a 1-cell non-skin gap: bridges thin fence wires/rims on
+                    // the same face without jumping onto a neighbor's tan collar or warm wall.
+                    (18, 26)
+                };
+                let ni_yuv = [y_grid[ni], cb_grid[ni], cr_grid[ni]];
+                if ycbcr_dist(cur_yuv, ni_yuv) <= nb_tol && ycbcr_dist(mean_yuv, ni_yuv) <= mean_tol
+                {
+                    visited[ni] = true;
+                    queue[qt] = ni as u16;
+                    qt += 1;
+                    sum_y += i32::from(ni_yuv[0]);
+                    sum_cb += i32::from(ni_yuv[1]);
+                    sum_cr += i32::from(ni_yuv[2]);
+                    area += 1;
+                }
+            }
+        }
+
+        // Trim thin (`<= 1/3` height, `>= 2` cols wide) lateral appendages (e.g. a neighbor's
+        // shaded neck/collar or a raised forearm bridged sideways onto a face oval) while keeping
+        // full-height fence-split cheeks and single-column oval edges intact.
+        let raw_bw = x1 - x0 + 1;
+        let raw_bh = y1 - y0 + 1;
+        if raw_bw >= 6 && raw_bh >= 5 && raw_bw > raw_bh {
+            let mut col_cnt = [0u8; GW];
+            for &qi in &queue[..qt] {
+                col_cnt[qi as usize % GW] += 1;
+            }
+            let max_tail_h = (raw_bh / 3) as u8;
+            let mut nx0 = x0;
+            while nx0 + 3 <= x1 && col_cnt[nx0] <= max_tail_h {
+                nx0 += 1;
+            }
+            let mut nx1 = x1;
+            while nx1 >= nx0 + 3 && col_cnt[nx1] <= max_tail_h {
+                nx1 -= 1;
+            }
+            let trim_l = nx0 >= x0 + 2;
+            let trim_r = x1 >= nx1 + 2;
+            if trim_l || trim_r {
+                if trim_l {
+                    x0 = nx0;
+                }
+                if trim_r {
+                    x1 = nx1;
+                }
+                y0 = GH;
+                y1 = 0;
+                qx0 = GW * 4;
+                qx1 = 0;
+                qy0 = GH * 4;
+                qy1 = 0;
+                sum_y = 0;
+                sum_cb = 0;
+                sum_cr = 0;
+                area = 0;
+                for &qi in &queue[..qt] {
+                    let cur = qi as usize;
+                    let cx = cur % GW;
+                    if cx < x0 || cx > x1 {
+                        continue;
+                    }
+                    let cy = cur / GW;
+                    let qoff = if skin_alt[cur] { 1 } else { 3 };
+                    y0 = y0.min(cy);
+                    y1 = y1.max(cy);
+                    qx0 = qx0.min(cx * 4 + qoff);
+                    qx1 = qx1.max(cx * 4 + qoff);
+                    qy0 = qy0.min(cy * 4 + qoff);
+                    qy1 = qy1.max(cy * 4 + qoff);
+                    sum_y += i32::from(y_grid[cur]);
+                    sum_cb += i32::from(cb_grid[cur]);
+                    sum_cr += i32::from(cr_grid[cur]);
+                    area += 1;
+                }
+                if area == 0 {
+                    continue;
                 }
             }
         }
 
         let bw = x1 - x0 + 1;
         let bh = y1 - y0 + 1;
-        // Require plausible compact face/head extent & fill factor.
-        if area < 4 || bw < 2 || bh < 2 || bw > 22 || bh > 20 {
+        // Require plausible compact face/head extent, aspect ratio & fill factor.
+        if area < 5
+            || bw < 2
+            || bh < 2
+            || qx1 < qx0 + 6
+            || qy1 < qy0 + 5
+            || bw > max_w
+            || bh > max_h
+        {
             continue;
         }
         let fill_pct = (area * 100) / (bw * bh);
-        // Allow >= 38% fill so faces crossed by periodic fence bars still pass cleanly.
-        if fill_pct < 38 || bw > bh * 2 || bh > bw * 3 {
+        // Allow >= 30% fill for torso-confirmed faces crossed by dense fence/chain-link meshes.
+        if fill_pct < 30 || bw * 10 > bh * 18 || bh * 10 > bw * 24 {
             continue;
         }
 
-        let rx0 = ((x0 as u32) * Q16_ONE / (GW as u32)) as u16;
-        let ry0 = ((y0 as u32) * Q16_ONE / (GH as u32)) as u16;
-        let rx1 = (((x1 + 1) as u32) * Q16_ONE / (GW as u32))
+        let n_i32 = area as i32;
+        let head_mean = [
+            (sum_y / n_i32) as i8,
+            (sum_cb / n_i32) as i8,
+            (sum_cr / n_i32) as i8,
+        ];
+
+        // Reject noisy sub-patches carved out of a uniform or luma-textured near-skin surface
+        // (warm walls, wood grain, shaded beige boxes): a real face contrasts with its immediate
+        // left/right/top perimeter.
+        let mut ring_n = 0usize;
+        let mut ring_same = 0usize;
+        let mut ring_same_hue = 0usize;
+        let mut check_ring = |i: usize| {
+            let p = [y_grid[i], cb_grid[i], cr_grid[i]];
+            ring_n += 1;
+            if ycbcr_dist(p, head_mean) <= 22 {
+                ring_same += 1;
+            }
+            let cd =
+                u32::from(p[1].abs_diff(head_mean[1])) + u32::from(p[2].abs_diff(head_mean[2]));
+            if skin[i] && cd <= 10 {
+                ring_same_hue += 1;
+            }
+        };
+        for gy in y0..=y1 {
+            if x0 > 0 {
+                check_ring(gy * GW + (x0 - 1));
+            }
+            if x1 + 1 < GW {
+                check_ring(gy * GW + (x1 + 1));
+            }
+        }
+        if y0 > 0 {
+            for gx in x0..=x1 {
+                check_ring((y0 - 1) * GW + gx);
+            }
+        }
+        if ring_n >= 4 && (ring_same * 100 > ring_n * 55 || ring_same_hue * 100 > ring_n * 65) {
+            continue;
+        }
+
+        // Bound `head_box` tightly to the actual skin-hit quarter-cell sample positions so
+        // dual-tap anti-aliasing never dilates the face box by an extra cell of background.
+        let rx0 = ((qx0 as u32) * Q16_ONE / ((GW * 4) as u32)) as u16;
+        let ry0 = ((qy0 as u32) * Q16_ONE / ((GH * 4) as u32)) as u16;
+        let rx1 = ((qx1 as u32) * Q16_ONE / ((GW * 4) as u32))
             .max(u32::from(rx0) + 1)
             .min(Q16_ONE) as u16;
-        let ry1 = (((y1 + 1) as u32) * Q16_ONE / (GH as u32))
+        let ry1 = ((qy1 as u32) * Q16_ONE / ((GH * 4) as u32))
             .max(u32::from(ry0) + 1)
             .min(Q16_ONE) as u16;
         let Ok(head_box) = RectQ16::new(rx0, ry0, rx1, ry1) else {
             continue;
         };
 
-        // Check for a distinct coherent torso region immediately beneath the head (vs background).
-        let grid = CoarseYuvGrid {
-            y: &y_grid,
-            cb: &cb_grid,
-            cr: &cr_grid,
-            w: GW,
-            h: GH,
-        };
-        let person_box = detect_attached_torso(&grid, [x0, y0, x1, y1], head_box);
+        // Check for a distinct, laterally-bounded coherent torso beneath the head.
+        let person_box = detect_attached_torso(&grid, [x0, y0, x1, y1], head_box, head_mean);
+        // Without an attached torso, require a larger, denser compact skin blob so tiny specks
+        // and high-variance warm checkerboard/wood textures are rejected.
+        if person_box.is_none() && (area < 8 || bw < 3 || bh < 3 || fill_pct < 48) {
+            continue;
+        }
 
-        let score_q16 = (34_000u32 + (fill_pct.min(100) as u32) * 220).min(58_000) as u16;
+        let torso_bonus = if person_box.is_some() { 14_000u32 } else { 0 };
+        let score_q16 =
+            (26_000u32 + (fill_pct.min(100) as u32) * 180 + torso_bonus).min(58_000) as u16;
         let mut cand = SubjectCandidate::new(TargetKind::Face, head_box, score_q16);
         cand.person_box = person_box;
         cand.head_or_face_box = Some(head_box);
-        out[count] = cand;
-        count += 1;
+
+        // Keep top-`MAX_CANDIDATES` sorted by (has_torso, score, area) descending so raster-scan
+        // top-of-frame clutter never crowds out or starves eye refinement on real portraits.
+        let rank = (u64::from(person_box.is_some()) << 48)
+            | (u64::from(score_q16) << 16)
+            | (area.min(0xFFFF) as u64);
+        let mut pos = count;
+        while pos > 0 && rank > ranks[pos - 1] {
+            pos -= 1;
+        }
+        if pos < MAX_CANDIDATES {
+            let new_count = (count + 1).min(MAX_CANDIDATES);
+            for k in (pos + 1..new_count).rev() {
+                out[k] = out[k - 1];
+                ranks[k] = ranks[k - 1];
+            }
+            out[pos] = cand;
+            ranks[pos] = rank;
+            count = new_count;
+        }
     }
-    count
+    // Scale-invariant dark-scene isolated-face flag: either total skin is `<= 4%` of the frame,
+    // or a single close-up face (`<= 20%` of frame, e.g. telephoto framing) accounts for almost
+    // all skin pixels (`<= 2%` outside it) while a dark coat blends into shadow.
+    let top_area = if count > 0 {
+        (ranks[0] & 0xFFFF) as usize
+    } else {
+        0
+    };
+    let dark_sparse_skin = ambient_y < -48
+        && (skin_total * 100 <= GW * GH * 4
+            || (count == 1
+                && skin_total * 100 <= GW * GH * 20
+                && skin_total.saturating_sub(top_area) * 100 <= GW * GH * 2));
+    (count, dark_sparse_skin)
 }
 
 struct CoarseYuvGrid<'a> {
@@ -4135,71 +4738,270 @@ struct CoarseYuvGrid<'a> {
     h: usize,
 }
 
+impl CoarseYuvGrid<'_> {
+    #[inline]
+    fn at(&self, x: usize, y: usize) -> [i8; 3] {
+        let i = y * self.w + x;
+        [self.y[i], self.cb[i], self.cr[i]]
+    }
+}
+
+/// Detects a laterally-bounded, coherent head-and-shoulders torso region directly beneath a
+/// candidate head box. Compares against same-row outer lateral flanks (and upper head-side
+/// background) rather than far top corners so floors, lower walls, tables, and full-frame fence
+/// meshes are rejected, and selects the best chest-band seed to bypass collars and thin bars.
 fn detect_attached_torso(
     g: &CoarseYuvGrid<'_>,
     [hx0, hy0, hx1, hy1]: [usize; 4],
     head_box: RectQ16,
+    head_mean: [i8; 3],
 ) -> Option<RectQ16> {
     let (gw, gh) = (g.w, g.h);
-    if hy1 + 2 >= gh {
-        return None;
-    }
-    // Estimate ambient background from far corners outside the head column.
-    let mut bg_acc = [0i32; 3];
-    let mut bg_n = 0i32;
-    let hcx = (hx0 + hx1) / 2;
-    for gy in [0usize, gh / 3] {
-        for gx in [0usize, gw / 2, gw - 1] {
-            if gx.abs_diff(hcx) > (hx1 - hx0 + 2) {
-                let i = gy * gw + gx;
-                bg_acc[0] += i32::from(g.y[i]);
-                bg_acc[1] += i32::from(g.cb[i]);
-                bg_acc[2] += i32::from(g.cr[i]);
-                bg_n += 1;
-            }
-        }
-    }
-    if bg_n == 0 {
-        return None;
-    }
-    let bg = [
-        (bg_acc[0] / bg_n) as i8,
-        (bg_acc[1] / bg_n) as i8,
-        (bg_acc[2] / bg_n) as i8,
-    ];
-    let ty_seed = (hy1 + 2).min(gh - 1);
-    let seed_i = ty_seed * gw + hcx;
-    let seed = [g.y[seed_i], g.cb[seed_i], g.cr[seed_i]];
-    if ycbcr_dist(seed, bg) < 28 {
-        return None;
-    }
     let hw = hx1 - hx0 + 1;
-    let search_x0 = hx0.saturating_sub(hw);
-    let search_x1 = (hx1 + hw).min(gw - 1);
-    let mut tx0 = hcx;
-    let mut tx1 = hcx;
-    let mut ty1 = ty_seed;
-    let mut torso_cells = 0usize;
-    for gy in (hy1 + 1)..gh {
-        let mut row_hits = 0usize;
-        for gx in search_x0..=search_x1 {
-            let i = gy * gw + gx;
-            let p = [g.y[i], g.cb[i], g.cr[i]];
-            if ycbcr_dist(p, seed) <= 34 && ycbcr_dist(p, bg) >= 24 {
-                tx0 = tx0.min(gx);
-                tx1 = tx1.max(gx);
-                ty1 = ty1.max(gy);
-                row_hits += 1;
-                torso_cells += 1;
-            }
-        }
-        if row_hits == 0 {
-            break;
-        }
-    }
-    if torso_cells < 6 {
+    let hh = hy1 - hy0 + 1;
+    let ty0 = hy1 + 1;
+    if ty0 + 1 >= gh {
         return None;
     }
+
+    // Allow slightly wider inward shoulder search when a portrait sits near a single frame edge
+    // (angled/leaning corner compositions whose torso turns inward toward frame center); for tight
+    // telephoto close-ups (`hw` filling >= ~1/3 of frame width), use anatomical `2/3 * hw` shoulder
+    // padding so outer lateral flanks remain visible to reject full-width floors/walls.
+    let (pad_l, pad_r) = if hx0 <= hw && hx1 + hw + 1 >= gw {
+        let p = (hw * 2) / 3;
+        (p, p)
+    } else {
+        let pl = if hx1 + hw >= gw {
+            (hw * 3).div_ceil(2)
+        } else {
+            hw
+        };
+        let pr = if hx0 <= hw { (hw * 3).div_ceil(2) } else { hw };
+        (pl, pr)
+    };
+    let search_x0 = hx0.saturating_sub(pad_l);
+    let search_x1 = (hx1 + pad_r).min(gw - 1);
+    let flank_w = (hw / 2).max(2);
+    let lf0 = search_x0.saturating_sub(flank_w);
+    let lf1 = search_x0;
+    let rf0 = (search_x1 + 1).min(gw);
+    let rf1 = (search_x1 + 1 + flank_w).min(gw);
+    if lf0 == lf1 && rf0 == rf1 {
+        return None;
+    }
+
+    // Pick the most coherent, flank-contrasting garment seed from a 4x3 chest-band sample
+    // (skipping thin collars, fence wires, and full-width background/floor surfaces).
+    let sy0 = (ty0 + (hh / 3).max(1)).min(gh - 1);
+    let sy1 = (ty0 + hh.max(2)).min(gh - 1);
+    let sx_mid = (hx0 + hx1) / 2;
+    let sy_a = sy0 + (sy1 - sy0) / 3;
+    let sy_b = sy0 + ((sy1 - sy0) * 2) / 3;
+    let mut best_seed: Option<(i32, [i8; 3])> = None;
+    let chest_tot = ((hx1 - hx0 + 1) * (sy1 - sy0 + 1)).max(1);
+    let band_flank_tot = (((lf1 - lf0) + (rf1 - rf0)) * (sy1 - sy0 + 1)).max(1);
+
+    let mut seen_seeds = [[0i8; 3]; 12];
+    let mut seen_n = 0usize;
+    for sy in [sy0, sy_a, sy_b, sy1] {
+        for sx in [hx0, sx_mid, hx1] {
+            let s = g.at(sx, sy);
+            if seen_seeds[..seen_n].contains(&s) {
+                continue;
+            }
+            seen_seeds[seen_n] = s;
+            seen_n += 1;
+            let chroma_d =
+                u32::from(s[1].abs_diff(head_mean[1])) + u32::from(s[2].abs_diff(head_mean[2]));
+            // Reject darker/brighter shadows of the same warm skin-chroma surface (wood grain,
+            // shaded walls, textured warm patches) while keeping distinct warm garments.
+            if ycbcr_dist(s, head_mean) < 26 || (is_skin_ycbcr(s) && chroma_d < 14) {
+                continue;
+            }
+            let mut c_hits = 0usize;
+            for gy in sy0..=sy1 {
+                for gx in hx0..=hx1 {
+                    if ycbcr_dist(g.at(gx, gy), s) <= 34 {
+                        c_hits += 1;
+                    }
+                }
+            }
+            let c_pct = ((c_hits * 100) / chest_tot) as i32;
+            if c_pct < 28 {
+                continue;
+            }
+            let mut f_hits = 0usize;
+            for gy in sy0..=sy1 {
+                for gx in lf0..lf1 {
+                    if ycbcr_dist(g.at(gx, gy), s) <= 34 {
+                        f_hits += 1;
+                    }
+                }
+                for gx in rf0..rf1 {
+                    if ycbcr_dist(g.at(gx, gy), s) <= 34 {
+                        f_hits += 1;
+                    }
+                }
+            }
+            let f_pct = ((f_hits * 100) / band_flank_tot) as i32;
+            if f_pct > 32 {
+                continue;
+            }
+            let sc = c_pct - 2 * f_pct;
+            if best_seed.is_none_or(|(bs, _)| sc > bs) {
+                best_seed = Some((sc, s));
+            }
+        }
+    }
+    let (_, seed) = best_seed?;
+
+    let scale_g = (gh / 24).max(1);
+    let max_ty = (ty0 + hh * 4).min(gh);
+    let min_row_hits = (hw / 3).max(1);
+    let mut tx0 = gw;
+    let mut tx1 = 0usize;
+    let mut first_y = gh;
+    let mut ty1 = ty0;
+    let mut torso_cells = 0usize;
+    let mut gap_rows = 0usize;
+
+    for gy in ty0..max_ty {
+        // Grow each torso row outward from the head column (allowing a `scale_g`-cell gap for
+        // thin wires/slats) so isolated stray background pixels cannot inflate `person_box`.
+        let mut row_hits = 0usize;
+        let mut rx0 = gw;
+        let mut rx1 = 0usize;
+        for gx in hx0..=hx1 {
+            if ycbcr_dist(g.at(gx, gy), seed) <= 34 {
+                rx0 = rx0.min(gx);
+                rx1 = rx1.max(gx);
+                row_hits += 1;
+            }
+        }
+        let mut lgap = 0usize;
+        for gx in (search_x0..hx0).rev() {
+            if ycbcr_dist(g.at(gx, gy), seed) <= 34 {
+                rx0 = rx0.min(gx);
+                rx1 = rx1.max(gx);
+                row_hits += 1;
+                lgap = 0;
+            } else {
+                lgap += 1;
+                if lgap > scale_g {
+                    break;
+                }
+            }
+        }
+        let mut rgap = 0usize;
+        for gx in (hx1 + 1)..=search_x1 {
+            if ycbcr_dist(g.at(gx, gy), seed) <= 34 {
+                rx0 = rx0.min(gx);
+                rx1 = rx1.max(gx);
+                row_hits += 1;
+                rgap = 0;
+            } else {
+                rgap += 1;
+                if rgap > scale_g {
+                    break;
+                }
+            }
+        }
+        if row_hits >= min_row_hits {
+            first_y = first_y.min(gy);
+            ty1 = gy;
+            tx0 = tx0.min(rx0);
+            tx1 = tx1.max(rx1);
+            torso_cells += row_hits;
+            gap_rows = 0;
+        } else {
+            gap_rows += 1;
+            // Allow a thin collar/wire gap (scaled to grid resolution).
+            let max_gap = if first_y == gh { 2 * scale_g } else { scale_g };
+            if gap_rows > max_gap {
+                break;
+            }
+        }
+    }
+
+    let min_cells = ((gw * gh) / 140).max(6);
+    if first_y == gh || torso_cells < min_cells || first_y > ty0 + (hh / 2).max(scale_g) {
+        return None;
+    }
+    let tw = tx1 - tx0 + 1;
+    let th = ty1 - first_y + 1;
+    let min_th = if ty1 + 1 == gh {
+        (hh / 2).max(2)
+    } else {
+        (hh * 3).div_ceil(4).max(2)
+    };
+    if th < min_th || tw * 4 < hw * 3 || tw > hw * 3 {
+        return None;
+    }
+    // Keep torso horizontally anchored beneath the head (`|tcx - hcx| <= 1.0 * hw`, allowing
+    // angled/leaning portraits while rejecting unrelated adjacent panels).
+    if (tx0 + tx1).abs_diff(hx0 + hx1) > hw * 2 {
+        return None;
+    }
+
+    // Verify lateral boundedness across the full detected torso height.
+    let mut lf_hits = 0usize;
+    let mut rf_hits = 0usize;
+    for gy in first_y..=ty1 {
+        for gx in lf0..lf1 {
+            if ycbcr_dist(g.at(gx, gy), seed) <= 34 {
+                lf_hits += 1;
+            }
+        }
+        for gx in rf0..rf1 {
+            if ycbcr_dist(g.at(gx, gy), seed) <= 34 {
+                rf_hits += 1;
+            }
+        }
+    }
+    let lf_tot = (lf1 - lf0) * th;
+    let rf_tot = (rf1 - rf0) * th;
+    let flank_tot = (lf_tot + rf_tot).max(1);
+    let flank_pct = ((lf_hits + rf_hits) * 100) / flank_tot;
+    if (lf_tot > 0 && lf_hits * 100 > lf_tot * 38)
+        || (rf_tot > 0 && rf_hits * 100 > rf_tot * 38)
+        || flank_pct > 25
+    {
+        return None;
+    }
+    // Require dense torso fill, relaxed to 32% only when flank contrast is very crisp and the
+    // garment is non-skin (e.g. a solid coat viewed through a dense foreground chain-link mesh).
+    let min_fill = if flank_pct <= 8 && !is_skin_ycbcr(seed) {
+        32
+    } else {
+        45
+    };
+    if (torso_cells * 100) / (tw * th) < min_fill {
+        return None;
+    }
+
+    // Head-and-shoulders (omega) silhouette check: reject a "torso" that is merely the same
+    // background surface wrapping up beside the head above the shoulders.
+    let mut hs_hits = 0usize;
+    let mut hs_tot = 0usize;
+    for gy in hy0..=hy1 {
+        for gx in tx0..hx0 {
+            hs_tot += 1;
+            if ycbcr_dist(g.at(gx, gy), seed) <= 34 {
+                hs_hits += 1;
+            }
+        }
+        for gx in (hx1 + 1)..=tx1 {
+            hs_tot += 1;
+            if ycbcr_dist(g.at(gx, gy), seed) <= 34 {
+                hs_hits += 1;
+            }
+        }
+    }
+    if hs_tot >= 4 && hs_hits * 100 > hs_tot * 55 {
+        return None;
+    }
+
     let px0 = ((tx0.min(hx0) as u32) * Q16_ONE / (gw as u32)) as u16;
     let py0 = ((hy0 as u32) * Q16_ONE / (gh as u32)).min(u32::from(head_box.y0_q16)) as u16;
     let px1 = (((tx1.max(hx1) + 1) as u32) * Q16_ONE / (gw as u32))
@@ -4315,6 +5117,9 @@ impl<'a> ClassicalMaskBackend<'a> {
             }
             return Ok(w);
         }
+        if !face_resolves_eyes(frame, cand.bbox) {
+            return Ok(BackendWork::default());
+        }
         let (le, re) = detect_eyes_in_face_luma_fast(frame, cand.bbox);
         cand.left_eye = le;
         cand.right_eye = re;
@@ -4329,11 +5134,12 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
     fn detect_candidates(
         &mut self,
         frame: &FrameView<'_>,
-        _search_hint: Option<RectQ16>,
+        search_hint: Option<RectQ16>,
         out: &mut [SubjectCandidate; MAX_CANDIDATES],
     ) -> Result<(usize, BackendWork), TrackerError> {
         let mut work = BackendWork::default();
         let mut count = 0usize;
+        let mut from_neural = false;
 
         // 1. Run INT8 NEON `PersonHead-Nano` when attached (reusing `preprocess` + `person_head` + `decode`).
         if let Some((weights, arena, decode_cfg)) = self.person_head.as_mut() {
@@ -4347,6 +5153,7 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
             person_head::forward(*weights, &input, arena, &mut heads);
             let decoded = decode(&heads, lb, *decode_cfg);
             count = candidates_from_decode(&decoded, out);
+            from_neural = count > 0;
             let ph_macs = person_head::total_macs();
             // Pinned Cortex-A7 `q7x8` throughput (~0.62 cyc/MAC + preprocess + decode).
             let ph_cyc = ceil_mcyc(ph_macs, 620) + CYC_PERSON_HEAD_DECODE + 180_000;
@@ -4357,11 +5164,14 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
         }
 
         // 2. Fallback lightweight zero-blob portrait detector when no `PersonHead` hit occurred.
+        let mut dark_sparse_skin = false;
         if count == 0 && self.enable_classical_portrait_detect {
-            count = detect_skin_portraits_classical(frame, out);
+            let (c, dss) = detect_skin_portraits_classical(frame, out);
+            count = c;
+            dark_sparse_skin = dss;
             work = work.add(BackendWork {
                 active_macs: 0,
-                cycles_est: CYC_CLASSICAL_DETECT_32X24,
+                cycles_est: CYC_CLASSICAL_DETECT_48X36,
             });
         }
 
@@ -4373,6 +5183,41 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
                 work = work.add(ew);
                 eyes_checked += 1;
             }
+        }
+
+        // 4. For classical skin-chroma fallback, reject unverified warm clutter (walls, wood,
+        //    bokeh, warm-colored coats) unless confirmed by a laterally-bounded torso, bilateral
+        //    eyes on a compact face, direct spatial continuity with an active `search_hint`, or
+        //    an isolated compact face in a dark scene where a dark coat vanishes into shadow.
+        if !from_neural {
+            let top_fallback = if count > 0 { Some(out[0]) } else { None };
+            let mut kept = 0usize;
+            for i in 0..count {
+                let c = out[i];
+                let bilateral =
+                    c.left_eye.is_some() && c.right_eye.is_some() && c.score_q16 >= 36_800;
+                let near_hint = search_hint.is_some_and(|h| {
+                    c.bbox.iou_q16(h) >= 8_192
+                        || h.overlap_fraction_q16(c.bbox) >= 32_768
+                        || c.bbox.overlap_fraction_q16(h) >= 32_768
+                });
+                if c.person_box.is_some() || bilateral || near_hint {
+                    out[kept] = c;
+                    kept += 1;
+                }
+            }
+            if kept == 0 && dark_sparse_skin {
+                if let Some(c) = top_fallback {
+                    if c.score_q16 >= 35_000 {
+                        out[0] = c;
+                        kept = 1;
+                    }
+                }
+            }
+            for slot in out.iter_mut().take(count).skip(kept) {
+                *slot = SubjectCandidate::EMPTY;
+            }
+            count = kept;
         }
         Ok((count, work))
     }
@@ -4408,10 +5253,10 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
         }
 
         if count == 0 && self.enable_classical_portrait_detect {
-            count = detect_skin_portraits_classical(frame, out);
+            count = detect_skin_portraits_classical(frame, out).0;
             work = work.add(BackendWork {
                 active_macs: 0,
-                cycles_est: CYC_CLASSICAL_DETECT_32X24,
+                cycles_est: CYC_CLASSICAL_DETECT_48X36,
             });
         }
 
@@ -4425,14 +5270,41 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
             }
         }
 
-        // For classical skin-chroma-only hits, require structural portrait confirmation (at least
-        // one ocular landmark OR an attached contrasting torso) so warm-toned walls, wood tables,
-        // and beige boxes never hallucinate `SemanticTap(Face)` on tap.
+        // For classical skin-chroma-only hits, require strong structural portrait confirmation
+        // (vertically-aligned bilateral eyes OR a laterally-bounded head-and-shoulders torso) so
+        // warm-toned walls, wood tables, and cluttered textures never hallucinate `SemanticTap`.
         if !from_neural {
             let mut kept = 0usize;
             for i in 0..count {
                 let c = out[i];
-                if c.left_eye.is_some() || c.right_eye.is_some() || c.person_box.is_some() {
+                let bilateral = match (c.left_eye, c.right_eye) {
+                    (Some(l), Some(r)) if c.score_q16 >= 36_800 => {
+                        let max_dy = ((u32::from(c.bbox.height_q16()) * 16) / 100).max(256) as u16;
+                        l.center.y_q16.abs_diff(r.center.y_q16) <= max_dy
+                    }
+                    _ => false,
+                };
+                let strong_torso = c.person_box.is_some_and(|pb| {
+                    let hw = c.bbox.width_q16();
+                    let near_edge = pb.x0_q16 == 0
+                        || u32::from(pb.x1_q16) + 1 >= Q16_ONE
+                        || c.bbox.x0_q16 <= hw
+                        || u32::from(c.bbox.x1_q16) + u32::from(hw) >= Q16_ONE;
+                    let bottom_clipped = u32::from(pb.y1_q16) + 1 >= Q16_ONE;
+                    let wider = u32::from(pb.width_q16()) * 10 >= u32::from(hw) * 12;
+                    // True head-and-shoulders (omega) silhouette protrudes on both sides of the
+                    // head (rejecting one-sided L-shaped wall/object corners).
+                    let sh_min = (hw / 5).max(1_365);
+                    let both_shoulders = pb.x0_q16.saturating_add(sh_min) <= c.bbox.x0_q16
+                        && c.bbox.x1_q16.saturating_add(sh_min) <= pb.x1_q16;
+                    let tall = bottom_clipped
+                        || u32::from(pb.height_q16()) * 10 >= u32::from(c.bbox.height_q16()) * 20;
+                    let sized =
+                        hw >= 3_400 && c.bbox.height_q16() >= 4_000 && c.score_q16 >= 48_000;
+                    let has_eye = c.left_eye.is_some() || c.right_eye.is_some();
+                    sized && tall && ((wider && both_shoulders) || near_edge || has_eye)
+                });
+                if bilateral || strong_torso {
                     out[kept] = c;
                     kept += 1;
                 }
@@ -4496,12 +5368,14 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
             sync_template_spatial_to_frame(frame, roi, &mask, &mut template, true);
             extra_sync_cycles = CYC_ROI_32X32_EXTRACT;
         }
-        let (left_eye, right_eye) =
-            if self.enable_eye_refinement && matches!(kind, TargetKind::Face | TargetKind::Head) {
-                detect_eyes_in_face_patch(roi, &patch, &mask.obstacle_ignore)
-            } else {
-                (None, None)
-            };
+        let (left_eye, right_eye) = if self.enable_eye_refinement
+            && matches!(kind, TargetKind::Face | TargetKind::Head)
+            && (used_sub_crop || face_resolves_eyes(frame, roi))
+        {
+            detect_eyes_in_face_patch(roi, &patch, &mask.obstacle_ignore)
+        } else {
+            (None, None)
+        };
         let tight_box = fit_tight_mask_box(&mask);
         *out = MaskEmbedOutput {
             mask,
