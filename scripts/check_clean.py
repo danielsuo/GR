@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-proprietary-bytes, crate-isolation, and Rust hygiene check for this repo."""
+"""Multi-vendor zero-proprietary-bytes, crate-isolation, and Rust hygiene check."""
 
 import hashlib
 import json
@@ -9,15 +9,39 @@ import subprocess
 import sys
 from pathlib import Path
 
+# Blocks proprietary firmware containers (Ricoh .bin, Panasonic body .bin & lens
+# .lin, Fujifilm .dat, generic .fw/.img/.rom/.upd/.elf), archives, images, and
+# unpinned binary/weight artifacts (matched case-insensitively).
 FORBIDDEN_EXT = {
-    ".bin", ".img", ".fw", ".elf", ".rom", ".so", ".o", ".a", ".wasm",
+    ".bin", ".lin", ".dat", ".upd", ".img", ".fw", ".elf", ".rom", ".so", ".o", ".a", ".wasm",
     ".cpio", ".sqsh", ".squashfs", ".gz", ".xz", ".lz4", ".bz2", ".zst",
-    ".dng", ".raw", ".zip", ".tar", ".7z", ".dat",
+    ".dng", ".raw", ".rw2", ".raf", ".zip", ".tar", ".7z",
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico",
     ".ppm", ".pgm", ".exr", ".pfm", ".hdr",
     ".f32", ".f64", ".npy", ".npz",
     ".pt", ".pth", ".onnx", ".safetensors", ".tsv",
 }
+# Case-insensitive multi-vendor firmware-updater filename patterns (Ricoh
+# fwdc*.bin, Panasonic body *.bin / lens *.lin, Fujifilm FPUPDATE.DAT /
+# XF*.DAT / GF*.DAT / XC*.DAT / FWUP*.DAT).
+FORBIDDEN_FW_NAME_RES = [
+    ("ricoh updater", re.compile(r"^(?:fwdc|gr\d[a-z0-9_-]*_fw\.bin$)")),
+    ("panasonic lens updater", re.compile(r"\.lin$")),
+    (
+        "panasonic body/lens updater",
+        re.compile(r"^(?:(?:dmc|dc)[-_]?)?gm[15][a-z0-9_.-]*\.bin$|^(?:h[-_]?fs|fs)12032"),
+    ),
+    (
+        "fujifilm updater",
+        re.compile(r"^(?:fpupdate|(?:xf|gf|xc|fwup)[a-z0-9_.-]*)\.dat$"),
+    ),
+]
+REQUIRED_DOCS = (
+    "README.md",
+    "SPEC.md",
+    "docs/adding_a_camera.md",
+    "docs/harnessed_functions.md",
+)
 MAX_FILE_BYTES = 256 * 1024
 # Explicit size overrides for large UTF-8 text metadata (still checked for NUL & hex blobs).
 MAX_FILE_BYTES_OVERRIDES = {
@@ -113,8 +137,9 @@ def check_files(root: Path) -> tuple[int, int]:
         checked += 1
         base = os.path.basename(rel).lower()
         _, ext = os.path.splitext(base)
-        if base.startswith("fwdc"):
-            raise SystemExit(f"FAIL: forbidden firmware filename: {rel}")
+        for fw_label, fw_re in FORBIDDEN_FW_NAME_RES:
+            if fw_re.search(base):
+                raise SystemExit(f"FAIL: forbidden firmware filename ({fw_label}): {rel}")
         if ext == ".q7":
             verify_self_trained_q7(rel, path)
             verified_q7 += 1
@@ -173,7 +198,16 @@ def check_af_isolation(root: Path) -> None:
     for pid in ws_ids:
         name = pkg_names[pid]
         trans = reachable(pid)
-        if name in ("gr-fw", "gr-wasm", "gr-cli", "gr-af-core", "gr-fw-hooks", "gr-af-vision"):
+        if name in (
+            "gr-fw",
+            "gr-wasm",
+            "gr-af-lab-wasm",
+            "gr-cli",
+            "gr-af-core",
+            "gr-fw-hooks",
+            "gr-fw-hil-ricoh-gr4",
+            "gr-af-vision",
+        ):
             for dep_name in sorted(trans):
                 if (
                     dep_name.startswith("gr-sim-")
@@ -206,7 +240,12 @@ def check_af_isolation(root: Path) -> None:
         re.IGNORECASE,
     )
     fw_sym_re = re.compile(
-        r"\b(?:fwdc\d+[a-z]?|BOOTPARA|DRAMPARA|PARTPARA|FDRVPARA|SRIC|"
+        r"\b(?:fwdc\d+[a-z]?|FPUPDATE|BOOTPARA|DRAMPARA|PARTPARA|FDRVPARA|SRIC|"
+        r"ZafWaveData|SetFocusCtrlMode|EnableAfDebugDataSave|CAF_Debug|"
+        r"A7RTOS|SC2000A|KB588|KB609|KB636|gr4_v121|gr3_v221|gr3x_v171|gr4_neon|gr4_cave)\b"
+    )
+    ricoh_only_sym_re = re.compile(
+        r"\b(?:fwdc\d*[a-z]?|BOOTPARA|DRAMPARA|PARTPARA|FDRVPARA|SRIC|"
         r"ZafWaveData|SetFocusCtrlMode|EnableAfDebugDataSave|CAF_Debug|"
         r"A7RTOS|SC2000A|KB588|KB609|KB636|gr4_v121|gr3_v221|gr3x_v171|gr4_neon|gr4_cave)\b"
     )
@@ -215,6 +254,25 @@ def check_af_isolation(root: Path) -> None:
     )
     # FIPS 180-4 SHA-256 round constant K[43] = floor(2^32 * cbrt(193)) = 0x53380d13.
     fw_va_allow = {"0x53380d13"}
+
+    def assert_no_fw_leak(path: Path, sym_re: re.Pattern[str], scope_label: str) -> None:
+        txt = path.read_text(encoding="utf-8", errors="ignore")
+        rel = path.relative_to(root)
+        for m in fw_va_re.finditer(txt):
+            norm = re.sub(r"[ui](?:8|16|32|64|size)$", "", m.group(0).replace("_", "").lower())
+            if norm not in fw_va_allow:
+                raise SystemExit(
+                    f"FAIL: firmware address {m.group(0)} leaked into {scope_label} {rel}"
+                )
+        if m := sym_re.search(txt):
+            raise SystemExit(
+                f"FAIL: firmware symbol {m.group(0)} leaked into {scope_label} {rel}"
+            )
+        if m := fw_reg_re.search(txt):
+            raise SystemExit(
+                f"FAIL: firmware register offset {m.group(0)} leaked into {scope_label} {rel}"
+            )
+
     for sub in ("af/core", "af/vision", "af/profiles"):
         base = root / sub
         if not base.is_dir():
@@ -222,22 +280,27 @@ def check_af_isolation(root: Path) -> None:
         for p in sorted(base.rglob("*")):
             if not p.is_file() or p.suffix not in (".rs", ".toml", ".S", ".s", ".h", ".c"):
                 continue
-            txt = p.read_text(encoding="utf-8", errors="ignore")
-            rel = p.relative_to(root)
-            for m in fw_va_re.finditer(txt):
-                norm = re.sub(r"[ui](?:8|16|32|64|size)$", "", m.group(0).replace("_", "").lower())
-                if norm not in fw_va_allow:
-                    raise SystemExit(
-                        f"FAIL: firmware address {m.group(0)} leaked into camera-agnostic {rel}"
-                    )
-            if m := fw_sym_re.search(txt):
-                raise SystemExit(
-                    f"FAIL: firmware symbol {m.group(0)} leaked into camera-agnostic {rel}"
-                )
-            if m := fw_reg_re.search(txt):
-                raise SystemExit(
-                    f"FAIL: firmware register offset {m.group(0)} leaked into camera-agnostic {rel}"
-                )
+            assert_no_fw_leak(p, fw_sym_re, "camera-agnostic")
+
+    # Enforce strict vendor-target isolation inside fw/ and fw/hooks/: Ricoh
+    # virtual addresses and partition/RTOS symbols must stay inside
+    # fw/src/targets/ricoh_gr* and fw/hooks/src/targets/ricoh_gr*.
+    for rel_isolated in (
+        "fw/hooks/src/contract.rs",
+        "fw/src/targets/panasonic_lumix.rs",
+        "fw/src/targets/fujifilm_x.rs",
+    ):
+        iso_path = root / rel_isolated
+        if not iso_path.is_file():
+            raise SystemExit(f"FAIL: missing expected isolated module: {rel_isolated}")
+        assert_no_fw_leak(iso_path, ricoh_only_sym_re, "vendor-isolated")
+
+
+def check_required_docs(root: Path) -> None:
+    for rel_doc in REQUIRED_DOCS:
+        doc_path = root / rel_doc
+        if not doc_path.is_file() or doc_path.stat().st_size == 0:
+            raise SystemExit(f"FAIL: missing or empty required documentation: {rel_doc}")
 
 
 def check_no_git_tags(root: Path) -> None:
@@ -273,6 +336,7 @@ def check_head_commit_email(root: Path) -> None:
 def main() -> None:
     root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent
     checked, verified_q7 = check_files(root)
+    check_required_docs(root)
     check_af_isolation(root)
     check_self_trained_weights(root)
     check_no_git_tags(root)
@@ -280,8 +344,9 @@ def main() -> None:
     print(
         f"CLEAN OK: {checked} tracked/unignored files checked "
         f"({verified_q7} pinned self-trained GRPHQ7 .q7 verified); "
-        "0 vendor/, reports/, or 3P binary/image/shard blobs, 0 hygiene hits, 0 tags, "
-        "af/* & fw/* transitively GPL/sim-free, PhaseConf-MLP SHA OK, HEAD email OK"
+        "0 vendor/, reports/, multi-vendor firmware (.bin/.lin/.dat), or 3P binary blobs, "
+        "0 hygiene hits, 0 tags, af/* & fw/* vendor-isolated and GPL/sim-free, "
+        "docs & PhaseConf-MLP SHA OK, HEAD email OK"
     )
 
 

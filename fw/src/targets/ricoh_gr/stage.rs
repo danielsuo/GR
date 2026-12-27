@@ -5,16 +5,16 @@
 //! Contains zero proprietary firmware bytes, zero debug unlock tokens, and
 //! never emits or stages a modified flashable `fwdc*.bin`.
 
-use crate::container::{
+use super::container::{
     release_for_model, sum_u32_le_padded, FirmwareVerificationReport, APP_VERSION,
     FLASH_INSTALL_ENABLED, MAX_PACKED_LEN, MIN_INSTALL_BATTERY_PERCENT,
 };
-use crate::error::{DiagnosticErrorCode, InstallerError};
-use crate::model::CameraModel;
-use crate::partition::{
+use super::model::CameraModel;
+use super::partition::{
     parse_partitions, sha256_hex, sum_u32_le, verify_unpacked_checksum, FwError, PartitionKind,
     PartitionTable, PatchSpec,
 };
+use crate::error::{DiagnosticErrorCode, InstallerError};
 use crate::zip::{extract_zip_entry, list_zip_entries, validate_rel_path, write_store_zip};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

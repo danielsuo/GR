@@ -1,5 +1,5 @@
-use crate::model::{CafTable, CameraModel, FirmwareManifest, RampStep, CAF_TIER_COUNT};
-use crate::partition::{
+use super::model::{CafTable, CameraModel, FirmwareManifest, RampStep, CAF_TIER_COUNT};
+use super::partition::{
     parse_partitions, sha256_hex, verify_unpacked_checksum, FwError, PartitionKind, PartitionTable,
     RTOS_LOAD_VA,
 };

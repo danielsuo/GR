@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Thin #![forbid(unsafe_code)] wasm-bindgen bridge over gr-fw for the client-side GR web app / PWA"
+description = "Thin #![forbid(unsafe_code)] wasm-bindgen bridge over multi-camera gr-fw and gr-af-core for the client-side web app / PWA"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

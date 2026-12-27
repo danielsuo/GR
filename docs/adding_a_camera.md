@@ -1,0 +1,108 @@
+# Adding a Camera Body or Lens Target
+
+This guide walks through onboarding a new camera vendor, fixed-lens body, interchangeable-lens
+body, or interchangeable lens without weakening zero-flash safety or leaking vendor specifics into
+shared crates.
+
+## Ground Rules
+
+1. **Zero flash, always:** `flash_write` and `flash_write_allowed` must be `false`,
+   `persistent_nvram_write_allowed` must be `false`, and `power_cycle_restores_stock` must be
+   `true`. Never add a `--force` flag, flashable container writer, or hidden factory/service-mode
+   trigger.
+2. **Start at the lowest honest `SupportTier`:**
+   - `SupportTier::TetherAndSimOnly` — optical/actuator AF simulation, stock-firmware tether
+     protocols (USB PTP, official Wi-Fi HTTP/WebSocket), and read-only file-level inspection.
+   - `SupportTier::ContainerInspectReadOnly` — read-only container inspection. Report only
+     byte-verified properties (size, alignment, SHA-256, printable ASCII preview, windowed Shannon
+     entropy, and fields directly verified from official firmware headers). Never guess proprietary
+     field offsets or cipher layouts.
+   - `SupportTier::ContainerVerifyAndRamTrial` — promote only after official container framing,
+     checksums, partition write fences, verified off-card backup, and reversible SD/RAM-only trial
+     behavior (remove card + power-cycle = 100% stock) are clean-room proven and covered by tests.
+3. **Zero proprietary bytes in git:** Never commit vendor firmware images (`.bin`, `.lin`, `.DAT`,
+   `.fw`, `.rom`, `.elf`), extracted sections, hex dumps, or debug unlock tokens. Optional
+   real-firmware tests must read user-supplied paths from environment variables and skip when unset.
+4. **Strict layer isolation:** Keep `af/core`, `af/vision`, and `af/profiles` 100% free of
+   firmware addresses, partition tags, and updater filenames. Keep each vendor's container logic in
+   its own `fw/src/targets/<vendor>.rs` module and keep GPL dependencies out of `fw/*`, `af/*`,
+   `cli`, and `wasm`.
+
+## Step-by-Step Checklist
+
+### 1. Register the Target and `FlashSafetyPolicy` (`fw/src/catalog.rs`)
+
+- If adding a new manufacturer, add a variant to `VendorId` and define a `const
+  <VENDOR>_FLASH_SAFETY_POLICY: FlashSafetyPolicy` listing:
+  - `blocked_device_nodes` and `blocked_flash_tools` (start from `COMMON_BLOCKED_FLASH_DEVICES` and
+    `COMMON_BLOCKED_FLASH_TOOLS`),
+  - case-insensitive `blocked_updater_globs` covering both body and lens update filenames,
+  - `blocked_service_modes` (SD-root auto-flashers, factory calibration/EEPROM write menus),
+  - `fenced_partitions` (use `fence_all_partitions: true` for read-only and tether-only targets),
+  - a clear `power_cycle_invariant`.
+- Add a canonical `<vendor>-<model>` variant to `CameraTargetId` (for example `panasonic-gm1`,
+  `panasonic-h-fs12032`, `fujifilm-x100vi`) and append its `CameraTargetDescriptor` to
+  `CAMERA_TARGETS` with honest `TargetKind`, `CpuArch`, `OsKind`, `SupportTier`, and
+  `CapabilitySet`. The compile-time `verify_catalog_invariants()` assertion checks zero-flash
+  invariants, tier monotonicity, and global slug/alias uniqueness automatically.
+- Update `classify_updater_filename` if adding new vendor updater globs.
+
+### 2. Add Isolated Read-Only Inspection (`fw/src/targets/<vendor>.rs`)
+
+- Create or extend `fw/src/targets/<vendor>.rs` with zero imports from sibling vendor modules.
+- Classify body vs. interchangeable-lens package extensions/filenames and reject mismatched
+  `(target, filename)` pairs with `InstallerError::TargetMismatch`.
+- Use `compute_structural_summary` in `fw/src/targets/mod.rs` for byte-exact size, alignment,
+  SHA-256, leading bytes, printable ASCII preview, and 4,096-byte Shannon entropy sections; add
+  container-specific fields only after byte-level verification against official releases.
+- Wire the vendor branch in `fw/src/targets/mod.rs` (`inspect_firmware_bytes` and
+  `gate_target_capability_for_input`). Verify that `stage_trial_pack_for_target` returns
+  `Err(InstallerError::UnsupportedForTarget { target, tier, capability: SdRamTrialPack })` for any
+  non-`ContainerVerifyAndRamTrial` target.
+- `gr targets`, `gr inspect`, `gr stage-trial` (in `cli/`), and `list_camera_targets` /
+  `inspect_firmware_any` (in `wasm/`) pick up the new target automatically from `CAMERA_TARGETS`
+  and `inspect_firmware_bytes`.
+
+### 3. Add an Autofocus Simulation Profile (`af/profiles/` & `af/core/`)
+
+- Author `af/profiles/<vendor>_<model>.toml` and its matching `#![no_std]` `CameraProfile` constant
+  in `af/core/src/profiles.rs` (separating `BodySpec` and `LensSpec` so interchangeable bodies and
+  lenses compose via `CameraProfile::with_lens` and `with_zoom_mm`).
+- Label public-datasheet quantities vs. physical estimates vs. tethered system-ID measurements;
+  never include firmware addresses or symbols. Link `af_profile_id` in `CAMERA_TARGETS` and set
+  `capabilities.af_simulation = true`.
+
+### 4. Add Tethered HIL or Volatile RAM Hooks (Optional)
+
+- **Zero-flash stock tether (`fw/hil/<target>/`):** Implement `gr_af_hil::TetherTransport` using
+  only safe stock camera interfaces (live view, focus trigger/step, still capture, EXIF/MakerNote
+  readout) behind injected transport traits, guarding all filesystem paths against the vendor's
+  `FlashSafetyPolicy`.
+- **Volatile RAM hook contract (`fw/hooks/src/targets/<target>.rs`):** Only after a target earns
+  `ContainerVerifyAndRamTrial`, bind its `#![no_std]` `TargetHookContract` (`CaveRegionDescriptor`,
+  4-byte SHA-256-only `HookSiteSpec`, `HookActuatorFence`, and `HookMailboxSpec`) to
+  `gr_fw_hooks::contract` and register it in `fw/hooks/src/targets/mod.rs`. Keep all host
+  cross-compiler drivers behind `#[cfg(feature = "std")]`.
+
+### 5. Extend Repo Hygiene & Run Verification
+
+- Add the vendor's firmware file extensions and updater filename patterns to `FORBIDDEN_EXT` and
+  `FORBIDDEN_FW_NAME_RES` in `scripts/check_clean.py`, and list the new
+  `fw/src/targets/<vendor>.rs` module in its cross-vendor symbol-isolation check.
+- Add behavioral unit and CLI integration tests covering target lookup, updater/device blocking,
+  read-only `inspect` (raw + `.zip`), empty/truncated/oversized/path-traversal/mismatch rejection,
+  and fail-closed `stage-trial`.
+- Run the verification gate before opening a PR:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p gr-fw -p gr-fw-hooks -p gr-af-core -p gr-af-vision \
+  --no-default-features --target thumbv7em-none-eabihf -- -D warnings
+cargo clippy --locked -p gr-wasm -p gr-af-lab-wasm --target wasm32-unknown-unknown -- -D warnings
+env -u GR_FW_DIR cargo test --locked --workspace
+env -u GR_FW_DIR cargo test --locked --workspace --doc
+cargo run -p gr-cli -- targets
+./web/build.sh
+python3 -B scripts/check_clean.py
+```

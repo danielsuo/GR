@@ -10,17 +10,19 @@
 
 use gr_af_core::profiles as af_profiles;
 use gr_fw::{
-    apply_patch_manifest_in_ram, build_diagnostics_bundle, build_stage_a_pack, build_stage_a_zip,
-    build_stock_backup_zip, check_sd_root_clean, evaluate_preflight_gates, inspect_firmware_input,
-    parse_model_slug, plan_sd_cleanup, request_flash_build, run_fence_self_test, validate_rel_path,
-    verify_firmware_input, verify_readback_digest, verify_stock_backup_zip, CameraModel,
-    DiagnosticsSnapshot, FirmwareVerificationReport, FlashBuildRequest, InstallerError,
-    IssueCategory, PartitionKind, PatchManifest, PreflightInput, SdRootEntry, StageAConfig,
-    StageAManifest, StageARequest, VerifiedBackupReceipt, APP_VERSION, BACKUP_MANIFEST_FILENAME,
-    BACKUP_MANIFEST_SCHEMA, BACKUP_SD_DIR, FLASH_INSTALL_ENABLED, KNOWN_ROOT_FW_FILES,
-    MANAGED_SD_DIRS, MAX_GITHUB_ISSUE_URL_BYTES, MAX_PACKED_LEN, MAX_UNPACKED_LEN,
-    MIN_INSTALL_BATTERY_PERCENT, MIN_SD_FREE_BYTES, PATCH_MANIFEST_SCHEMA, STAGE_A_DIR,
-    STAGE_A_MANIFEST_SCHEMA, STREAM_CHUNK_SIZE, SUPPORTED_RELEASES,
+    apply_patch_manifest_in_ram, build_diagnostics_bundle, build_stage_a_zip,
+    build_stock_backup_zip, check_sd_root_clean, evaluate_preflight_gates, inspect_firmware_bytes,
+    inspect_firmware_input, parse_model_slug, plan_sd_cleanup, request_flash_build,
+    resolve_target_or_err, run_fence_self_test, stage_trial_pack_for_target,
+    target_for_ricoh_model, validate_rel_path, verify_firmware_input, verify_readback_digest,
+    verify_stock_backup_zip, CameraModel, DiagnosticsSnapshot, FirmwareVerificationReport,
+    FlashBuildRequest, InstallerError, IssueCategory, PartitionKind, PatchManifest, PreflightInput,
+    SdRootEntry, StageAConfig, StageAManifest, StageARequest, VerifiedBackupReceipt, APP_VERSION,
+    BACKUP_MANIFEST_FILENAME, BACKUP_MANIFEST_SCHEMA, BACKUP_SD_DIR, CAMERA_TARGETS,
+    FLASH_INSTALL_ENABLED, KNOWN_ROOT_FW_FILES, MANAGED_SD_DIRS, MAX_GITHUB_ISSUE_URL_BYTES,
+    MAX_PACKED_LEN, MAX_UNPACKED_LEN, MIN_INSTALL_BATTERY_PERCENT, MIN_SD_FREE_BYTES,
+    PATCH_MANIFEST_SCHEMA, STAGE_A_DIR, STAGE_A_MANIFEST_SCHEMA, STREAM_CHUNK_SIZE,
+    SUPPORTED_RELEASES,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -103,6 +105,42 @@ pub fn protocol_constants_json() -> Result<String, JsError> {
 #[wasm_bindgen]
 pub fn firmware_registry_json() -> Result<String, JsError> {
     to_json(&SUPPORTED_RELEASES).map_err(js_err)
+}
+
+fn list_camera_targets_inner() -> Result<String, InstallerError> {
+    to_json(&CAMERA_TARGETS)
+}
+
+/// Returns the unified multi-vendor camera body and interchangeable-lens target
+/// catalog (`CAMERA_TARGETS`), including capability tiers and active per-vendor
+/// zero-flash safety policies, as JSON.
+#[wasm_bindgen]
+pub fn list_camera_targets() -> Result<String, JsError> {
+    list_camera_targets_inner().map_err(js_err)
+}
+
+fn inspect_firmware_any_inner(
+    bytes: &[u8],
+    filename_hint: Option<&str>,
+    target_hint: Option<&str>,
+) -> Result<String, InstallerError> {
+    let clean_file = filename_hint.map(str::trim).filter(|s| !s.is_empty());
+    let clean_target = target_hint.map(str::trim).filter(|s| !s.is_empty());
+    let report = inspect_firmware_bytes(clean_target, clean_file, bytes)?;
+    to_json(&report)
+}
+
+/// Read-only multi-vendor firmware inspection across all registered vendors
+/// (Ricoh GR, Panasonic Lumix `.bin`/`.lin`, Fujifilm X `.DAT`, and `.zip`),
+/// strictly in memory with zero flash writes and zero unverified offset guesses.
+#[wasm_bindgen]
+pub fn inspect_firmware_any(
+    bytes: &[u8],
+    filename_hint: Option<String>,
+    target_hint: Option<String>,
+) -> Result<String, JsError> {
+    inspect_firmware_any_inner(bytes, filename_hint.as_deref(), target_hint.as_deref())
+        .map_err(js_err)
 }
 
 /// Result of inspecting and verifying a user-supplied `.zip`, `fwdc*.bin`, or
@@ -295,43 +333,57 @@ struct StageAOptionsDto {
     config: StageAConfig,
     include_stock_backup_on_sd: bool,
     created_at_utc: String,
+    #[serde(default)]
+    target_slug: Option<String>,
 }
 
-/// Builds a non-destructive Stage A SD trial pack descriptor as JSON.
+fn build_stage_a_pack_from_dto(
+    opts: &StageAOptionsDto,
+    packed_bytes: Option<&[u8]>,
+) -> Result<gr_fw::StageAPack, InstallerError> {
+    let target_id = match opts
+        .target_slug
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(slug) => resolve_target_or_err(slug)?.id,
+        None => target_for_ricoh_model(opts.report.model).id,
+    };
+    stage_trial_pack_for_target(
+        target_id,
+        &StageARequest {
+            report: &opts.report,
+            backup: opts.backup.as_ref(),
+            config: &opts.config,
+            include_stock_backup_on_sd: opts.include_stock_backup_on_sd,
+            packed_bytes,
+            created_at_utc: &opts.created_at_utc,
+        },
+    )
+}
+
+/// Builds a non-destructive Stage A SD trial pack descriptor as JSON (gated by
+/// the target's `SupportTier`; fails closed on read-only/tether-only targets).
 #[wasm_bindgen]
 pub fn build_stage_a_pack_json(
     options_json: &str,
     packed_bytes: Option<Vec<u8>>,
 ) -> Result<String, JsError> {
     let opts: StageAOptionsDto = from_json(options_json, "Stage A options").map_err(js_err)?;
-    let pack = build_stage_a_pack(&StageARequest {
-        report: &opts.report,
-        backup: opts.backup.as_ref(),
-        config: &opts.config,
-        include_stock_backup_on_sd: opts.include_stock_backup_on_sd,
-        packed_bytes: packed_bytes.as_deref(),
-        created_at_utc: &opts.created_at_utc,
-    })
-    .map_err(js_err)?;
+    let pack = build_stage_a_pack_from_dto(&opts, packed_bytes.as_deref()).map_err(js_err)?;
     to_json(&pack).map_err(js_err)
 }
 
-/// Builds a non-destructive Stage A SD trial pack as a downloadable Store-mode `.zip`.
+/// Builds a non-destructive Stage A SD trial pack as a downloadable Store-mode `.zip`
+/// (gated by the target's `SupportTier`; fails closed on read-only/tether-only targets).
 #[wasm_bindgen]
 pub fn build_stage_a_zip_wasm(
     options_json: &str,
     packed_bytes: Option<Vec<u8>>,
 ) -> Result<WasmBytesWithJson, JsError> {
     let opts: StageAOptionsDto = from_json(options_json, "Stage A options").map_err(js_err)?;
-    let pack = build_stage_a_pack(&StageARequest {
-        report: &opts.report,
-        backup: opts.backup.as_ref(),
-        config: &opts.config,
-        include_stock_backup_on_sd: opts.include_stock_backup_on_sd,
-        packed_bytes: packed_bytes.as_deref(),
-        created_at_utc: &opts.created_at_utc,
-    })
-    .map_err(js_err)?;
+    let pack = build_stage_a_pack_from_dto(&opts, packed_bytes.as_deref()).map_err(js_err)?;
     let zip_bytes = build_stage_a_zip(&pack, packed_bytes.as_deref()).map_err(js_err)?;
     let json = to_json(&pack).map_err(js_err)?;
     Ok(WasmBytesWithJson {
@@ -625,5 +677,143 @@ mod tests {
             assert!(p.validate().is_ok());
         }
         assert!(af_profiles::by_id("unknown_camera").is_none());
+    }
+
+    #[test]
+    fn multi_camera_targets_and_inspect_firmware_any_work_across_all_vendors() {
+        let raw = list_camera_targets_inner().expect("list_camera_targets");
+        assert!(!raw.contains("load_va"));
+        assert!(!raw.contains("ricoh_model"));
+        let targets: serde_json::Value = serde_json::from_str(&raw).expect("parse");
+        let arr = targets.as_array().expect("array");
+        assert_eq!(arr.len(), 10);
+        let slugs: Vec<&str> = arr.iter().map(|t| t["slug"].as_str().unwrap()).collect();
+        for expected in [
+            "ricoh-gr3",
+            "ricoh-gr3x",
+            "ricoh-gr4",
+            "panasonic-gm1",
+            "panasonic-gm5",
+            "panasonic-h-fs12032",
+            "fujifilm-x100vi",
+            "fujifilm-xt30iii",
+            "fujifilm-xf23f2",
+            "fujifilm-xc15-45",
+        ] {
+            assert!(slugs.contains(&expected), "missing {expected}");
+        }
+        for t in arr {
+            assert_eq!(t["capabilities"]["flash_write"], false);
+            assert_eq!(t["safety_policy"]["flash_write_allowed"], false);
+            assert_eq!(t["safety_policy"]["power_cycle_restores_stock"], true);
+        }
+
+        // Canonical & legacy Ricoh slugs both work on preserved `parse_optional_model`.
+        assert_eq!(
+            parse_optional_model(Some("ricoh-gr4")).unwrap(),
+            Some(CameraModel::Kb636)
+        );
+        assert_eq!(
+            parse_optional_model(Some("gr4")).unwrap(),
+            Some(CameraModel::Kb636)
+        );
+
+        // Panasonic `.bin` & `.lin` and Fujifilm `.DAT` inspection through `inspect_firmware_any`.
+        let sample: Vec<u8> = (0..4096usize).map(|i| (i & 0xff) as u8).collect();
+        let gm1: serde_json::Value = serde_json::from_str(
+            &inspect_firmware_any_inner(&sample, Some("GM1__V11.bin"), None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(gm1["vendor"], "panasonic");
+        assert_eq!(gm1["target_slug"], "panasonic-gm1");
+        assert_eq!(gm1["safety"]["support_tier"], "container_inspect_read_only");
+        assert_eq!(gm1["safety"]["trial_staging_allowed"], false);
+        assert_eq!(gm1["safety"]["flash_write_allowed"], false);
+        assert_eq!(gm1["structure"]["size_bytes"], 4096);
+        assert_eq!(gm1["structure"]["entropy"]["overall_bits_per_byte"], 8.0);
+
+        let lens: serde_json::Value = serde_json::from_str(
+            &inspect_firmware_any_inner(&sample, Some("FS12032V11.LIN"), Some("h-fs12032"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lens["target_slug"], "panasonic-h-fs12032");
+        assert_eq!(lens["target_kind"], "interchangeable_lens");
+
+        let fuji: serde_json::Value = serde_json::from_str(
+            &inspect_firmware_any_inner(&sample, Some("FPUPDATE.DAT"), Some("fujifilm-x100vi"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fuji["vendor"], "fujifilm");
+        assert_eq!(fuji["target_slug"], "fujifilm-x100vi");
+        assert_eq!(fuji["safety"]["support_tier"], "tether_and_sim_only");
+        assert_eq!(fuji["safety"]["trial_staging_allowed"], false);
+
+        // Fail-closed rejection on empty, traversal, and non-trial Stage A pack requests.
+        assert_eq!(
+            inspect_firmware_any_inner(&[], Some("GM1.bin"), Some("panasonic-gm1"))
+                .unwrap_err()
+                .diagnostic_code(),
+            DiagnosticErrorCode::EFwTruncated
+        );
+        assert_eq!(
+            inspect_firmware_any_inner(&sample, Some("../GM1.bin"), Some("panasonic-gm1"))
+                .unwrap_err()
+                .diagnostic_code(),
+            DiagnosticErrorCode::ESdPathInvalid
+        );
+
+        let rel = gr_fw::release_for_model(CameraModel::Kb636);
+        let dummy_dto = StageAOptionsDto {
+            report: FirmwareVerificationReport {
+                model: rel.model,
+                slug: rel.slug.to_owned(),
+                model_code: rel.model_code.to_owned(),
+                display_name: rel.display_name.to_owned(),
+                version: rel.version.to_owned(),
+                version_tuple: rel.version_tuple,
+                internal_version: rel.internal_version.to_owned(),
+                build_timestamp: None,
+                battery_model: rel.battery_model.to_owned(),
+                card_kind: rel.card_kind.to_owned(),
+                support_url: rel.support_url.to_owned(),
+                applicable_models: rel.applicable_models.to_owned(),
+                hdf_unified: rel.hdf_unified,
+                hdf_note: rel.hdf_note.to_owned(),
+                input_kind: gr_fw::FirmwareInputKind::PackedBin,
+                has_packed_container: true,
+                zip_sha256: None,
+                zip_entry_name: None,
+                packed_filename: rel.packed_filename.to_owned(),
+                packed_len: rel.packed_len,
+                packed_sha256: rel.packed_sha256.to_owned(),
+                packed_sum32_verified: true,
+                unpacked_len: rel.unpacked_len,
+                unpacked_sha256: rel.unpacked_sha256.to_owned(),
+                unpacked_trailing_checksum_hex: "0x00000001".to_owned(),
+                unpacked_sum32_verified: true,
+                lzss_blocks: Some(1),
+                variants: Vec::new(),
+                partitions: Vec::new(),
+                fence: gr_fw::SafetyFenceSummary {
+                    forbidden_policy_tags: vec!["BOOTPARA".to_owned()],
+                    present_fenced_tags: vec!["BOOTPARA".to_owned()],
+                    absent_fenced_tags: Vec::new(),
+                    all_present_verified: true,
+                },
+            },
+            backup: None,
+            config: StageAConfig::default(),
+            include_stock_backup_on_sd: false,
+            created_at_utc: "2026-12-26T00:00:00Z".to_owned(),
+            target_slug: Some("panasonic-gm1".to_owned()),
+        };
+        assert_eq!(
+            build_stage_a_pack_from_dto(&dummy_dto, None)
+                .unwrap_err()
+                .diagnostic_code(),
+            DiagnosticErrorCode::ETargetUnsupported
+        );
     }
 }

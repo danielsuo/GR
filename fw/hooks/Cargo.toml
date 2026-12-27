@@ -4,14 +4,24 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Freestanding ARMv7-A Cortex-A7 + NEON C++17 code-cave hooks and builder for Ricoh GR A7RTOS (zero Unicorn/GPL dependency)"
+description = "Camera-agnostic #![no_std] AF hook, telemetry & shared-RAM mailbox contract plus isolated per-camera freestanding code-cave targets (zero GPL dependency)"
+
+[features]
+default = ["std"]
+std = [
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:thiserror",
+    "serde/std",
+]
 
 [dependencies]
-serde = { workspace = true, features = ["std"] }
-serde_json.workspace = true
-sha2.workspace = true
-tempfile.workspace = true
-thiserror.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 
 [lints]
 workspace = true

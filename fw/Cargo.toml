@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Read-only Ricoh GR III/IIIx/IV firmware validator, partition safety fence, and AF/lens parameter extractor"
+description = "Multi-camera read-only firmware inspector, verifier, target capability catalog, and non-bypassable zero-flash safety fence"
 
 [features]
 default = ["std"]

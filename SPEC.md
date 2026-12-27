@@ -1,99 +1,165 @@
-# GR Architecture & Evaluation Specification
+# Architecture, Safety & Evaluation Specification
 
-Camera-agnostic autofocus research stack (`af/`) paired with device-free firmware inspection,
-safety-fenced hook verification (`fw/`), and closed-loop simulation (`sim/`) for the Ricoh GR III
-(`KB588`, v2.21), GR IIIx (`KB609`, v1.71), and GR IV (`KB636`, v1.21), plus reference and
-cross-vendor camera profiles (Fujifilm X100VI, Fujifilm X-T30 III + XF 23 mm f/2 & XC 15–45 mm OIS,
-full-frame 50 mm f/1.4 Dual-Pixel + VCM, and 23 mm f/2.0 compact CDAF-only).
+Multi-camera, zero-flash open firmware inspection, tethered hardware-in-the-loop (HIL) testing,
+and whole-system autofocus workspace spanning multiple vendors, camera bodies, and interchangeable
+lenses — currently Ricoh GR (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`), Panasonic Lumix
+(`panasonic-gm1`, `panasonic-gm5`, `panasonic-h-fs12032` 12–32 mm f/3.5–5.6 MEGA O.I.S.),
+Fujifilm X (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`, `fujifilm-xc15-45`), and
+reference optical profiles (`ref_ff_dualpixel`, `ref_compact_cdaf`).
+
+The repository keeps its canonical URLs ([`github.com/danielsuo/GR`](https://github.com/danielsuo/GR),
+[`danielsuo.com/GR`](https://danielsuo.com/GR)) and existing `gr-*` Cargo package names while
+enforcing strict vendor-agnostic interfaces at every layer. See
+[`docs/adding_a_camera.md`](docs/adding_a_camera.md) for the target onboarding workflow.
 
 ## 1. Repository Layout & Dependency Boundaries
 
 ```text
-af/core/         gr-af-core     #![no_std] (+ optional alloc/std/embedded-abi) CameraProfile, OperatingMode, AfController, baseline/hybrid/multi-rate/frontier controllers
-af/vision/       gr-af-vision   #![no_std] (+ optional alloc/std/neon) SplitPupilNet, DefocusNet, SceneNet, SubjectHeadNet, FocusMoE, AFNN v1 container, scalar + Cortex-A7 NEON
-af/profiles/                    Declarative CameraProfile TOML presets (1:1 parity with gr_af_core::profiles::*)
-af/skills/                      Reusable autofocus research playbooks (data, optics/plant, model discovery, training, eval)
-af/scripts/                     Camera-agnostic benchmark, training, and smoke-verification scripts
-fw/              gr-fw          Read-only Ricoh GR container validator, 8-partition safety fence, clean-room CameraSpec
-fw/hooks/        gr-fw-hooks    Freestanding Ricoh GR III/IIIx/IV A7RTOS code-cave hooks & linker scripts (bridges to gr-af-core embedded-abi)
-cli/             gr-cli         Local firmware verifier, backup/SD stager, patch dry-run & `gr profiles` inspector
-wasm/            gr-wasm        #![forbid(unsafe_code)] wasm-bindgen bridge over gr-fw & gr-af-core::profiles
-sim/camera/      gr-sim-camera  Optics/MTF50, KP backlash plant, CameraProfile TOML loader, sensor noise, PDAF/CDAF, gyro
-sim/world/       gr-sim-world   14-regime scenes, FocusBracketReplay/DngBracketSweep, JSONL trace, manifest loader
-sim/eval/        gr-sim-eval    Locked 3-way scorer, Pareto evaluator, multi-camera profile benchmark, `gr-sim` CLI
-sim/cpu/core3/   gr-core3-qemu  Linux ARMv7/NEON parity & HTTP Range/206 runner (qemu-arm -cpu cortex-a7)
-sim/cpu/rtos/    gr-sim-cpu-rtos Unicorn ARM32 A7RTOS execution harness (GPL-isolated strictly to this crate)
-data/                           Dataset manifest, calibration & split metadata; large assets in gitignored cache/
+fw/                  gr-fw               #![no_std] (+ std) multi-camera target catalog, SupportTier, CapabilitySet,
+                                         non-bypassable FlashSafetyPolicy, read-only inspect_firmware_bytes dispatch,
+                                         and isolated fw/src/targets/{ricoh_gr,panasonic_lumix,fujifilm_x} modules
+fw/hooks/            gr-fw-hooks         #![no_std] (+ std) vendor-agnostic AF hook, cave, actuator-fence & shared-RAM
+                                         mailbox/telemetry contract (contract.rs) + isolated targets::{ricoh_gr3,ricoh_gr4}
+                                         + freestanding ARMv7 C++17 cave builder (zero GPL dependency)
+fw/hil/ricoh_gr4/    gr-fw-hil-ricoh-gr4 Isolated zero-flash Ricoh GR IV v1.21 stock tether & volatile RAM daemon target
+cli/                 gr-cli              Multi-camera `gr` CLI (targets, inspect, profiles, verify, backup, stage-trial, ...)
+wasm/                gr-wasm             #![forbid(unsafe_code)] wasm-bindgen bridge (list_camera_targets, inspect_firmware_any,
+                                         plus preserved Ricoh GR verification/staging and AF profile exports)
+web/                                     Self-hosted offline PWA + interactive 60 fps Autofocus Lab (web/af-lab/)
+af/core/             gr-af-core          #![no_std] (+ alloc/std/embedded-abi) CameraProfile, AfController, whole-system AF
+af/vision/           gr-af-vision        #![no_std] (+ alloc/std/neon) quantized INT8 AF/subject networks (scalar + ARMv7 NEON)
+af/hil/              gr-af-hil           Vendor-agnostic zero-flash tethered transport, sysid, bracket & A/B evaluation engine
+af/data/             gr-af-data          Leakage-fenced optical/RGB-D dataset builder & shard verifier
+af/profiles/                             Declarative CameraProfile TOML presets (1:1 parity with gr_af_core::profiles::*)
+af/skills/ & af/scripts/                 Vendor-agnostic research playbooks, training, and benchmark drivers
+sim/camera/          gr-sim-camera       2D split-pupil/defocus forward optics, backlash/hysteresis plant, noise, battery, IMU
+sim/world/           gr-sim-world        14-regime scenes, real linearized RGB-D loader, focus-bracket/JSONL trace replay
+sim/eval/            gr-sim-eval         Locked 3-way (train/val/locked_holdout) scorer, Pareto evaluator, `gr-sim` CLI
+sim/wasm/            gr-af-lab-wasm      #![no_std] + alloc real-time dual-instance Autofocus Lab WASM engine (no fw/sim deps)
+sim/cpu/core3/       gr-core3-qemu       ARMv7-A Cortex-A7 NEON user-space QEMU parity & HTTP Range/206 runner
+sim/cpu/rtos/        gr-sim-cpu-rtos     Unicorn ARM32 RTOS harness (GPL-isolated strictly to this single simulation crate)
+scripts/                                 Multi-vendor cleanliness/isolation fence (check_clean.py) & ARMv7 QEMU verifiers
+data/ & docs/                            Dataset manifest/calibration metadata (cache gitignored) & target documentation
 ```
 
-**Compile-time oracle & firmware isolation:** `af/core` depends only on `libm` and `serde` (zero
-dependency on `fw/*` or `sim/*`); `af/vision` depends only on `gr-af-core` and `no_std`
-`thiserror` (`thiserror/std` gated on `std`; zero dependency on `fw/*` or `sim/*`). `af/` contains zero firmware crates,
-firmware virtual addresses, or firmware
-partition/debug symbols — all firmware and RTOS hook specifics live strictly in `fw/` and
-`fw/hooks/`. `CameraProfile` decomposes cleanly into `BodySpec` (`MountKind`, `ShutterKind`,
-`Stabilization`, `SensorSpec` incl. `CfaPattern`, `PhaseDetectSpec::{None, MaskedPixel1D,
-DualPixel, QuadPd}`, `ImuSpec`, `ComputeEnvelope`) and `LensSpec` (`FocusMechanism`, optional
-variable-aperture zoom range, focus shift, breathing, CoC limits, built-in ND, in-lens OIS, and
-`ActuatorSpec` with `Stepper | Vcm | Linear | Piezo`, backlash, hysteresis, and cold-temperature
-velocity derate), composable via `CameraProfile::with_lens` and `with_zoom_mm`. Every
-`af/profiles/*.toml` preset is locked field-for-field to `gr_af_core::profiles::*` by automated
-parity tests, and `scripts/check_clean.py` enforces the full dependency and symbol boundary.
+**Compile-time isolation rules (enforced by `scripts/check_clean.py` and CI):**
 
-## 2. `AfObservation -> AfCommand` Contract
+1. **Firmware-free & oracle-free `af/`:** `gr-af-core` depends only on `libm` and `serde`;
+   `gr-af-vision` depends only on `gr-af-core` and `no_std` `thiserror`. Neither may depend on
+   `fw/*` or `sim/*` or reference any vendor's firmware virtual addresses, partition tags, updater
+   filenames, or register offsets.
+2. **Per-vendor isolation inside `fw/` and `fw/hooks/`:** All Ricoh Type-2 LZSS container, tagged
+   partition, stock backup, Stage A SD trial-pack, and `A7RTOS` extractor code lives strictly
+   inside `fw/src/targets/ricoh_gr`. Panasonic Lumix `.bin`/`.lin` inspection lives in
+   `fw/src/targets/panasonic_lumix.rs`; Fujifilm X `.DAT` inspection lives in
+   `fw/src/targets/fujifilm_x.rs`. Camera-agnostic hook and mailbox contracts live in
+   `fw/hooks/src/contract.rs`, free of Ricoh virtual addresses or partition names, while Ricoh
+   hook targets live under `fw/hooks/src/targets/{ricoh_gr3,ricoh_gr4}.rs` and tethered hardware
+   adapters under `fw/hil/<target>/`.
+3. **Simulation & GPL confinement:** `gr-fw`, `gr-fw-hooks`, `gr-fw-hil-ricoh-gr4`, `gr-cli`,
+   `gr-wasm`, `gr-af-lab-wasm`, `gr-af-core`, and `gr-af-vision` have zero dependency on `sim/*`
+   or Unicorn. `unicorn-engine` is confined exclusively to `gr-sim-cpu-rtos`.
 
-Every controller (Rust `no_std` or emulated ARM32 RTOS) implements `gr_af_core::AfController`:
+## 2. Multi-Camera Target Catalog & Capability Tiers
 
-- `reset(&mut self, ctx: &ControllerContext)` — static per-shot config (`CameraProfile`, nominal
-  `um_per_pulse`, `aperture_f`, `snap_distance_m`, `macro_mode`, `shutter_lag_ms`, and optional
-  `OperatingKnob` / `OperatingMode` speed-vs-quality setting).
-- `observe_preview(&mut self, obs: &AfObservation)` — optional pre-half-press live-view frames
-  (`timestamp_ms < 0`).
-- `step(&mut self, obs: &AfObservation) -> AfCommand` — consumes one observable frame and returns:
-  `MoveTo { target_pulse, max_pps, flyby }`, `MoveVia { via_pulse, target_pulse, max_pps }`
-  (two-leg canonical-flank seating without an intermediate exposure), `Capture { frames }`
-  (co-add `1..=8` frames), `Finish(AfStatus)`, or `MoveAndFinish { via_pulse, target_pulse, max_pps, status }`.
+`gr_fw::catalog` (available in `#![no_std]` and `std`) defines the single source of truth for
+registered hardware in `CAMERA_TARGETS`:
 
-`AfObservation` exposes **only** camera-observable telemetry: `timestamp_ms`, open-loop
-`commanded_pulse`, `motor_dir`, `roi_norm`, multi-zone 1D `PdafZoneSample`s (`in_pdaf_region`,
-`phase_defocus_um`, `confidence`, `contrast_l/r`, `sigma_um`, `pkr`, `hv_ratio`,
-`clipped_fraction`, `roi_weight`), dual-band `CdafSample` (`fv_hi`, `fv_lo`, `luma`,
-`noise_floor_est`), `ev`, `iso`, `exposure_us`, `frame_dt_ms`, `coadded_frames`, `gyro_rad_s`,
-and `aperture_f`. True optical plane, true backlash drift, subject/background depth, and regime
-labels are excluded. `LeadscrewPlant` independently clamps every command to
-`[soft_min_pulse, soft_max_pulse]` and `[1, max_slew_pps]`.
+- **`VendorId`:** `Ricoh`, `Panasonic`, `Fujifilm`.
+- **`TargetKind`:** `FixedLensBody`, `InterchangeableBody`, `InterchangeableLens`.
+- **`CpuArch` & `OsKind`:** `Armv7aCortexA7 | UnverifiedBodySoc | UnverifiedLensMcu` and
+  `HybridRtosLinux | ProprietaryRtos | BareMetalMcu`. Targets without clean-room binary ISA
+  verification use `Unverified*` rather than guessing proprietary internals.
+- **`SupportTier`:**
+  - `ContainerVerifyAndRamTrial` — pinned official container unpack, full SHA-256 and partition
+    checksum verification, verified off-card stock backup `.zip`, reversible zero-flash Stage A SD
+    trial pack, and safety-fenced in-RAM patch-manifest dry-run (`ricoh-gr3`, `ricoh-gr3x`,
+    `ricoh-gr4`; legacy short aliases `gr3`, `gr3x`, `gr4` remain first-class).
+  - `ContainerInspectReadOnly` — read-only in-memory structural, SHA-256, alignment, printable
+    ASCII preview, and 4,096-byte windowed Shannon entropy inspection with zero unverified
+    proprietary header-offset guesses (`panasonic-gm1`, `panasonic-gm5`,
+    `panasonic-h-fs12032`).
+  - `TetherAndSimOnly` — closed-loop `af/` physics/controller evaluation, stock-protocol tether
+    testing, and read-only file-level `.DAT` SHA-256/entropy/safety inspection with zero container
+    unpacking (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`, `fujifilm-xc15-45`).
+- **`TargetCapability` & `CapabilitySet`:** `ContainerInspect`, `ContainerVerify`,
+  `StockBackupArchive`, `SdRamTrialPack`, `InRamPatchDryRun`, `StockTetherHil`, `AfSimulation`, and
+  `FlashWrite`. A compile-time assertion verifies across all entries in `CAMERA_TARGETS` that
+  `flash_write == false`, slugs/aliases are globally unique, and verification/backup/trial/patch
+  capabilities are `false` on every non-`ContainerVerifyAndRamTrial` target.
+- **Fail-closed dispatch:** `inspect_firmware_bytes(target_hint, file_name, bytes)` performs
+  read-only inspection across all registered vendors (auto-detecting or validating an explicit
+  target slug, rejecting empty, truncated `< 16 B`, oversized, path-traversal, and cross-vendor or
+  body/lens mismatched inputs). `ensure_target_capability`, `stage_trial_pack_for_target`,
+  `gr stage-trial` (and `verify`/`backup`/`patch-dry-run`/`restore-stage`/`build-flash`), and
+  `gr-wasm` fail closed with `InstallerError::UnsupportedForTarget { target, tier, capability }`
+  (`E_TARGET_UNSUPPORTED`) whenever a caller requests an operation outside the target's tier.
 
-`AfStatus` distinguishes `Locked` (green box), `SnapFallback` (honest amber Smart Snap), and
-`Failed` (red box). Real-image 2D split-pupil renderers and on-camera DNG focus brackets plug in
-through `ForwardOpticsEvaluator` and `FocusBracketReplay` (`DngBracketSweep` JSONL).
+## 3. Unified Non-Bypassable Zero-Flash Safety Fence & Clean-Room Policy
 
-## 3. 3-Way `train` / `val` / `locked_holdout` Protocol
+Every vendor defines a constant `FlashSafetyPolicy` verified at compile time:
 
-- **Disjoint splits:** `SeedSplit` rejects empty or overlapping ranges at construction (default:
-  `train = [0, 2800)`, `val = [5000, 7800)`, `locked_holdout = [10000, 24000)` — 1,000 trials per
-  regime per camera). Dataset manifests use locked `train` / `val` / `locked_holdout` partitions
-  (30/20/50 target) with unique IDs.
-- **No peeking:** `hill_climb` mutates and accepts candidates strictly on `train`, selects the
-  winning checkpoint strictly on `val`, and evaluates `locked_holdout` **once** for reporting.
-- **14-regime matrix:** 5 lighting/SNR (bright daylight, shaded/overcast, dim indoor, night
-  speculars, strong backlight/flare), 6 optical/geometry (macro↔∞ jump, foreground + busy
-  background, pure horizontal blinds, periodic brick/grille aliasing, low-contrast skin/concrete,
-  off-center ROI), and 3 motion/control (approaching walker, pan + SR-gyro shake, near-peak
-  backlash reversal in both directions).
-- **Oracle metrics (at exposure midpoint `t_finish + shutter_lag_ms`):** reported for both
-  pixel-critical CoC (`8.0 µm` GR III/IIIx, `7.5 µm` GR IV) and standard APS-C CoC (`19.0 µm`):
-  hit rate `≤ 0.5× CoC` and `≤ 1.0× CoC` (all trials and `Locked`-only), `false_lock_rate`
-  (`AfStatus::Locked` with blur `> 1.5× CoC`, split into `background_grab_rate` +
-  `noise_false_lock_rate`), `mtf50_ratio` (`0..1` vs in-focus peak), P50/P95 time-to-lock (ms),
-  mean/P95 reversals, total pulses, and mechanical safety violations (must be `0`).
+| Vendor | `flash_write_allowed` | Blocked SD Updater Globs (case-insensitive) | Fenced Regions | Blocked Factory/Service Modes |
+|---|---|---|---|---|
+| Ricoh (`RICOH_FLASH_SAFETY_POLICY`) | `false` | `fwdc*.bin`, `gr*_fw.bin`, `firmware.bin` | `BOOTPARA`, `DRAMPARA`, `PARTPARA`, `M0`, `BOOT`, `CPU`, `SRIC`, `FDRVPARA` (enforced by `PatchSpec`) | `sd_root_firmware_updater`, `unadvertised_vendor_factory_ptp`, `persistent_mtd_or_emmc_flash`, `debug_unlock_token` |
+| Panasonic Lumix (`PANASONIC_FLASH_SAFETY_POLICY`) | `false` | `*.bin` (body), `*.lin` (MFT lens) | `ALL_BODY_FLASH`, `ALL_LENS_MCU_FLASH`, `ALL_EEPROM_CAL` (`fence_all_partitions = true`) | `sd_root_body_bin_updater`, `sd_root_lens_lin_updater`, `rom_backup_service_mode`, `factory_eeprom_adjustment` |
+| Fujifilm (`FUJIFILM_FLASH_SAFETY_POLICY`) | `false` | `FPUPDATE.DAT`, `XF*.DAT`, `GF*.DAT`, `XC*.DAT`, `FWUP*.DAT` | `ALL_BODY_FLASH`, `ALL_LENS_MCU_FLASH`, `ALL_EEPROM_CAL` (`fence_all_partitions = true`) | `sd_root_fpupdate_dat_updater`, `sd_root_lens_dat_updater`, `disp_back_firmware_update_mode`, `factory_service_calibration` |
 
-## 4. Hard Firmware Safety Fence & Clean-Room Policy
+- **Blocked non-volatile paths (all vendors):** `/dev/mtd*`, `/dev/nand*`, `/dev/mmcblk0*`,
+  `/dev/ubi*`, `/dev/spidev*`, `/dev/block/mtd*`, `/dev/block/mmcblk0*`, `/sys/class/mtd*`,
+  `/sys/block/mmcblk0*`, `/proc/mtd`, and raw flash tools (`nandwrite`, `flashcp`, `flash_erase`,
+  `flash_eraseall`, `fw_setenv`, `mtd_debug`, `ubiupdatevol`, `ubiformat`), evaluated after lexical
+  `.`/`..` normalization and failing closed on control/NUL bytes.
+- **Power-cycle & media safety:** `power_cycle_restores_stock == true` across every target. SD
+  trial staging never places an updater file at the card root, never modifies `DCIM/`, and never
+  emits auto-flashing scripts or modified vendor firmware images.
+- **Actuator, thermal & battery limits:** Stock focus stroke limits, stepping rates (including
+  cold-temperature derating), duty-cycle caps, battery gates, and thermal cutouts are preserved or
+  tightened — never relaxed.
+- **Clean-room & zero-fabrication rule:** Zero proprietary firmware bytes (`.bin`, `.lin`, `.DAT`,
+  `.fw`, `.rom`, `.elf`), raw captures, or unverified binary offset claims may be committed.
+  Self-trained quantized weights are permitted solely under `af/*/weights/*.q7` with pinned SHA-256
+  and `self_trained_from_scratch: true`. Binary-backed tests read user-supplied files via
+  `GR_FW_DIR` / `GR_FW_ROOT` and skip cleanly when unset.
 
-- **Forbidden partitions:** `gr_fw::PartitionSafetyPolicy` and `PatchSpec` unconditionally reject
-  writes to `BOOTPARA`, `DRAMPARA`, `PARTPARA`, `M0`, `BOOT`, `CPU`, `SRIC`, and `FDRVPARA` with
-  `Err(SafetyViolation::ForbiddenPartition(_))`, as well as partition headers and checksum tails.
-- **Hardware limits:** Never weaken motor stepping-rate/stroke limits (`2000` pps GR III, `1500`
-  pps GR IIIx, `2500` pps GR IV), battery limits, or thermal limits.
-- **Read-only & clean-room:** `gr-fw` ships no flashable `fwdc*.bin` packer/writer. Zero
-  proprietary firmware bytes, binary dumps, or debug unlock tokens may ever be committed;
-  binary-backed tests read external user-supplied images via `GR_FW_DIR` and skip when unset.
+## 4. Hook/Mailbox, `AfObservation -> AfCommand`, and Tethered HIL Contracts
+
+- **`#![no_std]` hook & mailbox contract (`gr_fw_hooks::contract`):** Defines vendor-agnostic
+  `CaveIsa`, `CaveProfile`, `CaveRegionDescriptor` (`W^X` read-only executable bounds and overlap
+  checks), `HookSiteSpec` (4-byte stock instruction SHA-256 only), `HookActuatorFence` (in-hook
+  stroke, cold-derated velocity, and pre-trigger duty clamping), `HookMailboxSpec`, fixed 16-byte
+  `TelemetryRingHeader`, tear-free seqlock helpers, table-free IEEE 802.3 CRC-32, and the 6-symbol
+  `FRONTIER_CONTROLLER_ABI_EXPORTS` contract linked against `gr-af-core` (`embedded-abi`). Only
+  verified RAM-trial targets register in `HOOK_TARGET_CONTRACTS` (`ricoh-gr3`, `ricoh-gr3x`,
+  `ricoh-gr4`); read-only and tether-only targets return `None`.
+- **`CameraProfile` & `AfController` (`gr_af_core`):** `CameraProfile` composes `BodySpec`
+  (`MountKind`, `ShutterKind`, `Stabilization`, `SensorSpec` incl. Bayer/X-Trans CFA,
+  `PhaseDetectSpec::{None, MaskedPixel1D, DualPixel, QuadPd}`, `ImuSpec`, `ComputeEnvelope`) with
+  `LensSpec` (`FocusMechanism`, optional variable-aperture zoom, focus shift, breathing, CoC,
+  built-in ND, lens OIS, and `ActuatorSpec` for `Stepper | Vcm | Linear | Piezo`). Controllers
+  implement `reset(&ControllerContext)`, `observe_preview(&AfObservation)`, and
+  `step(&AfObservation) -> AfCommand` (`MoveTo`, `MoveVia`, `Capture`, `Finish`, `MoveAndFinish`)
+  using strictly camera-observable signals (never oracle focal plane, true backlash, depth, or
+  regime labels), reporting `AfStatus::{Locked, SnapFallback, Failed}`.
+- **Tethered HIL (`gr_af_hil` + `fw/hil/<target>`):** Defines camera-agnostic `TetherTransport`,
+  capability negotiation, system identification, focus-bracket ground truth, and stock-vs-candidate
+  A/B evaluation with dead-man watchdog revert and zero persistent flash writes.
+
+## 5. Locked 3-Way Evaluation & Verification Protocol
+
+- **Disjoint splits:** `SeedSplit` and dataset manifests enforce non-empty, disjoint `train`,
+  `val`, and `locked_holdout` partitions with pinned `split_lock_sha256` verification. Candidate
+  tuning and model training touch only `train`, checkpoint selection uses only `val`, and
+  `locked_holdout` is reserved strictly for final reporting.
+- **Scenario & oracle metrics:** Evaluated across the 14-regime lighting/optical/motion matrix and
+  real 2D linearized RGB-D scenes at exposure midpoint (`t_finish + shutter_lag_ms`): pixel-critical
+  and format-standard CoC hit rates (`<= 0.5x` and `<= 1.0x CoC`), false-lock rate (`> 1.5x CoC`,
+  decomposed into background grab and noise false lock), subject MTF50 ratio, P50/P95 lock time,
+  reversal count, actuator travel/energy, and safety violations (must be `0`).
+- **Cross-target verification ladder:** Formatting, `clippy --workspace --all-targets -D warnings`,
+  `#![no_std]` checks across `gr-fw`, `gr-fw-hooks`, `gr-af-core`, and `gr-af-vision` (including
+  `thumbv7em-none-eabihf` and `armv7-unknown-linux-musleabihf`), `wasm32-unknown-unknown` builds
+  (`gr-wasm`, `gr-af-lab-wasm`, and `./web/build.sh`), offline workspace unit/integration/doc
+  tests, ARMv7 Cortex-A7 QEMU parity and cave-budget gates, GPL-free `cargo tree` checks, and
+  `python3 -B scripts/check_clean.py`.
+

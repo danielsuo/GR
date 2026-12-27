@@ -5,12 +5,12 @@
 //! flashable `fwdc*.bin` packer/writer. Public DTOs intentionally omit firmware
 //! virtual addresses (`load_va`).
 
-use crate::error::{DiagnosticErrorCode, InstallerError};
-use crate::model::CameraModel;
-use crate::partition::{
+use super::model::CameraModel;
+use super::partition::{
     parse_partitions, sha256_hex, sum_u32_le, verify_unpacked_checksum, FwError, PartitionKind,
     PartitionSafetyPolicy, PartitionTable,
 };
+use crate::error::{DiagnosticErrorCode, InstallerError};
 use crate::zip::{extract_zip_entry, list_zip_entries, looks_like_zip};
 use serde::{Deserialize, Serialize};
 
@@ -410,12 +410,18 @@ pub fn release_for_model(model: CameraModel) -> &'static FirmwareRelease {
     }
 }
 
-/// Parses a CLI/UI model selector (`gr3`, `gr3x`, `gr4`, `kb588`, `kb609`, `kb636`).
+/// Parses a CLI/UI Ricoh GR model selector (`ricoh-gr3`, `ricoh-gr3x`,
+/// `ricoh-gr4`, plus legacy short aliases `gr3`, `gr3x`, `gr4`, `kb588`,
+/// `kb609`, `kb636`).
 pub fn parse_model_slug(s: &str) -> Option<CameraModel> {
     match s.trim().to_ascii_lowercase().as_str() {
-        "gr3" | "gr-iii" | "gr_iii" | "kb588" => Some(CameraModel::Kb588),
-        "gr3x" | "gr-iiix" | "gr_iiix" | "kb609" => Some(CameraModel::Kb609),
-        "gr4" | "gr-iv" | "gr_iv" | "kb636" => Some(CameraModel::Kb636),
+        "ricoh-gr3" | "ricoh_gr3" | "gr3" | "gr-iii" | "gr_iii" | "kb588" => {
+            Some(CameraModel::Kb588)
+        }
+        "ricoh-gr3x" | "ricoh_gr3x" | "gr3x" | "gr-iiix" | "gr_iiix" | "kb609" => {
+            Some(CameraModel::Kb609)
+        }
+        "ricoh-gr4" | "ricoh_gr4" | "gr4" | "gr-iv" | "gr_iv" | "kb636" => Some(CameraModel::Kb636),
         _ => None,
     }
 }

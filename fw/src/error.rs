@@ -1,8 +1,8 @@
 //! Typed error model and closed non-PII diagnostic error codes shared by
 //! `gr-fw`, `gr-wasm`, and `gr-cli`.
 
-use crate::model::CameraModel;
-use crate::partition::{PartitionKind, SafetyViolation};
+use crate::catalog::{CameraTargetId, SupportTier, TargetCapability};
+use crate::targets::ricoh_gr::{CameraModel, PartitionKind, SafetyViolation};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use thiserror::Error;
@@ -40,12 +40,16 @@ pub enum DiagnosticErrorCode {
     EBatteryLow,
     ERiskAckRequired,
     EFlashInstallGated,
+    ETargetUnknown,
+    ETargetUnsupported,
+    ETargetMismatch,
+    ESafetyPolicyBlocked,
     EDiagnosticsInvalid,
     EIo,
 }
 
 impl DiagnosticErrorCode {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 34] = [
         Self::None,
         Self::EFwNotGr,
         Self::EFwTruncated,
@@ -74,6 +78,10 @@ impl DiagnosticErrorCode {
         Self::EBatteryLow,
         Self::ERiskAckRequired,
         Self::EFlashInstallGated,
+        Self::ETargetUnknown,
+        Self::ETargetUnsupported,
+        Self::ETargetMismatch,
+        Self::ESafetyPolicyBlocked,
         Self::EDiagnosticsInvalid,
         Self::EIo,
     ];
@@ -108,6 +116,10 @@ impl DiagnosticErrorCode {
             Self::EBatteryLow => "E_BATTERY_LOW",
             Self::ERiskAckRequired => "E_RISK_ACK_REQUIRED",
             Self::EFlashInstallGated => "E_FLASH_INSTALL_GATED",
+            Self::ETargetUnknown => "E_TARGET_UNKNOWN",
+            Self::ETargetUnsupported => "E_TARGET_UNSUPPORTED",
+            Self::ETargetMismatch => "E_TARGET_MISMATCH",
+            Self::ESafetyPolicyBlocked => "E_SAFETY_POLICY_BLOCKED",
             Self::EDiagnosticsInvalid => "E_DIAGNOSTICS_INVALID",
             Self::EIo => "E_IO",
         }
@@ -281,6 +293,30 @@ pub enum InstallerError {
     )]
     FlashInstallGated,
 
+    #[error("unknown camera or lens target: {0} (run `gr targets` to list registered slugs)")]
+    UnknownTarget(String),
+
+    #[error(
+        "capability `{capability}` is not supported for target `{target}` (tier `{tier}`): zero-flash safety policy fails closed (use `gr inspect` for read-only inspection or `gr targets` for capability matrix)"
+    )]
+    UnsupportedForTarget {
+        target: CameraTargetId,
+        tier: SupportTier,
+        capability: TargetCapability,
+    },
+
+    #[error("target mismatch for `{target}`: {reason}")]
+    TargetMismatch {
+        target: CameraTargetId,
+        reason: String,
+    },
+
+    #[error("zero-flash safety policy blocked operation for `{target}`: {reason}")]
+    SafetyPolicyBlocked {
+        target: CameraTargetId,
+        reason: String,
+    },
+
     #[error("invalid diagnostics payload: {0}")]
     DiagnosticsInvalid(String),
 
@@ -318,6 +354,10 @@ impl InstallerError {
             Self::BatteryLow { .. } => DiagnosticErrorCode::EBatteryLow,
             Self::RiskAckRequired => DiagnosticErrorCode::ERiskAckRequired,
             Self::FlashInstallGated => DiagnosticErrorCode::EFlashInstallGated,
+            Self::UnknownTarget(_) => DiagnosticErrorCode::ETargetUnknown,
+            Self::UnsupportedForTarget { .. } => DiagnosticErrorCode::ETargetUnsupported,
+            Self::TargetMismatch { .. } => DiagnosticErrorCode::ETargetMismatch,
+            Self::SafetyPolicyBlocked { .. } => DiagnosticErrorCode::ESafetyPolicyBlocked,
             Self::DiagnosticsInvalid(_) => DiagnosticErrorCode::EDiagnosticsInvalid,
             Self::Io(_) => DiagnosticErrorCode::EIo,
         }

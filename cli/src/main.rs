@@ -1,23 +1,26 @@
-//! `gr` — matching local CLI for `https://danielsuo.com/GR`, sharing 100% of its
-//! firmware verification, safety fence, backup, and SD staging logic with `gr-fw`
-//! and `gr-wasm`.
+//! `gr` — multi-camera local CLI for `https://danielsuo.com/GR`, sharing 100%
+//! of its target catalog, read-only firmware inspection, verification,
+//! zero-flash safety fences, stock backup, and reversible SD staging logic with
+//! `gr-fw` and `gr-wasm`.
 
 #![forbid(unsafe_code)]
 
 use clap::{Parser, Subcommand, ValueEnum};
 use gr_fw::{
-    apply_patch_manifest_in_ram, build_stage_a_pack, build_stage_a_zip, build_stock_backup_zip,
-    check_sd_root_clean, is_root_firmware_filename, list_zip_entries, looks_like_zip,
-    plan_sd_cleanup, release_for_model, request_flash_build, run_fence_self_test, sha256_hex,
-    validate_rel_path, verify_firmware_input, verify_readback_digest, verify_stock_backup_zip,
-    CameraModel, FlashBuildRequest, FocusLimiterPreset, HybridAfProfile, InstallerError,
-    PatchManifest, ReadbackReceipt, SdRootEntry, StageAConfig, StageAManifest, StageARequest,
-    APP_VERSION, BACKUP_MANIFEST_FILENAME, FLASH_INSTALL_ENABLED, STAGE_A_MANIFEST_SCHEMA,
-    SUPPORTED_RELEASES,
+    apply_patch_manifest_in_ram, build_stage_a_zip, build_stock_backup_zip, check_sd_root_clean,
+    ensure_target_capability, gate_target_capability_for_input, inspect_firmware_bytes,
+    is_root_firmware_filename, list_zip_entries, looks_like_zip, plan_sd_cleanup,
+    release_for_model, request_flash_build, resolve_target_or_err, run_fence_self_test, sha256_hex,
+    stage_trial_pack_for_target, target_for_ricoh_model, validate_rel_path, verify_firmware_input,
+    verify_readback_digest, verify_stock_backup_zip, CameraModel, CameraTargetDescriptor,
+    FlashBuildRequest, FocusLimiterPreset, HybridAfProfile, InstallerError, PatchManifest,
+    ReadbackReceipt, SdRootEntry, StageAConfig, StageAManifest, StageARequest, TargetCapability,
+    VendorId, APP_VERSION, BACKUP_MANIFEST_FILENAME, CAMERA_TARGETS, FLASH_INSTALL_ENABLED,
+    STAGE_A_MANIFEST_SCHEMA, SUPPORTED_RELEASES,
 };
 use serde::Serialize;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -79,7 +82,7 @@ impl From<AfProfileArg> for HybridAfProfile {
 #[command(
     name = "gr",
     version = APP_VERSION,
-    about = "Local Ricoh GR III / IIIx / IV firmware verifier, stock backup & SD stager"
+    about = "Multi-camera zero-flash firmware inspector, verifier, stock backup & reversible SD stager"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -88,6 +91,26 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List registered multi-vendor camera body and lens targets, capability tiers, and zero-flash safety policies.
+    Targets {
+        /// Optional vendor filter (`ricoh`, `panasonic`, `fujifilm`).
+        #[arg(long)]
+        vendor: Option<String>,
+        /// Optional single target slug or legacy alias (`ricoh-gr4`, `gr4`, `panasonic-gm1`, `panasonic-h-fs12032`, `fujifilm-x100vi`, ...).
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read-only multi-vendor firmware inspection (Ricoh GR, Panasonic Lumix .bin/.lin, Fujifilm X .DAT, and .zip).
+    Inspect {
+        firmware: PathBuf,
+        /// Optional target slug or legacy alias; omit to auto-detect from header/filename.
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     /// List pinned official Ricoh GR firmware releases and safety-gate status.
     ListSupported {
         #[arg(long)]
@@ -104,11 +127,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Verify an official Ricoh .zip, fwdc*.bin, or unpacked partition stream locally.
+    /// Verify a firmware package against a pinned `container_verify_and_ram_trial` release.
     Verify {
         firmware: PathBuf,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
+        /// Optional registered target slug (e.g. `ricoh-gr4`, `gr4`); fails closed on read-only/tether-only targets.
+        #[arg(long, conflicts_with = "model")]
+        target: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -117,28 +143,37 @@ enum Command {
         firmware: PathBuf,
         #[arg(long)]
         out: PathBuf,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
+        /// Optional registered target slug; fails closed on targets without stock-backup verification.
+        #[arg(long, conflicts_with = "model")]
+        target: Option<String>,
         #[arg(long)]
         json: bool,
     },
     /// Verify an existing gr-backup-*.zip archive against the official registry.
     VerifyBackup {
         backup: PathBuf,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
+        /// Optional registered target slug; fails closed on targets without stock-backup verification.
+        #[arg(long, conflicts_with = "model")]
+        target: Option<String>,
         #[arg(long)]
         json: bool,
     },
-    /// Stage a non-destructive Stage A SD trial pack (to an SD directory or .zip bundle).
+    /// Stage a non-destructive Stage A SD trial pack (gated to `container_verify_and_ram_trial` targets).
     StageTrial {
         firmware: PathBuf,
         #[arg(long, required_unless_present = "out_zip", conflicts_with = "out_zip")]
         sd: Option<PathBuf>,
         #[arg(long, required_unless_present = "sd", conflicts_with = "sd")]
         out_zip: Option<PathBuf>,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
+        /// Optional registered target slug (e.g. `ricoh-gr4`, `gr4`); fails closed on read-only/tether-only targets.
+        #[arg(long, conflicts_with = "model")]
+        target: Option<String>,
         #[arg(long)]
         backup: Option<PathBuf>,
         #[arg(long)]
@@ -171,34 +206,42 @@ enum Command {
         firmware: PathBuf,
         #[arg(long)]
         manifest: Option<PathBuf>,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
+        /// Optional registered target slug; fails closed on read-only/tether-only targets.
+        #[arg(long, conflicts_with = "model")]
+        target: Option<String>,
         #[arg(long)]
         fence_self_test: bool,
         #[arg(long)]
         json: bool,
     },
     /// Attempt flash promotion (requires verified backup, battery >= 80%, --ack-risk;
-    /// currently gated off pending physical-hardware sign-off).
+    /// unconditionally gated off across all vendors by zero-flash safety policy).
     BuildFlash {
         firmware: PathBuf,
         #[arg(long)]
         manifest: PathBuf,
         #[arg(long)]
         backup: Option<PathBuf>,
+        #[arg(long)]
+        target: Option<String>,
         #[arg(long, default_value_t = 0)]
         battery: u8,
         #[arg(long)]
         ack_risk: bool,
     },
-    /// Stage unmodified official stock fwdc*.bin to the SD root for factory restore.
+    /// Stage unmodified official stock firmware to the SD root for factory restore (Ricoh GR only).
     RestoreStage {
         /// Official Ricoh .zip, fwdc*.bin, or verified gr-backup-*.zip.
         source: PathBuf,
         #[arg(long)]
         sd: PathBuf,
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
+        /// Optional registered target slug; fails closed on read-only/tether-only targets.
+        #[arg(long, conflicts_with = "model")]
+        target: Option<String>,
         #[arg(long)]
         remove_backup: bool,
         #[arg(long)]
@@ -242,7 +285,35 @@ fn utc_now_iso8601() -> String {
 }
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>, InstallerError> {
-    fs::read(path).map_err(|e| InstallerError::Io(format!("reading {}: {e}", path.display())))
+    let file = File::open(path)
+        .map_err(|e| InstallerError::Io(format!("reading {}: {e}", path.display())))?;
+    let max_bytes = gr_fw::MAX_UNPACKED_LEN;
+    let initial_cap = match file.metadata() {
+        Ok(meta) => {
+            if meta.len() > max_bytes as u64 {
+                return Err(InstallerError::SizeMismatch {
+                    component: "firmware input",
+                    expected: max_bytes,
+                    actual: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+                });
+            }
+            usize::try_from(meta.len()).unwrap_or(0)
+        }
+        Err(_) => 0,
+    };
+    let mut buf = Vec::with_capacity(initial_cap);
+    let read_limit = (max_bytes as u64).saturating_add(1);
+    file.take(read_limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| InstallerError::Io(format!("reading {}: {e}", path.display())))?;
+    if buf.len() > max_bytes {
+        return Err(InstallerError::SizeMismatch {
+            component: "firmware input",
+            expected: max_bytes,
+            actual: buf.len(),
+        });
+    }
+    Ok(buf)
 }
 
 fn filename_hint(path: &Path) -> Option<&str> {
@@ -380,8 +451,214 @@ impl From<InstallerError> for CliError {
     }
 }
 
+fn enabled_capabilities(target: &CameraTargetDescriptor) -> Vec<&'static str> {
+    TargetCapability::ALL
+        .iter()
+        .copied()
+        .filter(|&cap| target.supports(cap))
+        .map(TargetCapability::as_str)
+        .collect()
+}
+
+fn gate_ricoh_operation(
+    model: Option<ModelArg>,
+    target: Option<&str>,
+    file_name: Option<&str>,
+    data: &[u8],
+    capability: TargetCapability,
+) -> Result<Option<CameraModel>, InstallerError> {
+    if let Some(m) = model {
+        let ricoh_model: CameraModel = m.into();
+        ensure_target_capability(target_for_ricoh_model(ricoh_model), capability)?;
+        return Ok(Some(ricoh_model));
+    }
+    gate_target_capability_for_input(target, file_name, data, capability)
+}
+
+fn filter_targets(
+    vendor: Option<&str>,
+    target: Option<&str>,
+) -> Result<Vec<&'static CameraTargetDescriptor>, InstallerError> {
+    let vendor_filter = match vendor.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => Some(VendorId::parse(raw).ok_or_else(|| {
+            InstallerError::UnknownTarget(format!(
+                "unknown vendor `{raw}` (expected `ricoh`, `panasonic`, or `fujifilm`)"
+            ))
+        })?),
+        None => None,
+    };
+    let single = match target.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(slug) => Some(resolve_target_or_err(slug)?),
+        None => None,
+    };
+    let mut out: Vec<&'static CameraTargetDescriptor> = match single {
+        Some(t) => vec![t],
+        None => CAMERA_TARGETS.iter().collect(),
+    };
+    if let Some(vf) = vendor_filter {
+        out.retain(|t| t.vendor == vf);
+    }
+    Ok(out)
+}
+
+fn print_targets_plain(targets: &[&'static CameraTargetDescriptor]) {
+    println!(
+        "gr {APP_VERSION} — {} registered target(s) (flash_install_enabled={FLASH_INSTALL_ENABLED})",
+        targets.len()
+    );
+    for t in targets {
+        let caps = enabled_capabilities(t);
+        println!(
+            "  {:<21} [{}] {} ({}, mount: {})",
+            t.slug,
+            t.vendor.display_name(),
+            t.display_name,
+            t.kind,
+            t.mount
+        );
+        println!(
+            "    aliases     : {}",
+            if t.aliases.is_empty() {
+                "-".to_owned()
+            } else {
+                t.aliases.join(", ")
+            }
+        );
+        println!(
+            "    hardware    : {} [cpu={}, os={}]",
+            t.hardware_summary, t.cpu_arch, t.os_kind
+        );
+        println!(
+            "    tier        : {}{}",
+            t.support_tier,
+            match t.pinned_firmware_version {
+                Some(v) => format!(" (pinned v{v})"),
+                None => String::new(),
+            }
+        );
+        println!(
+            "    capabilities: {} (flash_write={})",
+            caps.join(", "),
+            t.capabilities.flash_write
+        );
+        println!(
+            "    zero-flash  : flash_write_allowed={}, nvram_write_allowed={}, power_cycle_restores_stock={}, updater_globs=[{}], fenced=[{}], blocked_devices={} prefix(es), blocked_modes=[{}]",
+            t.safety_policy.flash_write_allowed,
+            t.safety_policy.persistent_nvram_write_allowed,
+            t.safety_policy.power_cycle_restores_stock,
+            t.safety_policy.blocked_updater_globs.join(", "),
+            t.safety_policy.fenced_partitions.join(", "),
+            t.safety_policy.blocked_device_nodes.len(),
+            t.safety_policy.blocked_service_modes.join(", "),
+        );
+        println!(
+            "    invariant   : {}",
+            t.safety_policy.power_cycle_invariant
+        );
+    }
+}
+
+fn print_inspection_plain(rep: &gr_fw::MultiCameraInspection) {
+    let slug = rep.target_slug.as_deref().unwrap_or("unpinned");
+    println!(
+        "INSPECT [{}]: {} ({}, vendor={}, format={})",
+        serde_json::to_value(rep.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "inspected".to_owned()),
+        rep.display_name,
+        slug,
+        rep.vendor,
+        rep.format_classification
+    );
+    if let (Some(ref entry), Some(ref zsha)) = (&rep.archive_entry_name, &rep.archive_sha256) {
+        println!("  archive   : entry={entry} zip_sha256={zsha}");
+    }
+    let st = &rep.structure;
+    println!(
+        "  payload   : {} B (align4={}, align16={}, align512={}, align4096={}) sha256={}",
+        st.size_bytes, st.aligned_4, st.aligned_16, st.aligned_512, st.aligned_4096, st.sha256
+    );
+    println!(
+        "  bytes     : head16={} distinct={}/256 nonzero={:.4} zero={} ff={}",
+        st.leading_16_hex,
+        st.distinct_byte_values,
+        st.nonzero_ratio,
+        st.zero_byte_count,
+        st.ff_byte_count
+    );
+    let e = &st.entropy;
+    println!(
+        "  entropy   : overall={:.4} b/B ({}x{}B windows: min={:.4}, mean={:.4}, max={:.4}, high={}/{}, low={}/{}, sections={})",
+        e.overall_bits_per_byte,
+        e.window_count,
+        e.window_size_bytes,
+        e.min_window_bits_per_byte,
+        e.mean_window_bits_per_byte,
+        e.max_window_bits_per_byte,
+        e.high_entropy_windows,
+        e.window_count,
+        e.low_entropy_windows,
+        e.window_count,
+        st.sections.len()
+    );
+    if !st.header_ascii_preview.is_empty() {
+        let preview: Vec<String> = st
+            .header_ascii_preview
+            .iter()
+            .map(|tok| format!("+0x{:02x}:{:?}", tok.offset_bytes, tok.text))
+            .collect();
+        println!("  ascii_hdr : {}", preview.join(", "));
+    }
+    let sf = &rep.safety;
+    println!(
+        "  safety    : tier={} flash_write_allowed={} trial_staging_allowed={} sd_root_updater_blocked={} power_cycle_restores_stock={}",
+        sf.support_tier,
+        sf.flash_write_allowed,
+        sf.trial_staging_allowed,
+        sf.updater_filename_blocked_from_sd_root,
+        sf.power_cycle_restores_stock
+    );
+    println!("  provenance: {}", rep.analysis_provenance);
+}
+
 fn run(cli: Cli) -> Result<(), CliError> {
     match cli.command {
+        Command::Targets {
+            vendor,
+            target,
+            json,
+        } => {
+            let targets = filter_targets(vendor.as_deref(), target.as_deref())?;
+            if json {
+                print_json(&serde_json::json!({
+                    "app_version": APP_VERSION,
+                    "flash_install_enabled": FLASH_INSTALL_ENABLED,
+                    "target_count": targets.len(),
+                    "targets": targets,
+                }))?;
+            } else {
+                print_targets_plain(&targets);
+            }
+        }
+        Command::Inspect {
+            firmware,
+            target,
+            json,
+        } => {
+            if let Some(ref slug) = target {
+                let desc = resolve_target_or_err(slug)?;
+                ensure_target_capability(desc, TargetCapability::ContainerInspect)?;
+            }
+            let data = read_bytes(&firmware)?;
+            let report =
+                inspect_firmware_bytes(target.as_deref(), filename_hint(&firmware), &data)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                print_inspection_plain(&report);
+            }
+        }
         Command::ListSupported { json } => {
             if json {
                 print_json(&serde_json::json!({
@@ -491,11 +768,27 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::Verify {
             firmware,
             model,
+            target,
             json,
         } => {
+            let expected = match (model, target.as_deref()) {
+                (Some(m), _) => {
+                    let rm: CameraModel = m.into();
+                    ensure_target_capability(
+                        target_for_ricoh_model(rm),
+                        TargetCapability::ContainerVerify,
+                    )?;
+                    Some(rm)
+                }
+                (None, Some(slug)) => {
+                    let desc = resolve_target_or_err(slug)?;
+                    ensure_target_capability(desc, TargetCapability::ContainerVerify)?;
+                    desc.ricoh_model
+                }
+                (None, None) => None,
+            };
             let data = read_bytes(&firmware)?;
-            let verified =
-                verify_firmware_input(&data, filename_hint(&firmware), model.map(Into::into))?;
+            let verified = verify_firmware_input(&data, filename_hint(&firmware), expected)?;
             let r = &verified.report;
             if json {
                 print_json(r)?;
@@ -524,11 +817,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             firmware,
             out,
             model,
+            target,
             json,
         } => {
+            if let Some(ref slug) = target {
+                let desc = resolve_target_or_err(slug)?;
+                ensure_target_capability(desc, TargetCapability::StockBackupArchive)?;
+            }
             let data = read_bytes(&firmware)?;
-            let verified =
-                verify_firmware_input(&data, filename_hint(&firmware), model.map(Into::into))?;
+            let expected = gate_ricoh_operation(
+                model,
+                target.as_deref(),
+                filename_hint(&firmware),
+                &data,
+                TargetCapability::StockBackupArchive,
+            )?;
+            let verified = verify_firmware_input(&data, filename_hint(&firmware), expected)?;
             let packed = verified.packed_bytes.as_deref().ok_or_else(|| {
                 InstallerError::BackupInvalid(
                     "stock backup requires the official .zip or fwdc*.bin (not an unpacked stream)"
@@ -552,10 +856,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
         Command::VerifyBackup {
             backup,
             model,
+            target,
             json,
         } => {
+            if let Some(ref slug) = target {
+                let desc = resolve_target_or_err(slug)?;
+                ensure_target_capability(desc, TargetCapability::StockBackupArchive)?;
+            }
             let data = read_bytes(&backup)?;
-            let (receipt, _) = verify_stock_backup_zip(&data, model.map(Into::into))?;
+            let expected = gate_ricoh_operation(
+                model,
+                target.as_deref(),
+                filename_hint(&backup),
+                &data,
+                TargetCapability::StockBackupArchive,
+            )?;
+            let (receipt, _) = verify_stock_backup_zip(&data, expected)?;
             if json {
                 print_json(&receipt)?;
             } else {
@@ -573,6 +889,7 @@ fn run(cli: Cli) -> Result<(), CliError> {
             sd,
             out_zip,
             model,
+            target,
             backup,
             include_stock_backup,
             focus_limiter,
@@ -584,9 +901,20 @@ fn run(cli: Cli) -> Result<(), CliError> {
             clean_existing,
             json,
         } => {
+            if let Some(ref slug) = target {
+                let desc = resolve_target_or_err(slug)?;
+                ensure_target_capability(desc, TargetCapability::SdRamTrialPack)?;
+            }
             let data = read_bytes(&firmware)?;
-            let verified =
-                verify_firmware_input(&data, filename_hint(&firmware), model.map(Into::into))?;
+            let expected = gate_ricoh_operation(
+                model,
+                target.as_deref(),
+                filename_hint(&firmware),
+                &data,
+                TargetCapability::SdRamTrialPack,
+            )?;
+            let verified = verify_firmware_input(&data, filename_hint(&firmware), expected)?;
+            let target_desc = target_for_ricoh_model(verified.report.model);
             let backup_receipt = match backup {
                 Some(ref p) => {
                     let bdata = read_bytes(p)?;
@@ -604,14 +932,17 @@ fn run(cli: Cli) -> Result<(), CliError> {
                 telemetry_power_log: telemetry_power,
                 opt_in_sd_pack: true,
             };
-            let pack = build_stage_a_pack(&StageARequest {
-                report: &verified.report,
-                backup: backup_receipt.as_ref(),
-                config: &config,
-                include_stock_backup_on_sd: include_stock_backup,
-                packed_bytes: verified.packed_bytes.as_deref(),
-                created_at_utc: &utc_now_iso8601(),
-            })?;
+            let pack = stage_trial_pack_for_target(
+                target_desc.id,
+                &StageARequest {
+                    report: &verified.report,
+                    backup: backup_receipt.as_ref(),
+                    config: &config,
+                    include_stock_backup_on_sd: include_stock_backup,
+                    packed_bytes: verified.packed_bytes.as_deref(),
+                    created_at_utc: &utc_now_iso8601(),
+                },
+            )?;
 
             if let Some(zip_path) = out_zip {
                 let zip_bytes = build_stage_a_zip(&pack, verified.packed_bytes.as_deref())?;
@@ -749,12 +1080,23 @@ fn run(cli: Cli) -> Result<(), CliError> {
             firmware,
             manifest,
             model,
+            target,
             fence_self_test,
             json,
         } => {
+            if let Some(ref slug) = target {
+                let desc = resolve_target_or_err(slug)?;
+                ensure_target_capability(desc, TargetCapability::InRamPatchDryRun)?;
+            }
             let data = read_bytes(&firmware)?;
-            let verified =
-                verify_firmware_input(&data, filename_hint(&firmware), model.map(Into::into))?;
+            let expected = gate_ricoh_operation(
+                model,
+                target.as_deref(),
+                filename_hint(&firmware),
+                &data,
+                TargetCapability::InRamPatchDryRun,
+            )?;
+            let verified = verify_firmware_input(&data, filename_hint(&firmware), expected)?;
             let pm = match manifest {
                 Some(ref p) => {
                     let raw = read_bytes(p)?;
@@ -806,9 +1148,14 @@ fn run(cli: Cli) -> Result<(), CliError> {
             firmware,
             manifest,
             backup,
+            target,
             battery,
             ack_risk,
         } => {
+            if let Some(ref slug) = target {
+                let desc = resolve_target_or_err(slug)?;
+                ensure_target_capability(desc, TargetCapability::FlashWrite)?;
+            }
             let backup_path = backup.ok_or(InstallerError::BackupRequired)?;
             let data = read_bytes(&firmware)?;
             let verified = verify_firmware_input(&data, filename_hint(&firmware), None)?;
@@ -831,11 +1178,22 @@ fn run(cli: Cli) -> Result<(), CliError> {
             source,
             sd,
             model,
+            target,
             remove_backup,
             json,
         } => {
+            if let Some(ref slug) = target {
+                let desc = resolve_target_or_err(slug)?;
+                ensure_target_capability(desc, TargetCapability::StockBackupArchive)?;
+            }
             let data = read_bytes(&source)?;
-            let expected = model.map(Into::into);
+            let expected = gate_ricoh_operation(
+                model,
+                target.as_deref(),
+                filename_hint(&source),
+                &data,
+                TargetCapability::StockBackupArchive,
+            )?;
             let is_backup_zip = looks_like_zip(&data)
                 && list_zip_entries(&data)
                     .is_ok_and(|es| es.iter().any(|e| e.name == BACKUP_MANIFEST_FILENAME));

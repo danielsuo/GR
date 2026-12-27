@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Local Ricoh GR firmware verifier, stock backup, non-destructive SD stager, and patch dry-run CLI"
+description = "Multi-camera read-only firmware inspector, target catalog, verifier, stock backup, and reversible SD stager CLI"
 
 [[bin]]
 name = "gr"

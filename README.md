@@ -1,83 +1,120 @@
 # GR
-Explorations in Ricoh GR firmware
 
-**Web app:** [https://danielsuo.com/GR](https://danielsuo.com/GR) — 100% client-side, offline-ready
-3-step WebAssembly PWA (adapted from [`danielsuo/x.5`](https://github.com/danielsuo/x.5)) to verify
-your own official Ricoh firmware download (`.zip` or `fwdc*.bin`), save a checked stock backup,
-stage/verify/clean a non-destructive Stage A SD trial pack, run safety-fenced in-RAM patch-manifest
-dry-runs, and stage unmodified official stock firmware for factory restore. On-camera flash writes
-remain gated off (`flashInstallEnabled: false` / `FLASH_INSTALL_ENABLED = false`) pending
-physical-hardware sign-off.
+Clean-room, zero-flash multi-camera firmware inspection, tethered testing, and whole-system
+autofocus in Rust.
 
-Clean-room, device-free Rust workspace for firmware validation, local SD staging, closed-loop
-autofocus simulation, and Core 3 Linux ARMv7-A/NEON parity testing across:
+- **Web app:** [https://danielsuo.com/GR](https://danielsuo.com/GR) — 100% client-side,
+  offline-ready WebAssembly PWA for local firmware verification, checked stock backups,
+  reversible Stage A SD trial packs, and safety-fenced in-RAM patch-manifest dry-runs (adapted
+  from [`danielsuo/x.5`](https://github.com/danielsuo/x.5)).
+- **Autofocus Lab:** [https://danielsuo.com/GR/af-lab/](https://danielsuo.com/GR/af-lab/) —
+  interactive 60 fps browser lab running the production `#![no_std]` Rust/WASM autofocus stack.
+- **Repository:** [https://github.com/danielsuo/GR](https://github.com/danielsuo/GR) (existing
+  `gr-*` Cargo package names and URLs are preserved for stability).
 
-- **KB588** — Ricoh GR III `v2.21` (18.3 mm f/2.8, IMX293 26.35% 1D PDAF, BU24026GU, 2000 pps, lash = 28)
-- **KB609** — Ricoh GR IIIx `v1.71` (26.1 mm f/2.8, IMX293 26.35% 1D PDAF, BU24026GU, 1500 pps, lash = 28)
-- **KB636** — Ricoh GR IV `v1.21` (18.3 mm f/2.8, IMX571 62.53% 1D PDAF, BU24038GW, 2500 pps, lash = 10)
+Every layer separates a shared, vendor-agnostic core (`fw`, `fw/hooks`, `af`, `sim`, `cli`,
+`wasm`, `web`) from strictly isolated per-vendor and per-body targets. No proprietary firmware
+bytes, binary dumps, unverified header guesses, debug unlock tokens, or flashable-image writers
+exist in this repository. Persistent flash writes are unconditionally disabled across every vendor
+(`FLASH_INSTALL_ENABLED = false`, `flash_write_allowed = false`).
 
-See [`SPEC.md`](SPEC.md) for the architecture, `AfObservation -> AfCommand` contract, 3-way
-evaluation protocol, and hard firmware safety fence. No proprietary firmware bytes, flashable
-payloads, or debug unlock tokens are stored in this repository.
+## Registered Camera & Lens Targets
 
-## Layout
+Run `cargo run -p gr-cli -- targets` (or `--json`) to inspect the live catalog (`gr_fw::CAMERA_TARGETS`).
 
-- **`fw/` (`gr-fw`)** — Official `.zip` & Ricoh Type-2 LZSS `fwdc*.bin` unpacker/verifier,
-  read-only 16-byte tagged partition parser (`RES` archive + trailing `sum_u32_le == 0`), SHA-256
-  verifier, `PartitionSafetyPolicy` / `PatchSpec` 8-partition safety fence, stock backup `.zip`,
-  non-destructive Stage A SD pack & `DCIM`-safe cleanup, in-RAM patch-manifest dry-run builder,
-  `no_std` clean-room `CameraSpec` tables, and AF/CAF/ZAF/Lens/Snap extractors (binary-backed
-  tests skip when `GR_FW_DIR` is unset).
-- **`wasm/` (`gr-wasm`)** — Thin `#![forbid(unsafe_code)]` `wasm-bindgen` bridge over `gr-fw`
-  compiled to `wasm32-unknown-unknown` at build/deploy time (never checked into git).
-- **`cli/` (`gr-cli`, binary `gr`)** — Matching local CLI (`list-supported`, `verify`, `backup`,
-  `verify-backup`, `stage-trial`, `verify-sd`, `patch-dry-run`, `build-flash`, `restore-stage`,
-  `clean-sd`) sharing 100% of its logic with `gr-fw` and `gr-wasm`.
-- **`web/`** — Static 3-step PWA deployed to [https://danielsuo.com/GR](https://danielsuo.com/GR)
-  via `.github/workflows/pages.yml` (`./web/build.sh` builds `.wasm` and PNG icons into gitignored
-  `web/dist/`).
-- **`af/core/` (`gr-af-core`)** — `#![no_std]` (`+ alloc`) `AfController` interface, stock-modeled
-  baseline, and candidate hybrid AF controller. Zero dependency on `sim/*`.
-- **`af/vision/` (`gr-af-vision`)** — ARMv7-A Cortex-A7 NEON `q7x8` INT8 depthwise 3×3 (`4+4+1`
-  CHW8) + pointwise 1×1 (`4×32`) + `vqrdmulh.s32`/`vrshl.s32` requantization kernels and scalar
-  `i32` reference.
-- **`sim/camera/` (`gr-sim-camera`)** — Optics/MTF50, leadscrew stepper + backlash hysteresis
-  plant, DNG-calibrated IMX293/IMX571 noise model (`ob` raw optical-black & `active` post-NR),
-  2D depth-layered front-to-back occluded circular pillbox & horizontal split-pupil half-disc
-  forward optics, pixel-derived 1D PDAF (ZNCC/SAD) + 2D directional/3×3-tile CDAF `STAT`,
-  rendered-image subject MTF50, 4-tier LV FPS, and SR gyro.
-- **`sim/world/` (`gr-sim-world`)** — 14-regime parametric scene generator, real linearized RGB-D
-  patch loader with specular inverse-tonemap boost, `ForwardOpticsEvaluator` /
-  `FocusBracketReplay`, `AfTraceRecord` & `DngBracketSweep` JSONL replay/calibration, and
-  `data/manifest.json` v1.0.0 loader (with `split_lock_sha256` verification).
-- **`sim/eval/` (`gr-sim-eval`)** — Locked 3-way (`train` / `val` / `locked_holdout`) scorer,
-  deterministic hill-climber, 2D real-image RGB-D benchmark (`gr-sim rgbd`), and `gr-sim` CLI.
-- **`sim/cpu/core3/` (`gr-core3-qemu`)** — Core 3 Linux ARMv7-A NEON parity runner and HTTP
-  `Range`/`206`/`416` framing smoke test (`qemu-arm -cpu cortex-a7`).
-- **`data/`** — Dataset metadata and gitignored `data/cache/` (see [`data/README.md`](data/README.md)).
+| Canonical Target | Legacy Aliases | Vendor | Kind | Support Tier | Enabled Capabilities | Flash Write |
+|---|---|---|---|---|---|---|
+| `ricoh-gr3` | `gr3`, `kb588` | Ricoh | Fixed-lens body (GR III, 18.3 mm f/2.8, pinned `v2.21`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, AF sim | Never |
+| `ricoh-gr3x` | `gr3x`, `kb609` | Ricoh | Fixed-lens body (GR IIIx, 26.1 mm f/2.8, pinned `v1.71`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, AF sim | Never |
+| `ricoh-gr4` | `gr4`, `kb636` | Ricoh | Fixed-lens body (GR IV, 18.3 mm f/2.8, pinned `v1.21`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, stock tether HIL, AF sim | Never |
+| `panasonic-gm1` | `gm1`, `dmc-gm1` | Panasonic Lumix | Interchangeable MFT body (DMC-GM1, 16 MP, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (SHA-256, size, alignment, entropy, safety) | Never |
+| `panasonic-gm5` | `gm5`, `dmc-gm5` | Panasonic Lumix | Interchangeable MFT body (DMC-GM5, 16 MP, EVF, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (SHA-256, size, alignment, entropy, safety) | Never |
+| `panasonic-h-fs12032` | `h-fs12032`, `lumix-12-32` | Panasonic Lumix | Interchangeable MFT lens (12–32 mm f/3.5–5.6 ASPH. MEGA O.I.S.) | `container_inspect_read_only` | Read-only `.lin` inspect (SHA-256, size, alignment, entropy, safety) | Never |
+| `fujifilm-x100vi` | `x100vi`, `fuji_x100vi` | Fujifilm | Fixed-lens body (X100VI, 40.2 MP X-Trans, 23 mm f/2 II) | `tether_and_sim_only` | AF sim, read-only `FPUPDATE.DAT` inspect | Never |
+| `fujifilm-xt30iii` | `xt30iii`, `fuji_xt30iii` | Fujifilm | Interchangeable X-mount body (X-T30 III, 26.1 MP X-Trans) | `tether_and_sim_only` | AF sim, read-only `FPUPDATE.DAT` inspect | Never |
+| `fujifilm-xf23f2` | `xf23f2` | Fujifilm | Interchangeable X-mount lens (XF 23 mm f/2 R WR) | `tether_and_sim_only` | AF sim (with X-T30 III), read-only `XF*.DAT` inspect | Never |
+| `fujifilm-xc15-45` | `xc15-45`, `fuji_xt30iii_xc15_45` | Fujifilm | Interchangeable X-mount lens (XC 15–45 mm f/3.5–5.6 OIS PZ) | `tether_and_sim_only` | AF sim (with X-T30 III), read-only `XC*.DAT` inspect | Never |
+
+In addition to registered hardware targets, `af/profiles/` includes vendor-neutral reference
+profiles (`ref_ff_dualpixel`, `ref_compact_cdaf`) for cross-sensor autofocus benchmarking.
+
+## Non-Bypassable Zero-Flash Safety Fence
+
+Every vendor carries a compile-time-verified `FlashSafetyPolicy` with no runtime `--force` or
+JavaScript override:
+
+- **Zero flash or NVRAM writes:** `/dev/mtd*`, `/dev/nand*`, `/dev/mmcblk0*`, `/dev/ubi*`,
+  `/dev/spidev*`, `/sys/class/mtd*`, `/proc/mtd`, and flash utilities (`nandwrite`, `flashcp`,
+  `flash_erase`, `fw_setenv`, `mtd_debug`, `ubiupdatevol`, `ubiformat`) are hard-blocked.
+- **Blocked SD-root updater globs:** case-insensitive blocks across Ricoh (`fwdc*.bin`,
+  `gr*_fw.bin`, `firmware.bin`), Panasonic Lumix (`*.bin` body, `*.lin` lens), and Fujifilm
+  (`FPUPDATE.DAT`, `XF*.DAT`, `GF*.DAT`, `XC*.DAT`, `FWUP*.DAT`).
+- **Fail-closed capability gating:** attempting SD trial staging, container verification, stock
+  backup creation, or in-RAM patch dry-runs on any `container_inspect_read_only` or
+  `tether_and_sim_only` target fails closed with `UnsupportedForTarget` (`[E_TARGET_UNSUPPORTED]`).
+- **Partition & service-mode protection:** Ricoh's 8 boot/MCU/calibration partitions (`BOOTPARA`,
+  `DRAMPARA`, `PARTPARA`, `M0`, `BOOT`, `CPU`, `SRIC`, `FDRVPARA`) and 100% of Panasonic/Fujifilm
+  body, lens MCU, and EEPROM regions are write-fenced; factory/service update modes are blocked.
+- **Power-cycle to 100% stock:** removing the SD/microSD card and power-cycling leaves every body
+  and lens running unmodified stock firmware. `DCIM/` photos are never touched.
+
+## Workspace Layout
+
+- **`fw/` (`gr-fw`)** — `#![forbid(unsafe_code)]` (`#![no_std]` core + `std` inspection/staging)
+  multi-camera `catalog` (`VendorId`, `TargetKind`, `CpuArch`, `OsKind`, `SupportTier`,
+  `CapabilitySet`, `FlashSafetyPolicy`, `CAMERA_TARGETS`), unified read-only
+  `inspect_firmware_bytes` and fail-closed `stage_trial_pack_for_target`, and isolated vendor
+  modules under `fw/src/targets/{ricoh_gr,panasonic_lumix,fujifilm_x}.rs`.
+- **`fw/hooks/` (`gr-fw-hooks`)** — `#![forbid(unsafe_code)]` camera-agnostic `#![no_std]` AF hook,
+  code-cave layout, actuator safety envelope, and volatile shared-RAM mailbox/seqlock/CRC-32
+  telemetry contract (`contract.rs`), isolated Ricoh targets (`targets::{ricoh_gr3,ricoh_gr4}`),
+  and `std`-gated freestanding ARMv7 C++17 cave builder (zero GPL dependency).
+- **`fw/hil/ricoh_gr4/` (`gr-fw-hil-ricoh-gr4`)** — Isolated zero-flash Ricoh GR IV stock-tether
+  and volatile RAM-daemon HIL target implementing `gr-af-hil` transports.
+- **`cli/` (`gr-cli`, binary `gr`)** — Multi-camera CLI (`targets`, `inspect`, `profiles`,
+  `list-supported`, `verify`, `backup`, `verify-backup`, `stage-trial`, `verify-sd`,
+  `patch-dry-run`, `build-flash`, `restore-stage`, `clean-sd`) backed 100% by `gr-fw` and
+  `gr-af-core`.
+- **`wasm/` (`gr-wasm`)** — Thin `#![forbid(unsafe_code)]` `wasm-bindgen` bridge over `gr-fw` and
+  `gr-af-core::profiles`, exposing multi-camera `list_camera_targets` and `inspect_firmware_any`
+  alongside the existing web worker entry points.
+- **`web/`** — Self-hosted offline PWA and interactive Autofocus Lab (`web/af-lab/`), built into
+  gitignored `web/dist/` by `./web/build.sh`.
+- **`af/` (`gr-af-core`, `gr-af-vision`, `gr-af-hil`, `gr-af-data`, `af/profiles/`)** —
+  Firmware-free, camera-agnostic `#![no_std]` autofocus controllers, quantized INT8 vision
+  runtimes (scalar + Cortex-A7 NEON), declarative camera/lens TOML profiles, zero-flash tethered
+  calibration/evaluation protocol, and training/dataset pipeline.
+- **`sim/` (`gr-sim-camera`, `gr-sim-world`, `gr-sim-eval`, `gr-af-lab-wasm`, `gr-core3-qemu`,
+  `gr-sim-cpu-rtos`)** — Closed-loop 2D forward optics, actuator/backlash/battery physics,
+  14-regime and real RGB-D locked 3-way evaluation (`gr-sim`), browser lab WASM engine, Cortex-A7
+  QEMU parity runner, and GPL-isolated Unicorn ARM32 RTOS harness.
+- **`docs/`** — [`SPEC.md`](SPEC.md) (architecture, safety & evaluation spec),
+  [`docs/adding_a_camera.md`](docs/adding_a_camera.md) (new vendor/body/lens onboarding guide),
+  and [`docs/harnessed_functions.md`](docs/harnessed_functions.md) (Ricoh GR family RTOS & cave
+  reference).
 
 ## Quick Start
 
 ```bash
-# Optional: check/install user-space qemu-arm and armv7-unknown-linux-musleabihf (no sudo)
-./scripts/bootstrap_qemu.sh
+# List all registered camera bodies, lenses, capability tiers, and zero-flash safety policies
+cargo run -p gr-cli -- targets
+cargo run -p gr-cli -- targets --json
 
-# Offline tests, fixture-only 2D optics smoke & cleanliness check (no firmware or cache needed)
-python3 -B data/fetch_and_verify.py --fixture-only --cache-dir /nonexistent
-env -u GR_FW_DIR cargo test --workspace
-cargo run --bin gr-sim -- rgbd --fixture-only
-python3 scripts/check_clean.py
+# Read-only firmware inspection across Ricoh GR, Panasonic Lumix (.bin/.lin), and Fujifilm (.DAT)
+# (supply your own official vendor download; auto-detects or accepts --target <slug>)
+cargo run -p gr-cli -- inspect path/to/gr4_v121.zip
+cargo run -p gr-cli -- inspect path/to/GM1__V11.bin --target panasonic-gm1
+cargo run -p gr-cli -- inspect path/to/FS12032V11.lin --target panasonic-h-fs12032
+cargo run -p gr-cli -- inspect path/to/FPUPDATE.DAT --target fujifilm-x100vi
 
-# Per-regime 14-regime parametric locked-holdout scoreboard (14,000 trials/camera)
-cargo run --release --bin gr-sim -- --per-regime --json-out /tmp/gr_bench.json
+# Inspect built-in camera-agnostic AF simulation profiles (bodies, lenses, and zoom settings)
+cargo run -p gr-cli -- profiles
+cargo run -p gr-cli -- profiles --camera fuji_xt30iii_xc15_45 --zoom-mm 35
 
-# Real-image 2D RGB-D benchmark & hill-climb (150 scenes x 6 EV x 3 bodies; requires data/cache/)
-cargo run --release --bin gr-sim -- rgbd --hill-climb-iters 32 --noise-mode ob \
-  --json-out /tmp/gr_rgbd_ob.json --md-out /tmp/gr_rgbd_ob.md
-
-# Local firmware verifier, backup & SD stager CLI (supply your own official Ricoh download)
+# Ricoh GR III / IIIx / IV pinned verification, stock backup & reversible SD trial workflow
+# (accepts canonical `ricoh-gr3`/`ricoh-gr3x`/`ricoh-gr4` or legacy `gr3`/`gr3x`/`gr4`)
 cargo run --release -p gr-cli -- list-supported
-cargo run --release -p gr-cli -- verify gr3_v221.zip
+cargo run --release -p gr-cli -- verify gr3_v221.zip --target ricoh-gr3
 cargo run --release -p gr-cli -- backup gr3_v221.zip --out gr-backup-gr3-v2.21.zip
 cargo run --release -p gr-cli -- stage-trial gr3_v221.zip --sd /path/to/card
 cargo run --release -p gr-cli -- verify-sd /path/to/card
@@ -85,9 +122,14 @@ cargo run --release -p gr-cli -- patch-dry-run gr3_v221.zip --fence-self-test
 cargo run --release -p gr-cli -- restore-stage gr-backup-gr3-v2.21.zip --sd /path/to/card
 cargo run --release -p gr-cli -- clean-sd /path/to/card
 
-# Build the static WebAssembly PWA into gitignored web/dist/
-./web/build.sh
+# Offline workspace tests, multi-camera AF simulation smoke & multi-vendor hygiene check
+python3 -B data/fetch_and_verify.py --fixture-only --cache-dir /nonexistent
+env -u GR_FW_DIR cargo test --locked --workspace
+cargo run --bin gr-sim -- profile --camera all --trials 90
+cargo run --bin gr-sim -- rgbd --fixture-only
+python3 -B scripts/check_clean.py
 
-# Full 8-stage verification gate (includes GR_FW_DIR check, ARMv7 NEON QEMU parity & 2D RGB-D)
-GR_FW_VERIFY_DIR=/path/to/unpacked ./scripts/verify.sh
+# Build the static WebAssembly PWA + Autofocus Lab into gitignored web/dist/
+./web/build.sh
 ```
+
