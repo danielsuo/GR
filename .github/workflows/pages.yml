@@ -26,15 +26,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run firmware, WASM & CLI safety checks
+      - name: Run firmware, WASM, AF Lab & CLI safety checks
         run: |
-          cargo clippy --locked -p gr-fw -p gr-wasm -p gr-cli --all-targets -- -D warnings
-          cargo clippy --locked -p gr-wasm --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p gr-fw -p gr-wasm -p gr-af-lab-wasm -p gr-cli --all-targets -- -D warnings
+          cargo clippy --locked -p gr-wasm -p gr-af-lab-wasm --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p gr-fw --no-default-features -- -D warnings
-          env -u GR_FW_DIR -u GR_FW_ROOT cargo test --locked -p gr-fw -p gr-wasm -p gr-cli
+          env -u GR_FW_DIR -u GR_FW_ROOT cargo test --locked -p gr-fw -p gr-wasm -p gr-af-lab-wasm -p gr-cli
 
-      - name: Install locked wasm-bindgen-cli
+      - name: Install locked wasm-bindgen-cli & binaryen (wasm-opt)
         run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binaryen
           WB_VER="$(awk '$0 == "name = \"wasm-bindgen\"" { f=1; next } f && /^version = / { gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
           ARCHIVE="wasm-bindgen-${WB_VER}-x86_64-unknown-linux-musl"
           curl -fsSL "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WB_VER}/${ARCHIVE}.tar.gz" \
@@ -45,6 +47,12 @@ jobs:
         run: |
           ./web/build.sh
           cmp -s web/index.html web/dist/index.html
+          cmp -s web/af-lab/index.html web/dist/af-lab/index.html
+          test -f web/dist/af-lab/index.html
+          test -f web/dist/af-lab/lab.css
+          test -f web/dist/af-lab/lab.js
+          test -f web/dist/af-lab/gr_af_lab_wasm.wasm
+          test -f web/dist/af-lab/person_head_nano_v1.q7
           python3 -B scripts/check_clean.py
 
       - name: Configure GitHub Pages

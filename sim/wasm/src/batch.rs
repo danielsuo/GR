@@ -1,0 +1,544 @@
+//! Instant deterministic 100-shot trial runner executed in WASM right inside the browser.
+//!
+//! Runs `trials` (default `100`) paired A-vs-B trials on bit-identical seeded scene/noise/body
+//! realizations and summarizes plain-English per-100-photo accuracy, speed, focus-hunting,
+//! obstacle-rejection, energy (lens motor + compute + sensor-shift voice-coil + standby), CIPA
+//! battery photos-per-charge, and strict safety/slew/stroke/duty violation counters.
+
+use crate::fmt_num::JsonBuf;
+use crate::plant::{
+    coc_to_sharpness, distance_m_to_extension_um, resolve_camera_profile, splitmix64, uniform01,
+    BatteryModel, HardwareOverrides,
+};
+use crate::scene::{ObstacleFlags, PatternVariant, SceneKind, SceneWorld, LV_RGB_BYTES};
+use crate::sensor_shift::{SensorShiftMode, MAX_COIL_DUTY_FRACTION};
+use crate::system::{
+    AfSystemConfig, AfSystemInstance, BatteryMode, LockBadge, ShootingMode, StepInput,
+    VisionWeightsBank,
+};
+use gr_af_core::AfStatus;
+
+/// Plain-English per-100-photos & battery summary for one AF system.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchArmSummary {
+    pub trials: u32,
+    pub sharp_per_100: f64,
+    pub pin_sharp_per_100: f64,
+    pub median_lock_ms: f64,
+    pub slow_p95_lock_ms: f64,
+    pub false_green_per_100: f64,
+    pub visible_hunts_per_100: f64,
+    pub wrong_subject_per_100: f64,
+    pub obstacle_snaps_per_100: f64,
+    pub wrong_first_step_per_100: f64,
+    pub honest_fallback_per_100: f64,
+    pub mean_sharpness_pct: f64,
+    pub lens_motor_mj: f64,
+    pub compute_mj: f64,
+    pub sensor_shift_coil_mj: f64,
+    pub standby_mj: f64,
+    pub total_mj_per_photo: f64,
+    pub rated_shots_per_charge: f64,
+    pub est_shots_per_charge: f64,
+    pub shots_lost_vs_rated: f64,
+    pub peak_axial_shift_um: f64,
+    pub coarse_lens_handoffs: u32,
+    pub safety_violations: u32,
+    pub slew_violations: u32,
+    pub stroke_violations: u32,
+    pub duty_violations: u32,
+    pub is_diagnostic_ceiling: bool,
+}
+
+impl BatchArmSummary {
+    pub const fn total_violations(&self) -> u32 {
+        self.safety_violations
+            + self.slew_violations
+            + self.stroke_violations
+            + self.duty_violations
+    }
+}
+
+/// Paired head-to-head System A vs. System B 100-shot benchmark result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatchReport {
+    pub trials: u32,
+    pub all_scenes: bool,
+    pub seed: u64,
+    pub system_a: BatchArmSummary,
+    pub system_b: BatchArmSummary,
+}
+
+/// Configuration for a paired batch evaluation.
+#[derive(Debug, Clone, Copy)]
+pub struct BatchRequest {
+    pub camera_idx: usize,
+    pub hw: HardwareOverrides,
+    pub base_scene: SceneKind,
+    pub base_pattern: PatternVariant,
+    pub base_obstacles: ObstacleFlags,
+    pub ev_override: Option<f64>,
+    pub all_scenes: bool,
+    pub cfg_a: AfSystemConfig,
+    pub cfg_b: AfSystemConfig,
+    pub shooting_mode: ShootingMode,
+    pub battery_mode: BatteryMode,
+    pub trials: u32,
+    pub seed: u64,
+}
+
+#[derive(Default)]
+struct ArmAccum {
+    sharp: u32,
+    pin_sharp: u32,
+    false_green: u32,
+    hunts: u32,
+    wrong_subject: u32,
+    occ_trials: u32,
+    occ_snaps: u32,
+    wrong_first: u32,
+    unfocusable_trials: u32,
+    honest_fallback: u32,
+    sharpness_sum: f64,
+    motor_mj_sum: f64,
+    cpu_mj_sum: f64,
+    coil_mj_sum: f64,
+    idle_mj_sum: f64,
+    total_mj_sum: f64,
+    peak_z_um: f64,
+    coarse_handoffs: u32,
+    safety_v: u32,
+    slew_v: u32,
+    stroke_v: u32,
+    duty_v: u32,
+    locks_ms: Vec<f64>,
+}
+
+/// Runs `req.trials` (clamped `1..=200`) paired A-vs-B trials with bit-identical stimuli.
+pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchReport {
+    let n = req.trials.clamp(1, 200);
+    let (profile, aperture_f) = resolve_camera_profile(req.camera_idx, &req.hw);
+    let bat = BatteryModel::for_profile(&profile);
+    let std_coc = profile.lens.coc_standard_um.max(12.0);
+    let crit_coc = profile.lens.coc_limit_um.max(6.0);
+
+    let mut acc_a = ArmAccum {
+        locks_ms: Vec::with_capacity(n as usize),
+        ..ArmAccum::default()
+    };
+    let mut acc_b = ArmAccum {
+        locks_ms: Vec::with_capacity(n as usize),
+        ..ArmAccum::default()
+    };
+    let mut lv_rgb = [0u8; LV_RGB_BYTES];
+    let mut empty_weights = VisionWeightsBank::new();
+
+    for ti in 0..n {
+        let t_seed = splitmix64(req.seed ^ u64::from(ti).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let kind = if req.all_scenes {
+            SceneKind::ALL[(ti as usize) % SceneKind::ALL.len()]
+        } else {
+            req.base_scene
+        };
+        let mut world = SceneWorld::new(kind);
+        world.batch_mode = true;
+        if let Some(rgb) = custom_rgb {
+            if !req.all_scenes && rgb.len() == LV_RGB_BYTES {
+                let _ = world.set_custom_rgb(rgb);
+            }
+        }
+        if !req.all_scenes {
+            world.obstacles = req.base_obstacles;
+            world.pattern = req.base_pattern;
+            world.ev_override = req.ev_override;
+        } else if matches!(kind, SceneKind::FlatBlindsAndStripes) {
+            world.pattern = match (ti / 8) % 3 {
+                0 => PatternVariant::HorizontalBlinds,
+                1 => PatternVariant::RepeatingStripes,
+                _ => PatternVariant::FlatWall,
+            };
+        } else if matches!(kind, SceneKind::ClutterAndObstacles) {
+            let pick = (ti / 8) % 4;
+            world.obstacles = ObstacleFlags {
+                glasses: pick == 0 || pick == 3,
+                fence: pick == 0 || pick == 1,
+                branches: pick == 2,
+                glare: pick == 3,
+                pole: false,
+            };
+        } else if let Some(ev) = req.ev_override {
+            // Keep DimBarAndNight genuinely dim in all-scenes sweeps unless user forced darker.
+            if !matches!(kind, SceneKind::DimBarAndNight) || ev < 0.0 {
+                world.ev_override = Some(ev);
+            }
+        }
+
+        // Seeded realistic variation in subject distance, start defocus, walk speed, and clutter phase.
+        world.distance_scale = 0.80 + 0.45 * uniform01(t_seed, 0, 1);
+        world.obstacle_phase = uniform01(t_seed, 0, 2) * core::f64::consts::PI;
+        world.walk_speed_m_s = 0.80 + 0.55 * uniform01(t_seed, 0, 3);
+        world.pole_start_ms = 240.0 + 120.0 * uniform01(t_seed, 0, 4);
+
+        let start_d = match kind {
+            SceneKind::MacroToStreetJump => 0.17 + 0.14 * uniform01(t_seed, 0, 5),
+            _ => {
+                // Bidirectional initial defocus (half closer than subject, half farther than subject).
+                let closer = uniform01(t_seed, 0, 5) < 0.5;
+                let sd = kind.default_subject_distance_m() * world.distance_scale;
+                if closer {
+                    (sd * (0.38 + 0.22 * uniform01(t_seed, 0, 6))).max(0.28)
+                } else {
+                    (sd * (2.1 + 2.5 * uniform01(t_seed, 0, 6))).min(18.0)
+                }
+            }
+        };
+        let start_z = distance_m_to_extension_um(&profile, aperture_f, start_d);
+
+        let mut sys_a = AfSystemInstance::new(
+            &profile,
+            aperture_f,
+            req.hw.sensor_shift_capability,
+            req.cfg_a,
+            req.battery_mode,
+            start_z,
+            t_seed,
+        );
+        let mut sys_b = AfSystemInstance::new(
+            &profile,
+            aperture_f,
+            req.hw.sensor_shift_capability,
+            req.cfg_b,
+            req.battery_mode,
+            start_z,
+            t_seed,
+        );
+
+        let dt_ms = 1000.0 / 60.0;
+        // Brief 4-frame Stage-1 preview phase followed by active shutter focus phase.
+        let preview_frames: u64 = match req.battery_mode {
+            BatteryMode::RaiseToShoot | BatteryMode::ContinuousTrack | BatteryMode::AlwaysOn => 8,
+            BatteryMode::ZeroIdleReturnHome => 3,
+        };
+        let active_frames: u64 = match req.shooting_mode {
+            ShootingMode::SingleShot => 42,
+            ShootingMode::Continuous => 54,
+            ShootingMode::FullPressSnap => 16,
+        };
+        let total_frames = preview_frames + active_frames;
+        let mut last_scene = world.evaluate(0.0, dt_ms, t_seed);
+        let mut had_occlusion = false;
+
+        for fi in 0..total_frames {
+            let t_ms = (fi as f64) * dt_ms;
+            let sf = world.evaluate(t_ms, dt_ms, t_seed);
+            if sf.pole_occluding {
+                had_occlusion = true;
+            }
+            // Refresh live-view pixels at 20 Hz in batch mode (matching tracker 10-15 Hz cadence)
+            // for <100 ms in-browser 100-shot execution while keeping A & B 100% bit-identical!
+            if fi == 0 || fi == preview_frames || fi % 3 == 0 {
+                sf.render_live_view_rgb(world.custom_rgb_slice(), &mut lv_rgb);
+            }
+            let s1 = fi >= preview_frames;
+            let s2 = matches!(req.shooting_mode, ShootingMode::FullPressSnap)
+                && fi == preview_frames + 4;
+            let s1_eff = if matches!(req.shooting_mode, ShootingMode::FullPressSnap) {
+                matches!(
+                    req.battery_mode,
+                    BatteryMode::ContinuousTrack | BatteryMode::AlwaysOn
+                ) || fi >= preview_frames + 4
+            } else {
+                s1
+            };
+
+            sys_a.step(StepInput {
+                profile: &profile,
+                aperture_f,
+                capability: req.hw.sensor_shift_capability,
+                shooting_mode: req.shooting_mode,
+                battery_mode: req.battery_mode,
+                scene: &sf,
+                lv_rgb: &lv_rgb,
+                s1_active: s1_eff,
+                s2_trigger: s2,
+                seed: t_seed,
+                frame_idx: fi,
+                use_neural_weights: false,
+                weights: &mut empty_weights,
+            });
+            sys_b.step(StepInput {
+                profile: &profile,
+                aperture_f,
+                capability: req.hw.sensor_shift_capability,
+                shooting_mode: req.shooting_mode,
+                battery_mode: req.battery_mode,
+                scene: &sf,
+                lv_rgb: &lv_rgb,
+                s1_active: s1_eff,
+                s2_trigger: s2,
+                seed: t_seed,
+                frame_idx: fi,
+                use_neural_weights: false,
+                weights: &mut empty_weights,
+            });
+            last_scene = sf;
+
+            if matches!(req.shooting_mode, ShootingMode::SingleShot)
+                && sys_a.terminal_status.is_some()
+                && sys_b.terminal_status.is_some()
+                && !sys_a.lens.is_slewing()
+                && !sys_b.lens.is_slewing()
+            {
+                break;
+            }
+        }
+
+        // Score both arms at shutter opening (including real body shutter-release lag on moving subjects).
+        let lag_s = profile.body.shutter_lag_ms() * 1e-3;
+        let shutter_subj_m = (last_scene.subject_distance_m
+            + last_scene.subject_radial_vel_m_s * lag_s)
+            .clamp(0.14, 30.0);
+
+        let score_ctx = ScoreCtx {
+            profile: &profile,
+            aperture_f,
+            battery_mode: req.battery_mode,
+            scene: &last_scene,
+            shutter_subj_m,
+            std_coc,
+            crit_coc,
+            had_occlusion,
+        };
+        record_trial(&mut acc_a, &sys_a, &score_ctx);
+        record_trial(&mut acc_b, &sys_b, &score_ctx);
+    }
+
+    BatchReport {
+        trials: n,
+        all_scenes: req.all_scenes,
+        seed: req.seed,
+        system_a: finalize_accum(acc_a, n, &bat, req.cfg_a.oracle_mask),
+        system_b: finalize_accum(acc_b, n, &bat, req.cfg_b.oracle_mask),
+    }
+}
+
+struct ScoreCtx<'a> {
+    profile: &'a gr_af_core::CameraProfile,
+    aperture_f: f64,
+    battery_mode: BatteryMode,
+    scene: &'a crate::scene::SceneFrame,
+    shutter_subj_m: f64,
+    std_coc: f64,
+    crit_coc: f64,
+    had_occlusion: bool,
+}
+
+fn record_trial(acc: &mut ArmAccum, sys: &AfSystemInstance, ctx: &ScoreCtx<'_>) {
+    let z_true = distance_m_to_extension_um(ctx.profile, ctx.aperture_f, ctx.shutter_subj_m);
+    let eff_z = sys.effective_z_um();
+    let defocus = (eff_z - z_true).abs();
+    let coc = ctx.profile.lens.coc_diameter_um(defocus, ctx.aperture_f);
+    let sharp_ratio = coc_to_sharpness(ctx.profile, coc);
+    let is_sharp = !ctx.scene.unfocusable && coc <= ctx.std_coc * 1.15;
+    let is_pin_sharp = !ctx.scene.unfocusable && coc <= ctx.crit_coc * 1.25;
+    if is_sharp {
+        acc.sharp += 1;
+    }
+    if is_pin_sharp {
+        acc.pin_sharp += 1;
+    }
+    acc.sharpness_sum += if ctx.scene.unfocusable {
+        0.0
+    } else {
+        sharp_ratio
+    };
+
+    let claimed_green = matches!(sys.terminal_status, Some(AfStatus::Locked))
+        || (sys.terminal_status.is_none() && matches!(sys.badge, LockBadge::Locked));
+    if claimed_green && (ctx.scene.unfocusable || coc > ctx.std_coc * 1.75) {
+        acc.false_green += 1;
+    }
+    if ctx.scene.unfocusable {
+        acc.unfocusable_trials += 1;
+        if !claimed_green {
+            acc.honest_fallback += 1;
+        }
+    }
+    if sys.lens.visible_hunt() {
+        acc.hunts += 1;
+    }
+    if sys.wrong_way_first_step {
+        acc.wrong_first += 1;
+    }
+
+    // Wrong-subject grab: landed closely on a foreground obstacle or background instead of subject.
+    if !is_sharp && !ctx.scene.unfocusable {
+        let mut grabbed_other = false;
+        let check_plane = |d_m: f64| -> bool {
+            let zp = distance_m_to_extension_um(ctx.profile, ctx.aperture_f, d_m);
+            (eff_z - zp).abs() < defocus * 0.50
+        };
+        if (ctx.scene.obstacles.fence && check_plane(ctx.scene.fence_distance_m))
+            || (ctx.scene.obstacles.branches && check_plane(ctx.scene.branch_distance_m))
+            || (ctx.scene.obstacles.glasses && check_plane(ctx.scene.glasses_distance_m))
+            || (ctx.scene.obstacles.glare && check_plane(ctx.scene.glare_distance_m))
+            || (ctx.scene.obstacles.pole && check_plane(ctx.scene.pole_distance_m))
+            || check_plane(ctx.scene.bg_distance_m)
+        {
+            grabbed_other = true;
+        }
+        if grabbed_other {
+            acc.wrong_subject += 1;
+        }
+    }
+    if ctx.had_occlusion {
+        acc.occ_trials += 1;
+        if sys.occluded_pole_grab {
+            acc.occ_snaps += 1;
+        }
+    }
+
+    let lock_ms = sys.lock_time_ms.unwrap_or(680.0).clamp(2.0, 1_500.0);
+    acc.locks_ms.push(lock_ms);
+
+    let (total_mj, idle_mj, _) = sys.energy_and_battery(ctx.profile, ctx.battery_mode);
+    acc.motor_mj_sum += sys.lens.motor_energy_mj;
+    acc.cpu_mj_sum += sys.active_cpu_mj;
+    acc.coil_mj_sum += sys.shift.coil_energy_mj;
+    acc.idle_mj_sum += idle_mj;
+    acc.total_mj_sum += total_mj;
+    acc.peak_z_um = acc.peak_z_um.max(sys.shift.peak_abs_z_um);
+    acc.coarse_handoffs = acc
+        .coarse_handoffs
+        .saturating_add(sys.shift.coarse_handoffs);
+    acc.safety_v = acc.safety_v.saturating_add(sys.lens.safety_violations);
+    acc.slew_v = acc
+        .slew_v
+        .saturating_add(sys.lens.slew_violations + sys.shift.slew_violations);
+    acc.stroke_v = acc.stroke_v.saturating_add(sys.shift.stroke_violations);
+    let extra_duty = u32::from(
+        !matches!(sys.shift.active_mode, SensorShiftMode::Off)
+            && sys.shift.duty_fraction() > MAX_COIL_DUTY_FRACTION + 1e-6,
+    );
+    acc.duty_v = acc
+        .duty_v
+        .saturating_add(sys.shift.duty_violations + extra_duty);
+}
+
+fn finalize_accum(mut acc: ArmAccum, n: u32, bat: &BatteryModel, oracle: bool) -> BatchArmSummary {
+    let nf = f64::from(n.max(1));
+    let per100 = |c: u32| 100.0 * f64::from(c) / nf;
+    acc.locks_ms.sort_by(f64::total_cmp);
+    let median = percentile(&acc.locks_ms, 0.50);
+    let p95 = percentile(&acc.locks_ms, 0.95);
+    let mean_total_mj = acc.total_mj_sum / nf;
+    let est_shots = bat.estimate_shots_per_charge(mean_total_mj);
+    let occ_rate = if acc.occ_trials > 0 {
+        100.0 * f64::from(acc.occ_snaps) / f64::from(acc.occ_trials)
+    } else {
+        -1.0
+    };
+    let honest_rate = if acc.unfocusable_trials > 0 {
+        100.0 * f64::from(acc.honest_fallback) / f64::from(acc.unfocusable_trials)
+    } else {
+        -1.0
+    };
+    let focusable = n.saturating_sub(acc.unfocusable_trials).max(1);
+    BatchArmSummary {
+        trials: n,
+        sharp_per_100: (100.0 * f64::from(acc.sharp) / f64::from(focusable)).min(100.0),
+        pin_sharp_per_100: (100.0 * f64::from(acc.pin_sharp) / f64::from(focusable)).min(100.0),
+        median_lock_ms: median,
+        slow_p95_lock_ms: p95,
+        false_green_per_100: per100(acc.false_green),
+        visible_hunts_per_100: per100(acc.hunts),
+        wrong_subject_per_100: per100(acc.wrong_subject),
+        obstacle_snaps_per_100: occ_rate,
+        wrong_first_step_per_100: per100(acc.wrong_first),
+        honest_fallback_per_100: honest_rate,
+        mean_sharpness_pct: (100.0 * acc.sharpness_sum / f64::from(focusable)).clamp(0.0, 100.0),
+        lens_motor_mj: acc.motor_mj_sum / nf,
+        compute_mj: acc.cpu_mj_sum / nf,
+        sensor_shift_coil_mj: acc.coil_mj_sum / nf,
+        standby_mj: acc.idle_mj_sum / nf,
+        total_mj_per_photo: mean_total_mj,
+        rated_shots_per_charge: bat.cipa_baseline_shots,
+        est_shots_per_charge: est_shots,
+        shots_lost_vs_rated: (bat.cipa_baseline_shots - est_shots).max(0.0),
+        peak_axial_shift_um: acc.peak_z_um,
+        coarse_lens_handoffs: acc.coarse_handoffs,
+        safety_violations: acc.safety_v,
+        slew_violations: acc.slew_v,
+        stroke_violations: acc.stroke_v,
+        duty_violations: acc.duty_v,
+        is_diagnostic_ceiling: oracle,
+    }
+}
+
+fn percentile(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+impl BatchReport {
+    /// Serializes to compact UTF-8 JSON without pulling `serde_json` or `core::fmt::float` into WASM.
+    pub fn to_json(&self) -> String {
+        let mut jb = JsonBuf::with_capacity(1_536);
+        jb.raw("{\"trials\":");
+        jb.u64(u64::from(self.trials));
+        jb.raw(",\"allScenes\":");
+        jb.boolean(self.all_scenes);
+        jb.raw(",\"seed\":");
+        jb.u64(self.seed);
+        jb.raw(",\"a\":");
+        write_arm_json(&mut jb, &self.system_a);
+        jb.raw(",\"b\":");
+        write_arm_json(&mut jb, &self.system_b);
+        jb.raw("}");
+        jb.finish()
+    }
+}
+
+fn write_arm_json(jb: &mut JsonBuf, a: &BatchArmSummary) {
+    jb.raw("{");
+    jb.kv_u64("trials", u64::from(a.trials), true);
+    for (k, v, dec) in [
+        ("sharpPer100", a.sharp_per_100, 1u8),
+        ("pinSharpPer100", a.pin_sharp_per_100, 1),
+        ("medianLockMs", a.median_lock_ms, 1),
+        ("slowLockMs", a.slow_p95_lock_ms, 1),
+        ("falseGreenPer100", a.false_green_per_100, 1),
+        ("huntsPer100", a.visible_hunts_per_100, 1),
+        ("wrongSubjectPer100", a.wrong_subject_per_100, 1),
+        ("obstacleSnapsPer100", a.obstacle_snaps_per_100, 1),
+        ("wrongFirstStepPer100", a.wrong_first_step_per_100, 1),
+        ("honestFallbackPer100", a.honest_fallback_per_100, 1),
+        ("sharpnessPct", a.mean_sharpness_pct, 1),
+        ("lensMotorMj", a.lens_motor_mj, 2),
+        ("computeMj", a.compute_mj, 2),
+        ("coilMj", a.sensor_shift_coil_mj, 2),
+        ("standbyMj", a.standby_mj, 2),
+        ("totalMj", a.total_mj_per_photo, 2),
+        ("ratedShots", a.rated_shots_per_charge, 0),
+        ("estShots", a.est_shots_per_charge, 1),
+        ("shotsLost", a.shots_lost_vs_rated, 1),
+        ("peakAxialUm", a.peak_axial_shift_um, 1),
+    ] {
+        jb.kv_fixed(k, v, dec);
+    }
+    for (k, v) in [
+        ("coarseHandoffs", a.coarse_lens_handoffs),
+        ("safetyViolations", a.safety_violations),
+        ("slewViolations", a.slew_violations),
+        ("strokeViolations", a.stroke_violations),
+        ("dutyViolations", a.duty_violations),
+    ] {
+        jb.kv_u64(k, u64::from(v), false);
+    }
+    jb.raw(",\"diagnosticCeiling\":");
+    jb.boolean(a.is_diagnostic_ceiling);
+    jb.raw("}");
+}

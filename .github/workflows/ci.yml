@@ -47,8 +47,8 @@ jobs:
           cargo clippy -p gr-af-vision --no-default-features -- -D warnings
           cargo clippy -p gr-af-vision --no-default-features --features neon --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-af-vision --no-default-features --features alloc,neon --target armv7-unknown-linux-musleabihf -- -D warnings
-          cargo clippy -p gr-wasm --target wasm32-unknown-unknown -- -D warnings
-          for pkg in gr-fw gr-wasm gr-cli gr-af-core gr-fw-hooks gr-af-vision; do
+          cargo clippy -p gr-wasm -p gr-af-lab-wasm --target wasm32-unknown-unknown -- -D warnings
+          for pkg in gr-fw gr-wasm gr-af-lab-wasm gr-cli gr-af-core gr-fw-hooks gr-af-vision; do
             if cargo tree -p "$pkg" | grep -qi unicorn; then
               echo "FAIL: $pkg transitively depends on unicorn" >&2
               exit 1

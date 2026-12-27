@@ -572,6 +572,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gr-af-lab-wasm"
+version = "0.1.0"
+dependencies = [
+ "gr-af-core",
+ "gr-af-vision",
+]
+
+[[package]]
 name = "gr-af-vision"
 version = "0.1.0"
 dependencies = [

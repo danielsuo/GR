@@ -1,0 +1,17 @@
+[package]
+name = "gr-af-lab-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Interactive real-time dual-instance camera autofocus and sensor-shift WebAssembly lab built on gr-af-core and gr-af-vision"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+gr-af-core = { path = "../../af/core", default-features = false, features = ["alloc"] }
+gr-af-vision = { path = "../../af/vision", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true

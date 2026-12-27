@@ -13,6 +13,7 @@ members = [
     "sim/camera",
     "sim/world",
     "sim/eval",
+    "sim/wasm",
     "sim/cpu/core3",
     "sim/cpu/rtos",
 ]

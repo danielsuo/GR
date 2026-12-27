@@ -28,6 +28,11 @@ const PRECACHE_ASSETS = [
   "./icons/icon-maskable-512.png",
   "./pkg/gr_wasm.js",
   "./pkg/gr_wasm_bg.wasm",
+  "./af-lab/index.html",
+  "./af-lab/lab.css",
+  "./af-lab/lab.js",
+  "./af-lab/gr_af_lab_wasm.wasm",
+  "./af-lab/person_head_nano_v1.q7",
 ];
 
 self.addEventListener("install", (event) => {
@@ -71,9 +76,16 @@ self.addEventListener("fetch", (event) => {
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       if (request.mode === "navigate") {
-        const indexUrl = new URL("./index.html", self.registration.scope).toString();
-        const cachedIndex = (await cache.match(indexUrl)) || (await cache.match(request));
-        if (cachedIndex) return cachedIndex;
+        const scopePath = new URL(self.registration.scope).pathname;
+        const isAfLab =
+          url.pathname === `${scopePath}af-lab` ||
+          url.pathname.startsWith(`${scopePath}af-lab/`);
+        const shellUrl = new URL(
+          isAfLab ? "./af-lab/index.html" : "./index.html",
+          self.registration.scope,
+        ).toString();
+        const cachedShell = (await cache.match(shellUrl)) || (await cache.match(request));
+        if (cachedShell) return cachedShell;
       }
 
       const cached = await cache.match(request);

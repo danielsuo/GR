@@ -53,8 +53,26 @@ RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS}" \
 
 WASM_INPUT="${TARGET_DIR}/wasm32-unknown-unknown/release/gr_wasm.wasm"
 
+echo "==> Building gr-af-lab-wasm (wasm32-unknown-unknown, size-optimized release)…"
+AF_LAB_TARGET_DIR="${TARGET_DIR}/af-lab-wasm"
+CARGO_TARGET_DIR="${AF_LAB_TARGET_DIR}" \
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+CARGO_PROFILE_RELEASE_LTO=fat \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+CARGO_PROFILE_RELEASE_PANIC=abort \
+CARGO_PROFILE_RELEASE_STRIP=symbols \
+RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS} -C target-feature=+bulk-memory,+nontrapping-fptoint,+sign-ext" \
+  cargo build \
+  --manifest-path "${REPO_ROOT}/Cargo.toml" \
+  --locked \
+  --release \
+  -p gr-af-lab-wasm \
+  --target wasm32-unknown-unknown
+
+AF_LAB_WASM_INPUT="${AF_LAB_TARGET_DIR}/wasm32-unknown-unknown/release/gr_af_lab_wasm.wasm"
+
 rm -rf "${OUT_DIR}"
-mkdir -p "${OUT_DIR}/pkg" "${OUT_DIR}/icons"
+mkdir -p "${OUT_DIR}/pkg" "${OUT_DIR}/icons" "${OUT_DIR}/af-lab"
 
 echo "==> Running wasm-bindgen (${INSTALLED_WB_VER})…"
 wasm-bindgen \
@@ -63,11 +81,16 @@ wasm-bindgen \
   --out-dir "${OUT_DIR}/pkg" \
   "${WASM_INPUT}"
 
+cp "${AF_LAB_WASM_INPUT}" "${OUT_DIR}/af-lab/gr_af_lab_wasm.wasm"
+
 if command -v wasm-opt >/dev/null 2>&1; then
   echo "==> Running wasm-opt -Oz…"
   wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
     "${OUT_DIR}/pkg/gr_wasm_bg.wasm" \
     -o "${OUT_DIR}/pkg/gr_wasm_bg.wasm"
+  wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+    "${OUT_DIR}/af-lab/gr_af_lab_wasm.wasm" \
+    -o "${OUT_DIR}/af-lab/gr_af_lab_wasm.wasm"
 fi
 
 STATIC_FILES=(
@@ -86,6 +109,11 @@ done
 
 cp "${SCRIPT_DIR}/icons/icon.svg" "${OUT_DIR}/icons/icon.svg"
 cp "${SCRIPT_DIR}/icons/icon-maskable.svg" "${OUT_DIR}/icons/icon-maskable.svg"
+
+for f in index.html lab.css lab.js; do
+  cp "${SCRIPT_DIR}/af-lab/${f}" "${OUT_DIR}/af-lab/${f}"
+done
+cp "${REPO_ROOT}/af/vision/weights/person_head_nano_v1.q7" "${OUT_DIR}/af-lab/person_head_nano_v1.q7"
 
 # Disable Jekyll processing on GitHub Pages so every asset is served verbatim.
 : > "${OUT_DIR}/.nojekyll"
@@ -255,18 +283,28 @@ assert n == 1, "expected CACHE_NAME in sw.js"
 sw_path.write_text(sw_new, encoding="utf-8")
 
 # --- Audit: strict CSP, zero external subresources, zero root-relative URLs ---
-html = (out / "index.html").read_text(encoding="utf-8")
-assert 'http-equiv="Content-Security-Policy"' in html, "missing CSP meta tag"
-assert "connect-src 'self'" in html, "CSP must lock connect-src to 'self'"
-for bad in re.findall(r'<(?:script|link|img)[^>]+(?:src|href)="https?://[^"]+"', html, re.I):
-    raise SystemExit(f"forbidden external subresource in index.html: {bad}")
-for bad in re.findall(r'(?:src|href)="/[^/]', html):
-    raise SystemExit(f"forbidden root-relative URL in index.html (breaks /GR/ subpath): {bad}")
-assert 'style="' not in html, "inline style attribute violates style-src 'self'"
+for rel_html in ("index.html", "af-lab/index.html"):
+    html = (out / rel_html).read_text(encoding="utf-8")
+    assert 'http-equiv="Content-Security-Policy"' in html, f"missing CSP meta tag in {rel_html}"
+    assert "default-src 'self'" in html, f"CSP must lock default-src to 'self' in {rel_html}"
+    assert "script-src 'self' 'wasm-unsafe-eval'" in html, f"CSP must restrict script-src in {rel_html}"
+    assert "connect-src 'self'" in html, f"CSP must lock connect-src to 'self' in {rel_html}"
+    for bad in re.findall(r'<(?:script|link|img)[^>]+(?:src|href)="https?://[^"]+"', html, re.I):
+        raise SystemExit(f"forbidden external subresource in {rel_html}: {bad}")
+    for bad in re.findall(r'(?:src|href)="/[^/]', html):
+        raise SystemExit(f"forbidden root-relative URL in {rel_html} (breaks /GR/ subpath): {bad}")
+    assert 'style="' not in html, f"inline style attribute violates style-src 'self' in {rel_html}"
 
-css = (out / "styles.css").read_text(encoding="utf-8")
-assert "http://" not in css and "https://" not in css, "forbidden external URL in styles.css"
+for rel_css in ("styles.css", "af-lab/lab.css"):
+    css = (out / rel_css).read_text(encoding="utf-8")
+    assert "http://" not in css and "https://" not in css, f"forbidden external URL in {rel_css}"
 
 wasm_size = (out / "pkg" / "gr_wasm_bg.wasm").stat().st_size
-print(f"==> Bundle ready at {out} (commit={git_sha}, cache=gr-pwa-v0.1.0-{digest12}, wasm={wasm_size:,} B)")
+lab_wasm_path = out / "af-lab" / "gr_af_lab_wasm.wasm"
+assert lab_wasm_path.is_file() and lab_wasm_path.stat().st_size > 1024, "missing gr_af_lab_wasm.wasm"
+lab_wasm_size = lab_wasm_path.stat().st_size
+print(
+    f"==> Bundle ready at {out} (commit={git_sha}, cache=gr-pwa-v0.1.0-{digest12}, "
+    f"wasm={wasm_size:,} B, af_lab_wasm={lab_wasm_size:,} B)"
+)
 PY
