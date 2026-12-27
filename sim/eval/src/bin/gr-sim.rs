@@ -460,6 +460,101 @@ enum Command {
         #[arg(long)]
         out_md: Option<PathBuf>,
     },
+
+    /// Run the deterministic autofocus tracking & tap-anywhere hillclimbing benchmark (11 cameras x 12 scenarios).
+    TrackingBench {
+        /// Camera selector: `all` (all 11 cameras), `quick` (4 representative cameras), preset ID/alias, comma list, or `.toml`.
+        #[arg(long, default_value = "all")]
+        camera: String,
+
+        /// Dataset split (`train` default, `val`, or sealed `holdout` which fails closed without `--unlock-holdout`).
+        #[arg(long, value_enum, default_value_t = CliParetoSplit::Train)]
+        split: CliParetoSplit,
+
+        /// Explicit one-shot safety gate required to evaluate `--split holdout` (never use during hillclimbing).
+        #[arg(long)]
+        unlock_holdout: bool,
+
+        /// Optional `data/` directory containing `manifest.json` (reuses real RGB-D cache when present).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+
+        /// Force deterministic offline physics mode even when cached RGB-D files exist in `--data-dir`.
+        #[arg(long)]
+        offline: bool,
+
+        /// Fast inner-loop preset (`< 5 s` release: 4 representative cameras x all 12 scenarios).
+        #[arg(long)]
+        quick: bool,
+
+        /// Scenario selector: `all` (6 dynamic + 6 tap), `dynamic`, `tap`, or comma-separated scenario slugs.
+        #[arg(long, default_value = "all")]
+        scenario: String,
+
+        /// Episodes per `(camera, scenario)` (defaults to 6, or 3 with `--quick`).
+        #[arg(long)]
+        trials_per_scenario: Option<usize>,
+
+        /// Deterministic benchmark base seed.
+        #[arg(long, default_value_t = gr_sim_eval::tracking_bench::DEFAULT_TRACKING_BENCH_SEED)]
+        seed: u64,
+
+        /// Disable per-unit backlash, phase-gain, bias, and readout-jitter domain randomization.
+        #[arg(long)]
+        no_dr: bool,
+
+        /// Ambient temperature in degrees Celsius (applies cold-temperature actuator velocity derating).
+        #[arg(long, default_value_t = 22.0)]
+        ambient_temp_c: f64,
+
+        /// Enable slew-limited `±160 um` axial sensor-shift vernier trim on stabilized bodies.
+        #[arg(long)]
+        axial_shift: bool,
+
+        /// Include factorized `modular_tracker_only` and `modular_servo_only` ablation arms.
+        #[arg(long)]
+        include_modular: bool,
+
+        /// Skip the causal `oracle_ceiling` reference arm.
+        #[arg(long)]
+        no_oracle: bool,
+
+        /// Optional trained `GRMK v1` NANO Stage-2 mask + re-ID weights.
+        #[arg(long)]
+        grmk_nano: Option<PathBuf>,
+
+        /// Optional trained `GRMK v1` SMALL Stage-2 mask + re-ID weights.
+        #[arg(long)]
+        grmk_small: Option<PathBuf>,
+
+        /// Optional trained `GRMK v1` MED Stage-2 mask + re-ID weights.
+        #[arg(long)]
+        grmk_med: Option<PathBuf>,
+
+        /// Parallel worker thread count (`1..=64`; bit-exact across thread counts).
+        #[arg(long, default_value_t = gr_sim_eval::tracking_bench::default_tracking_bench_threads())]
+        threads: usize,
+
+        /// Write deterministic JSON report (excludes wall-clock timing) for `--compare` gating.
+        #[arg(long)]
+        save_json: Option<PathBuf>,
+
+        /// Optional path to write full Markdown baseline & headroom report.
+        #[arg(long)]
+        out_md: Option<PathBuf>,
+
+        /// Compare this run against a saved baseline JSON and exit 0 on `KEEP`, 2 on `DISCARD`.
+        #[arg(long)]
+        compare: Option<PathBuf>,
+
+        /// Primary arm evaluated by `--compare` (default `whole_system`).
+        #[arg(long, default_value = gr_sim_eval::tracking_bench::ARM_WHOLE_SYSTEM)]
+        compare_arm: String,
+
+        /// Minimum composite score gain required for `KEEP` when `--compare` is set.
+        #[arg(long, default_value_t = 0.15)]
+        min_composite_gain: f64,
+    },
 }
 
 #[derive(Debug, Parser)]
@@ -1240,6 +1335,182 @@ fn run_whole_system_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+fn run_tracking_bench_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
+    use gr_sim_eval::tracking_bench::{
+        compare_reports, format_comparison_table, format_tracking_markdown,
+        format_tracking_summary_table, load_report_json, resolve_tracking_cameras,
+        run_tracking_benchmark, save_report_json, AxialShiftPolicy, HillclimbGatePolicy,
+        TrackingBenchConfig, TrackingBenchError, TrackingScenario, TrackingSceneSource,
+        DEFAULT_TRACKING_TRIALS_PER_SCENARIO, QUICK_TRACKING_TRIALS_PER_SCENARIO,
+    };
+    use gr_sim_eval::whole_system::{GrmkTier, LoadedGrmkWeights};
+    use gr_sim_world::DatasetSplit;
+
+    let Command::TrackingBench {
+        camera,
+        split,
+        unlock_holdout,
+        data_dir,
+        offline,
+        quick,
+        scenario,
+        trials_per_scenario,
+        seed,
+        no_dr,
+        ambient_temp_c,
+        axial_shift,
+        include_modular,
+        no_oracle,
+        grmk_nano,
+        grmk_small,
+        grmk_med,
+        threads,
+        save_json,
+        out_md,
+        compare,
+        compare_arm,
+        min_composite_gain,
+    } = cmd
+    else {
+        unreachable!("run_tracking_bench_cli called with non-TrackingBench command");
+    };
+
+    // Fail closed on sealed `--split holdout` BEFORE any filesystem access.
+    let ds_split = match split {
+        CliParetoSplit::Train => DatasetSplit::Train,
+        CliParetoSplit::Val => DatasetSplit::Val,
+        CliParetoSplit::Holdout => {
+            if !unlock_holdout {
+                return Err(Box::new(TrackingBenchError::HoldoutSealed));
+            }
+            DatasetSplit::LockedHoldout
+        }
+    };
+
+    let cam_sel = if quick && camera.trim().eq_ignore_ascii_case("all") {
+        "quick"
+    } else {
+        camera.as_str()
+    };
+    let cameras = resolve_tracking_cameras(cam_sel)?;
+
+    let scen_trim = scenario.trim();
+    let scenarios = if scen_trim.eq_ignore_ascii_case("all") {
+        TrackingScenario::ALL.to_vec()
+    } else if scen_trim.eq_ignore_ascii_case("dynamic") {
+        TrackingScenario::DYNAMIC.to_vec()
+    } else if scen_trim.eq_ignore_ascii_case("tap") {
+        TrackingScenario::TAP.to_vec()
+    } else {
+        let mut list = Vec::new();
+        for tok in scen_trim.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let sc = TrackingScenario::from_slug(t).ok_or_else(|| {
+                TrackingBenchError::InvalidConfig(format!("unknown scenario '{t}'"))
+            })?;
+            if !list.contains(&sc) {
+                list.push(sc);
+            }
+        }
+        list
+    };
+
+    let scene_source = match data_dir {
+        Some(dir) => TrackingSceneSource::resolve_data_dir(dir, offline)?,
+        None => {
+            let default_manifest = PathBuf::from("data/manifest.json");
+            if !offline && PathBuf::from("data/cache/rgbd").is_dir() && default_manifest.is_file() {
+                TrackingSceneSource::RealRgbdCache {
+                    data_dir: PathBuf::from("data"),
+                }
+            } else if default_manifest.is_file() {
+                TrackingSceneSource::ManifestOffline {
+                    manifest_path: default_manifest,
+                }
+            } else {
+                TrackingSceneSource::PureOffline
+            }
+        }
+    };
+
+    let mut grmk_weights = Vec::new();
+    if let Some(ref p) = grmk_nano {
+        grmk_weights.push(LoadedGrmkWeights::load_file(GrmkTier::Nano, p)?);
+    }
+    if let Some(ref p) = grmk_small {
+        grmk_weights.push(LoadedGrmkWeights::load_file(GrmkTier::Small, p)?);
+    }
+    if let Some(ref p) = grmk_med {
+        grmk_weights.push(LoadedGrmkWeights::load_file(GrmkTier::Med, p)?);
+    }
+
+    let n_trials = trials_per_scenario.unwrap_or(if quick {
+        QUICK_TRACKING_TRIALS_PER_SCENARIO
+    } else {
+        DEFAULT_TRACKING_TRIALS_PER_SCENARIO
+    });
+
+    let cfg = TrackingBenchConfig {
+        split: ds_split,
+        unlock_holdout,
+        scene_source,
+        cameras,
+        scenarios,
+        trials_per_scenario: n_trials,
+        seed,
+        domain_randomization: !no_dr,
+        ambient_temp_c,
+        axial_shift: if axial_shift {
+            AxialShiftPolicy::AutoIbisVernier
+        } else {
+            AxialShiftPolicy::Off
+        },
+        include_modular,
+        include_oracle: !no_oracle,
+        grmk_weights,
+        quick,
+        threads,
+    };
+
+    let t0 = Instant::now();
+    let report = run_tracking_benchmark(&cfg)?;
+    let elapsed_s = t0.elapsed().as_secs_f64();
+
+    print!("{}", format_tracking_summary_table(&report));
+    println!("Wall-clock: {elapsed_s:.3} s (threads={threads})");
+
+    if let Some(ref path) = save_json {
+        save_report_json(&report, path)?;
+        println!("Saved deterministic JSON report to {}", path.display());
+    }
+    if let Some(ref path) = out_md {
+        let md = format_tracking_markdown(&report);
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(path, md)?;
+        println!("Saved Markdown report to {}", path.display());
+    }
+    if let Some(ref base_path) = compare {
+        let baseline = load_report_json(base_path)?;
+        let policy = HillclimbGatePolicy {
+            min_composite_gain,
+            ..HillclimbGatePolicy::default()
+        };
+        let cmp = compare_reports(&baseline, &report, &compare_arm, &policy);
+        print!("{}", format_comparison_table(&cmp));
+        if !cmp.verdict.is_keep() {
+            std::process::exit(2);
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     if let Some(cmd) = args.command {
@@ -1247,6 +1518,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Command::Pareto { .. } => run_pareto_cli(cmd),
             Command::Profile { .. } => run_profile_cli(cmd),
             Command::WholeSystem { .. } => run_whole_system_cli(cmd),
+            Command::TrackingBench { .. } => run_tracking_bench_cli(cmd),
             other => run_rgbd_cli(other),
         };
     }

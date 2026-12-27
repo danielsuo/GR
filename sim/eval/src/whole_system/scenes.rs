@@ -111,13 +111,12 @@ pub fn load_whole_system_scenes(
     })
 }
 
-fn load_real_rgbd_template(
+/// SHA-256-verifies and loads a cached RGB-8 PNG + little-endian `f32` depth blob
+/// for `entry` without touching any other manifest asset.
+pub(crate) fn read_verified_rgbd_cache_entry(
     data_dir: &Path,
     entry: &RgbdSceneEntry,
-) -> Result<SceneTemplate, WholeSystemError> {
-    if entry.split == DatasetSplit::LockedHoldout {
-        return Err(WholeSystemError::HoldoutForbidden);
-    }
+) -> Result<(Vec<u8>, Vec<u8>), WholeSystemError> {
     if entry.depth_format != DEPTH_FORMAT_F32_LE {
         return Err(WholeSystemError::UnsupportedDepthFormat {
             id: entry.id.clone(),
@@ -185,6 +184,19 @@ fn load_real_rgbd_template(
             actual: depth_sha,
         });
     }
+    Ok((rgb, raw_depth))
+}
+
+fn load_real_rgbd_template(
+    data_dir: &Path,
+    entry: &RgbdSceneEntry,
+) -> Result<SceneTemplate, WholeSystemError> {
+    if entry.split == DatasetSplit::LockedHoldout {
+        return Err(WholeSystemError::HoldoutForbidden);
+    }
+    let (rgb, raw_depth) = read_verified_rgbd_cache_entry(data_dir, entry)?;
+    let ow = entry.width as usize;
+    let oh = entry.height as usize;
 
     let mut lut = [0.0_f32; 256];
     for (i, slot) in lut.iter_mut().enumerate() {

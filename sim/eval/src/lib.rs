@@ -11,6 +11,7 @@ mod optimize;
 pub mod oracles;
 pub mod pareto;
 pub mod profile_eval;
+pub mod tracking_bench;
 mod vision_af;
 pub mod whole_system;
 

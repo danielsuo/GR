@@ -17,7 +17,7 @@
 mod controllers;
 mod cooperative;
 mod runner;
-mod scenes;
+pub(crate) mod scenes;
 mod scorecard;
 
 use gr_af_core::{profiles, CameraProfile};
