@@ -122,13 +122,32 @@ const SCENES = [
   },
 ];
 
-// Grouped Scene menu ordering: Still & Obstacles (6) and Dynamic Tracking (6, flagship first).
+// Grouped Scene menu ordering: Dynamic Tracking (6, Sprint & Stop first) and Still & Obstacles (6),
+// rendered right beneath the top-level Live Camera option.
 const SCENE_GROUPS = [
+  { heading: "Dynamic Tracking", indices: [9, 8, 10, 11, 4, 5] },
   { heading: "Still & Obstacles", indices: [0, 1, 2, 3, 6, 7] },
-  { heading: "Dynamic Tracking", indices: [8, 9, 10, 11, 4, 5] },
 ];
 
-const FLAGSHIP_TRACKING_SCENE = 8;
+const DEFAULT_SIM_SCENE = 9;
+const NARROW_SCENE_SHORT = {
+  0: "Portrait",
+  1: "Close-Up",
+  3: "Fence",
+  4: "Walk & Pole",
+  5: "Whip-Pan",
+  7: "Blinds",
+  8: "Crossover",
+  10: "Fence Walk",
+  11: "Cafe Walk",
+};
+
+function shortSceneTitle(sceneIdx, ultraCompact = false) {
+  if (ultraCompact && NARROW_SCENE_SHORT[sceneIdx]) return NARROW_SCENE_SHORT[sceneIdx];
+  return SCENES[sceneIdx].short;
+}
+const FLAGSHIP_TRACKING_SCENE = 9;
+const LIVE_CAMERA_BACKING_SCENE = 0;
 
 const PRESET_SHORT = [
   "Stock",
@@ -296,12 +315,12 @@ const state = {
   mem: null,
   cameras: [],
   cameraIdx: 0,
-  sceneIdx: 0,
+  sceneIdx: DEFAULT_SIM_SCENE,
   patternIdx: 0,
   obstacleBits: 0,
   presetA: 0,
   presetB: 6,
-  modeIdx: 0,
+  modeIdx: 3,
   batteryIdx: 0,
   apertureOverride: null,
   lightOverride: null,
@@ -335,7 +354,19 @@ const state = {
   batchSeed: DEFAULT_SEED_LO,
   customMediaKind: null,
   customSourceCanvas: null,
+  customSourceW: 0,
+  customSourceH: 0,
   webcamStream: null,
+  cameraFacing: "environment",
+  canRotateCamera: false,
+  cameraReqGen: 0,
+  activeDeviceId: "",
+  videoDevices: [],
+  lastWebcamVideoTime: -1,
+  lastWebcamIngestMs: -1e9,
+  customFrameSeq: 0,
+  splitDragging: false,
+  panning: false,
   prevRafMs: 0,
   simAccumMs: 0,
   frameCount: 0,
@@ -346,10 +377,128 @@ const state = {
   reducedMotion: window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false,
 };
 
-// ---- Reusable offscreen rendering buffers (zero per-frame DOM allocations) ----
+// ---- Reusable offscreen rendering buffers (zero per-frame DOM allocations or resizes) ----
 const sceneBufA = document.createElement("canvas");
 const sceneBufB = document.createElement("canvas");
-const layerBuf = document.createElement("canvas");
+const frameBufA = document.createElement("canvas");
+const frameBufB = document.createElement("canvas");
+const frameCtxA = frameBufA.getContext("2d", { alpha: false });
+const frameCtxB = frameBufB.getContext("2d", { alpha: false });
+const opaqueCtxCache = new WeakMap();
+function getOpaqueCtx(canvas) {
+  let ctx = opaqueCtxCache.get(canvas);
+  if (!ctx) {
+    ctx = canvas.getContext("2d", { alpha: false }) || canvas.getContext("2d");
+    opaqueCtxCache.set(canvas, ctx);
+  }
+  return ctx;
+}
+opaqueCtxCache.set(frameBufA, frameCtxA);
+opaqueCtxCache.set(frameBufB, frameCtxB);
+// Fixed-tier offscreen blur scratch pool (zero per-frame resizes AND tight backing-store bounds so
+// 2D canvas `ctx.filter = blur(...)` never allocates a full-frame surface for downsampled/local planes).
+const BLUR_POOL_DIMS = [
+  [128, 128],
+  [192, 160],
+  [256, 224],
+  [352, 288],
+  [448, 384],
+];
+const blurPool = BLUR_POOL_DIMS.map(([pw, ph]) => ({
+  w: pw,
+  h: ph,
+  src: null,
+  dst: null,
+  sctx: null,
+  dctx: null,
+}));
+function acquireBlurTier(tw, th) {
+  let slot = blurPool[blurPool.length - 1];
+  for (let i = 0; i < blurPool.length; i++) {
+    if (tw <= blurPool[i].w && th <= blurPool[i].h) {
+      slot = blurPool[i];
+      break;
+    }
+  }
+  if (!slot.src) {
+    slot.src = document.createElement("canvas");
+    slot.src.width = Math.max(slot.w, (tw + 63) & ~63);
+    slot.src.height = Math.max(slot.h, (th + 63) & ~63);
+    slot.sctx = slot.src.getContext("2d");
+    slot.dst = document.createElement("canvas");
+    slot.dst.width = slot.src.width;
+    slot.dst.height = slot.src.height;
+    slot.dctx = slot.dst.getContext("2d");
+  } else if (slot.src.width < tw || slot.src.height < th) {
+    const nw = Math.max(slot.src.width, (tw + 63) & ~63);
+    const nh = Math.max(slot.src.height, (th + 63) & ~63);
+    slot.src.width = nw;
+    slot.src.height = nh;
+    slot.dst.width = nw;
+    slot.dst.height = nh;
+  }
+  return slot;
+}
+// 6-slot LRU cache for blurred static street/cafe/bokeh backdrops (shared across A and B panes),
+// plus 2-slot caches for static blurred chain-link fence, stone pillar, and foreground cafe table.
+const bgCachePool = Array.from({ length: 6 }, () => {
+  const canvas = document.createElement("canvas");
+  return { canvas, ctx: canvas.getContext("2d", { alpha: false }), key: "", stamp: 0 };
+});
+const fenceCachePool = Array.from({ length: 2 }, () => {
+  const canvas = document.createElement("canvas");
+  return { canvas, ctx: canvas.getContext("2d"), key: "", stamp: 0 };
+});
+const pillarCachePool = Array.from({ length: 2 }, () => {
+  const canvas = document.createElement("canvas");
+  return { canvas, ctx: canvas.getContext("2d"), key: "", stamp: 0, vx0: 0 };
+});
+const fgCupCachePool = Array.from({ length: 2 }, () => {
+  const canvas = document.createElement("canvas");
+  return { canvas, ctx: canvas.getContext("2d"), key: "", stamp: 0, vx0: 0, vy0: 0 };
+});
+let layerCacheTick = 0;
+function acquireLayerCache(pool, key) {
+  layerCacheTick += 1;
+  let oldest = pool[0];
+  for (let i = 0; i < pool.length; i++) {
+    const slot = pool[i];
+    if (slot.key === key) {
+      slot.stamp = layerCacheTick;
+      return { slot, hit: true };
+    }
+    if (slot.stamp < oldest.stamp) oldest = slot;
+  }
+  oldest.stamp = layerCacheTick;
+  return { slot: oldest, hit: false };
+}
+const lvRgbBuf = new Uint8Array(LV_BYTES);
+const renderCache = {
+  sceneKeyA: "",
+  sceneKeyB: "",
+  frameKeyA: "",
+  frameKeyB: "",
+  prefilledSceneKeyB: "",
+  lastSplitAria: 50,
+};
+const canvasGeomCache = new Map();
+
+function invalidateRenderCaches() {
+  renderCache.sceneKeyA = "";
+  renderCache.sceneKeyB = "";
+  renderCache.frameKeyA = "";
+  renderCache.frameKeyB = "";
+  renderCache.prefilledSceneKeyB = "";
+}
+
+function invalidateCanvasGeom(canvas = null) {
+  if (canvas) {
+    canvasGeomCache.delete(canvas);
+    return;
+  }
+  canvasGeomCache.clear();
+}
+
 const peakBuf = document.createElement("canvas");
 peakBuf.width = 240;
 peakBuf.height = 180;
@@ -380,10 +529,21 @@ grainTile.height = 128;
     img.data[i] = hi;
     img.data[i + 1] = hi;
     img.data[i + 2] = hi;
-    img.data[i + 3] = Math.min(255, Math.round(delta * 1.65));
+    img.data[i + 3] = Math.min(255, Math.round(delta * 0.95));
   }
   gctx.putImageData(img, 0, 0);
 })();
+const grainPattern = grainTile.getContext("2d").createPattern(grainTile, "repeat");
+function initGrainOverlays() {
+  if (!grainPattern) return;
+  for (const gc of document.querySelectorAll(".vf-grain")) {
+    gc.width = 512;
+    gc.height = 384;
+    const gctx = gc.getContext("2d");
+    gctx.fillStyle = grainPattern;
+    gctx.fillRect(0, 0, gc.width, gc.height);
+  }
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -393,12 +553,18 @@ const dom = {
   lblCamera: $("lbl-camera"),
   btnScene: $("btn-scene"),
   lblScene: $("lbl-scene"),
+  topViewGroup: $("top-view-group"),
+  btnTopSingle: $("btn-top-single"),
+  btnViewCycle: $("btn-view-cycle"),
+  lblViewCycle: $("lbl-view-cycle"),
   btnLab: $("btn-lab"),
   btnExposure: $("btn-exposure"),
   lblExposure: $("lbl-exposure"),
   btnAuto: $("btn-auto"),
   btnShutter: $("btn-shutter"),
+  btnCamFlip: $("btn-cam-flip"),
   btnTracking: $("btn-tracking"),
+  lblTracking: $("lbl-tracking"),
   btnOverlay: $("btn-overlay"),
   lblOverlay: $("lbl-overlay"),
   dualGrid: $("dual-grid"),
@@ -605,8 +771,11 @@ function fmtCm(cm, compact = false) {
 }
 
 function isTrackingHudVisible() {
+  // Real local photos & live camera feeds have no synthetic 3D depth ground truth; keep the
+  // display strictly honest (real camera pixels + real tracker/mask/overlays + ID/Settle latency).
+  if (state.customMediaKind) return false;
   if (state.modeIdx === 3) return true;
-  if (state.modeIdx === 1 && !state.customMediaKind && Boolean(SCENES[state.sceneIdx]?.dynamic)) {
+  if (state.modeIdx === 1 && Boolean(SCENES[state.sceneIdx]?.dynamic)) {
     return true;
   }
   return false;
@@ -650,7 +819,7 @@ function displaySensorFormat(fmt) {
   return fmt || "Sensor";
 }
 
-function shortCameraTitle(cam, compact = false) {
+function shortCameraTitle(cam, compact = false, ultraCompact = false) {
   let clean = displayCameraName(cam.name)
     .replace(/^Reference\s+/i, "Ref ")
     .replace(/\s+Lumix\b/i, "")
@@ -663,8 +832,15 @@ function shortCameraTitle(cam, compact = false) {
   if (compact) {
     clean = clean
       .replace(/^(?:Ricoh|Fujifilm|Panasonic)\s+/i, "")
-      .replace(/\s+f\/\d+(?:\.\d+)?$/i, "")
+      .replace(/\s+f\/\d+(?:\.\d+)?\b/i, "")
       .trim();
+    if (ultraCompact) {
+      clean = clean
+        .replace(/^Ref\s+Contrast$/i, "Contrast")
+        .replace(/^Ref\s+Hybrid$/i, "Hybrid")
+        .replace(/^Ref\s+(\d+mm)\s+Contrast$/i, "Ref $1");
+      return clean;
+    }
   }
   return `${clean} · ${Math.round(cam.equiv35Mm)}mm`;
 }
@@ -750,13 +926,46 @@ function neonRect(kind, panX, panY, custom) {
   return [0.68 + px, 0.16 + py, 0.86 + px, 0.3 + py];
 }
 
-// ---- Isotropic 4:3 viewfinder framing & per-plane optical blur helper ----
+// ---- Isotropic viewfinder framing (true video/photo aspect or 4:3 scene) & fast optical blur ----
 const SCENE_ASPECT = 4 / 3;
 let activeSceneXf = null;
+
+function activeMediaAspect() {
+  if (state.customMediaKind && state.customSourceW > 0 && state.customSourceH > 0) {
+    return state.customSourceW / state.customSourceH;
+  }
+  return SCENE_ASPECT;
+}
+
+function drawCustomSource(ctx, dx, dy, dw, dh) {
+  const src = state.customSourceCanvas;
+  if (!src) return;
+  // Mirror horizontally ONLY on front/selfie ("user") live camera; shared by viewfinder rendering,
+  // 128x96 WASM RGB ingestion, overlays, and 1:1 capture loupe so tap-to-focus stays 1:1 exact.
+  if (state.customMediaKind === "webcam" && state.cameraFacing === "user") {
+    ctx.save();
+    ctx.translate(dx + dw, dy);
+    ctx.scale(-1, 1);
+    ctx.drawImage(src, 0, 0, dw, dh);
+    ctx.restore();
+  } else {
+    ctx.drawImage(src, dx, dy, dw, dh);
+  }
+}
 
 function stageTransform(viewW, viewH, kind = 0) {
   const vw = Math.max(1, viewW);
   const vh = Math.max(1, viewH);
+  if (state.customMediaKind && state.customSourceCanvas) {
+    // True source-aspect isotropic cover: zero stretch on portrait (720x1280) or landscape feeds.
+    const aspect = activeMediaAspect();
+    const scale = Math.max(vw / aspect, vh);
+    const sw = scale * aspect;
+    const sh = scale;
+    const ox = (vw - sw) * 0.5;
+    const oy = (vh - sh) * 0.5;
+    return { vw, vh, sw, sh, ox, oy };
+  }
   // Uniform isotropic 4:3 cover scale: zero aspect-ratio distortion on desktop dual/split,
   // tablet, and portrait phone while filling 100% of the live viewfinder canvas.
   const scale = Math.max(vw / SCENE_ASPECT, vh);
@@ -782,11 +991,23 @@ function ensureSize(canvas, w, h) {
   }
 }
 
-function drawBlurredPlane(targetCtx, w, h, blurPx, drawFn) {
+function quantizePlaneBlur(blurPx) {
+  const b = clamp(Number.isFinite(blurPx) ? blurPx : 0, 0, 26);
+  // Sub-JND Weber quantization (~6% delta-sigma/sigma, below the ~8% human blur-discrimination JND):
+  // fine 0.1 px steps near focus, 0.25..0.5 px mid-defocus, 1.0 px in deep creamy bokeh.
+  if (b < 0.62) return 0;
+  if (b < 1.5) return Math.round(b * 10) * 0.1;
+  if (b < 4.0) return Math.round(b * 4) * 0.25;
+  if (b < 8.0) return Math.round(b * 2) * 0.5;
+  return Math.round(b);
+}
+
+function drawBlurredPlane(targetCtx, w, h, blurPx, drawFn, sceneBounds = null) {
   const xf = activeSceneXf || { vw: w, vh: h, sw: w, sh: h, ox: 0, oy: 0 };
   const scale = xf.sw / 640;
   const r = clamp((Number.isFinite(blurPx) ? blurPx : 0) * scale, 0, 26 * scale);
-  if (r < 0.35) {
+  // Planes within sub-pixel CoC (< 0.62 device px, ~0.31 CSS px on 2x) draw direct at full crispness.
+  if (r < 0.62) {
     targetCtx.save();
     targetCtx.setTransform(1, 0, 0, 1, xf.ox, xf.oy);
     targetCtx.filter = "none";
@@ -794,26 +1015,97 @@ function drawBlurredPlane(targetCtx, w, h, blurPx, drawFn) {
     targetCtx.restore();
     return;
   }
-  const pad = Math.min(Math.ceil(40 * Math.max(1, scale)), Math.ceil(r * 1.6));
-  const bw = Math.round(xf.vw) + pad * 2;
-  const bh = Math.round(xf.vh) + pad * 2;
-  ensureSize(layerBuf, bw, bh);
-  const lctx = layerBuf.getContext("2d");
-  lctx.setTransform(1, 0, 0, 1, 0, 0);
-  lctx.clearRect(0, 0, bw, bh);
-  lctx.setTransform(1, 0, 0, 1, xf.ox + pad, xf.oy + pad);
-  drawFn(lctx);
+
+  const vw = Math.max(1, Math.round(xf.vw));
+  const vh = Math.max(1, Math.round(xf.vh));
+  let vx0 = 0;
+  let vy0 = 0;
+  let vx1 = vw;
+  let vy1 = vh;
+  let rx0;
+  let ry0;
+  let rx1;
+  let ry1;
+  if (sceneBounds) {
+    const spread = Math.ceil(r * 2.3) + 3;
+    vx0 = Math.max(0, Math.floor(xf.ox + sceneBounds[0] - spread));
+    vy0 = Math.max(0, Math.floor(xf.oy + sceneBounds[1] - spread));
+    vx1 = Math.min(vw, Math.ceil(xf.ox + sceneBounds[2] + spread));
+    vy1 = Math.min(vh, Math.ceil(xf.oy + sceneBounds[3] + spread));
+    if (vx1 <= vx0 || vy1 <= vy0) return;
+    const edgePad = Math.min(Math.ceil(36 * Math.max(1, scale)), Math.ceil(r * 1.6));
+    rx0 = vx0 === 0 ? -edgePad : vx0;
+    ry0 = vy0 === 0 ? -edgePad : vy0;
+    rx1 = vx1 === vw ? vw + edgePad : vx1;
+    ry1 = vy1 === vh ? vh + edgePad : vy1;
+  } else {
+    const pad = Math.min(Math.ceil(40 * Math.max(1, scale)), Math.ceil(r * 1.6));
+    rx0 = -pad;
+    ry0 = -pad;
+    rx1 = vw + pad;
+    ry1 = vh + pad;
+  }
+
+  // Band-limited multi-resolution Gaussian blur: downsample into a compact fixed-tier surface
+  // (accounting for the bilinear resample kernel variance ~0.16/ds^2), apply exact residual
+  // Gaussian blur, and upscale cleanly with zero per-plane backing-store reallocations.
+  const rw = Math.max(1, rx1 - rx0);
+  const rh = Math.max(1, ry1 - ry0);
+  const maxTierDim = r >= 2.0 || (!sceneBounds && r >= 1.2) ? 224 : 304;
+  const nyquistScale = clamp(1.2 / r, 0.095, 0.5);
+  const ds = Math.min(nyquistScale, maxTierDim / Math.max(rw, rh));
+  const sw = Math.max(2, Math.ceil(rw * ds));
+  const sh = Math.max(2, Math.ceil(rh * ds));
+  const dsX = sw / rw;
+  const dsY = sh / rh;
+  const rScaled = r * 0.5 * (dsX + dsY);
+  const rs = Math.sqrt(Math.max(0, rScaled * rScaled - 0.16));
+  const useFilter = rs >= 0.28;
+  const mp = useFilter ? Math.ceil(rs * 2.3) + 2 : 2;
+  const tw = sw + mp * 2;
+  const th = sh + mp * 2;
+
+  const tier = acquireBlurTier(tw, th);
+  const sctx = tier.sctx;
+
+  sctx.setTransform(1, 0, 0, 1, 0, 0);
+  sctx.clearRect(0, 0, tw, th);
+  sctx.save();
+  sctx.beginPath();
+  sctx.rect(mp, mp, sw, sh);
+  sctx.clip();
+  sctx.setTransform(dsX, 0, 0, dsY, mp + (xf.ox - rx0) * dsX, mp + (xf.oy - ry0) * dsY);
+  drawFn(sctx);
+  sctx.restore();
+
+  let blitSource = tier.src;
+  if (useFilter) {
+    const dctx = tier.dctx;
+    dctx.setTransform(1, 0, 0, 1, 0, 0);
+    dctx.clearRect(0, 0, tw, th);
+    dctx.save();
+    dctx.filter = `blur(${rs.toFixed(2)}px)`;
+    dctx.drawImage(tier.src, 0, 0, tw, th, 0, 0, tw, th);
+    dctx.restore();
+    blitSource = tier.dst;
+  }
+
+  const srcX = mp + (vx0 - rx0) * dsX;
+  const srcY = mp + (vy0 - ry0) * dsY;
+  const srcW = (vx1 - vx0) * dsX;
+  const srcH = (vy1 - vy0) * dsY;
   targetCtx.save();
   targetCtx.setTransform(1, 0, 0, 1, 0, 0);
-  targetCtx.filter = `blur(${r.toFixed(2)}px)`;
-  targetCtx.drawImage(layerBuf, -pad, -pad);
+  targetCtx.filter = "none";
+  targetCtx.imageSmoothingEnabled = true;
+  targetCtx.drawImage(blitSource, srcX, srcY, srcW, srcH, vx0, vy0, vx1 - vx0, vy1 - vy0);
   targetCtx.restore();
 }
 
 // ---- Editorial viewfinder scene renderer (exact parity w/ sim/wasm/src/scene.rs) ----
 function renderOpticalScene(buf, viewW, viewH, t, sOff) {
   ensureSize(buf, viewW, viewH);
-  const ctx = buf.getContext("2d");
+  const ctx = getOpaqueCtx(buf);
   const kind = Math.round(t[40]);
   const xf = stageTransform(viewW, viewH, kind);
   const w = xf.sw;
@@ -842,32 +1134,21 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
   const panX = t[33];
   const panY = t[34];
 
-  ctx.fillStyle = rgbCss(toneRgb(82, 92, 104, gain, night));
-  ctx.fillRect(0, 0, w, h);
-
   if (custom) {
+    if (Math.abs(panX) > 0.05 || Math.abs(panY) > 0.05) {
+      ctx.fillStyle = rgbCss(toneRgb(82, 92, 104, gain, night));
+      ctx.fillRect(0, 0, w, h);
+    }
     drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
-      const src = state.customSourceCanvas;
-      const srcAspect = src.width / Math.max(1, src.height);
-      const dstAspect = w / Math.max(1, h);
-      let dw = w;
-      let dh = h;
-      let dx = 0;
-      let dy = 0;
-      if (srcAspect > dstAspect) {
-        dw = h * srcAspect;
-        dx = 0.5 * (w - dw);
-      } else {
-        dh = w / srcAspect;
-        dy = 0.5 * (h - dh);
-      }
-      const pad = Math.ceil(w * 0.04);
-      c.drawImage(
-        src,
-        dx - pad + panX * w * 0.6,
-        dy - pad + panY * h * 0.6,
-        dw + pad * 2,
-        dh + pad * 2
+      const panned = Math.abs(panX) > 1e-4 || Math.abs(panY) > 1e-4;
+      const over = panned ? 0.04 : 0;
+      const zoom = 1 + over * 2;
+      drawCustomSource(
+        c,
+        -over * w + panX * w * 0.6,
+        -over * h + panY * h * 0.6,
+        w * zoom,
+        h * zoom
       );
     });
   } else if (kind === 7) {
@@ -909,8 +1190,41 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       }
     });
   } else {
-    // 1. Distant sky, limestone street facades & cobblestone plane (bgBlur).
-    drawBlurredPlane(ctx, w, h, bgBlur, (c) => {
+    // 1 + 2. Shared 4-slot LRU cached blurred static distant street + midground café + bokeh + grain.
+    const mg = midgroundRect(kind, panX, panY, false);
+    const bgQuant = quantizePlaneBlur(bgBlur);
+    const midQuant = mg ? quantizePlaneBlur(midBlur) : -1;
+    const minBgBlur = mg ? Math.min(bgQuant, midQuant) : bgQuant;
+    const panQuant = Math.max(50, Math.round(1000 / (1 + minBgBlur * 1.4)));
+    const bgKey = `${viewW}x${viewH}|${kind}|${Math.round(ev * 10)}|${Math.round(panX * panQuant)}|${Math.round(panY * panQuant)}|${bgQuant.toFixed(2)}|${midQuant.toFixed(2)}`;
+    const { slot: bgSlot, hit: bgHit } = acquireLayerCache(bgCachePool, bgKey);
+    // When both background and midground are blurred (>= 1.5 px), cache at half linear resolution
+    // (4x smaller: fits in L3 cache, 4x faster on depth-rack misses, identical band-limited bokeh).
+    const bgHalf = bgQuant >= 1.5 && (midQuant < 0 || midQuant >= 1.5);
+    const bgW = bgHalf ? Math.max(2, Math.round(viewW * 0.5)) : viewW;
+    const bgH = bgHalf ? Math.max(2, Math.round(viewH * 0.5)) : viewH;
+    if (!bgHit || bgSlot.canvas.width !== bgW || bgSlot.canvas.height !== bgH) {
+      ensureSize(bgSlot.canvas, bgW, bgH);
+      const bctx = bgSlot.ctx;
+      const savedBgXf = activeSceneXf;
+      const bScaleX = bgW / viewW;
+      const bScaleY = bgH / viewH;
+      const bw = w * bScaleX;
+      const bh = h * bScaleY;
+      activeSceneXf = {
+        vw: bgW,
+        vh: bgH,
+        sw: bw,
+        sh: bh,
+        ox: xf.ox * bScaleX,
+        oy: xf.oy * bScaleY,
+      };
+      {
+        const w = bw;
+        const h = bh;
+
+      // 1. Distant sky, limestone street facades & cobblestone plane (bgBlur).
+      drawBlurredPlane(bctx, w, h, bgQuant, (c) => {
       const bpx = panX * 0.8 * w;
       const bpy = panY * 0.8 * h;
       const pad = Math.ceil(Math.max(w, h) * 0.06);
@@ -1034,12 +1348,42 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
           c.fill();
         }
       }
+
+      if (kind === 11) {
+        // Exact 1:1 parity with `CAFE_BOKEH_LIGHTS` (pan * 0.80, background plane, disjoint y <= 0.34
+        // above midground [0.44..0.86]) in `scene.rs`, fused into the single background blur pass.
+        for (const [bx, by, br] of [
+          [0.16, 0.2, 0.03],
+          [0.31, 0.16, 0.026],
+          [0.48, 0.22, 0.032],
+          [0.64, 0.17, 0.028],
+          [0.79, 0.21, 0.034],
+          [0.88, 0.3, 0.025],
+        ]) {
+          const lx = (bx + panX * 0.8) * w;
+          const ly = (by + panY * 0.8) * h;
+          const lr = Math.max(6, br * w);
+          const lg = c.createRadialGradient(lx, ly, lr * 0.12, lx, ly, lr);
+          lg.addColorStop(0, "rgba(255,214,138,0.90)");
+          lg.addColorStop(0.58, "rgba(250,196,114,0.48)");
+          lg.addColorStop(1, "rgba(250,196,114,0)");
+          c.fillStyle = lg;
+          c.beginPath();
+          c.arc(lx, ly, lr, 0, Math.PI * 2);
+          c.fill();
+        }
+      }
     });
 
-    // 2. Midground café storefront & spruce-green striped awning (midBlur).
-    const mg = midgroundRect(kind, panX, panY, false);
-    if (mg) {
-      drawBlurredPlane(ctx, w, h, midBlur, (c) => {
+      // 2. Midground café storefront & spruce-green striped awning (midBlur).
+      if (mg) {
+        const mgBounds = [mg[0] * w - 4, mg[1] * h - 4, mg[2] * w + 4, mg[3] * h + 4];
+        drawBlurredPlane(
+          bctx,
+          w,
+          h,
+          midQuant,
+          (c) => {
         const mx = mg[0] * w;
         const my = mg[1] * h;
         const mw = (mg[2] - mg[0]) * w;
@@ -1091,34 +1435,18 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         }
         c.fillStyle = rgbCss(toneRgb(38, 76, 62, gain, night));
         c.fillRect(mx, my + awnH - Math.max(2, awnH * 0.14), mw, Math.max(2, awnH * 0.14));
-      });
+          },
+          mgBounds
+        );
+      }
+      }
+      activeSceneXf = savedBgXf;
+      bgSlot.key = bgKey;
     }
-
-    if (kind === 11) {
-      // Exact 1:1 parity with `CAFE_BOKEH_LIGHTS` (pan * 0.80, background plane) in `scene.rs`.
-      drawBlurredPlane(ctx, w, h, bgBlur, (c) => {
-        for (const [bx, by, br] of [
-          [0.16, 0.2, 0.03],
-          [0.31, 0.16, 0.026],
-          [0.48, 0.22, 0.032],
-          [0.64, 0.17, 0.028],
-          [0.79, 0.21, 0.034],
-          [0.88, 0.3, 0.025],
-        ]) {
-          const lx = (bx + panX * 0.8) * w;
-          const ly = (by + panY * 0.8) * h;
-          const lr = Math.max(6, br * w);
-          const lg = c.createRadialGradient(lx, ly, lr * 0.12, lx, ly, lr);
-          lg.addColorStop(0, "rgba(255,214,138,0.90)");
-          lg.addColorStop(0.58, "rgba(250,196,114,0.48)");
-          lg.addColorStop(1, "rgba(250,196,114,0)");
-          c.fillStyle = lg;
-          c.beginPath();
-          c.arc(lx, ly, lr, 0, Math.PI * 2);
-          c.fill();
-        }
-      });
-    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(bgSlot.canvas, 0, 0, viewW, viewH);
+    ctx.restore();
 
     // 3. Portrait subject(s): primary walker (and in Pillar & Crowd Crossover, secondary crossing
     //    walker at exact Rust telemetry coordinates & depth), sorted back-to-front by distance!
@@ -1141,7 +1469,13 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       const th = torsoNorm[3] * h;
       const tcx = tx + 0.5 * tw;
 
-      drawBlurredPlane(ctx, w, h, torsoBlur, (c) => {
+      const torsoBounds = [
+        Math.min(tx, fcx - fw * 0.4) - 4,
+        Math.min(ty, fy + fh * 0.78) - 4,
+        Math.max(tx + tw, fcx + fw * 0.4) + 4,
+        ty + th + 4,
+      ];
+      const drawTorsoShapes = (c) => {
         const neckW = Math.max(fw * 0.34, fh * 0.22);
         const neckTop = fy + fh * 0.82;
         const neckBot = ty + th * 0.16;
@@ -1184,13 +1518,16 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.moveTo(tcx, ty + th * 0.44);
         c.lineTo(tcx, ty + th);
         c.stroke();
-        c.strokeStyle = `rgba(255,245,235,${(0.065 * clamp(gain, 0.3, 1)).toFixed(3)})`;
-        c.lineWidth = 1;
-        const step = Math.max(5, Math.round(tw * 0.045));
-        for (let x = tx; x < tx + tw; x += step) {
+        // Batch all herringbone twill strokes into one path (skip when blurred out by CoC).
+        if (torsoBlur < 2.2) {
+          c.strokeStyle = `rgba(255,245,235,${(0.065 * clamp(gain, 0.3, 1)).toFixed(3)})`;
+          c.lineWidth = 1;
+          const step = Math.max(5, Math.round(tw * 0.045));
           c.beginPath();
-          c.moveTo(x, ty);
-          c.lineTo(x - th * 0.12, ty + th);
+          for (let x = tx; x < tx + tw; x += step) {
+            c.moveTo(x, ty);
+            c.lineTo(x - th * 0.12, ty + th);
+          }
           c.stroke();
         }
         c.restore();
@@ -1212,9 +1549,9 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.lineTo(collarCx - neckW * 0.46, ty);
         c.closePath();
         c.fill();
-      });
+      };
 
-      drawBlurredPlane(ctx, w, h, headBlur, (c) => {
+      const drawHeadShapes = (c) => {
         const ry = fh * 0.48;
         const rx = clamp(fw * 0.5, ry * 0.68, ry * 0.84);
 
@@ -1248,11 +1585,17 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.closePath();
         c.fill();
 
-        c.strokeStyle = sc(pal.hairStrand[0], pal.hairStrand[1], pal.hairStrand[2]);
-        c.lineWidth = Math.max(1, rx * 0.024);
-        for (let k = -3; k <= 3; k++) {
+        if (headBlur < 3.0) {
+          c.strokeStyle = sc(pal.hairStrand[0], pal.hairStrand[1], pal.hairStrand[2]);
+          c.lineWidth = Math.max(1, rx * 0.024);
           c.beginPath();
-          c.arc(fcx + k * rx * 0.11, fcy - ry * 0.44, rx * 0.42, Math.PI * 1.15, Math.PI * 1.78);
+          for (let k = -3; k <= 3; k++) {
+            const hx = fcx + k * rx * 0.11;
+            const hy = fcy - ry * 0.44;
+            const hr = rx * 0.42;
+            c.moveTo(hx + Math.cos(Math.PI * 1.15) * hr, hy + Math.sin(Math.PI * 1.15) * hr);
+            c.arc(hx, hy, hr, Math.PI * 1.15, Math.PI * 1.78);
+          }
           c.stroke();
         }
 
@@ -1330,7 +1673,38 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.quadraticCurveTo(fcx, my + ry * 0.085, fcx - mw, my);
         c.closePath();
         c.fill();
-      });
+      };
+
+      const headBounds = [
+        fx - fw * 0.16 - 4,
+        fy - fh * 0.18 - 4,
+        fx + fw * 1.16 + 4,
+        fy + fh * 1.08 + 4,
+      ];
+      // Merge torso + head into one blur pass when their CoC difference is sub-JND (< 0.42 px);
+      // preserve separate optical planes when ultra-shallow focus separates eye from shoulder.
+      if (Math.abs((headBlur || 0) - (torsoBlur || 0)) < 0.42) {
+        const figBounds = [
+          Math.min(torsoBounds[0], headBounds[0]),
+          Math.min(torsoBounds[1], headBounds[1]),
+          Math.max(torsoBounds[2], headBounds[2]),
+          Math.max(torsoBounds[3], headBounds[3]),
+        ];
+        drawBlurredPlane(
+          ctx,
+          w,
+          h,
+          headBlur,
+          (c) => {
+            drawTorsoShapes(c);
+            drawHeadShapes(c);
+          },
+          figBounds
+        );
+      } else {
+        drawBlurredPlane(ctx, w, h, torsoBlur, drawTorsoShapes, torsoBounds);
+        drawBlurredPlane(ctx, w, h, headBlur, drawHeadShapes, headBounds);
+      }
     };
 
     const people = [
@@ -1354,6 +1728,16 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       });
     }
     const drawPrimaryGlasses = () => {
+      const gfx = t[20] * w;
+      const gfy = t[21] * h;
+      const gfw = t[22] * w;
+      const gfh = t[23] * h;
+      const glassBounds = [
+        gfx - gfw * 0.1 - 4,
+        gfy + gfh * 0.18 - 4,
+        gfx + gfw * 1.1 + 4,
+        gfy + gfh * 0.72 + 4,
+      ];
       drawBlurredPlane(ctx, w, h, glassBlur, (c) => {
         const fx = t[20] * w;
         const fy = t[21] * h;
@@ -1388,7 +1772,7 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.moveTo(lx + lr, ey - lh * 0.12);
         c.quadraticCurveTo(fcx, ey - lh * 0.45, rxx - lr, ey - lh * 0.12);
         c.stroke();
-      });
+      }, glassBounds);
     };
     people.sort((p, q) => q.dist - p.dist);
     for (const p of people) {
@@ -1398,10 +1782,12 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       }
     }
 
-    // 4. Near-foreground café bistro table & ceramic espresso cup (fgBlur).
+    // 4. Near-foreground café bistro table & ceramic espresso cup (fgBlur, cached).
     const fg = foregroundRect(kind, panX, panY, false);
     if (fg) {
-      drawBlurredPlane(ctx, w, h, fgBlur, (c) => {
+      const fgQuant = quantizePlaneBlur(fgBlur);
+      const fgBounds = [fg[0] * w - 6, fg[1] * h - 6, fg[2] * w + 6, fg[3] * h + h * 0.12 + 6];
+      const drawFgCup = (c) => {
         const rx = fg[0] * w;
         const ry = fg[1] * h;
         const rw = (fg[2] - fg[0]) * w;
@@ -1435,7 +1821,40 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.beginPath();
         c.ellipse(cx, cupY + 2, cupW * 0.44, Math.max(2, rh * 0.045), 0, 0, Math.PI * 2);
         c.fill();
-      });
+      };
+      if (fgQuant >= 0.62) {
+        const fgScale = w / 640;
+        const spread = Math.ceil(Math.min(26 * fgScale, fgQuant * fgScale) * 2.3) + 4;
+        const cvx0 = Math.max(0, Math.floor(xf.ox + fgBounds[0] - spread));
+        const cvy0 = Math.max(0, Math.floor(xf.oy + fgBounds[1] - spread));
+        const cvx1 = Math.min(viewW, Math.ceil(xf.ox + fgBounds[2] + spread));
+        const cvy1 = Math.min(viewH, Math.ceil(xf.oy + fgBounds[3] + spread));
+        if (cvx1 > cvx0 && cvy1 > cvy0) {
+          const cvw = Math.max(2, cvx1 - cvx0);
+          const cvh = Math.max(2, cvy1 - cvy0);
+          const fgPanQ = Math.max(50, Math.round(1000 / (1 + fgQuant * 1.4)));
+          const fgKey = `${viewW}x${viewH}|${kind}|${Math.round(ev * 10)}|${Math.round(panX * fgPanQ)}|${Math.round(panY * fgPanQ)}|${fgQuant.toFixed(2)}`;
+          const { slot: cSlot, hit: cHit } = acquireLayerCache(fgCupCachePool, fgKey);
+          if (!cHit || cSlot.canvas.width !== cvw || cSlot.canvas.height !== cvh) {
+            ensureSize(cSlot.canvas, cvw, cvh);
+            cSlot.vx0 = cvx0;
+            cSlot.vy0 = cvy0;
+            cSlot.ctx.setTransform(1, 0, 0, 1, 0, 0);
+            cSlot.ctx.clearRect(0, 0, cvw, cvh);
+            const savedXf = activeSceneXf;
+            activeSceneXf = { vw: cvw, vh: cvh, sw: w, sh: h, ox: xf.ox - cvx0, oy: xf.oy - cvy0 };
+            drawBlurredPlane(cSlot.ctx, w, h, fgQuant, drawFgCup, fgBounds);
+            activeSceneXf = savedXf;
+            cSlot.key = fgKey;
+          }
+          ctx.save();
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.drawImage(cSlot.canvas, cSlot.vx0, cSlot.vy0);
+          ctx.restore();
+        }
+      } else {
+        drawBlurredPlane(ctx, w, h, fgQuant, drawFgCup, fgBounds);
+      }
     }
   }
 
@@ -1443,6 +1862,12 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
   //    1 = Glasses (drawn in subject depth order above), 2 = Chain Fence, 4 = Branches,
   //    8 = Window Glare, 16 = Passing Pole / Stone Pillar.
   if ((obsBits & 4) !== 0) {
+    const branchBounds = [
+      -24 + panX * 1.15 * w,
+      h * 0.06 + panY * 1.15 * h,
+      w + 24 + panX * 1.15 * w,
+      h * 0.28 + panY * 1.15 * h,
+    ];
     drawBlurredPlane(ctx, w, h, branchBlur, (c) => {
       const bx = panX * 1.15 * w;
       const by = panY * 1.15 * h;
@@ -1473,26 +1898,41 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.fill();
         c.restore();
       }
-    });
+    }, branchBounds);
   }
 
   if ((obsBits & 2) !== 0) {
-    drawBlurredPlane(ctx, w, h, fenceBlur, (c) => {
-      const fxShift = panX * 1.35 * w;
-      const fyShift = panY * 1.35 * h;
-      const pitch = Math.max(26, w * 0.082);
-      c.strokeStyle = rgbCss(toneRgb(186, 192, 198, gain, night), 0.78);
-      c.lineWidth = Math.max(1.6, w * 0.003);
-      c.beginPath();
-      for (let x = -h - pitch; x < w + h + pitch; x += pitch) {
-        const xs = x + (fxShift % pitch);
-        c.moveTo(xs, -12 + (fyShift % pitch));
-        c.lineTo(xs + h * 0.82, h + 12 + (fyShift % pitch));
-        c.moveTo(xs + h * 0.82, -12 + (fyShift % pitch));
-        c.lineTo(xs, h + 12 + (fyShift % pitch));
-      }
-      c.stroke();
-    });
+    const fQuant = quantizePlaneBlur(fenceBlur);
+    const fPanQ = Math.max(80, Math.round(1200 / (1 + fQuant * 1.1)));
+    const fKey = `${viewW}x${viewH}|${Math.round(ev * 20)}|${Math.round(panX * fPanQ)}|${Math.round(panY * fPanQ)}|${fQuant}`;
+    const { slot: fSlot, hit: fHit } = acquireLayerCache(fenceCachePool, fKey);
+    if (!fHit || fSlot.canvas.width !== viewW || fSlot.canvas.height !== viewH) {
+      ensureSize(fSlot.canvas, viewW, viewH);
+      const fctx = fSlot.ctx;
+      fctx.setTransform(1, 0, 0, 1, 0, 0);
+      fctx.clearRect(0, 0, viewW, viewH);
+      drawBlurredPlane(fctx, w, h, fQuant, (c) => {
+        const fxShift = panX * 1.35 * w;
+        const fyShift = panY * 1.35 * h;
+        const pitch = Math.max(26, w * 0.082);
+        c.strokeStyle = rgbCss(toneRgb(186, 192, 198, gain, night), 0.78);
+        c.lineWidth = Math.max(1.6, w * 0.003);
+        c.beginPath();
+        for (let x = -h - pitch; x < w + h + pitch; x += pitch) {
+          const xs = x + (fxShift % pitch);
+          c.moveTo(xs, -12 + (fyShift % pitch));
+          c.lineTo(xs + h * 0.82, h + 12 + (fyShift % pitch));
+          c.moveTo(xs + h * 0.82, -12 + (fyShift % pitch));
+          c.lineTo(xs, h + 12 + (fyShift % pitch));
+        }
+        c.stroke();
+      });
+      fSlot.key = fKey;
+    }
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(fSlot.canvas, 0, 0);
+    ctx.restore();
   }
 
   if ((obsBits & 8) !== 0) {
@@ -1518,7 +1958,9 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
     const px = t[28] * w;
     const phw = t[29] * w;
     if (px + phw > -20 && px - phw < w + 20) {
-      drawBlurredPlane(ctx, w, h, poleBlur, (c) => {
+      const pQuant = quantizePlaneBlur(poleBlur);
+      const poleBounds = [px - phw - 4, -20, px + phw + 4, h + 20];
+      const drawPoleShapes = (c) => {
         const pg = c.createLinearGradient(px - phw, 0, px + phw, 0);
         if (kind === 8) {
           // Architectural fluted colonnade stone pillar (exact parity with x=pole_x, half_w=pole_half_w).
@@ -1530,12 +1972,12 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
           c.fillRect(px - phw, -16, phw * 2, h + 32);
           c.strokeStyle = rgbCss(toneRgb(74, 75, 78, gain, night), 0.55);
           c.lineWidth = Math.max(1, w * 0.0018);
+          c.beginPath();
           for (const u of [-0.52, 0, 0.52]) {
-            c.beginPath();
             c.moveTo(px + u * phw, -16);
             c.lineTo(px + u * phw, h + 32);
-            c.stroke();
           }
+          c.stroke();
         } else {
           pg.addColorStop(0, rgbCss(toneRgb(48, 52, 58, gain, night)));
           pg.addColorStop(0.35, rgbCss(toneRgb(92, 98, 106, gain, night)));
@@ -1543,47 +1985,46 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
           c.fillStyle = pg;
           c.fillRect(px - phw, -16, phw * 2, h + 32);
         }
-      });
+      };
+      if (kind === 8 && pQuant >= 0.62) {
+        const pScale = w / 640;
+        const spread = Math.ceil(Math.min(26 * pScale, pQuant * pScale) * 2.3) + 4;
+        const pvx0 = Math.max(0, Math.floor(xf.ox + px - phw - spread));
+        const pvx1 = Math.min(viewW, Math.ceil(xf.ox + px + phw + spread));
+        const pvw = Math.max(2, pvx1 - pvx0);
+        const pKey = `${viewW}x${viewH}|${Math.round(ev * 10)}|${Math.round(t[28] * 400)}|${Math.round(t[29] * 400)}|${pQuant.toFixed(2)}`;
+        const { slot: pSlot, hit: pHit } = acquireLayerCache(pillarCachePool, pKey);
+        if (!pHit || pSlot.canvas.width !== pvw || pSlot.canvas.height !== viewH) {
+          ensureSize(pSlot.canvas, pvw, viewH);
+          pSlot.vx0 = pvx0;
+          const pctx = pSlot.ctx;
+          pctx.setTransform(1, 0, 0, 1, 0, 0);
+          pctx.clearRect(0, 0, pvw, viewH);
+          const savedXf = activeSceneXf;
+          activeSceneXf = { vw: pvw, vh: viewH, sw: w, sh: h, ox: xf.ox - pvx0, oy: xf.oy };
+          drawBlurredPlane(pctx, w, h, pQuant, drawPoleShapes, poleBounds);
+          activeSceneXf = savedXf;
+          pSlot.key = pKey;
+        }
+        ctx.save();
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        ctx.drawImage(pSlot.canvas, pSlot.vx0, 0);
+        ctx.restore();
+      } else {
+        drawBlurredPlane(ctx, w, h, pQuant, drawPoleShapes, poleBounds);
+      }
     }
   }
 
-  // 6. Continuous bright-sun lift (ev > 13), low-light sensor grain (ev < 5.5), & optical vignette
-  //    in viewport coordinates.
+  // 6. Continuous bright-sun lift (ev > 13); low-light grain & natural optical vignette are
+  //    composited at zero per-frame 2D draw cost by pre-baked `.vf-grain` and `.vf-frame::after`.
   activeSceneXf = null;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (ev > 13.0) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
     const lift = clamp((ev - 13.0) / 8.5, 0, 0.22);
     ctx.fillStyle = `rgba(255, 252, 244, ${lift.toFixed(3)})`;
     ctx.fillRect(0, 0, viewW, viewH);
   }
-  if (ev < 5.5) {
-    const noiseAlpha = clamp(((5.5 - ev) / 9.5) * 0.24, 0, 0.26);
-    ctx.save();
-    ctx.globalAlpha = noiseAlpha;
-    const ox = (state.frameCount * 37) & 127;
-    const oy = (state.frameCount * 53) & 127;
-    const pat = ctx.createPattern(grainTile, "repeat");
-    if (pat) {
-      ctx.translate(-ox, -oy);
-      ctx.fillStyle = pat;
-      ctx.fillRect(ox, oy, viewW, viewH);
-    }
-    ctx.restore();
-  }
-
-  // Subtle natural optical vignette.
-  const vig = ctx.createRadialGradient(
-    viewW * 0.5,
-    viewH * 0.5,
-    Math.min(viewW, viewH) * 0.36,
-    viewW * 0.5,
-    viewH * 0.5,
-    Math.max(viewW, viewH) * 0.76
-  );
-  vig.addColorStop(0, "rgba(0,0,0,0)");
-  vig.addColorStop(1, "rgba(0,0,0,0.22)");
-  ctx.fillStyle = vig;
-  ctx.fillRect(0, 0, viewW, viewH);
 }
 
 // ---- Status badge palette & plain-English text ----
@@ -2431,39 +2872,54 @@ function updateOneTrackingHud(hudEl, t, sOff, compact, isSplitPair) {
           ? "is-warn"
           : "is-bad";
 
-  const sig = `${compact ? 1 : 0}|${isSplitPair ? 1 : 0}|${heldStr}|${sharpStr}|${drops}|${swaps}|${relockStr}|${errStr}|${heldTone}|${sharpTone}`;
+  const layoutMode = compact ? "compact" : "wide";
   hudEl.classList.toggle("is-split-pair", isSplitPair);
+  const sig = `${layoutMode}|${heldStr}|${sharpStr}|${drops}|${swaps}|${relockStr}|${errStr}|${heldTone}|${sharpTone}|${dropTone}|${swapTone}|${relockTone}|${errTone}`;
   if (hudEl.dataset.sig === sig) return;
   hudEl.dataset.sig = sig;
 
-  if (compact) {
-    hudEl.replaceChildren(
-      makeHudRow([
-        makeHudItem("Held", heldStr, heldTone),
-        makeHudItem("Sharp", sharpStr, sharpTone),
-      ]),
-      makeHudRow([
-        makeHudItem("Drops", String(drops), dropTone),
-        makeHudItem("Swaps", String(swaps), swapTone),
-      ]),
-      makeHudRow([
-        makeHudItem("Re-lock", relockStr, relockTone),
-        makeHudItem("Err", errStr, errTone),
-      ])
-    );
-  } else {
-    hudEl.replaceChildren(
-      makeHudRow([
-        makeHudItem("Held", heldStr, heldTone),
-        makeHudItem("Sharp", sharpStr, sharpTone),
-        makeHudItem("Re-lock", relockStr, relockTone),
-      ]),
-      makeHudRow([
-        makeHudItem("Drops", String(drops), dropTone),
-        makeHudItem("Swaps", String(swaps), swapTone),
-        makeHudItem("Err", errStr, errTone),
-      ])
-    );
+  // Reuse persistent value spans in place (zero per-frame DOM node creation or layout churn).
+  const values = [
+    [heldStr, heldTone],
+    [sharpStr, sharpTone],
+    [String(drops), dropTone],
+    [String(swaps), swapTone],
+    [relockStr, relockTone],
+    [errStr, errTone],
+  ];
+  let refs = hudEl._valRefs;
+  if (!refs || hudEl.dataset.layout !== layoutMode) {
+    hudEl.dataset.layout = layoutMode;
+    const items = [
+      makeHudItem("Held", heldStr, heldTone),
+      makeHudItem("Sharp", sharpStr, sharpTone),
+      makeHudItem("Drops", String(drops), dropTone),
+      makeHudItem("Swaps", String(swaps), swapTone),
+      makeHudItem("Re-lock", relockStr, relockTone),
+      makeHudItem("Err", errStr, errTone),
+    ];
+    refs = items.map((it) => it.lastChild);
+    hudEl._valRefs = refs;
+    if (compact) {
+      hudEl.replaceChildren(
+        makeHudRow([items[0], items[1]]),
+        makeHudRow([items[2], items[3]]),
+        makeHudRow([items[4], items[5]])
+      );
+    } else {
+      hudEl.replaceChildren(
+        makeHudRow([items[0], items[1], items[4]]),
+        makeHudRow([items[2], items[3], items[5]])
+      );
+    }
+    return;
+  }
+  for (let i = 0; i < 6; i++) {
+    const [txt, tone] = values[i];
+    const span = refs[i];
+    if (span.textContent !== txt) span.textContent = txt;
+    const cls = tone ? `vf-hud-val ${tone}` : "vf-hud-val";
+    if (span.className !== cls) span.className = cls;
   }
 }
 
@@ -2534,8 +2990,21 @@ function syncViewfinderHuds(t) {
   }
 }
 
-// ---- Uniform isotropic canvas backing-store sizing & dual/split/single compositor ----
-function syncCanvasSize(canvas, maxDim = 1280) {
+// ---- Cached isotropic canvas metrics + dirty-keyed full-frame A/B & sub-ms split compositor ----
+function setText(el, str) {
+  if (el && el.textContent !== str) el.textContent = str;
+}
+
+function setHidden(el, flag) {
+  const b = Boolean(flag);
+  if (el && el.hidden !== b) el.hidden = b;
+}
+
+function setAttr(el, name, val) {
+  if (el && el.getAttribute(name) !== val) el.setAttribute(name, val);
+}
+
+function measureCanvasGeom(canvas, maxDim = 1280) {
   const rect = canvas.getBoundingClientRect();
   const cssW = Math.max(1, rect.width);
   const cssH = Math.max(1, rect.height);
@@ -2548,63 +3017,213 @@ function syncCanvasSize(canvas, maxDim = 1280) {
     canvas.width = w;
     canvas.height = h;
   }
-  const dpr = w / cssW;
-  return { w, h, cssW, cssH, dpr };
+  const entry = {
+    left: rect.left,
+    top: rect.top,
+    cssW,
+    cssH,
+    w,
+    h,
+    dpr: w / cssW,
+    rawDpr,
+    valid: rect.width >= 2 && rect.height >= 2,
+  };
+  if (entry.valid) canvasGeomCache.set(canvas, entry);
+  return entry;
 }
 
-function renderOnePane(canvas, sceneBuf, t, sOff, side) {
-  const { w, h, dpr } = syncCanvasSize(canvas);
-  renderOpticalScene(sceneBuf, w, h, t, sOff);
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.drawImage(sceneBuf, 0, 0);
-  drawActiveOverlay(ctx, sceneBuf, w, h, dpr, t, sOff, side);
-  drawCameraReticle(ctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
+function syncCanvasSize(canvas, maxDim = 1280) {
+  const rawDpr = Math.min(Math.max(1, window.devicePixelRatio || 1), 2);
+  const cached = canvasGeomCache.get(canvas);
+  if (cached && cached.valid && cached.rawDpr === rawDpr) {
+    if (canvas.width !== cached.w || canvas.height !== cached.h) {
+      canvas.width = cached.w;
+      canvas.height = cached.h;
+    }
+    return cached;
+  }
+  return measureCanvasGeom(canvas, maxDim);
 }
 
-function renderSplitCanvas(canvas, t) {
-  const { w, h, dpr } = syncCanvasSize(canvas);
-  const aOff = TELEM_GLOBAL;
-  const bOff = TELEM_GLOBAL + TELEM_SYS;
-  const ctx = canvas.getContext("2d");
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+function qf(v, mult) {
+  return Number.isFinite(v) ? Math.round(v * mult) : 0;
+}
 
-  if (state.viewMode === "single") {
-    const side = state.singleSide === "a" ? 0 : 1;
-    const sOff = side === 0 ? aOff : bOff;
-    const buf = side === 0 ? sceneBufA : sceneBufB;
-    renderOpticalScene(buf, w, h, t, sOff);
-    ctx.drawImage(buf, 0, 0);
-    drawActiveOverlay(ctx, buf, w, h, dpr, t, sOff, side);
-    drawCameraReticle(ctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
-    return;
+function buildSceneDirtyKey(w, h, t, sOff) {
+  const kind = Math.round(t[40]);
+  const pattern = Math.round(t[41]);
+  const obsBits = Math.round(t[30]);
+  const flags = Math.round(t[39]);
+  const custom = (flags & 64) !== 0 && state.customSourceCanvas !== null;
+  const ev = t[2];
+  const isDyn = Boolean(SCENES[kind]?.dynamic);
+  const isSettledStill =
+    !custom && !isDyn && !state.panning && Math.round(t[sOff + 18]) !== 1;
+  // Filter out < 0.35 px idle gyro noise on locked still scenes so they do 0 redraws, while
+  // tracking every sub-pixel motion on live dynamic scenes, active focus racks, and manual pans.
+  const posQ = isSettledStill ? 180 : 1200;
+  if (custom) {
+    return `C|${w}x${h}|${state.customSourceW}x${state.customSourceH}|${state.cameraFacing}|${state.customFrameSeq}|${obsBits}|${qf(ev, 20)}|${qf(t[33], posQ)}|${qf(t[34], posQ)}|${quantizePlaneBlur(t[sOff + 6])}|${quantizePlaneBlur(t[sOff + 10])}|${quantizePlaneBlur(t[sOff + 11])}|${quantizePlaneBlur(t[sOff + 13])}|${quantizePlaneBlur(t[sOff + 14])}|${qf(t[28], posQ)}|${qf(t[29], posQ)}`;
+  }
+  const hasSec = t[48] > 0.5 && t[52] > 0.01;
+  const secPart = hasSec
+    ? `${qf(t[49], 200)},${qf(t[50], posQ)},${qf(t[51], posQ)},${qf(t[52], posQ)},${qf(t[53], posQ)},${qf(t[54], posQ)},${qf(t[55], posQ)},${qf(t[56], posQ)},${qf(t[57], posQ)},${quantizePlaneBlur(t[sOff + 119])},${quantizePlaneBlur(t[sOff + 120])}`
+    : "";
+  return `S|${w}x${h}|${kind}|${pattern}|${obsBits}|${qf(ev, 20)}|${qf(t[33], posQ)}|${qf(t[34], posQ)}|${qf(t[8], 200)}|${qf(t[20], posQ)},${qf(t[21], posQ)},${qf(t[22], posQ)},${qf(t[23], posQ)},${qf(t[24], posQ)},${qf(t[25], posQ)},${qf(t[26], posQ)},${qf(t[27], posQ)}|${qf(t[28], posQ)},${qf(t[29], posQ)}|${quantizePlaneBlur(t[sOff + 6])},${quantizePlaneBlur(t[sOff + 7])},${quantizePlaneBlur(t[sOff + 8])},${quantizePlaneBlur(t[sOff + 9])},${quantizePlaneBlur(t[sOff + 10])},${quantizePlaneBlur(t[sOff + 11])},${quantizePlaneBlur(t[sOff + 12])},${quantizePlaneBlur(t[sOff + 13])},${quantizePlaneBlur(t[sOff + 14])},${quantizePlaneBlur(t[sOff + 104])}|${secPart}`;
+}
+
+function maskHash(side) {
+  const m = maskView();
+  const base = side === 0 ? 0 : 512;
+  let h = 2166136261;
+  for (let i = 0; i < 512; i += 4) {
+    h = Math.imul(h ^ m[base + i], 16777619);
+  }
+  return h >>> 0;
+}
+
+function buildFrameDirtyKey(sceneKey, dpr, side, t, sOff) {
+  const tapAge = performance.now() - state.tapPulseMs;
+  const tapBucket = tapAge >= 0 && tapAge < 560 ? Math.round(tapAge * 0.5) : -1;
+  let ovExtra = "";
+  if (state.overlay === "mask") {
+    ovExtra = `M${maskHash(side)},${qf(t[sOff + 58], 200)},${qf(t[sOff + 59], 200)}`;
+  } else if (state.overlay === "tracker") {
+    ovExtra = `T${qf(t[sOff + 44], 1000)},${qf(t[sOff + 45], 1000)},${qf(t[sOff + 46], 1000)},${qf(t[sOff + 47], 1000)},${Math.round(t[sOff + 48])},${qf(t[sOff + 51], 200)},${qf(t[sOff + 53], 200)},${qf(t[sOff + 54], 200)}`;
+  } else if (state.overlay === "phase") {
+    ovExtra = `P${qf(t[4], 500)},${qf(t[5], 500)},${qf(t[6], 500)},${qf(t[7], 500)},${qf(t[sOff + 20], 2)},${qf(t[sOff + 22], 2)},${qf(t[sOff + 23], 2)},${Math.round(t[sOff + 26])},${Math.round(t[sOff + 27])},${Math.round(t[sOff + 69])},${qf(t[sOff + 73], 100)}`;
+  } else if (state.overlay === "curve") {
+    ovExtra = `V${state.cameraIdx},${qf(t[sOff], 100)},${qf(t[sOff + 1], 2)},${qf(t[sOff + 15], 100)},${qf(t[sOff + 16], 100)},${qf(t[sOff + 80], 2)},${qf(t[sOff + 81], 2)},${qf(t[sOff + 82], 200)},${qf(t[sOff + 89], 2)},${Math.round(t[sOff + 91] || 0)}`;
+  }
+  const kind = Math.round(t[40]);
+  const custom = (Math.round(t[39]) & 64) !== 0;
+  const boxQ =
+    !custom && !SCENES[kind]?.dynamic && !state.panning && Math.round(t[sOff + 18]) !== 1
+      ? 180
+      : 1200;
+  return `${sceneKey}#${qf(dpr, 100)}|${state.modeIdx}|${state.overlay}|${isTrackingHudVisible() ? 1 : 0}|${Math.round(t[39])}|${qf(t[42], 2)},${qf(t[43], boxQ)},${qf(t[44], boxQ)}|${Math.round(t[sOff + 18])},${qf(t[sOff + 107], 4)},${Math.round(t[sOff + 49])},${Math.round(t[sOff + 50])}|${qf(t[sOff + 36], boxQ)},${qf(t[sOff + 37], boxQ)},${qf(t[sOff + 38], boxQ)},${qf(t[sOff + 39], boxQ)},${qf(t[sOff + 40], boxQ)},${qf(t[sOff + 41], boxQ)},${qf(t[sOff + 42], boxQ)},${qf(t[sOff + 43], boxQ)}|${tapBucket}|${ovExtra}`;
+}
+
+function updateSideFrameBuffer(side, w, h, dpr, t) {
+  const isA = side === 0;
+  const sOff = isA ? TELEM_GLOBAL : TELEM_GLOBAL + TELEM_SYS;
+  const frameBuf = isA ? frameBufA : frameBufB;
+  const prevFrameKey = isA ? renderCache.frameKeyA : renderCache.frameKeyB;
+  const sKey = buildSceneDirtyKey(w, h, t, sOff);
+  const fKey = buildFrameDirtyKey(sKey, dpr, side, t, sOff);
+  if (fKey === prevFrameKey && frameBuf.width === w && frameBuf.height === h) {
+    return { frameBuf, changed: false };
   }
 
-  renderOpticalScene(sceneBufA, w, h, t, aOff);
-  renderOpticalScene(sceneBufB, w, h, t, bOff);
-  const splitX = Math.round(clamp(state.splitRatio, 0.1, 0.9) * w);
+  // Render scene directly into `frameBuf` when focus peaking is off (eliminates two full-frame
+  // intermediate blits per tick); keep cached `sceneBuf` when peaking samples clean optical edges.
+  ensureSize(frameBuf, w, h);
+  const fctx = isA ? frameCtxA : frameCtxB;
+  if (state.overlay === "peaking") {
+    const sceneBuf = isA ? sceneBufA : sceneBufB;
+    const prevSceneKey = isA ? renderCache.sceneKeyA : renderCache.sceneKeyB;
+    if (sKey !== prevSceneKey || sceneBuf.width !== w || sceneBuf.height !== h) {
+      if (!isA && sKey === renderCache.sceneKeyA && sceneBufA.width === w && sceneBufA.height === h) {
+        ensureSize(sceneBuf, w, h);
+        getOpaqueCtx(sceneBuf).drawImage(sceneBufA, 0, 0);
+      } else {
+        renderOpticalScene(sceneBuf, w, h, t, sOff);
+      }
+      if (isA) renderCache.sceneKeyA = sKey;
+      else renderCache.sceneKeyB = sKey;
+    }
+    fctx.setTransform(1, 0, 0, 1, 0, 0);
+    fctx.drawImage(sceneBuf, 0, 0);
+    drawActiveOverlay(fctx, sceneBuf, w, h, dpr, t, sOff, side);
+  } else {
+    // When both systems share identical optical plane blurs (e.g. settled Live Camera or static scene),
+    // blit A's freshly rendered scene straight into B before drawing A's overlay/reticle (1 decode).
+    if (
+      !isA &&
+      renderCache.prefilledSceneKeyB === sKey &&
+      frameBufB.width === w &&
+      frameBufB.height === h
+    ) {
+      renderCache.prefilledSceneKeyB = "";
+      renderCache.sceneKeyB = sKey;
+    } else {
+      renderOpticalScene(frameBuf, w, h, t, sOff);
+      if (isA) {
+        renderCache.sceneKeyA = sKey;
+        const shareNext =
+          state.viewMode === "split" &&
+          sKey === buildSceneDirtyKey(w, h, t, TELEM_GLOBAL + TELEM_SYS);
+        if (shareNext) {
+          ensureSize(frameBufB, w, h);
+          frameCtxB.setTransform(1, 0, 0, 1, 0, 0);
+          frameCtxB.drawImage(frameBufA, 0, 0);
+          renderCache.prefilledSceneKeyB = sKey;
+        } else {
+          renderCache.prefilledSceneKeyB = "";
+        }
+      } else {
+        renderCache.prefilledSceneKeyB = "";
+        renderCache.sceneKeyB = sKey;
+      }
+    }
+    drawActiveOverlay(fctx, frameBuf, w, h, dpr, t, sOff, side);
+  }
+  drawCameraReticle(fctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
+  if (isA) renderCache.frameKeyA = fKey;
+  else renderCache.frameKeyB = fKey;
+  return { frameBuf, changed: true };
+}
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, 0, splitX, h);
-  ctx.clip();
-  ctx.drawImage(sceneBufA, 0, 0);
-  drawActiveOverlay(ctx, sceneBufA, w, h, dpr, t, aOff, 0, [0, splitX]);
-  drawCameraReticle(ctx, w, h, dpr, t, aOff, badgeInfo(t, aOff));
-  ctx.restore();
+function renderOnePane(canvas, side, t) {
+  const { w, h, dpr } = syncCanvasSize(canvas);
+  const { frameBuf, changed } = updateSideFrameBuffer(side, w, h, dpr, t);
+  if (changed || canvas._lastBlitKey !== (side === 0 ? renderCache.frameKeyA : renderCache.frameKeyB)) {
+    const ctx = getOpaqueCtx(canvas);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(frameBuf, 0, 0);
+    canvas._lastBlitKey = side === 0 ? renderCache.frameKeyA : renderCache.frameKeyB;
+  }
+}
 
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(splitX, 0, w - splitX, h);
-  ctx.clip();
-  ctx.drawImage(sceneBufB, 0, 0);
-  drawActiveOverlay(ctx, sceneBufB, w, h, dpr, t, bOff, 1, [splitX, w]);
-  drawCameraReticle(ctx, w, h, dpr, t, bOff, badgeInfo(t, bOff));
-  ctx.restore();
+// Pure sub-pixel-continuous two-blit split-curtain composite (< 0.5 ms per pointermove,
+// zero scene/blur redraw, zero getBoundingClientRect(), zero DOM layout reflow).
+function compositeSplitCurtain(canvas) {
+  const { w, h, dpr } = syncCanvasSize(canvas);
+  if (
+    frameBufA.width !== w ||
+    frameBufA.height !== h ||
+    frameBufB.width !== w ||
+    frameBufB.height !== h
+  ) {
+    if (!state.wasm) return;
+    const t = telemView();
+    updateSideFrameBuffer(0, w, h, dpr, t);
+    updateSideFrameBuffer(1, w, h, dpr, t);
+  }
 
-  // Split curtain line + 48 px tactile handle.
-  const handleY = Math.round(h * 0.54);
-  const handleR = Math.round(24 * dpr);
+  const ctx = getOpaqueCtx(canvas);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  const ratio = clamp(state.splitRatio, 0.1, 0.9);
+  const splitX = ratio * w;
+  const ix = clamp(Math.floor(splitX), 0, w);
+  const frac = splitX - ix;
+
+  if (ix > 0) {
+    ctx.drawImage(frameBufA, 0, 0, ix, h, 0, 0, ix, h);
+  }
+  if (ix < w) {
+    ctx.drawImage(frameBufB, ix, 0, w - ix, h, ix, 0, w - ix, h);
+  }
+  if (frac > 1e-3 && ix >= 0 && ix < w) {
+    ctx.globalAlpha = frac;
+    ctx.drawImage(frameBufA, ix, 0, 1, h, ix, 0, 1, h);
+    ctx.globalAlpha = 1;
+  }
+
+  // Crisp sub-pixel vertical curtain hairline + >= 48x48 CSS px tactile < > handle.
+  const handleY = h * 0.54;
+  const handleR = 24 * dpr;
   ctx.save();
   ctx.strokeStyle = "rgba(0, 0, 0, 0.5)";
   ctx.lineWidth = Math.max(3, 3 * dpr);
@@ -2613,19 +3232,19 @@ function renderSplitCanvas(canvas, t) {
   ctx.lineTo(splitX, h);
   ctx.stroke();
 
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.94)";
   ctx.lineWidth = Math.max(1.5, 1.6 * dpr);
   ctx.beginPath();
   ctx.moveTo(splitX, 0);
   ctx.lineTo(splitX, h);
   ctx.stroke();
 
-  ctx.fillStyle = "rgba(22, 21, 19, 0.9)";
+  ctx.fillStyle = state.splitDragging ? "rgba(18, 17, 15, 0.96)" : "rgba(22, 21, 19, 0.9)";
   ctx.beginPath();
   ctx.arc(splitX, handleY, handleR, 0, Math.PI * 2);
   ctx.fill();
   ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = Math.max(1.8, 1.8 * dpr);
+  ctx.lineWidth = Math.max(1.8, (state.splitDragging ? 2.2 : 1.8) * dpr);
   ctx.stroke();
 
   const ch = 5.5 * dpr;
@@ -2643,14 +3262,50 @@ function renderSplitCanvas(canvas, t) {
   ctx.lineTo(splitX + off - ch * 0.5, handleY + ch);
   ctx.stroke();
   ctx.restore();
+  canvas._lastBlitKey = `split|${renderCache.frameKeyA}|${renderCache.frameKeyB}|${splitX.toFixed(3)}`;
+}
+
+function updateSplitRatio(canvas, nextRatio) {
+  const clamped = clamp(nextRatio, 0.1, 0.9);
+  state.splitRatio = clamped;
+  const ariaVal = Math.round(clamped * 100);
+  if (ariaVal !== renderCache.lastSplitAria) {
+    renderCache.lastSplitAria = ariaVal;
+    canvas.setAttribute("aria-valuenow", String(ariaVal));
+  }
+  compositeSplitCurtain(canvas);
+}
+
+function renderSplitCanvas(canvas, t) {
+  const { w, h, dpr } = syncCanvasSize(canvas);
+  if (state.viewMode === "single") {
+    const side = state.singleSide === "a" ? 0 : 1;
+    const { frameBuf, changed } = updateSideFrameBuffer(side, w, h, dpr, t);
+    const fKey = `single|${side}|${side === 0 ? renderCache.frameKeyA : renderCache.frameKeyB}`;
+    if (changed || canvas._lastBlitKey !== fKey) {
+      const ctx = getOpaqueCtx(canvas);
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(frameBuf, 0, 0);
+      canvas._lastBlitKey = fKey;
+    }
+    return;
+  }
+
+  const resA = updateSideFrameBuffer(0, w, h, dpr, t);
+  const resB = updateSideFrameBuffer(1, w, h, dpr, t);
+  const splitX = clamp(state.splitRatio, 0.1, 0.9) * w;
+  const splitKey = `split|${renderCache.frameKeyA}|${renderCache.frameKeyB}|${splitX.toFixed(3)}`;
+  if (resA.changed || resB.changed || canvas._lastBlitKey !== splitKey) {
+    compositeSplitCurtain(canvas);
+  }
 }
 
 function renderViewfinders() {
   if (!state.wasm) return;
   const t = telemView();
   if (state.viewMode === "dual") {
-    renderOnePane(dom.vfA, sceneBufA, t, TELEM_GLOBAL, 0);
-    renderOnePane(dom.vfB, sceneBufB, t, TELEM_GLOBAL + TELEM_SYS, 1);
+    renderOnePane(dom.vfA, 0, t);
+    renderOnePane(dom.vfB, 1, t);
   } else {
     renderSplitCanvas(dom.vfSplit, t);
   }
@@ -2668,55 +3323,71 @@ function syncLiveReadouts(t) {
   const tapActive = t[42] > 0.5;
   const afLocked = (Math.round(t[39]) & 32) !== 0;
   const phone = window.innerWidth <= 600;
+  const narrowPhone = window.innerWidth <= 430;
+  const showFlip = state.customMediaKind === "webcam" && state.canRotateCamera;
+  const showAuto = tapActive || afLocked;
 
-  dom.lblCamera.textContent = shortCameraTitle(cam, phone);
-  dom.lblScene.textContent =
+  setText(dom.lblCamera, shortCameraTitle(cam, phone, narrowPhone));
+  setText(
+    dom.lblScene,
     state.customMediaKind === "photo"
       ? "Your Photo"
       : state.customMediaKind === "webcam"
         ? "Live Camera"
-        : SCENES[state.sceneIdx].short;
+        : shortSceneTitle(state.sceneIdx, narrowPhone)
+  );
 
   const modeWord = MODE_NAMES[state.modeIdx];
-  const narrowPhone = window.innerWidth <= 430;
-  dom.lblExposure.textContent = phone
-    ? tapActive || afLocked || (narrowPhone && state.modeIdx === 1)
-      ? fmtF(ap)
-      : `${fmtF(ap)} · ${modeWord}`
-    : `${fmtF(ap)} · ${lightWord(ev)} · ${modeWord}`;
+  setText(
+    dom.lblExposure,
+    phone
+      ? showAuto || showFlip || (narrowPhone && state.modeIdx === 1)
+        ? fmtF(ap)
+        : `${fmtF(ap)} · ${modeWord}`
+      : `${fmtF(ap)} · ${lightWord(ev)} · ${modeWord}`
+  );
 
   const ovShort = OVERLAY_META[state.overlay].short;
   const ovCompact =
     {
-      off: "Overlay",
+      off: showFlip && showAuto ? "Off" : "Overlay",
       mask: "Mask",
       tracker: "Tracker",
       phase: "Phase",
-      peaking: "Peaking",
+      peaking: showFlip && showAuto ? "Peak" : "Peaking",
       curve: "Curve",
     }[state.overlay] || ovShort;
-  dom.lblOverlay.textContent = phone
-    ? narrowPhone
-      ? ovCompact
-      : state.overlay === "off"
-        ? "Overlay"
-        : ovShort
-    : `Overlay: ${ovShort}`;
+  setText(
+    dom.lblOverlay,
+    phone
+      ? narrowPhone
+        ? ovCompact
+        : state.overlay === "off"
+          ? "Overlay"
+          : ovShort
+      : `Overlay: ${ovShort}`
+  );
 
-  dom.btnTracking.setAttribute("aria-pressed", String(state.modeIdx === 3));
-  dom.btnAuto.hidden = !(tapActive || afLocked);
+  if (dom.lblTracking) {
+    setText(dom.lblTracking, narrowPhone && showFlip && showAuto ? "Track" : "Tracking");
+  }
+  setAttr(dom.btnTracking, "aria-pressed", String(state.modeIdx === 3));
+  setHidden(dom.btnAuto, !showAuto);
+  const grainTier = ev >= 5.5 ? "off" : ev >= 2.2 ? "low" : ev >= -1.0 ? "mid" : "high";
+  if (dom.shell.dataset.grain !== grainTier) dom.shell.dataset.grain = grainTier;
+  syncCameraFlipControl();
   syncViewfinderHuds(t);
 
   if (OVERLAY_META[state.overlay].legend) {
-    dom.legend.textContent = OVERLAY_META[state.overlay].legend;
-    dom.legend.hidden = false;
+    setText(dom.legend, OVERLAY_META[state.overlay].legend);
+    setHidden(dom.legend, false);
   } else {
-    dom.legend.hidden = true;
+    setHidden(dom.legend, true);
   }
 
   const bOff = TELEM_GLOBAL + TELEM_SYS;
   const prov = Math.round(t[bOff + 27]);
-  dom.lblShiftProv.textContent = SHIFT_PROV_NAMES[prov] || "Off";
+  setText(dom.lblShiftProv, SHIFT_PROV_NAMES[prov] || "Off");
 
   if (state.openPopover === "exposure") {
     const nearM = fmtDist(t[bOff + 15]);
@@ -2775,7 +3446,9 @@ function describeWhy(t, sOff) {
     return `Locked sharply on ${tkind.toLowerCase()} at ${focus}${timeStr} using ${src}${ignStr}.`;
   }
   if (code === 3) {
-    return `False green lock at ${focus} while the ${targetLayer} sits at ${targetM} (${fmtPct(t[sOff + 3])} sharp).`;
+    return state.customMediaKind
+      ? `Focus missed at ${focus} on live camera frame.`
+      : `False green lock at ${focus} while the ${targetLayer} sits at ${targetM} (${fmtPct(t[sOff + 3])} sharp).`;
   }
   const unfocusable = (Math.round(t[39]) & 16) !== 0;
   if (code === 4 || (code === 5 && unfocusable && state.modeIdx !== 2)) {
@@ -2785,7 +3458,9 @@ function describeWhy(t, sOff) {
   }
   if (code === 5) {
     const stStr = settleMs > 0 ? ` in ${fmtMs(settleMs)}` : "";
-    return `Snap focus settled at ${focus}${stStr} (${fmtPct(t[sOff + 3])} sharp on ${targetLayer}).`;
+    return state.customMediaKind
+      ? `Snap focus settled at ${focus}${stStr}.`
+      : `Snap focus settled at ${focus}${stStr} (${fmtPct(t[sOff + 3])} sharp on ${targetLayer}).`;
   }
   if (code === 6) {
     return `Holding subject trajectory at ${focus} across foreground occlusion.`;
@@ -2945,21 +3620,25 @@ function renderInspectTab(t) {
     );
   }
 
+  rows.push(["Focused distance", fmtDist(t[aOff]), fmtDist(t[bOff]), 0]);
+  if (!state.customMediaKind) {
+    rows.push(
+      ["Target distance", fmtDist(t[45]), fmtDist(t[45]), 0],
+      [
+        "Target sharpness",
+        fmtPct(t[aOff + 3]),
+        fmtPct(t[bOff + 3]),
+        t[bOff + 3] > t[aOff + 3] + 1 ? 1 : t[aOff + 3] > t[bOff + 3] + 1 ? -1 : 0,
+      ],
+      [
+        "Blur circle",
+        `${t[aOff + 4].toFixed(1)} µm`,
+        `${t[bOff + 4].toFixed(1)} µm`,
+        t[bOff + 4] + 0.5 < t[aOff + 4] ? 1 : t[aOff + 4] + 0.5 < t[bOff + 4] ? -1 : 0,
+      ]
+    );
+  }
   rows.push(
-    ["Focused distance", fmtDist(t[aOff]), fmtDist(t[bOff]), 0],
-    ["Target distance", fmtDist(t[45]), fmtDist(t[45]), 0],
-    [
-      "Target sharpness",
-      fmtPct(t[aOff + 3]),
-      fmtPct(t[bOff + 3]),
-      t[bOff + 3] > t[aOff + 3] + 1 ? 1 : t[aOff + 3] > t[bOff + 3] + 1 ? -1 : 0,
-    ],
-    [
-      "Blur circle",
-      `${t[aOff + 4].toFixed(1)} µm`,
-      `${t[bOff + 4].toFixed(1)} µm`,
-      t[bOff + 4] + 0.5 < t[aOff + 4] ? 1 : t[aOff + 4] + 0.5 < t[bOff + 4] ? -1 : 0,
-    ],
     [
       "Sharp depth zone",
       `${fmtDist(t[aOff + 15])}–${fmtDist(t[aOff + 16])}`,
@@ -3134,17 +3813,19 @@ function renderDofRuler(t, aOff, bOff) {
   drawTrack(yA, "A", aOff, pal.aBand, pal.a);
   drawTrack(yB, "B", bOff, pal.bBand, pal.b);
 
-  const xt = xOf(t[45]);
-  const dr = Math.max(4, 4.5 * dpr);
-  ctx.fillStyle = pal.ok;
-  for (const y of [yA, yB]) {
-    ctx.beginPath();
-    ctx.moveTo(xt, y - dr);
-    ctx.lineTo(xt + dr * 0.9, y);
-    ctx.lineTo(xt, y + dr);
-    ctx.lineTo(xt - dr * 0.9, y);
-    ctx.closePath();
-    ctx.fill();
+  if (!state.customMediaKind) {
+    const xt = xOf(t[45]);
+    const dr = Math.max(4, 4.5 * dpr);
+    ctx.fillStyle = pal.ok;
+    for (const y of [yA, yB]) {
+      ctx.beginPath();
+      ctx.moveTo(xt, y - dr);
+      ctx.lineTo(xt + dr * 0.9, y);
+      ctx.lineTo(xt, y + dr);
+      ctx.lineTo(xt - dr * 0.9, y);
+      ctx.closePath();
+      ctx.fill();
+    }
   }
 
   ctx.font = `500 ${cssFontPx(12, dpr)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
@@ -3309,6 +3990,44 @@ function buildCameraList() {
 
 function buildSceneList() {
   dom.sceneList.replaceChildren();
+
+  // Prominent top-of-menu Live Camera option (100% on-device main/rear default + selfie rotate).
+  const liveGroup = document.createElement("div");
+  liveGroup.className = "list-group";
+  liveGroup.setAttribute("role", "group");
+  liveGroup.setAttribute("aria-labelledby", "scene-group-live");
+
+  const liveHead = document.createElement("div");
+  liveHead.className = "vendor-heading";
+  liveHead.id = "scene-group-live";
+  liveHead.setAttribute("role", "presentation");
+  liveHead.textContent = "Live Camera";
+  liveGroup.append(liveHead);
+
+  const liveBtn = document.createElement("button");
+  liveBtn.type = "button";
+  liveBtn.className = "scene-item";
+  liveBtn.setAttribute("role", "option");
+  liveBtn.dataset.sceneLive = "1";
+  liveBtn.setAttribute("aria-selected", String(state.customMediaKind === "webcam"));
+
+  const liveName = document.createElement("span");
+  liveName.className = "item-name";
+  liveName.textContent = "Live Camera";
+  const liveSub = document.createElement("span");
+  liveSub.className = "item-sub";
+  liveSub.textContent = "On-device main camera with selfie flip when available (never uploaded)";
+  liveBtn.append(liveName, liveSub);
+  liveBtn.addEventListener("click", () => {
+    if (state.customMediaKind === "webcam") {
+      closePopovers();
+      return;
+    }
+    startLiveCamera("environment", { silentFallback: false, closeOnOpen: true });
+  });
+  liveGroup.append(liveBtn);
+  dom.sceneList.append(liveGroup);
+
   let scGrpIdx = 0;
   for (const grp of SCENE_GROUPS) {
     const groupEl = document.createElement("div");
@@ -3332,7 +4051,10 @@ function buildSceneList() {
       btn.className = "scene-item";
       btn.setAttribute("role", "option");
       btn.dataset.sceneIdx = String(sc.idx);
-      btn.setAttribute("aria-selected", String(sc.idx === state.sceneIdx));
+      btn.setAttribute(
+        "aria-selected",
+        String(state.customMediaKind === null && sc.idx === state.sceneIdx)
+      );
 
       const nm = document.createElement("span");
       nm.className = "item-name";
@@ -3380,20 +4102,28 @@ function syncSceneControls() {
   const t = telemView();
   state.obstacleBits = Math.round(t[30]);
   state.patternIdx = Math.round(t[41]);
-  for (const el of dom.sceneList.querySelectorAll("[data-scene-idx]")) {
-    el.setAttribute("aria-selected", String(Number(el.dataset.sceneIdx) === state.sceneIdx));
+  const isLive = state.customMediaKind === "webcam";
+  const isSim = state.customMediaKind === null;
+  for (const el of dom.sceneList.querySelectorAll("[data-scene-live]")) {
+    el.setAttribute("aria-selected", String(isLive));
   }
-  dom.patternBlock.hidden = state.sceneIdx !== 7 || state.customMediaKind !== null;
+  for (const el of dom.sceneList.querySelectorAll("[data-scene-idx]")) {
+    el.setAttribute(
+      "aria-selected",
+      String(isSim && Number(el.dataset.sceneIdx) === state.sceneIdx)
+    );
+  }
+  dom.patternBlock.hidden = state.sceneIdx !== 7 || !isSim;
   for (const btn of dom.patternBlock.querySelectorAll("[data-pattern]")) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.pattern) === state.patternIdx));
   }
-  dom.chipObsPole.hidden = state.sceneIdx !== 4 && state.sceneIdx !== 8;
+  dom.chipObsPole.hidden = !isSim || (state.sceneIdx !== 4 && state.sceneIdx !== 8);
   dom.chipObsPole.textContent = state.sceneIdx === 8 ? "Stone Pillar" : "Passing Pole";
   for (const btn of dom.popScene.querySelectorAll("[data-obs]")) {
     const bit = Number(btn.dataset.obs);
     btn.setAttribute("aria-pressed", String((state.obstacleBits & bit) !== 0));
   }
-  dom.btnClearMedia.hidden = state.customMediaKind === null;
+  dom.btnClearMedia.hidden = isSim;
 }
 
 function selectCamera(idx) {
@@ -3420,7 +4150,11 @@ function selectCamera(idx) {
 
 function selectScene(idx, forcedMode = null) {
   cancelBatchIfRunning();
+  const hadCustom = state.customMediaKind !== null;
   stopCustomMedia(false);
+  if (hadCustom && state.wasm) {
+    state.wasm.lab_clear_custom_rgb();
+  }
   state.sceneIdx = clamp(idx, 0, SCENES.length - 1);
   state.lightOverride = null;
   state.panX = 0;
@@ -3441,6 +4175,7 @@ function selectScene(idx, forcedMode = null) {
     applyFocusMode(nextMode);
   }
   state.timeline.length = 0;
+  invalidateRenderCaches();
   syncSceneControls();
   renderViewfinders();
 }
@@ -3541,18 +4276,78 @@ function setOverlay(key) {
   renderViewfinders();
 }
 
+function syncViewControls() {
+  const mode = state.viewMode;
+  const sideUpper = state.singleSide === "a" ? "A" : "B";
+  const otherUpper = state.singleSide === "a" ? "B" : "A";
+  for (const btn of dom.drawer.querySelectorAll("[data-view-mode]")) {
+    setAttr(btn, "aria-pressed", String(btn.dataset.viewMode === mode));
+  }
+  for (const btn of dom.drawer.querySelectorAll("[data-single-side]")) {
+    setAttr(btn, "aria-pressed", String(btn.dataset.singleSide === state.singleSide));
+  }
+  if (dom.topViewGroup) {
+    for (const btn of dom.topViewGroup.querySelectorAll("[data-top-view]")) {
+      setAttr(btn, "aria-pressed", String(btn.dataset.topView === mode));
+    }
+  }
+  if (dom.btnTopSingle) {
+    setText(dom.btnTopSingle, mode === "single" ? `Single ${sideUpper}` : "Single");
+    setAttr(
+      dom.btnTopSingle,
+      "aria-label",
+      mode === "single"
+        ? `Single viewfinder: System ${sideUpper}. Click to switch to System ${otherUpper}`
+        : `Single viewfinder: System ${sideUpper} (shortcut V)`
+    );
+  }
+  if (dom.btnViewCycle && dom.lblViewCycle) {
+    const cycleWord = mode === "dual" ? "A|B" : mode === "split" ? "Split" : `Single`;
+    const cycleDesc =
+      mode === "dual"
+        ? "A and B side by side"
+        : mode === "split"
+          ? "Split curtain"
+          : `Single System ${sideUpper}`;
+    setText(dom.lblViewCycle, cycleWord);
+    setAttr(
+      dom.btnViewCycle,
+      "aria-label",
+      `Viewfinder layout: ${cycleDesc}. Tap to switch A|B, Split, or Single`
+    );
+  }
+}
+
+function setSingleSide(side) {
+  if (side !== "a" && side !== "b") return;
+  state.singleSide = side;
+  syncViewControls();
+  renderViewfinders();
+}
+
 function setViewMode(mode, byUser = true) {
   if (!["dual", "split", "single"].includes(mode)) return;
+  const changed = state.viewMode !== mode;
   state.viewMode = mode;
   if (byUser) state.userPickedView = true;
   dom.shell.dataset.view = mode;
   dom.dualGrid.hidden = mode !== "dual";
   dom.singleWrap.hidden = mode === "dual";
   dom.singleSideRow.hidden = mode !== "single";
-  for (const btn of dom.drawer.querySelectorAll("[data-view-mode]")) {
-    btn.setAttribute("aria-pressed", String(btn.dataset.viewMode === mode));
+  if (dom.vfSplit) {
+    setAttr(dom.vfSplit, "role", mode === "single" ? "img" : "slider");
   }
+  if (changed) {
+    invalidateCanvasGeom();
+  }
+  syncViewControls();
   renderViewfinders();
+}
+
+function cycleViewMode() {
+  const order = window.innerWidth <= 600 ? ["split", "dual", "single"] : ["dual", "split", "single"];
+  const idx = order.indexOf(state.viewMode);
+  setViewMode(order[(idx + 1) % order.length], true);
 }
 
 function syncBTogglesFromPreset(presetIdx) {
@@ -3675,20 +4470,24 @@ function openCaptureLoupe() {
   const rh = 720;
   renderOpticalScene(sceneBufA, rw, rh, t, aOff);
   renderOpticalScene(sceneBufB, rw, rh, t, bOff);
+  invalidateRenderCaches();
 
-  const tx = clamp(t[43], 0.08, 0.92);
-  const ty = clamp(t[44], 0.08, 0.92);
+  const xf = stageTransform(rw, rh, Math.round(t[40]));
+  const tx = clamp(t[43], 0.04, 0.96);
+  const ty = clamp(t[44], 0.04, 0.96);
+  const targetPxX = clamp(xf.ox + tx * xf.sw, 0, rw);
+  const targetPxY = clamp(xf.oy + ty * xf.sh, 0, rh);
   const cropW = Math.round(rw * 0.24);
   const cropH = Math.round(rh * 0.24);
-  const sx = Math.round(clamp(tx * rw - cropW * 0.5, 0, rw - cropW));
-  const sy = Math.round(clamp(ty * rh - cropH * 0.5, 0, rh - cropH));
+  const sx = Math.round(clamp(targetPxX - cropW * 0.5, 0, rw - cropW));
+  const sy = Math.round(clamp(targetPxY - cropH * 0.5, 0, rh - cropH));
 
   const drawCrop = (dst, src, sOff) => {
     const ctx = dst.getContext("2d");
     ctx.clearRect(0, 0, dst.width, dst.height);
     ctx.drawImage(src, sx, sy, cropW, cropH, 0, 0, dst.width, dst.height);
-    const cx = clamp(((tx * rw - sx) / cropW) * dst.width, 16, dst.width - 16);
-    const cy = clamp(((ty * rh - sy) / cropH) * dst.height, 16, dst.height - 16);
+    const cx = clamp(((targetPxX - sx) / cropW) * dst.width, 16, dst.width - 16);
+    const cy = clamp(((targetPxY - sy) / cropH) * dst.height, 16, dst.height - 16);
     const bi = badgeInfo(t, sOff);
     ctx.strokeStyle = "rgba(0,0,0,0.55)";
     ctx.lineWidth = 3;
@@ -3711,14 +4510,31 @@ function openCaptureLoupe() {
   const nameB = PRESET_SHORT[state.presetB] || "System B";
   const latA = `ID ${fmtMs(t[aOff + 106])} · Settle ${fmtMs(t[aOff + 107])}`;
   const latB = `ID ${fmtMs(t[bOff + 106])} · Settle ${fmtMs(t[bOff + 107])}`;
-  dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
-  dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
+  if (state.customMediaKind) {
+    dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])}`;
+    dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])}`;
+  } else {
+    dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
+    dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
+  }
 
   const tapped = t[42] > 0.5;
-  const layer = LAYER_NAMES[Math.round(t[46])] || "target";
-  dom.loupeSub.textContent = tapped
-    ? `Magnified 1:1 crop at your tapped ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`
-    : `Magnified 1:1 crop at the ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`;
+  if (state.customMediaKind) {
+    const srcWord =
+      state.customMediaKind === "webcam"
+        ? state.cameraFacing === "user"
+          ? "live selfie camera"
+          : "live main camera"
+        : "your photo";
+    dom.loupeSub.textContent = tapped
+      ? `Magnified 1:1 crop at your tapped point on ${srcWord} at ${fmtF(t[1])}.`
+      : `Magnified 1:1 crop at the active focus point on ${srcWord} at ${fmtF(t[1])}.`;
+  } else {
+    const layer = LAYER_NAMES[Math.round(t[46])] || "target";
+    dom.loupeSub.textContent = tapped
+      ? `Magnified 1:1 crop at your tapped ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`
+      : `Magnified 1:1 crop at the ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`;
+  }
 
   closePopovers();
   state.loupeOpen = true;
@@ -3744,34 +4560,41 @@ function triggerFullShutter() {
   openCaptureLoupe();
 }
 
-// ---- Viewfinder touch / mouse gesture controller ----
+// ---- Viewfinder touch / mouse gesture controller (zero-reflow pointer-captured split scrub) ----
 function attachViewfinderGestures(canvas, isSplitCanvas) {
   let g = null;
+  let lastHover = false;
 
-  const isNearSplitHandle = (rect, clientX, clientY) => {
+  const isNearSplitHandle = (geom, clientX, clientY) => {
     if (!isSplitCanvas || state.viewMode !== "split") return false;
-    const x = clientX - rect.left;
-    const y = clientY - rect.top;
-    const sx = state.splitRatio * rect.width;
-    const sy = rect.height * 0.54;
-    return Math.hypot(x - sx, y - sy) <= SPLIT_GRAB_PX || (Math.abs(x - sx) <= 14 && y > 44);
+    const x = clientX - geom.left;
+    const y = clientY - geom.top;
+    const sx = state.splitRatio * geom.cssW;
+    const sy = geom.cssH * 0.54;
+    // >= 56x56 px circular handle hit target + slim curtain line (away from top pills), keeping
+    // tap-to-focus effortless anywhere else in the viewfinder.
+    return Math.hypot(x - sx, y - sy) <= SPLIT_GRAB_PX || (Math.abs(x - sx) <= 12 && y > 44);
   };
 
   canvas.addEventListener("pointermove", (e) => {
     if (!g) {
-      if (isSplitCanvas) {
-        const rect = canvas.getBoundingClientRect();
-        canvas.classList.toggle("is-split-hover", isNearSplitHandle(rect, e.clientX, e.clientY));
+      if (isSplitCanvas && state.viewMode === "split") {
+        const geom = syncCanvasSize(canvas);
+        const near = isNearSplitHandle(geom, e.clientX, e.clientY);
+        if (near !== lastHover) {
+          lastHover = near;
+          canvas.classList.toggle("is-split-hover", near);
+        }
       }
       return;
     }
     if (e.pointerId !== g.id) return;
-    const rect = canvas.getBoundingClientRect();
+    const geom = g.geom;
 
     if (g.mode === "split") {
-      state.splitRatio = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0.1, 0.9);
-      canvas.setAttribute("aria-valuenow", String(Math.round(state.splitRatio * 100)));
-      renderViewfinders();
+      // Pure sub-pixel-continuous cached-buffer composite: 0 getBoundingClientRect(), 0 blur/scene redraw.
+      const nextRatio = (e.clientX - geom.left - g.grabOffsetX) / Math.max(1, geom.cssW);
+      updateSplitRatio(canvas, nextRatio);
       return;
     }
 
@@ -3780,10 +4603,11 @@ function attachViewfinderGestures(canvas, isSplitCanvas) {
     if (g.mode === "pending" && Math.hypot(dx, dy) >= TAP_SLOP_PX) {
       clearTimeout(g.holdTimer);
       g.mode = "pan";
+      state.panning = true;
       canvas.classList.add("is-panning");
     }
     if (g.mode === "pan") {
-      const xf = stageTransform(rect.width, rect.height, state.sceneIdx);
+      const xf = stageTransform(geom.cssW, geom.cssH, state.sceneIdx);
       state.panX = clamp(g.basePanX + dx / Math.max(120, xf.sw), -0.35, 0.35);
       state.panY = clamp(g.basePanY + dy / Math.max(120, xf.sh), -0.3, 0.3);
       state.wasm.lab_set_pan(state.panX, state.panY);
@@ -3794,23 +4618,36 @@ function attachViewfinderGestures(canvas, isSplitCanvas) {
   canvas.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     if (state.openPopover) closePopovers();
-    const rect = canvas.getBoundingClientRect();
-    const mode = isNearSplitHandle(rect, e.clientX, e.clientY) ? "split" : "pending";
+    // Refresh & cache exact canvas geometry once on pointerdown (zero layout queries during drag).
+    const geom = measureCanvasGeom(canvas);
+    const mode = isNearSplitHandle(geom, e.clientX, e.clientY) ? "split" : "pending";
     try {
       canvas.setPointerCapture(e.pointerId);
     } catch {
       // Synthetic pointer events may omit active pointer capture.
     }
+    const handleClientX = geom.left + state.splitRatio * geom.cssW;
+    const grabOffsetX =
+      mode === "split" && Math.abs(e.clientX - handleClientX) <= SPLIT_GRAB_PX
+        ? (e.clientX - handleClientX) * 0.15
+        : 0;
     const gesture = {
       id: e.pointerId,
       mode,
+      geom,
+      grabOffsetX,
       startX: e.clientX,
       startY: e.clientY,
       basePanX: state.panX,
       basePanY: state.panY,
       holdTimer: 0,
     };
-    if (mode === "pending") {
+    if (mode === "split") {
+      e.preventDefault();
+      state.splitDragging = true;
+      canvas.classList.add("is-split-dragging");
+      compositeSplitCurtain(canvas);
+    } else {
       gesture.holdTimer = window.setTimeout(() => {
         if (g === gesture && gesture.mode === "pending") {
           gesture.mode = "locked";
@@ -3828,12 +4665,33 @@ function attachViewfinderGestures(canvas, isSplitCanvas) {
     clearTimeout(g.holdTimer);
     const done = g;
     g = null;
+    try {
+      if (canvas.hasPointerCapture?.(e.pointerId)) {
+        canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic pointer release.
+    }
+    if (done.mode === "pan") {
+      state.panning = false;
+      canvas.classList.remove("is-panning");
+      return;
+    }
     canvas.classList.remove("is-panning");
+    if (done.mode === "split") {
+      state.splitDragging = false;
+      canvas.classList.remove("is-split-dragging");
+      const near = !cancelled && isNearSplitHandle(done.geom, e.clientX, e.clientY);
+      lastHover = near;
+      canvas.classList.toggle("is-split-hover", near);
+      compositeSplitCurtain(canvas);
+      return;
+    }
     if (cancelled || done.mode !== "pending") return;
 
     const now = performance.now();
-    const rect = canvas.getBoundingClientRect();
-    if (rect.width < 10 || rect.height < 10) return;
+    const geom = done.geom;
+    if (geom.cssW < 10 || geom.cssH < 10) return;
 
     if (
       now - state.lastTapTime <= DOUBLE_TAP_MS &&
@@ -3846,10 +4704,11 @@ function attachViewfinderGestures(canvas, isSplitCanvas) {
 
     state.lastTapTime = now;
     state.lastTapClient = [e.clientX, e.clientY];
-    // Exact analytical inverse of isotropic `stageTransform()` so touch maps 1:1 to tapped pixel.
-    const xf = stageTransform(rect.width, rect.height, state.sceneIdx);
-    const nx = clamp((e.clientX - rect.left - xf.ox) / xf.sw, 0.02, 0.98);
-    const ny = clamp((e.clientY - rect.top - xf.oy) / xf.sh, 0.02, 0.98);
+    // Exact analytical inverse of isotropic `stageTransform()` so touch maps 1:1 to tapped pixel
+    // (including mirrored selfie camera, since mirroring is baked into `customSourceCanvas`).
+    const xf = stageTransform(geom.cssW, geom.cssH, state.sceneIdx);
+    const nx = clamp((e.clientX - geom.left - xf.ox) / xf.sw, 0.02, 0.98);
+    const ny = clamp((e.clientY - geom.top - xf.oy) / xf.sh, 0.02, 0.98);
     state.tapPulseMs = now;
     state.wasm.lab_tap_focus(nx, ny);
     if (!state.playing) {
@@ -3860,20 +4719,25 @@ function attachViewfinderGestures(canvas, isSplitCanvas) {
 
   canvas.addEventListener("pointerup", (e) => finishPointer(e, false));
   canvas.addEventListener("pointercancel", (e) => finishPointer(e, true));
-
   if (isSplitCanvas) {
+    canvas.addEventListener("pointerleave", () => {
+      if (!g && lastHover) {
+        lastHover = false;
+        canvas.classList.remove("is-split-hover");
+      }
+    });
     canvas.addEventListener("keydown", (e) => {
       if (state.viewMode !== "split") return;
       if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
         e.preventDefault();
-        const step = e.shiftKey ? 0.1 : 0.04;
-        state.splitRatio = clamp(
-          state.splitRatio + (e.key === "ArrowRight" ? step : -step),
-          0.1,
-          0.9
-        );
-        canvas.setAttribute("aria-valuenow", String(Math.round(state.splitRatio * 100)));
-        renderViewfinders();
+        const step = e.shiftKey ? 0.1 : 0.02;
+        updateSplitRatio(canvas, state.splitRatio + (e.key === "ArrowRight" ? step : -step));
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        updateSplitRatio(canvas, 0.1);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        updateSplitRatio(canvas, 0.9);
       }
     });
   }
@@ -4064,20 +4928,371 @@ function renderBatchReport(rep) {
   );
 }
 
-// ---- 100%-local custom photo & live camera feed ----
-function pushSourceToEngine(sourceEl, sw, sh) {
-  resampleCtx.clearRect(0, 0, LV_W, LV_H);
-  resampleCtx.drawImage(sourceEl, 0, 0, sw, sh, 0, 0, LV_W, LV_H);
+// ---- 100%-local custom photo & live camera feed (main/rear default + selfie rotate) ----
+function pushSourceToEngine() {
+  if (!state.customSourceCanvas) return;
+  resampleCtx.setTransform(1, 0, 0, 1, 0, 0);
+  drawCustomSource(resampleCtx, 0, 0, LV_W, LV_H);
   const rgba = resampleCtx.getImageData(0, 0, LV_W, LV_H).data;
-  const rgb = new Uint8Array(LV_BYTES);
   for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
-    rgb[j] = rgba[i];
-    rgb[j + 1] = rgba[i + 1];
-    rgb[j + 2] = rgba[i + 2];
+    lvRgbBuf[j] = rgba[i];
+    lvRgbBuf[j + 1] = rgba[i + 1];
+    lvRgbBuf[j + 2] = rgba[i + 2];
   }
-  if (uploadBytes(rgb)) {
+  if (uploadBytes(lvRgbBuf)) {
     state.wasm.lab_set_custom_rgb(LV_BYTES);
   }
+}
+
+function stopStreamTracks(stream) {
+  if (!stream) return;
+  for (const track of stream.getTracks()) {
+    try {
+      track.stop();
+    } catch {
+      // Ignore already-stopped tracks.
+    }
+  }
+}
+
+function syncCameraFlipControl() {
+  const show = state.customMediaKind === "webcam" && state.canRotateCamera;
+  if (dom.shell) {
+    const nextFlag = show ? "on" : "off";
+    if (dom.shell.dataset.camFlip !== nextFlag) dom.shell.dataset.camFlip = nextFlag;
+  }
+  if (!dom.btnCamFlip) return;
+  setHidden(dom.btnCamFlip, !show);
+  const facing = state.cameraFacing === "user" ? "user" : "environment";
+  setAttr(dom.btnCamFlip, "data-facing", facing);
+  const label = facing === "user" ? "Switch to main camera" : "Switch to selfie camera";
+  setAttr(dom.btnCamFlip, "aria-label", label);
+  setAttr(dom.btnCamFlip, "title", label);
+}
+
+function inferTrackFacing(track, requestedFacing) {
+  const settings = typeof track?.getSettings === "function" ? track.getSettings() : {};
+  const fm = typeof settings?.facingMode === "string" ? settings.facingMode.toLowerCase() : "";
+  if (fm === "environment") return "environment";
+  if (fm === "user") return "user";
+  const label = String(track?.label || "");
+  if (
+    /\b(front|selfie|facetime|truedepth|user)\b/i.test(label) &&
+    !/\b(back|rear|environment|world)\b/i.test(label)
+  ) {
+    return "user";
+  }
+  if (/\b(back|rear|environment|world|main)\b/i.test(label)) {
+    return "environment";
+  }
+  return requestedFacing === "user" ? "user" : "environment";
+}
+
+async function refreshCameraRotationSupport(stream, activeFacing) {
+  const track = stream?.getVideoTracks?.()?.[0] || null;
+  const settings = typeof track?.getSettings === "function" ? track.getSettings() : {};
+  const caps = typeof track?.getCapabilities === "function" ? track.getCapabilities() : {};
+  const activeId = typeof settings?.deviceId === "string" ? settings.deviceId : "";
+
+  let videoInputs = [];
+  if (navigator.mediaDevices?.enumerateDevices) {
+    try {
+      const all = await navigator.mediaDevices.enumerateDevices();
+      const seen = new Set();
+      for (const dev of all || []) {
+        if (!dev || dev.kind !== "videoinput") continue;
+        const key = dev.deviceId ? `id:${dev.deviceId}` : `idx:${videoInputs.length}:${dev.label || ""}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        videoInputs.push({
+          deviceId: dev.deviceId || "",
+          label: dev.label || "",
+        });
+      }
+    } catch {
+      videoInputs = [];
+    }
+  }
+
+  const opposite = activeFacing === "user" ? "environment" : "user";
+  const capModes = Array.isArray(caps?.facingMode)
+    ? caps.facingMode.map((m) => String(m).toLowerCase())
+    : [];
+  const hasOppositeCap =
+    capModes.includes(opposite) ||
+    (capModes.includes("environment") && capModes.includes("user"));
+  const hasMultipleDevices = videoInputs.length >= 2;
+
+  return {
+    activeId,
+    videoInputs,
+    canRotate: hasMultipleDevices || hasOppositeCap,
+  };
+}
+
+function pickAlternateDeviceId(devices, prevDeviceId, targetFacing) {
+  if (!Array.isArray(devices) || devices.length < 2) return "";
+  const candidates = devices.filter((d) => d.deviceId && d.deviceId !== prevDeviceId);
+  if (candidates.length === 0) return "";
+  const wantRe =
+    targetFacing === "user"
+      ? /\b(front|selfie|facetime|truedepth|user)\b/i
+      : /\b(back|rear|environment|world|main|wide)\b/i;
+  const matched = candidates.find((d) => wantRe.test(d.label || ""));
+  return (matched || candidates[0]).deviceId;
+}
+
+async function waitForVideoReady(video, timeoutMs = 1500) {
+  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) return;
+  await new Promise((resolve) => {
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.removeEventListener("loadeddata", done);
+      video.removeEventListener("loadedmetadata", onMeta);
+      resolve();
+    };
+    const onMeta = () => {
+      if (video.videoWidth > 0 && video.videoHeight > 0 && video.readyState >= 2) done();
+    };
+    const timer = window.setTimeout(done, timeoutMs);
+    video.addEventListener("loadeddata", done, { once: true });
+    video.addEventListener("loadedmetadata", onMeta);
+  });
+}
+
+function syncWebcamFrame(now, force = false) {
+  const video = dom.webcamVideo;
+  if (!video || video.readyState < 2) return false;
+  const rawW = video.videoWidth || 640;
+  const rawH = video.videoHeight || 480;
+  if (rawW < 2 || rawH < 2) return false;
+
+  const dimsChanged = state.customSourceW !== rawW || state.customSourceH !== rawH;
+  const vt = video.currentTime;
+  if (
+    !force &&
+    !dimsChanged &&
+    Number.isFinite(vt) &&
+    vt > 0 &&
+    vt === state.lastWebcamVideoTime
+  ) {
+    return false;
+  }
+  state.customSourceCanvas = video;
+  state.customSourceW = rawW;
+  state.customSourceH = rawH;
+  state.lastWebcamVideoTime = Number.isFinite(vt) ? vt : -1;
+  state.customFrameSeq = (state.customFrameSeq + 1) | 0;
+
+  if (force || dimsChanged || now - state.lastWebcamIngestMs >= 32) {
+    state.lastWebcamIngestMs = now;
+    pushSourceToEngine();
+  }
+  return true;
+}
+
+async function openCameraStreamForFacing(targetFacing, isSwitch, prevDeviceId, prevDevices, reqGen) {
+  const md = navigator.mediaDevices;
+  const sizeIdeal = { width: { ideal: 1280 }, height: { ideal: 960 } };
+  const attempts = [];
+  if (isSwitch) {
+    attempts.push({ video: { facingMode: { exact: targetFacing }, ...sizeIdeal }, audio: false });
+    const altId = pickAlternateDeviceId(prevDevices, prevDeviceId, targetFacing);
+    if (altId) {
+      attempts.push({ video: { deviceId: { exact: altId }, ...sizeIdeal }, audio: false });
+    }
+    attempts.push({ video: { facingMode: { ideal: targetFacing }, ...sizeIdeal }, audio: false });
+  } else {
+    attempts.push({ video: { facingMode: { ideal: targetFacing }, ...sizeIdeal }, audio: false });
+    attempts.push({ video: true, audio: false });
+  }
+
+  let lastErr = null;
+  for (const constraints of attempts) {
+    if (reqGen !== state.cameraReqGen) return null;
+    try {
+      const stream = await md.getUserMedia(constraints);
+      if (reqGen !== state.cameraReqGen) {
+        stopStreamTracks(stream);
+        return null;
+      }
+      return stream;
+    } catch (err) {
+      lastErr = err;
+      // Do not retry if the user explicitly denied camera permission.
+      const name = String(err?.name || "");
+      if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
+        break;
+      }
+    }
+  }
+  throw lastErr || new Error("Camera unavailable");
+}
+
+async function startLiveCamera(
+  requestedFacing = "environment",
+  { silentFallback = false, isSwitch = false, closeOnOpen = false } = {}
+) {
+  const targetFacing = requestedFacing === "user" ? "user" : "environment";
+  if (!navigator.mediaDevices?.getUserMedia) {
+    if (!silentFallback) {
+      dom.mediaStatus.textContent = "Live camera is unavailable in this browser.";
+      dom.mediaStatus.hidden = false;
+    }
+    return false;
+  }
+
+  const prevDeviceId = state.activeDeviceId;
+  const prevFacing = state.cameraFacing;
+  const prevDevices = state.videoDevices;
+  const wasWebcam = state.customMediaKind === "webcam";
+  const reqGen = ++state.cameraReqGen;
+
+  // Release any previous camera tracks before requesting a new stream (required on iOS Safari
+  // when flipping between main and selfie cameras).
+  if (state.webcamStream) {
+    stopStreamTracks(state.webcamStream);
+    state.webcamStream = null;
+  }
+  dom.webcamVideo.srcObject = null;
+
+  let stream = null;
+  try {
+    stream = await openCameraStreamForFacing(
+      targetFacing,
+      isSwitch,
+      prevDeviceId,
+      prevDevices,
+      reqGen
+    );
+    if (!stream || reqGen !== state.cameraReqGen) {
+      stopStreamTracks(stream);
+      return false;
+    }
+
+    const track = stream.getVideoTracks()[0] || null;
+    if (!track) {
+      stopStreamTracks(stream);
+      throw new Error("No video track");
+    }
+    const resolvedFacing = inferTrackFacing(track, targetFacing);
+
+    dom.webcamVideo.muted = true;
+    dom.webcamVideo.srcObject = stream;
+    try {
+      await dom.webcamVideo.play();
+    } catch {
+      // Autoplay on muted playsinline video may already be running.
+    }
+    if (reqGen !== state.cameraReqGen) {
+      stopStreamTracks(stream);
+      return false;
+    }
+    await waitForVideoReady(dom.webcamVideo);
+    if (reqGen !== state.cameraReqGen) {
+      stopStreamTracks(stream);
+      return false;
+    }
+
+    const rot = await refreshCameraRotationSupport(stream, resolvedFacing);
+    if (reqGen !== state.cameraReqGen) {
+      stopStreamTracks(stream);
+      return false;
+    }
+
+    cancelBatchIfRunning();
+    state.webcamStream = stream;
+    state.cameraFacing = resolvedFacing;
+    state.activeDeviceId = rot.activeId;
+    state.videoDevices = rot.videoInputs;
+    state.canRotateCamera = rot.canRotate;
+    state.lastWebcamVideoTime = -1;
+    state.lastWebcamIngestMs = -1e9;
+    state.customSourceCanvas = dom.webcamVideo;
+    state.customSourceW = dom.webcamVideo.videoWidth || 640;
+    state.customSourceH = dom.webcamVideo.videoHeight || 480;
+    state.customMediaKind = "webcam";
+    state.panX = 0;
+    state.panY = 0;
+    state.lightOverride = null;
+
+    // Stage a stationary planar depth base so live camera focus reflects real camera RGB pixels
+    // & touch targets without phantom synthetic sprint motion, while keeping `state.sceneIdx`
+    // ready for instant return to built-in scenes.
+    if (state.wasm) {
+      state.wasm.lab_set_scene(LIVE_CAMERA_BACKING_SCENE);
+      state.wasm.lab_set_shooting_mode(state.modeIdx);
+      state.wasm.lab_set_af_lock(0);
+      syncWebcamFrame(performance.now(), true);
+      state.wasm.lab_reset();
+      state.wasm.lab_step(PHYSICS_DT_MS);
+      state.timeline.length = 0;
+      recordTimelineSample(telemView());
+    }
+
+    dom.btnWebcam.textContent = "Stop Camera";
+    dom.btnClearMedia.hidden = false;
+    const camLabel = resolvedFacing === "user" ? "Selfie camera" : "Main camera";
+    dom.mediaStatus.textContent = `${camLabel} running on device (never uploaded).`;
+    dom.mediaStatus.hidden = false;
+    invalidateRenderCaches();
+    syncSceneControls();
+    syncCameraFlipControl();
+    if (closeOnOpen) closePopovers();
+    renderViewfinders();
+    return true;
+  } catch {
+    stopStreamTracks(stream);
+    if (reqGen !== state.cameraReqGen) return false;
+    // If a mid-session camera flip failed, try restoring the previous facing camera cleanly;
+    // otherwise fall back seamlessly to the pre-staged simulated scene (Erratic Sprint & Stop).
+    if (isSwitch && wasWebcam) {
+      try {
+        const fallbackStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: prevFacing }, width: { ideal: 1280 }, height: { ideal: 960 } },
+          audio: false,
+        });
+        if (reqGen !== state.cameraReqGen) {
+          stopStreamTracks(fallbackStream);
+          return false;
+        }
+        state.webcamStream = fallbackStream;
+        state.cameraFacing = prevFacing;
+        dom.webcamVideo.srcObject = fallbackStream;
+        await dom.webcamVideo.play().catch(() => {});
+        await waitForVideoReady(dom.webcamVideo);
+        if (reqGen !== state.cameraReqGen) {
+          stopStreamTracks(fallbackStream);
+          return false;
+        }
+        syncWebcamFrame(performance.now(), true);
+        syncCameraFlipControl();
+        renderViewfinders();
+        return false;
+      } catch {
+        // Fall through to clean simulated-scene fallback.
+      }
+    }
+    if (state.customMediaKind === "webcam") {
+      stopCustomMedia(true);
+    } else {
+      syncCameraFlipControl();
+    }
+    if (!silentFallback) {
+      dom.mediaStatus.textContent = "Camera permission was declined or no camera was found.";
+      dom.mediaStatus.hidden = false;
+    }
+    return false;
+  }
+}
+
+async function rotateLiveCamera() {
+  if (state.customMediaKind !== "webcam" || !state.canRotateCamera) return;
+  const nextFacing = state.cameraFacing === "user" ? "environment" : "user";
+  await startLiveCamera(nextFacing, { silentFallback: true, isSwitch: true, closeOnOpen: false });
 }
 
 async function handlePhotoFile(file) {
@@ -4093,11 +5308,23 @@ async function handlePhotoFile(file) {
     c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
     bmp.close?.();
     state.customSourceCanvas = c;
+    state.customSourceW = c.width;
+    state.customSourceH = c.height;
     state.customMediaKind = "photo";
-    pushSourceToEngine(c, c.width, c.height);
+    state.customFrameSeq = (state.customFrameSeq + 1) | 0;
+    state.panX = 0;
+    state.panY = 0;
+    state.wasm.lab_set_scene(LIVE_CAMERA_BACKING_SCENE);
+    state.wasm.lab_set_shooting_mode(state.modeIdx);
+    pushSourceToEngine();
+    state.wasm.lab_reset();
+    state.wasm.lab_step(PHYSICS_DT_MS);
+    state.timeline.length = 0;
     dom.mediaStatus.textContent = `Loaded "${file.name}" on device. Tap anywhere to focus.`;
     dom.mediaStatus.hidden = false;
     dom.btnClearMedia.hidden = false;
+    invalidateRenderCaches();
+    syncSceneControls();
     closePopovers();
     renderViewfinders();
   } catch {
@@ -4111,48 +5338,39 @@ async function toggleWebcam() {
     stopCustomMedia(true);
     return;
   }
-  if (!navigator.mediaDevices?.getUserMedia) {
-    dom.mediaStatus.textContent = "Live camera is unavailable in this browser.";
-    dom.mediaStatus.hidden = false;
-    return;
-  }
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
-      audio: false,
-    });
-    state.webcamStream = stream;
-    dom.webcamVideo.srcObject = stream;
-    await dom.webcamVideo.play();
-    const c = document.createElement("canvas");
-    c.width = dom.webcamVideo.videoWidth || 640;
-    c.height = dom.webcamVideo.videoHeight || 480;
-    state.customSourceCanvas = c;
-    state.customMediaKind = "webcam";
-    dom.btnWebcam.textContent = "Stop Camera";
-    dom.btnClearMedia.hidden = false;
-    dom.mediaStatus.textContent = "Live camera running locally (never uploaded).";
-    dom.mediaStatus.hidden = false;
-    closePopovers();
-  } catch {
-    dom.mediaStatus.textContent = "Camera permission was declined or no camera was found.";
-    dom.mediaStatus.hidden = false;
-  }
+  await startLiveCamera("environment", { silentFallback: false, closeOnOpen: true });
 }
 
 function stopCustomMedia(notifyEngine) {
+  // Invalidate any in-flight getUserMedia / rotate request and immediately release OS camera tracks.
+  state.cameraReqGen += 1;
   if (state.webcamStream) {
-    for (const track of state.webcamStream.getTracks()) track.stop();
+    stopStreamTracks(state.webcamStream);
     state.webcamStream = null;
   }
-  dom.webcamVideo.srcObject = null;
+  if (dom.webcamVideo.srcObject) {
+    dom.webcamVideo.srcObject = null;
+  }
   dom.btnWebcam.textContent = "Live Camera";
   state.customMediaKind = null;
   state.customSourceCanvas = null;
+  state.customSourceW = 0;
+  state.customSourceH = 0;
+  state.canRotateCamera = false;
+  state.activeDeviceId = "";
+  state.lastWebcamVideoTime = -1;
   dom.btnClearMedia.hidden = true;
   dom.mediaStatus.hidden = true;
+  syncCameraFlipControl();
   if (notifyEngine && state.wasm) {
     state.wasm.lab_clear_custom_rgb();
+    state.wasm.lab_set_scene(state.sceneIdx);
+    state.wasm.lab_set_shooting_mode(state.modeIdx);
+    state.panX = 0;
+    state.panY = 0;
+    state.timeline.length = 0;
+    invalidateRenderCaches();
+    syncSceneControls();
     renderViewfinders();
   }
 }
@@ -4194,6 +5412,30 @@ function bindControls() {
   dom.btnLab.addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
   dom.btnLabClose.addEventListener("click", () => setDrawerOpen(false));
   dom.btnAuto.addEventListener("click", () => clearTapToAuto(true));
+  if (dom.btnCamFlip) {
+    dom.btnCamFlip.addEventListener("click", () => {
+      closePopovers();
+      rotateLiveCamera();
+    });
+  }
+  if (dom.topViewGroup) {
+    for (const btn of dom.topViewGroup.querySelectorAll("[data-top-view]")) {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.topView;
+        if (target === "single" && state.viewMode === "single") {
+          setSingleSide(state.singleSide === "b" ? "a" : "b");
+        } else {
+          setViewMode(target, true);
+        }
+      });
+    }
+  }
+  if (dom.btnViewCycle) {
+    dom.btnViewCycle.addEventListener("click", () => {
+      closePopovers();
+      cycleViewMode();
+    });
+  }
 
   for (const btn of document.querySelectorAll("[data-close-pop]")) {
     btn.addEventListener("click", closePopovers);
@@ -4373,13 +5615,7 @@ function bindControls() {
     btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode, true));
   }
   for (const btn of dom.drawer.querySelectorAll("[data-single-side]")) {
-    btn.addEventListener("click", () => {
-      state.singleSide = btn.dataset.singleSide;
-      for (const b of dom.drawer.querySelectorAll("[data-single-side]")) {
-        b.setAttribute("aria-pressed", String(b.dataset.singleSide === state.singleSide));
-      }
-      renderViewfinders();
-    });
+    btn.addEventListener("click", () => setSingleSide(btn.dataset.singleSide));
   }
   dom.selPresetA.addEventListener("change", () => {
     state.presetA = Number(dom.selPresetA.value);
@@ -4454,6 +5690,17 @@ function bindControls() {
   attachViewfinderGestures(dom.vfB, false);
   attachViewfinderGestures(dom.vfSplit, true);
 
+  if (typeof ResizeObserver === "function") {
+    const vfResizeObs = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        invalidateCanvasGeom(entry.target);
+      }
+    });
+    vfResizeObs.observe(dom.vfA);
+    vfResizeObs.observe(dom.vfB);
+    vfResizeObs.observe(dom.vfSplit);
+  }
+
   window.addEventListener("dragover", (e) => e.preventDefault());
   window.addEventListener("drop", (e) => {
     e.preventDefault();
@@ -4461,7 +5708,29 @@ function bindControls() {
     if (f && f.type.startsWith("image/")) handlePhotoFile(f);
   });
 
+  // Immediately stop active camera tracks when leaving/hiding the page so the OS indicator clears.
+  window.addEventListener("pagehide", () => {
+    state.cameraReqGen += 1;
+    if (state.customMediaKind === "webcam" || state.webcamStream) {
+      stopCustomMedia(true);
+    }
+  });
+
+  if (navigator.mediaDevices?.addEventListener) {
+    navigator.mediaDevices.addEventListener("devicechange", async () => {
+      if (state.customMediaKind !== "webcam" || !state.webcamStream) return;
+      const gen = state.cameraReqGen;
+      const rot = await refreshCameraRotationSupport(state.webcamStream, state.cameraFacing);
+      if (gen !== state.cameraReqGen || state.customMediaKind !== "webcam") return;
+      state.videoDevices = rot.videoInputs;
+      state.canRotateCamera = rot.canRotate;
+      syncCameraFlipControl();
+      if (state.wasm) syncLiveReadouts(telemView());
+    });
+  }
+
   window.addEventListener("resize", () => {
+    invalidateCanvasGeom();
     if (!state.userPickedView) {
       const next = window.innerWidth > 1024 ? "dual" : "split";
       if (next !== state.viewMode) setViewMode(next, false);
@@ -4509,8 +5778,7 @@ function bindControls() {
     if (k === "a") {
       clearTapToAuto(true);
     } else if (k === "v") {
-      const order = ["dual", "split", "single"];
-      setViewMode(order[(order.indexOf(state.viewMode) + 1) % order.length], true);
+      cycleViewMode();
     } else if (k === "l") {
       setDrawerOpen(!state.drawerOpen);
     } else if (k === "r") {
@@ -4543,8 +5811,12 @@ function resetSession() {
   setMotionSpeed(1.0);
   state.wasm.lab_set_af_lock(0);
   state.wasm.lab_set_ev(0, 0);
+  if (state.customMediaKind === "webcam") {
+    syncWebcamFrame(performance.now(), true);
+  }
   state.wasm.lab_reset();
   state.timeline.length = 0;
+  invalidateRenderCaches();
   syncSceneControls();
   syncApertureDial();
   showToast("Scene and focus reset");
@@ -4561,14 +5833,14 @@ function onFrame(now) {
     stepBatchChunk();
   }
 
+  let newVideoFrame = false;
   if (
     state.customMediaKind === "webcam" &&
     state.customSourceCanvas &&
+    !state.loupeOpen &&
     dom.webcamVideo.readyState >= 2
   ) {
-    const c = state.customSourceCanvas;
-    c.getContext("2d").drawImage(dom.webcamVideo, 0, 0, c.width, c.height);
-    if ((state.frameCount & 1) === 0) pushSourceToEngine(c, c.width, c.height);
+    newVideoFrame = syncWebcamFrame(now, false);
   }
 
   if (state.playing && !state.loupeOpen) {
@@ -4581,7 +5853,9 @@ function onFrame(now) {
       recordTimelineSample(telemView());
       steps += 1;
     }
-    if (steps > 0) renderViewfinders();
+    if (steps > 0 || newVideoFrame) renderViewfinders();
+  } else if (newVideoFrame) {
+    renderViewfinders();
   }
 
   window.requestAnimationFrame(onFrame);
@@ -4640,16 +5914,20 @@ async function boot() {
   state.maskHeadLoaded = Boolean(cat.maskHeadLoaded);
   updateWeightsStatus();
 
-  // Guarantee boot in Scene 1 (Daylight Street Portrait), Stock vs Whole-System + Sensor Shift.
-  state.sceneIdx = 0;
+  // Pre-stage Erratic Sprint & Stop in Tracking mode for instant zero-blank-screen first paint
+  // (and seamless fallback when no camera is available or permission is declined), then open the
+  // 100%-on-device main (rear) camera immediately.
+  state.sceneIdx = DEFAULT_SIM_SCENE;
   state.presetA = 0;
   state.presetB = 6;
   state.wasm.lab_set_camera(0);
-  state.wasm.lab_set_scene(0);
+  state.wasm.lab_set_scene(DEFAULT_SIM_SCENE);
   state.wasm.lab_set_preset(0, 0);
   state.wasm.lab_set_preset(1, 6);
+  applyFocusMode(3);
   syncBTogglesFromPreset(6);
 
+  initGrainOverlays();
   buildCameraList();
   buildSceneList();
   syncApertureDial();
@@ -4662,6 +5940,10 @@ async function boot() {
   recordTimelineSample(telemView());
   renderViewfinders();
   window.requestAnimationFrame(onFrame);
+
+  // Immediately initiate 100%-local main/rear camera (zero audio, zero uploads); stays seamlessly
+  // on Erratic Sprint & Stop (Tracking) if permission is pending, declined, or unavailable.
+  startLiveCamera("environment", { silentFallback: true, closeOnOpen: false });
 }
 
 boot().catch((err) => {

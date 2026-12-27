@@ -178,6 +178,7 @@ input {
   display: flex;
   align-items: center;
   justify-content: center;
+  gap: 8px;
 }
 
 /* Tactile camera pills */
@@ -240,9 +241,78 @@ input {
   min-width: 0;
 }
 
-.lab-btn {
+/* Top-bar 1-tap A|B · Split · Single view switcher */
+.view-seg {
   flex: 0 0 auto;
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-pill);
+  padding: 0;
+  overflow: hidden;
+}
+
+.view-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  min-width: 48px;
+  padding: 0 12px;
+  margin: 0;
+  background: transparent;
+  color: var(--ink);
+  border: 0;
+  border-right: 1px solid var(--border);
+  font-size: var(--t-sm);
+  font-weight: 550;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.view-seg-btn:last-child {
+  border-right: 0;
+}
+
+.view-seg-btn:hover {
+  background: var(--surface-2);
+}
+
+.view-seg-btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.view-seg-btn[aria-pressed="true"]:hover {
+  background: var(--accent);
+  filter: brightness(1.06);
+}
+
+.view-seg-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.view-cycle-btn {
+  display: none;
+  flex: 0 0 auto;
+  margin-left: auto;
+  min-width: 48px;
+  touch-action: manipulation;
+}
+
+.lab-btn {
+  flex: 0 0 auto;
 }
 
 .auto-pill {
@@ -341,6 +411,43 @@ input {
   border-color: var(--shutter-active);
 }
 
+/* Circular main/selfie camera rotate button (shown only when a second camera is available) */
+.cam-flip-btn {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--border);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cam-flip-btn:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.cam-flip-btn[data-facing="user"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+
+.cam-flip-icon {
+  display: block;
+  flex: 0 0 auto;
+}
+
 /* Live viewfinder stage (>= 80% of screen area) */
 .stage {
   position: relative;
@@ -383,6 +490,43 @@ input {
   border: 1px solid var(--vf-ring);
 }
 
+/* Compositor-accelerated organic low-light sensor grain (painted once at boot, 0 ms/frame) */
+.vf-grain {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+  opacity: 0;
+}
+
+.shell[data-grain="low"] .vf-grain {
+  display: block;
+  opacity: 0.08;
+}
+
+.shell[data-grain="mid"] .vf-grain {
+  display: block;
+  opacity: 0.15;
+}
+
+.shell[data-grain="high"] .vf-grain {
+  display: block;
+  opacity: 0.23;
+}
+
+/* Compositor-accelerated subtle natural optical vignette (zero per-frame 2D canvas blend cost) */
+.vf-frame::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 1;
+  background: radial-gradient(ellipse at 50% 50%, rgba(0, 0, 0, 0) 48%, rgba(0, 0, 0, 0.22) 100%);
+}
+
 .vf-canvas {
   display: block;
   width: 100%;
@@ -393,7 +537,8 @@ input {
   -webkit-user-select: none;
 }
 
-.vf-canvas.is-split-hover {
+.vf-canvas.is-split-hover,
+.vf-canvas.is-split-dragging {
   cursor: ew-resize;
 }
 
@@ -1394,6 +1539,14 @@ input[type="range"] {
     gap: 8px;
   }
 
+  .view-seg {
+    display: none;
+  }
+
+  .view-cycle-btn {
+    display: inline-flex;
+  }
+
   .stage {
     padding: 6px 8px;
   }
@@ -1477,6 +1630,10 @@ input[type="range"] {
   .track-pill {
     padding: 0 9px;
     gap: 5px;
+  }
+
+  .shell[data-cam-flip="on"] .pill-btn {
+    padding: 0 8px;
   }
 
   .shutter-btn {
