@@ -695,7 +695,7 @@ input {
 .status-toast {
   position: absolute;
   left: 50%;
-  top: 14px;
+  top: 46px;
   transform: translateX(-50%);
   max-width: calc(100% - 36px);
   padding: 6px 14px;
@@ -1220,6 +1220,109 @@ input[type="range"] {
   background: var(--surface-2);
   color: var(--ink);
   border: 1px solid var(--border);
+}
+
+/* Camera popover optics/FoV bar + Compare 4-stage live algorithm summary */
+.cam-fov-bar {
+  padding: 7px 10px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--hairline);
+  font-size: var(--t-xs);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  line-height: 1.35;
+}
+
+.algo-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+
+.algo-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+}
+
+.algo-hw {
+  font-size: var(--t-xs);
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-2);
+}
+
+.algo-stages {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.algo-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+.algo-stage-title {
+  font-size: var(--t-xs);
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.algo-pair {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  font-size: var(--t-xs);
+  line-height: 1.35;
+}
+
+.algo-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  padding: 0 4px;
+  border-radius: var(--r-pill);
+  font-size: var(--t-xs);
+  font-weight: 700;
+  line-height: 1.3;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.algo-b {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
+.algo-desc {
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.algo-note {
+  margin: 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+  font-size: var(--t-xs);
+  line-height: 1.38;
+  color: var(--ink-2);
 }
 
 /* Inspect tab: Why card, 4-stage list, DoF ruler, timeline, metrics table */

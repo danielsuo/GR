@@ -38,14 +38,77 @@ pub fn lab_camera_profile(camera_idx: usize) -> &'static CameraProfile {
     LAB_CAMERA_PROFILES[camera_idx.min(LAB_CAMERA_PROFILES.len() - 1)]
 }
 
+/// Canonical `28 mm`-equivalent rectilinear pinhole reference (18.3 mm on 23.5×15.6 mm APS-C).
+pub const REF_PINHOLE_FOCAL_MM: f64 = 18.3;
+pub const REF_PINHOLE_SENSOR_W_MM: f64 = 23.5;
+pub const REF_PINHOLE_SENSOR_H_MM: f64 = 15.6;
+/// Reference horizontal tangent ratio `sensor_w_mm / focal_mm = 2 * tan(HFoV_ref / 2)`.
+pub const REF_PINHOLE_FOV_X: f64 = REF_PINHOLE_SENSOR_W_MM / REF_PINHOLE_FOCAL_MM;
+/// Bounds for custom focal-length and sensor-width overrides in Autofocus Lab.
+pub const CUSTOM_FOCAL_RANGE_MM: [f64; 2] = [10.0, 135.0];
+pub const CUSTOM_SENSOR_W_RANGE_MM: [f64; 2] = [8.0, 44.0];
+/// Minimum and maximum finite pinhole magnification factor relative to `28 mm eq.`
+/// (covers the full `[10..=135 mm] × [8..=44 mm]` custom domain `0.292×..=21.670×` unclamped;
+/// mirrored identically in `web/af-lab/lab.js`).
+pub const PINHOLE_FOV_SCALE_RANGE: [f64; 2] = [0.25, 24.0];
+
+/// Exact rectilinear horizontal field of view in degrees: `2 * atan(sensor_w_mm / (2 * focal_mm))`.
+#[inline]
+pub fn horizontal_fov_deg_from(sensor_w_mm: f64, focal_mm: f64) -> f64 {
+    let sw = sensor_w_mm.max(1.0);
+    let f = focal_mm.max(1.0);
+    2.0 * (sw / (2.0 * f)).atan().to_degrees()
+}
+
+/// Exact rectilinear horizontal field of view in degrees for a [`CameraProfile`].
+#[inline]
+pub fn horizontal_fov_deg(profile: &CameraProfile) -> f64 {
+    horizontal_fov_deg_from(profile.body.sensor.width_mm, profile.lens.focal_length_mm)
+}
+
+/// Exact `35 mm`-equivalent (43.267 mm diagonal) focal length in `mm` for a [`CameraProfile`].
+#[inline]
+pub fn equiv35_focal_mm(profile: &CameraProfile) -> f64 {
+    let diag = profile
+        .body
+        .sensor
+        .width_mm
+        .hypot(profile.body.sensor.height_mm)
+        .max(4.0);
+    profile.lens.focal_length_mm * (43.266_615 / diag)
+}
+
+/// Exact rectilinear pinhole magnification relative to the `28 mm`-equivalent reference:
+/// `tan_half_ref / tan_half_cam = (focal_mm / sensor_w_mm) / (18.3 / 23.5)`.
+#[inline]
+pub fn pinhole_fov_scale_from_fov_x(fov_x_sw_over_f: f64) -> f64 {
+    if !fov_x_sw_over_f.is_finite() || fov_x_sw_over_f <= 0.0 {
+        return 1.0;
+    }
+    (REF_PINHOLE_FOV_X / fov_x_sw_over_f)
+        .clamp(PINHOLE_FOV_SCALE_RANGE[0], PINHOLE_FOV_SCALE_RANGE[1])
+}
+
+/// Exact rectilinear pinhole magnification relative to `28 mm eq.` for a [`CameraProfile`].
+#[inline]
+pub fn pinhole_fov_scale(profile: &CameraProfile) -> f64 {
+    let f = profile.lens.focal_length_mm.max(1.0);
+    let sw = profile.body.sensor.width_mm.max(1.0);
+    pinhole_fov_scale_from_fov_x(sw / f)
+}
+
 /// Expandable hardware overrides applied cleanly atop any of the built-in [`CameraProfile`]s.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HardwareOverrides {
     /// Custom shooting aperture f-number (`None` = camera's wide-open `lens.min_f_number`).
     pub aperture_f: Option<f64>,
-    /// Custom on-sensor phase-detect frame area percentage `0.0..=98.0` (`None` = stock sensor).
+    /// Custom lens focal length in `mm` (`10.0..=135.0`; `None` = camera's mounted lens focal length).
+    pub focal_length_mm: Option<f64>,
+    /// Custom sensor active width in `mm` (`8.0..=44.0`; `None` = camera's native sensor width).
+    pub sensor_width_mm: Option<f64>,
+    /// Custom on-sensor phase-detect frame area percentage `0.0..=98.0` (`None` = native sensor).
     pub phase_area_pct: Option<f64>,
-    /// Lens focus-motor speed multiplier `0.25..=2.50` (`1.0` = stock lens actuator).
+    /// Lens focus-motor speed multiplier `0.25..=2.50` (`1.0` = native lens actuator).
     pub motor_speed_scale: f64,
     /// Sensor-shift hardware mount availability (`AutoFromBody` by default).
     pub sensor_shift_capability: SensorShiftCapability,
@@ -55,6 +118,8 @@ impl Default for HardwareOverrides {
     fn default() -> Self {
         Self {
             aperture_f: None,
+            focal_length_mm: None,
+            sensor_width_mm: None,
             phase_area_pct: None,
             motor_speed_scale: 1.0,
             sensor_shift_capability: SensorShiftCapability::AutoFromBody,
@@ -66,6 +131,58 @@ impl Default for HardwareOverrides {
 pub fn resolve_camera_profile(camera_idx: usize, ov: &HardwareOverrides) -> (CameraProfile, f64) {
     let base = *lab_camera_profile(camera_idx);
     let mut profile = base;
+
+    // 0a. Custom sensor active width (`8..=44 mm`), scaling height/pitch/CoC proportionally so
+    //     sensor aspect ratio and Nyquist/standard circle-of-confusion remain physically coherent.
+    if let Some(raw_sw) = ov.sensor_width_mm {
+        if raw_sw.is_finite() && raw_sw > 0.0 {
+            let sw = raw_sw.clamp(CUSTOM_SENSOR_W_RANGE_MM[0], CUSTOM_SENSOR_W_RANGE_MM[1]);
+            if (sw - base.body.sensor.width_mm).abs() > 1e-3 {
+                let ratio = sw / base.body.sensor.width_mm.max(4.0);
+                profile.body.sensor.width_mm = sw;
+                profile.body.sensor.height_mm = (base.body.sensor.height_mm * ratio).max(4.0);
+                profile.body.sensor.pixel_pitch_um =
+                    (base.body.sensor.pixel_pitch_um * ratio).max(0.8);
+                profile.lens.coc_limit_um = (base.lens.coc_limit_um * ratio).max(1.5);
+                profile.lens.coc_standard_um =
+                    (base.lens.coc_standard_um * ratio).max(profile.lens.coc_limit_um);
+            }
+        }
+    }
+
+    // 0b. Custom lens focal length (`10..=135 mm`), using native zoom interpolation when inside a
+    //     mounted zoom's range and thin-lens extension/step-pitch scaling otherwise.
+    if let Some(raw_f) = ov.focal_length_mm {
+        if raw_f.is_finite() && raw_f > 0.0 {
+            let f = raw_f.clamp(CUSTOM_FOCAL_RANGE_MM[0], CUSTOM_FOCAL_RANGE_MM[1]);
+            if (f - base.lens.focal_length_mm).abs() > 1e-3 {
+                let zoomed = profile
+                    .lens
+                    .focal_range_mm
+                    .filter(|&[w, t]| f >= w && f <= t)
+                    .and_then(|_| profile.lens.at_focal_length_mm(f).ok());
+                if let Some(zl) = zoomed {
+                    profile.lens = zl;
+                } else {
+                    profile.lens.focal_length_mm = f;
+                    profile.lens.focal_range_mm = None;
+                    profile.lens.zoom_min_f_range = None;
+                    profile.lens.zoom_mfd_range_mm = None;
+                    profile.lens.min_focus_distance_mm =
+                        profile.lens.min_focus_distance_mm.max(f * 5.0);
+                    profile.lens.macro_min_focus_distance_mm = profile
+                        .lens
+                        .macro_min_focus_distance_mm
+                        .max(f * 3.5)
+                        .min(profile.lens.min_focus_distance_mm);
+                    let focus_steps =
+                        f64::from(profile.lens.actuator.focus_stroke_from_inf_steps().max(1));
+                    profile.lens.image_plane_um_per_step =
+                        (profile.lens.normal_stroke_um() / focus_steps).max(0.05);
+                }
+            }
+        }
+    }
 
     // 1. Lens motor speed scale (preserving actuator invariant `cold <= max`, `scan <= max`).
     let speed = if ov.motor_speed_scale.is_finite() {
@@ -223,8 +340,8 @@ pub fn coc_um_to_sensor_and_vf_px(
 ) -> (f64, f64) {
     let pitch = profile.body.sensor.pixel_pitch_um.max(1.0);
     let sensor_px = coc_um.max(0.0) / pitch;
-    let sensor_w_um = (profile.body.sensor.width_mm.max(8.0)) * 1_000.0;
-    // Viewfinder circle diameter in display pixels (`coc_um / sensor_w_um * vf_width_px`), halved to radius.
+    let sensor_w_um = (profile.body.sensor.width_mm.max(4.0)) * 1_000.0;
+    // Viewfinder circle diameter in display pixels (`coc_um / sensor_w_um * vf_width_px`).
     let vf_diam_px = (coc_um.max(0.0) / sensor_w_um) * vf_width_px.max(160.0);
     (sensor_px, vf_diam_px)
 }
@@ -233,7 +350,7 @@ pub fn coc_um_to_sensor_and_vf_px(
 /// lock/miss grading, focus peaking, and 100-shot batch scoring (single source of truth).
 #[inline]
 pub fn standard_coc_um(profile: &CameraProfile) -> f64 {
-    profile.lens.coc_standard_um.max(10.0)
+    profile.lens.coc_standard_um.max(6.0)
 }
 
 /// Canonical false-lock circle-of-confusion threshold (`1.40 × standard_coc_um`), strictly derived

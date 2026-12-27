@@ -6,6 +6,13 @@ const DEFAULT_SEED_LO = 20261227;
 const DEFAULT_SEED_HI = 0;
 const TELEM_GLOBAL = 64;
 const TELEM_SYS = 128;
+const TELEM_OPTICS = TELEM_GLOBAL + 2 * TELEM_SYS; // [320..328]: fovScale, focalMm, sensorW, sensorH, equiv35, hfovDeg, worldPanX, worldPanY
+const REF_PINHOLE_FOCAL_MM = 18.3;
+const REF_PINHOLE_SENSOR_W_MM = 23.5;
+const PINHOLE_AXIS_X = 0.5;
+const PINHOLE_AXIS_Y = 0.4; // exact 1:1 parity with `sim/wasm/src/scene.rs::PINHOLE_AXIS_Y`
+const PINHOLE_FOV_SCALE_MIN = 0.25; // exact 1:1 parity with `sim/wasm/src/plant.rs::PINHOLE_FOV_SCALE_RANGE`
+const PINHOLE_FOV_SCALE_MAX = 24.0;
 const PHYSICS_DT_MS = 1000 / 60;
 const TAP_SLOP_PX = 10;
 const HOLD_LOCK_MS = 450;
@@ -143,29 +150,301 @@ function shortSceneTitle(sceneIdx, ultraCompact = false) {
   return SCENES[sceneIdx].short;
 }
 
-const PRESET_SHORT = [
-  "Stock",
-  "Contrast Only",
-  "Hybrid Phase",
-  "Stock + Mask",
-  "Focus Loop",
-  "Whole-System",
-  "Whole-System + Shift",
-  "Ideal Mask",
-  "Custom",
+const PRESET_TOGGLES = [
+  // [tracking, maskGrid (0 = unmasked), phase, cross, dfd, dark, stripe, shift] — exact parity w/ AfSystemConfig::for_preset
+  [false, 0, true, false, true, false, false, 0], // 0: Center Zone (Phase + Contrast) / (Contrast)
+  [false, 0, false, false, true, false, false, 0], // 1: Center Zone (Contrast Climb)
+  [true, 0, true, false, true, false, false, 0], // 2: Face Track (Unmasked) / (Contrast)
+  [true, 16, true, false, true, false, false, 0], // 3: Obstacle-Masked Track
+  [false, 0, true, false, true, true, true, 0], // 4: Center Zone + Kalman Servo
+  [true, 16, true, true, true, true, true, 0], // 5: Cooperative Track + Servo (Lens)
+  [true, 16, true, true, true, true, true, 3], // 6: Cooperative + Sensor Shift
+  [true, 16, true, true, true, true, true, 0], // 7: Oracle (internal diagnostic only)
 ];
 
-const PRESET_TOGGLES = [
-  // [tracking, maskGrid, phase, cross, dfd, dark, stripe, shift] — exact parity w/ AfSystemConfig::for_preset
-  [false, 16, true, false, true, false, false, 0],
-  [false, 16, false, false, true, false, false, 0],
-  [false, 16, true, false, true, false, false, 0],
-  [true, 16, true, false, true, false, false, 0],
-  [false, 16, true, false, true, true, true, 0],
-  [true, 16, true, true, true, true, true, 0],
-  [true, 16, true, true, true, true, true, 3],
-  [true, 16, true, true, true, true, true, 0],
+const BATTERY_GATE_SHORT = [
+  "zero-idle wake/rest",
+  "quick-wake standby",
+  "continuous standby",
+  "always-warm hold",
 ];
+
+function computeHorizontalFovDeg(sensorWMm, focalMm) {
+  const sw = Math.max(1, Number(sensorWMm) || 23.3);
+  const f = Math.max(1, Number(focalMm) || 18.3);
+  return 2 * Math.atan(sw / (2 * f)) * (180 / Math.PI);
+}
+
+function computeEquiv35Mm(focalMm, sensorWMm, sensorHMm) {
+  const sw = Math.max(1, Number(sensorWMm) || 23.3);
+  const sh = Math.max(1, Number(sensorHMm) || sw * (2 / 3));
+  const diag = Math.max(4, Math.hypot(sw, sh));
+  return Math.max(1, Number(focalMm) || 18.3) * (43.266615 / diag);
+}
+
+function computePinholeFovScale(focalMm, sensorWMm) {
+  const sw = Math.max(1, Number(sensorWMm) || 23.3);
+  const f = Math.max(1, Number(focalMm) || 18.3);
+  const ratio = (f / sw) / (REF_PINHOLE_FOCAL_MM / REF_PINHOLE_SENSOR_W_MM);
+  return clamp(ratio, PINHOLE_FOV_SCALE_MIN, PINHOLE_FOV_SCALE_MAX);
+}
+
+function formatFocalFov(focalMm, equiv35Mm, hfovDeg) {
+  return `${Number(focalMm).toFixed(1)} mm (${Math.round(equiv35Mm)} mm eq. · ${Math.round(hfovDeg)}°)`;
+}
+
+function effectiveHardwareCaps(t = null) {
+  const cam = currentCam();
+  const hasOpt = t && t.length >= TELEM_OPTICS + 6 && t[TELEM_OPTICS] > 0.05;
+  const focalMm = hasOpt ? t[TELEM_OPTICS + 1] : (state.hwFocalMm ?? cam.focalMm ?? 18.3);
+  const sensorW = hasOpt ? t[TELEM_OPTICS + 2] : (state.hwSensorW ?? cam.sensorW ?? 23.3);
+  const baseAspect = (cam.sensorH || 15.5) / Math.max(1, cam.sensorW || 23.3);
+  const sensorH = hasOpt ? t[TELEM_OPTICS + 3] : sensorW * baseAspect;
+  const equiv35Mm = hasOpt
+    ? t[TELEM_OPTICS + 4]
+    : computeEquiv35Mm(focalMm, sensorW, sensorH);
+  const hfovDeg = hasOpt
+    ? t[TELEM_OPTICS + 5]
+    : computeHorizontalFovDeg(sensorW, focalMm);
+  const fovScale = hasOpt ? t[TELEM_OPTICS] : computePinholeFovScale(focalMm, sensorW);
+  const basePhasePct =
+    cam.phaseKind === "contrast_only" || (cam.phaseAreaPct || 0) < 0.5
+      ? 0
+      : Number(cam.phaseAreaPct) || 0;
+  const phasePct =
+    state.hwPhasePct !== null ? clamp(Number(state.hwPhasePct) || 0, 0, 98) : basePhasePct;
+  const hasPhase = phasePct >= 0.5;
+  const hasShift =
+    state.hwShiftCap === 2 ? false : state.hwShiftCap === 1 ? true : Boolean(cam.hasIbis);
+  const isSimShift = state.hwShiftCap === 1 && !cam.hasIbis;
+  const contrastHz = Math.round(Number(cam.maxContrastHz) || 60);
+  const contrastLabel =
+    contrastHz >= 200 ? `${contrastHz}/s contrast only` : "contrast only";
+  const phaseLabel = hasPhase
+    ? `${Math.round(phasePct)}% phase + contrast`
+    : contrastLabel;
+  return {
+    cam,
+    focalMm,
+    sensorW,
+    sensorH,
+    equiv35Mm,
+    hfovDeg,
+    fovScale,
+    phasePct,
+    hasPhase,
+    hasShift,
+    isSimShift,
+    contrastHz,
+    contrastLabel,
+    phaseLabel,
+  };
+}
+
+// Honest, capability-adapted preset menu name (never claims phase on 0%-phase bodies,
+// never claims shift on fixed-sensor bodies, and never implies closed vendor firmware).
+function presetMenuLabel(presetIdx, caps) {
+  switch (presetIdx) {
+    case 0:
+      return caps.hasPhase ? "Center Zone (Phase + Contrast)" : "Center Zone (Contrast)";
+    case 1:
+      return "Center Zone (Contrast Climb)";
+    case 2:
+      return caps.hasPhase ? "Face Track (Unmasked)" : "Face Track (Contrast)";
+    case 3:
+      return caps.hasPhase ? "Obstacle-Masked Track" : "Obstacle-Masked Track (Contrast)";
+    case 4:
+      return "Center Zone + Kalman Servo";
+    case 5:
+      return "Cooperative Track + Servo (Lens)";
+    case 6:
+      return caps.hasShift
+        ? "Cooperative + Sensor Shift"
+        : "Cooperative + Sensor Shift (Lens Only — Fixed Sensor)";
+    default:
+      return "Custom (Manual Toggles)";
+  }
+}
+
+// Concise, capability-adapted viewfinder pill & benchmark label (never claims "+ Shift" on
+// fixed-sensor bodies and never claims "Phase" on 0%-phase contrast-only bodies).
+function presetPillLabel(presetIdx, caps) {
+  switch (presetIdx) {
+    case 0:
+      return caps.hasPhase ? "Center Zone (Phase)" : "Center Zone (Contrast)";
+    case 1:
+      return "Center Zone (Contrast)";
+    case 2:
+      return caps.hasPhase ? "Face Track (Unmasked)" : "Face Track (Contrast)";
+    case 3:
+      return "Obstacle-Masked Track";
+    case 4:
+      return "Center Zone + Kalman";
+    case 5:
+      return "Cooperative Track + Servo";
+    case 6:
+      return caps.hasShift ? "Cooperative + Sensor Shift" : "Cooperative Track + Servo";
+    default:
+      return "Custom (Manual)";
+  }
+}
+
+// Compact, capability-adapted pill label for medium-width panes (e.g. 375–459 px mobile stacked
+// A/B and split view): keeps algorithm + hardware honesty visible with zero ellipsis.
+function presetCompactLabel(presetIdx, caps) {
+  switch (presetIdx) {
+    case 0:
+      return caps.hasPhase ? "Center (Phase)" : "Center (Contrast)";
+    case 1:
+      return "Center (Contrast)";
+    case 2:
+      return caps.hasPhase ? "Face (Unmasked)" : "Face (Contrast)";
+    case 3:
+      return "Masked Track";
+    case 4:
+      return "Center + Kalman";
+    case 5:
+      return "Coop + Servo";
+    case 6:
+      return caps.hasShift ? "Coop + Shift" : "Coop + Servo";
+    default:
+      return "Custom";
+  }
+}
+
+function readCustomBToggleConfig() {
+  const getCb = (id) => {
+    const el = dom.drawer?.querySelector(`[data-btog="${id}"]`);
+    return el ? Boolean(el.checked) : true;
+  };
+  return {
+    tracking: getCb(0),
+    maskGrid: Number(dom.selMaskGrid?.value ?? 16),
+    phase: getCb(2),
+    cross: getCb(3),
+    dfd: getCb(4),
+    dark: getCb(5),
+    stripe: getCb(6),
+    shift: Number(dom.selShiftMode?.value ?? 0),
+    reactive: false,
+    cooperative: true,
+  };
+}
+
+function presetStageConfig(presetIdx, side) {
+  if (presetIdx === 8 && side === 1) {
+    return readCustomBToggleConfig();
+  }
+  const row = PRESET_TOGGLES[presetIdx] || PRESET_TOGGLES[0];
+  const reactive = presetIdx === 0 || presetIdx === 1 || presetIdx === 2 || presetIdx === 3;
+  const cooperative = presetIdx === 5 || presetIdx === 6 || presetIdx === 7;
+  return {
+    tracking: row[0],
+    maskGrid: row[1],
+    phase: row[2],
+    cross: row[3],
+    dfd: row[4],
+    dark: row[5],
+    stripe: row[6],
+    shift: row[7],
+    reactive,
+    cooperative,
+  };
+}
+
+function describeFourStages(presetIdx, side, caps) {
+  const cfg = presetStageConfig(presetIdx, side);
+  const usePhase = cfg.phase && caps.hasPhase;
+  const hasMask = cfg.tracking && cfg.maskGrid > 0;
+  const scopeWord = hasMask
+    ? `Masked (${cfg.maskGrid}×${cfg.maskGrid})`
+    : cfg.tracking
+      ? "Unmasked box"
+      : "Unmasked zone";
+
+  // 1. Target & Tracking
+  let s1;
+  if (!cfg.tracking) {
+    s1 = "Fixed center zone (or tap); no subject tracking or obstacle mask";
+  } else if (!hasMask) {
+    s1 = "Single face/eye & tap box tracker; no obstacle mask";
+  } else {
+    s1 = `Face/eye/tap tracker + appearance re-ID + ${cfg.maskGrid}×${cfg.maskGrid} obstacle mask`;
+  }
+
+  // 2. Focus Estimation
+  let cue;
+  if (usePhase && cfg.dfd) {
+    cue = `${Math.round(caps.phasePct)}% phase + contrast`;
+  } else if (usePhase) {
+    cue = `${Math.round(caps.phasePct)}% phase only (contrast fallback off)`;
+  } else if (cfg.dfd) {
+    cue =
+      !caps.hasPhase
+        ? caps.contrastLabel
+        : "contrast climb only (phase ignored)";
+  } else {
+    cue = "distance backup only (phase & contrast off)";
+  }
+  let s2;
+  if (cfg.reactive) {
+    const noExtras =
+      presetIdx === 2
+        ? "; no torso borrow, blur-change, dark stack, or 2-peak probe"
+        : "";
+    s2 = `${scopeWord}: ${cue}${noExtras}`;
+  } else {
+    const extras = [];
+    if (cfg.cross && usePhase && caps.phasePct < 95) extras.push("torso borrow");
+    if (cfg.dfd) extras.push("2-frame blur-change");
+    if (cfg.dark) extras.push("dark stack");
+    if (cfg.stripe) extras.push("2-peak pattern probe");
+    s2 = `${scopeWord}: ${cue}${extras.length ? ` + ${extras.join(" + ")}` : ""}`;
+  }
+
+  // 3. Motion Servo
+  let s3;
+  if (cfg.reactive) {
+    s3 = hasMask
+      ? "Reactive frame-by-frame step + 950 ms occlusion coast (no velocity lead)"
+      : "Reactive frame-by-frame step; no predictive velocity-lead servo";
+  } else if (cfg.tracking) {
+    const base = usePhase
+      ? "Predictive Kalman velocity-lead servo"
+      : "2-frame blur & Lorentzian contrast servo";
+    s3 = hasMask ? `${base} + 950 ms occlusion coast` : `${base}; no obstacle-mask coast`;
+  } else {
+    s3 = usePhase
+      ? "Predictive Kalman depth & velocity-lead servo (fixed zone)"
+      : "2-frame blur & Lorentzian contrast servo (fixed zone)";
+  }
+
+  // 4. Actuation & Power
+  const shiftStage = caps.hasShift ? cfg.shift : 0;
+  const hwFixedNote = caps.hasShift ? "sensor shift off" : "fixed sensor";
+  let act;
+  if (shiftStage === 3) {
+    act = caps.isSimShift
+      ? "Seated lens + ±160 µm simulated sensor shift"
+      : "Seated lens + ±160 µm sensor shift";
+  } else if (shiftStage === 2) {
+    act = "Seated lens + ±20 µm axial micro-dither";
+  } else if (shiftStage === 1) {
+    act = "Seated lens + lateral shake-cancel shift";
+  } else if (cfg.shift > 0 && !caps.hasShift) {
+    act = "Seated lens only (fixed sensor — no shift hardware)";
+  } else if (cfg.reactive) {
+    act = `Lens motor only (${hwFixedNote})`;
+  } else {
+    act = `Backlash-seated lens (${hwFixedNote})`;
+  }
+  const pwr = cfg.cooperative
+    ? `${BATTERY_GATE_SHORT[state.batteryIdx] || BATTERY_GATE_SHORT[0]} gate`
+    : "no wake/rest power gate";
+  const s4 = `${act}; ${pwr}`;
+
+  return [s1, s2, s3, s4];
+}
 
 const OVERLAY_KEYS = ["off", "mask", "tracker", "phase", "peaking", "curve"];
 
@@ -318,6 +597,8 @@ const state = {
   batteryIdx: 0,
   apertureOverride: null,
   lightOverride: null,
+  hwFocalMm: null,
+  hwSensorW: null,
   hwPhasePct: null,
   hwMotorScale: 1.0,
   hwShiftCap: 0,
@@ -570,7 +851,12 @@ const dom = {
   popScene: $("pop-scene"),
   popExposure: $("pop-exposure"),
   popOverlay: $("pop-overlay"),
+  camFovBar: $("cam-fov-bar"),
   camList: $("cam-list"),
+  hwFocal: $("hw-focal"),
+  valHwFocal: $("val-hw-focal"),
+  hwSensorW: $("hw-sensor-w"),
+  valHwSensorW: $("val-hw-sensor-w"),
   hwPhase: $("hw-phase"),
   valHwPhase: $("val-hw-phase"),
   hwMotor: $("hw-motor"),
@@ -593,6 +879,9 @@ const dom = {
   singleSideRow: $("single-side-row"),
   selPresetA: $("sel-preset-a"),
   selPresetB: $("sel-preset-b"),
+  algoHw: $("algo-hw"),
+  algoAS: [$("algo-a-s1"), $("algo-a-s2"), $("algo-a-s3"), $("algo-a-s4")],
+  algoBS: [$("algo-b-s1"), $("algo-b-s2"), $("algo-b-s3"), $("algo-b-s4")],
   btnPlay: $("btn-play"),
   btnExpPause: $("btn-exp-pause"),
   btnResetAll: $("btn-reset-all"),
@@ -611,6 +900,8 @@ const dom = {
   inspectTrackBlock: $("inspect-track-block"),
   trackHealthCanvas: $("track-health-canvas"),
   trackHealthSummary: $("track-health-summary"),
+  inspectThA: $("inspect-th-a"),
+  inspectThB: $("inspect-th-b"),
   inspectTbody: $("inspect-tbody"),
   btnBatchRun: $("btn-batch-run"),
   btnBatchCancel: $("btn-batch-cancel"),
@@ -619,6 +910,8 @@ const dom = {
   batchProgressText: $("batch-progress-text"),
   batchResults: $("batch-results"),
   batchSummary: $("batch-summary"),
+  batchThA: $("batch-th-a"),
+  batchThB: $("batch-th-b"),
   batchTbody: $("batch-tbody"),
   weightsStatus: $("weights-status"),
   inputPersonW: $("input-person-w"),
@@ -808,7 +1101,11 @@ function shortCameraTitle(cam, compact = false, ultraCompact = false) {
       return clean;
     }
   }
-  return `${clean} · ${Math.round(cam.equiv35Mm)}mm`;
+  const eqMm =
+    state.hwFocalMm !== null || state.hwSensorW !== null
+      ? Math.round(effectiveHardwareCaps().equiv35Mm)
+      : Math.round(cam.equiv35Mm);
+  return `${clean} · ${eqMm}mm`;
 }
 
 function phaseDescription(cam) {
@@ -863,33 +1160,64 @@ function lerp(a, b, t) {
   return a + (b - a) * clamp(t, 0, 1);
 }
 
-// ---- Exact world plane rectangles matching sim/wasm/src/scene.rs ----
-function foregroundRect(kind, panX, panY) {
-  if (kind === 7) return null;
-  const px = panX * 1.15;
-  const py = panY * 1.15;
-  const b = kind === 1 ? [0.05, 0.72, 0.28, 0.99] : [0.04, 0.78, 0.25, 0.99];
-  return [b[0] + px, b[1] + py, b[2] + px, b[3] + py];
+// ---- Exact rectilinear pinhole FoV & world plane rectangles (1:1 w/ sim/wasm/src/scene.rs) ----
+function pinholeProjX(x, fovScale = 1) {
+  return PINHOLE_AXIS_X + (x - PINHOLE_AXIS_X) * fovScale;
 }
 
-function midgroundRect(kind, panX, panY) {
+function pinholeProjY(y, fovScale = 1) {
+  return PINHOLE_AXIS_Y + (y - PINHOLE_AXIS_Y) * fovScale;
+}
+
+function pinholeProjRect(r, fovScale = 1) {
+  return [
+    pinholeProjX(r[0], fovScale),
+    pinholeProjY(r[1], fovScale),
+    pinholeProjX(r[2], fovScale),
+    pinholeProjY(r[3], fovScale),
+  ];
+}
+
+function applyPinholeCanvasTransform(c, w, h, fovScale) {
+  if (!Number.isFinite(fovScale) || Math.abs(fovScale - 1) < 1e-5) return;
+  const ax = PINHOLE_AXIS_X * w;
+  const ay = PINHOLE_AXIS_Y * h;
+  c.translate(ax, ay);
+  c.scale(fovScale, fovScale);
+  c.translate(-ax, -ay);
+}
+
+function worldBleedPad(w, h, fovScale = 1) {
+  const inv = 1 / clamp(Number.isFinite(fovScale) ? fovScale : 1, PINHOLE_FOV_SCALE_MIN, 1);
+  return Math.ceil(Math.max(w, h) * Math.max(0.14, (inv - 1) * 0.72 + 0.18));
+}
+
+function foregroundRect(kind, worldPanX, worldPanY, fovScale = 1) {
   if (kind === 7) return null;
-  const px = panX * 0.88;
-  const py = panY * 0.88;
+  const px = worldPanX * 1.15;
+  const py = worldPanY * 1.15;
+  const b = kind === 1 ? [0.05, 0.72, 0.28, 0.99] : [0.04, 0.78, 0.25, 0.99];
+  return pinholeProjRect([b[0] + px, b[1] + py, b[2] + px, b[3] + py], fovScale);
+}
+
+function midgroundRect(kind, worldPanX, worldPanY, fovScale = 1) {
+  if (kind === 7) return null;
+  const px = worldPanX * 0.88;
+  const py = worldPanY * 0.88;
   const b =
     kind === 2
       ? [0.1, 0.42, 0.38, 0.84]
       : kind === 6 || kind === 11
         ? [0.06, 0.44, 0.32, 0.86]
         : [0.7, 0.4, 0.97, 0.84];
-  return [b[0] + px, b[1] + py, b[2] + px, b[3] + py];
+  return pinholeProjRect([b[0] + px, b[1] + py, b[2] + px, b[3] + py], fovScale);
 }
 
-function neonRect(kind, panX, panY) {
+function neonRect(kind, worldPanX, worldPanY, fovScale = 1) {
   if (kind !== 6 && kind !== 11) return null;
-  const px = panX * 0.8;
-  const py = panY * 0.8;
-  return [0.68 + px, 0.16 + py, 0.86 + px, 0.3 + py];
+  const px = worldPanX * 0.8;
+  const py = worldPanY * 0.8;
+  return pinholeProjRect([0.68 + px, 0.16 + py, 0.86 + px, 0.3 + py], fovScale);
 }
 
 // ---- Isotropic 4:3 viewfinder framing & fast optical blur ----
@@ -1062,16 +1390,24 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
 
   const pattern = Math.round(t[41]);
   const obsBits = Math.round(t[30]);
-  const panX = t[33];
-  const panY = t[34];
+  const hasOpt = t.length >= TELEM_OPTICS + 8 && t[TELEM_OPTICS] > 0.05;
+  const fovScale = hasOpt
+    ? clamp(t[TELEM_OPTICS], PINHOLE_FOV_SCALE_MIN, PINHOLE_FOV_SCALE_MAX)
+    : 1.0;
+  const fovKey = Math.round(fovScale * 1000);
+  const panX = hasOpt ? t[TELEM_OPTICS + 6] : t[33];
+  const panY = hasOpt ? t[TELEM_OPTICS + 7] : t[34];
 
   if (kind === 7) {
     drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
+      applyPinholeCanvasTransform(c, w, h, fovScale);
+      const pad = worldBleedPad(w, h, fovScale);
       if (pattern === 0) {
         const slats = 26;
         const slatH = h / slats;
         const shiftY = panY * h * 0.85;
-        for (let i = -2; i <= slats + 2; i++) {
+        const extra = Math.ceil(pad / Math.max(1, slatH)) + 2;
+        for (let i = -extra; i <= slats + extra; i++) {
           const y0 = i * slatH + (shiftY % slatH);
           const g = c.createLinearGradient(0, y0, 0, y0 + slatH);
           g.addColorStop(0, rgbCss(toneRgb(234, 231, 224, gain, night)));
@@ -1079,13 +1415,14 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
           g.addColorStop(0.62, rgbCss(toneRgb(62, 66, 74, gain, night)));
           g.addColorStop(1, rgbCss(toneRgb(82, 86, 94, gain, night)));
           c.fillStyle = g;
-          c.fillRect(-16, y0, w + 32, slatH + 1);
+          c.fillRect(-pad, y0, w + pad * 2, slatH + 1);
         }
       } else if (pattern === 1) {
         const bars = 28;
         const barW = w / bars;
         const shiftX = panX * w * 0.85;
-        for (let i = -2; i <= bars + 2; i++) {
+        const extra = Math.ceil(pad / Math.max(1, barW)) + 2;
+        for (let i = -extra; i <= bars + extra; i++) {
           const x0 = i * barW + (shiftX % barW);
           const g = c.createLinearGradient(x0, 0, x0 + barW, 0);
           g.addColorStop(0, rgbCss(toneRgb(228, 223, 214, gain, night)));
@@ -1093,24 +1430,25 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
           g.addColorStop(0.54, rgbCss(toneRgb(50, 54, 62, gain, night)));
           g.addColorStop(1, rgbCss(toneRgb(74, 78, 86, gain, night)));
           c.fillStyle = g;
-          c.fillRect(x0, -16, barW + 1, h + 32);
+          c.fillRect(x0, -pad, barW + 1, h + pad * 2);
         }
       } else {
-        const g = c.createLinearGradient(0, 0, w, h);
+        const g = c.createLinearGradient(-pad, -pad, w + pad, h + pad);
         g.addColorStop(0, rgbCss(toneRgb(176, 174, 169, gain, night)));
         g.addColorStop(1, rgbCss(toneRgb(171, 169, 164, gain, night)));
         c.fillStyle = g;
-        c.fillRect(-16, -16, w + 32, h + 32);
+        c.fillRect(-pad, -pad, w + pad * 2, h + pad * 2);
       }
     });
   } else {
-    // 1 + 2. Shared 4-slot LRU cached blurred static distant street + midground café + bokeh + grain.
-    const mg = midgroundRect(kind, panX, panY);
+    // 1 + 2. Shared 4-slot LRU cached blurred static distant street + midground café + bokeh + grain
+    //        (keyed by `fovKey` so focal-length / sensor-width changes re-project immediately).
+    const mg = midgroundRect(kind, panX, panY, fovScale);
     const bgQuant = quantizePlaneBlur(bgBlur);
     const midQuant = mg ? quantizePlaneBlur(midBlur) : -1;
     const minBgBlur = mg ? Math.min(bgQuant, midQuant) : bgQuant;
     const panQuant = Math.max(50, Math.round(1000 / (1 + minBgBlur * 1.4)));
-    const bgKey = `${viewW}x${viewH}|${kind}|${Math.round(ev * 10)}|${Math.round(panX * panQuant)}|${Math.round(panY * panQuant)}|${bgQuant.toFixed(2)}|${midQuant.toFixed(2)}`;
+    const bgKey = `${viewW}x${viewH}|${kind}|F${fovKey}|${Math.round(ev * 10)}|${Math.round(panX * panQuant)}|${Math.round(panY * panQuant)}|${bgQuant.toFixed(2)}|${midQuant.toFixed(2)}`;
     const { slot: bgSlot, hit: bgHit } = acquireLayerCache(bgCachePool, bgKey);
     // When both background and midground are blurred (>= 1.5 px), cache at half linear resolution
     // (4x smaller: fits in L3 cache, 4x faster on depth-rack misses, identical band-limited bokeh).
@@ -1137,11 +1475,12 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         const w = bw;
         const h = bh;
 
-      // 1. Distant sky, limestone street facades & cobblestone plane (bgBlur).
+      // 1. Distant sky, limestone street facades & cobblestone plane (bgBlur, 1:1 pinhole FoV).
       drawBlurredPlane(bctx, w, h, bgQuant, (c) => {
+      applyPinholeCanvasTransform(c, w, h, fovScale);
       const bpx = panX * 0.8 * w;
       const bpy = panY * 0.8 * h;
-      const pad = Math.ceil(Math.max(w, h) * 0.06);
+      const pad = worldBleedPad(w, h, fovScale);
 
       const sky = c.createLinearGradient(0, -pad, 0, h * 0.34 + bpy);
       const topR = Math.round(lerp(154, 24, night));
@@ -1183,8 +1522,12 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         }
       }
 
-      const drawWing = (x0, x1, baseRgb) => {
+      // Full-bleed architectural wings with fixed-pitch window bays (extends seamlessly across
+      // wide-angle 24 mm & custom 10–14 mm FoV with zero stretched windows or uncovered edges,
+      // and compresses authentically on 35/40/50/64/85+ mm telephoto lenses).
+      const drawWing = (x0, x1, innerEdge, growDir, baseRgb) => {
         const ww = x1 - x0;
+        if (ww <= 1) return;
         const wy = -pad;
         const wh = 0.82 * h + bpy + pad;
         c.fillStyle = rgbCss(toneRgb(baseRgb[0], baseRgb[1], baseRgb[2], gain, night));
@@ -1192,16 +1535,27 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
         c.fillStyle = rgbCss(
           toneRgb(baseRgb[0] - 22, baseRgb[1] - 20, baseRgb[2] - 18, gain, night)
         );
-        for (const fy of [0.18, 0.38, 0.58]) {
-          c.fillRect(x0, fy * h + bpy, ww, Math.max(2, h * 0.008));
+        const minRow = Math.min(-1, -Math.ceil(pad / Math.max(1, 0.19 * h)));
+        for (let r = minRow; r < 4; r++) {
+          const fy = (-0.01 + (r + 1) * 0.195) * h + bpy;
+          if (fy > -pad && fy < 0.81 * h + bpy) {
+            c.fillRect(x0, fy, ww, Math.max(2, h * 0.008));
+          }
         }
-        for (let r = 0; r < 4; r++) {
-          for (let k = 0; k < 3; k++) {
-            const rx = x0 + (0.12 + k * 0.28) * ww;
-            const ry = (0.05 + r * 0.19) * h + bpy;
-            const rw = ww * 0.17;
-            const rh = h * 0.115;
-            const lit = night > 0.42 && (r * 3 + k) % 4 === 1;
+        const bayPitch = 0.104 * w;
+        const rw = 0.062 * w;
+        const rh = h * 0.115;
+        const maxCols = Math.max(3, Math.ceil((ww + bayPitch) / Math.max(1, bayPitch)));
+        for (let r = minRow; r < 4; r++) {
+          const ry = (0.05 + r * 0.19) * h + bpy;
+          if (ry + rh < -pad || ry > 0.81 * h + bpy) continue;
+          for (let k = 0; k < maxCols; k++) {
+            const rx =
+              growDir < 0
+                ? innerEdge - 0.042 * w - rw - k * bayPitch
+                : innerEdge + 0.042 * w + k * bayPitch;
+            if (rx + rw < x0 + 2 || rx > x1 - 2) continue;
+            const lit = night > 0.42 && (((r + 8) * 3 + k) % 4 === 1);
             c.fillStyle = lit
               ? rgbCss([
                   clamp(Math.round(218 * clamp(gain + 0.36 * night, 0.25, 0.95)), 0, 255),
@@ -1216,8 +1570,8 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
           }
         }
       };
-      drawWing(-pad, 0.35 * w + bpx, [132, 138, 145]);
-      drawWing(0.67 * w + bpx, w + pad, [126, 133, 141]);
+      drawWing(-pad, 0.35 * w + bpx, 0.35 * w + bpx, -1, [132, 138, 145]);
+      drawWing(0.67 * w + bpx, w + pad, 0.67 * w + bpx, 1, [126, 133, 141]);
 
       const py0 = 0.82 * h + bpy;
       const road = c.createLinearGradient(0, py0, 0, h + pad);
@@ -1289,8 +1643,8 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       }
     });
 
-      // 2. Midground café storefront & spruce-green striped awning (midBlur).
-      if (mg) {
+      // 2. Midground café storefront & spruce-green striped awning (midBlur, 1:1 pinhole FoV).
+      if (mg && mg[2] > -0.08 && mg[0] < 1.08 && mg[3] > -0.08 && mg[1] < 1.08) {
         const mgBounds = [mg[0] * w - 4, mg[1] * h - 4, mg[2] * w + 4, mg[3] * h + 4];
         drawBlurredPlane(
           bctx,
@@ -1696,9 +2050,9 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       }
     }
 
-    // 4. Near-foreground café bistro table & ceramic espresso cup (fgBlur, cached).
-    const fg = foregroundRect(kind, panX, panY);
-    if (fg) {
+    // 4. Near-foreground café bistro table & ceramic espresso cup (fgBlur, 1:1 pinhole FoV, cached).
+    const fg = foregroundRect(kind, panX, panY, fovScale);
+    if (fg && fg[2] > -0.08 && fg[0] < 1.08 && fg[3] > -0.08 && fg[1] < 1.08) {
       const fgQuant = quantizePlaneBlur(fgBlur);
       const fgBounds = [fg[0] * w - 6, fg[1] * h - 6, fg[2] * w + 6, fg[3] * h + h * 0.12 + 6];
       const drawFgCup = (c) => {
@@ -1747,7 +2101,7 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
           const cvw = Math.max(2, cvx1 - cvx0);
           const cvh = Math.max(2, cvy1 - cvy0);
           const fgPanQ = Math.max(50, Math.round(1000 / (1 + fgQuant * 1.4)));
-          const fgKey = `${viewW}x${viewH}|${kind}|${Math.round(ev * 10)}|${Math.round(panX * fgPanQ)}|${Math.round(panY * fgPanQ)}|${fgQuant.toFixed(2)}`;
+          const fgKey = `${viewW}x${viewH}|${kind}|F${fovKey}|${Math.round(ev * 10)}|${Math.round(panX * fgPanQ)}|${Math.round(panY * fgPanQ)}|${fgQuant.toFixed(2)}`;
           const { slot: cSlot, hit: cHit } = acquireLayerCache(fgCupCachePool, fgKey);
           if (!cHit || cSlot.canvas.width !== cvw || cSlot.canvas.height !== cvh) {
             ensureSize(cSlot.canvas, cvw, cvh);
@@ -1776,22 +2130,28 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
   //    1 = Glasses (drawn in subject depth order above), 2 = Chain Fence, 4 = Branches,
   //    8 = Window Glare, 16 = Passing Pole / Stone Pillar.
   if ((obsBits & 4) !== 0) {
+    const brNorm = pinholeProjRect(
+      [-0.04 + panX * 1.15, 0.06 + panY * 1.15, 1.04 + panX * 1.15, 0.28 + panY * 1.15],
+      fovScale
+    );
     const branchBounds = [
-      -24 + panX * 1.15 * w,
-      h * 0.06 + panY * 1.15 * h,
-      w + 24 + panX * 1.15 * w,
-      h * 0.28 + panY * 1.15 * h,
+      Math.min(0, brNorm[0] * w),
+      brNorm[1] * h,
+      Math.max(w, brNorm[2] * w),
+      brNorm[3] * h,
     ];
     drawBlurredPlane(ctx, w, h, branchBlur, (c) => {
+      applyPinholeCanvasTransform(c, w, h, fovScale);
+      const pad = worldBleedPad(w, h, fovScale);
       const bx = panX * 1.15 * w;
       const by = panY * 1.15 * h;
       c.strokeStyle = rgbCss(toneRgb(54, 68, 46, gain, night));
       c.lineWidth = Math.max(3, w * 0.006);
       c.lineCap = "round";
       c.beginPath();
-      c.moveTo(-20 + bx, h * 0.14 + by);
+      c.moveTo(-pad + bx, h * 0.14 + by);
       c.quadraticCurveTo(w * 0.24 + bx, h * 0.24 + by, w * 0.46 + bx, h * 0.19 + by);
-      c.moveTo(w + 20 + bx, h * 0.1 + by);
+      c.moveTo(w + pad + bx, h * 0.1 + by);
       c.quadraticCurveTo(w * 0.78 + bx, h * 0.22 + by, w * 0.58 + bx, h * 0.17 + by);
       c.stroke();
       c.fillStyle = rgbCss(toneRgb(66, 94, 56, gain, night));
@@ -1818,7 +2178,7 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
   if ((obsBits & 2) !== 0) {
     const fQuant = quantizePlaneBlur(fenceBlur);
     const fPanQ = Math.max(80, Math.round(1200 / (1 + fQuant * 1.1)));
-    const fKey = `${viewW}x${viewH}|${Math.round(ev * 20)}|${Math.round(panX * fPanQ)}|${Math.round(panY * fPanQ)}|${fQuant}`;
+    const fKey = `${viewW}x${viewH}|F${fovKey}|${Math.round(ev * 20)}|${Math.round(panX * fPanQ)}|${Math.round(panY * fPanQ)}|${fQuant}`;
     const { slot: fSlot, hit: fHit } = acquireLayerCache(fenceCachePool, fKey);
     if (!fHit || fSlot.canvas.width !== viewW || fSlot.canvas.height !== viewH) {
       ensureSize(fSlot.canvas, viewW, viewH);
@@ -1826,18 +2186,24 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       fctx.setTransform(1, 0, 0, 1, 0, 0);
       fctx.clearRect(0, 0, viewW, viewH);
       drawBlurredPlane(fctx, w, h, fQuant, (c) => {
+        applyPinholeCanvasTransform(c, w, h, fovScale);
+        const pad = worldBleedPad(w, h, fovScale);
         const fxShift = panX * 1.35 * w;
         const fyShift = panY * 1.35 * h;
         const pitch = Math.max(26, w * 0.082);
+        const spanH = h + pad * 2;
+        const runX = spanH * 0.82;
         c.strokeStyle = rgbCss(toneRgb(186, 192, 198, gain, night), 0.78);
         c.lineWidth = Math.max(1.6, w * 0.003);
         c.beginPath();
-        for (let x = -h - pitch; x < w + h + pitch; x += pitch) {
+        for (let x = -pad - runX - pitch; x < w + pad + runX + pitch; x += pitch) {
           const xs = x + (fxShift % pitch);
-          c.moveTo(xs, -12 + (fyShift % pitch));
-          c.lineTo(xs + h * 0.82, h + 12 + (fyShift % pitch));
-          c.moveTo(xs + h * 0.82, -12 + (fyShift % pitch));
-          c.lineTo(xs, h + 12 + (fyShift % pitch));
+          const y0 = -pad + (fyShift % pitch);
+          const y1 = h + pad + (fyShift % pitch);
+          c.moveTo(xs, y0);
+          c.lineTo(xs + runX, y1);
+          c.moveTo(xs + runX, y0);
+          c.lineTo(xs, y1);
         }
         c.stroke();
       });
@@ -1851,6 +2217,8 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
 
   if ((obsBits & 8) !== 0) {
     drawBlurredPlane(ctx, w, h, glareBlur, (c) => {
+      applyPinholeCanvasTransform(c, w, h, fovScale);
+      const pad = worldBleedPad(w, h, fovScale);
       const gx = panX * 1.1 * w;
       const g = c.createLinearGradient(w * 0.34 + gx, 0, w * 0.62 + gx, h * 0.4);
       g.addColorStop(0, "rgba(255, 252, 240, 0)");
@@ -1864,7 +2232,7 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       );
       g.addColorStop(1, "rgba(255, 252, 240, 0)");
       c.fillStyle = g;
-      c.fillRect(0, 0, w, h);
+      c.fillRect(-pad, -pad, w + pad * 2, h + pad * 2);
     });
   }
 
@@ -2657,37 +3025,49 @@ function formatCornerPillText(t, sOff, side, tier) {
   const hasSettle = Number.isFinite(settleMs) && settleMs > 0;
 
   const sideLetter = side === 0 ? "A" : "B";
-  const presetName = PRESET_SHORT[side === 0 ? state.presetA : state.presetB] || "Custom";
-  const prefix = tier === "full" ? `${sideLetter} · ${presetName}` : sideLetter;
+  const caps = effectiveHardwareCaps(t);
+  const presetIdx = side === 0 ? state.presetA : state.presetB;
+  const prefix =
+    tier === "full"
+      ? `${sideLetter} · ${presetPillLabel(presetIdx, caps)}`
+      : tier === "medium"
+        ? `${sideLetter} · ${presetCompactLabel(presetIdx, caps)}`
+        : sideLetter;
 
   if (refused) {
-    return tier === "compact"
-      ? `${prefix} · ${binfo.word} · —`
-      : `${prefix} · ${binfo.word} · ID — · Settle —`;
+    return tier === "full"
+      ? `${prefix} · ${binfo.word} · ID — · Settle —`
+      : `${prefix} · ${binfo.word} · —`;
   }
   if (code === 0 && !hasSettle) {
     if (hasId) {
-      return tier === "compact"
-        ? `${prefix} · ID ${fmtMsCompact(idMs, true)} · Ready`
-        : `${prefix} · ID ${fmtMs(idMs)} · Ready`;
+      return tier === "full"
+        ? `${prefix} · ID ${fmtMs(idMs)} · Ready`
+        : `${prefix} · ID ${fmtMsCompact(idMs, true)} · Ready`;
     }
     return `${prefix} · Ready · ${fmtDist(t[sOff])}`;
   }
   if (!hasSettle) {
     const liveWord = code === 1 ? "Focusing…" : code === 6 ? "Holding…" : "Settle —";
     if (hasId) {
-      return tier === "compact"
-        ? `${prefix} · ID ${fmtMsCompact(idMs, false)} · ${liveWord}`
-        : `${prefix} · ID ${fmtMs(idMs)} · ${liveWord}`;
+      return tier === "full"
+        ? `${prefix} · ID ${fmtMs(idMs)} · ${liveWord}`
+        : `${prefix} · ID ${fmtMsCompact(idMs, false)} · ${liveWord}`;
     }
     return `${prefix} · ID — · ${liveWord}`;
   }
 
   // Physical settle latched (`settle_ms >= id_ms` whenever `id_ms` is present).
-  if (tier === "compact") {
+  if (tier !== "full") {
     const idPart = hasId ? fmtMsCompact(idMs, false) : "—";
     const stPart = fmtMsCompact(settleMs, true);
-    return `${prefix} · ID ${idPart} · Settle ${stPart}`;
+    const shortStatus =
+      tier === "medium" && binfo.word === "Missed"
+        ? "Missed · "
+        : tier === "medium" && binfo.word === "Snap"
+          ? "Snap · "
+          : "";
+    return `${prefix} · ${shortStatus}ID ${idPart} · ${tier === "medium" && shortStatus ? stPart : `Settle ${stPart}`}`;
   }
   const idPart = hasId ? fmtMs(idMs) : "—";
   const stPart = fmtMs(settleMs);
@@ -2885,7 +3265,7 @@ function syncViewfinderHuds(t) {
 
   if (state.viewMode === "dual") {
     const paneW = isStackedDualLayout() ? vw - 16 : (vw - 32) * 0.5;
-    const dualTier = paneW >= 460 ? "full" : paneW >= 290 ? "medium" : "compact";
+    const dualTier = paneW >= 520 ? "full" : paneW >= 290 ? "medium" : "compact";
     const dualCompact = paneW < 340;
     dom.pillDualA.hidden = false;
     dom.pillDualB.hidden = false;
@@ -3017,7 +3397,8 @@ function buildSceneDirtyKey(w, h, t, sOff) {
   const secPart = hasSec
     ? `${qf(t[49], 200)},${qf(t[50], posQ)},${qf(t[51], posQ)},${qf(t[52], posQ)},${qf(t[53], posQ)},${qf(t[54], posQ)},${qf(t[55], posQ)},${qf(t[56], posQ)},${qf(t[57], posQ)},${quantizePlaneBlur(t[sOff + 119])},${quantizePlaneBlur(t[sOff + 120])}`
     : "";
-  return `S|${w}x${h}|${kind}|${pattern}|${obsBits}|${qf(ev, 20)}|${qf(t[33], posQ)}|${qf(t[34], posQ)}|${qf(t[8], 200)}|${qf(t[20], posQ)},${qf(t[21], posQ)},${qf(t[22], posQ)},${qf(t[23], posQ)},${qf(t[24], posQ)},${qf(t[25], posQ)},${qf(t[26], posQ)},${qf(t[27], posQ)}|${qf(t[28], posQ)},${qf(t[29], posQ)}|${quantizePlaneBlur(t[sOff + 6])},${quantizePlaneBlur(t[sOff + 7])},${quantizePlaneBlur(t[sOff + 8])},${quantizePlaneBlur(t[sOff + 9])},${quantizePlaneBlur(t[sOff + 10])},${quantizePlaneBlur(t[sOff + 11])},${quantizePlaneBlur(t[sOff + 12])},${quantizePlaneBlur(t[sOff + 13])},${quantizePlaneBlur(t[sOff + 14])},${quantizePlaneBlur(t[sOff + 104])}|${secPart}`;
+  const fovScale = t.length >= TELEM_OPTICS + 1 && t[TELEM_OPTICS] > 0.05 ? t[TELEM_OPTICS] : 1;
+  return `S|${w}x${h}|${kind}|F${qf(fovScale, 1000)}|${pattern}|${obsBits}|${qf(ev, 20)}|${qf(t[33], posQ)}|${qf(t[34], posQ)}|${qf(t[8], 200)}|${qf(t[20], posQ)},${qf(t[21], posQ)},${qf(t[22], posQ)},${qf(t[23], posQ)},${qf(t[24], posQ)},${qf(t[25], posQ)},${qf(t[26], posQ)},${qf(t[27], posQ)}|${qf(t[28], posQ)},${qf(t[29], posQ)}|${quantizePlaneBlur(t[sOff + 6])},${quantizePlaneBlur(t[sOff + 7])},${quantizePlaneBlur(t[sOff + 8])},${quantizePlaneBlur(t[sOff + 9])},${quantizePlaneBlur(t[sOff + 10])},${quantizePlaneBlur(t[sOff + 11])},${quantizePlaneBlur(t[sOff + 12])},${quantizePlaneBlur(t[sOff + 13])},${quantizePlaneBlur(t[sOff + 14])},${quantizePlaneBlur(t[sOff + 104])}|${secPart}`;
 }
 
 function maskHash(side) {
@@ -3327,6 +3708,7 @@ function syncLiveReadouts(t) {
   const bOff = TELEM_GLOBAL + TELEM_SYS;
   const prov = Math.round(t[bOff + 27]);
   setText(dom.lblShiftProv, SHIFT_PROV_NAMES[prov] || "Off");
+  syncAlgorithmAndOpticsUi(t);
 
   if (state.openPopover === "exposure") {
     const nearM = fmtDist(t[bOff + 15]);
@@ -3354,7 +3736,53 @@ function syncLiveReadouts(t) {
   }
 }
 
-// ---- Plain-English Inspect tab ----
+function syncAlgorithmAndOpticsUi(t = null) {
+  const caps = effectiveHardwareCaps(t);
+  for (const sel of [dom.selPresetA, dom.selPresetB]) {
+    if (!sel) continue;
+    for (const opt of sel.options) {
+      const want = presetMenuLabel(Number(opt.value), caps);
+      if (opt.textContent !== want) opt.textContent = want;
+    }
+  }
+  const optText = formatFocalFov(caps.focalMm, caps.equiv35Mm, caps.hfovDeg);
+  if (dom.camFovBar) {
+    const fmt =
+      state.hwSensorW !== null
+        ? `${caps.sensorW.toFixed(1)} × ${caps.sensorH.toFixed(1)} mm`
+        : `${displaySensorFormat(caps.cam.sensorFormat)} (${caps.sensorW.toFixed(1)} × ${caps.sensorH.toFixed(1)} mm)`;
+    setText(dom.camFovBar, `${optText} · ${fmt}`);
+  }
+  if (dom.valHwFocal) {
+    setText(dom.valHwFocal, optText);
+  }
+  if (dom.valHwSensorW) {
+    setText(
+      dom.valHwSensorW,
+      state.hwSensorW !== null
+        ? `${caps.sensorW.toFixed(1)} mm (custom)`
+        : `${caps.sensorW.toFixed(1)} mm (default)`
+    );
+  }
+  if (dom.algoHw) {
+    setText(
+      dom.algoHw,
+      `${optText} · ${caps.phaseLabel} · ${caps.hasShift ? "±160 µm shift" : "fixed sensor"}`
+    );
+  }
+  const stA = describeFourStages(state.presetA, 0, caps);
+  const stB = describeFourStages(state.presetB, 1, caps);
+  for (let i = 0; i < 4; i++) {
+    if (dom.algoAS[i]) setText(dom.algoAS[i], stA[i]);
+    if (dom.algoBS[i]) setText(dom.algoBS[i], stB[i]);
+  }
+  const colA = `A · ${presetPillLabel(state.presetA, caps)}`;
+  const colB = `B · ${presetPillLabel(state.presetB, caps)}`;
+  if (dom.inspectThA) setText(dom.inspectThA, colA);
+  if (dom.inspectThB) setText(dom.inspectThB, colB);
+  if (dom.batchThA && !state.batchResultsLocked) setText(dom.batchThA, colA);
+  if (dom.batchThB && !state.batchResultsLocked) setText(dom.batchThB, colB);
+}
 function describeWhy(t, sOff) {
   const binfo = badgeInfo(t, sOff);
   const focus = fmtDist(t[sOff]);
@@ -3362,8 +3790,13 @@ function describeWhy(t, sOff) {
   const targetLayer = LAYER_NAMES[Math.round(t[46])] || "target";
   const rawSrc = SOURCE_NAMES[Math.round(t[sOff + 69])] || "optical focus";
   const targetCode = Math.round(t[sOff + 50]);
+  const hasMask = Math.round(t[sOff + 60]) > 0;
   const src =
-    targetCode === 0 ? rawSrc.replace("subject-masked ", "unmasked zone ") : rawSrc;
+    targetCode === 0
+      ? rawSrc.replace("subject-masked ", "unmasked zone ")
+      : !hasMask
+        ? rawSrc.replace("subject-masked ", "unmasked box ")
+        : rawSrc;
   const tkind = TARGET_NAMES[targetCode] || "focus area";
   const ign = Math.round(clamp(t[sOff + 59], 0, 1) * 100);
   const idMs = t[sOff + 106];
@@ -3432,12 +3865,14 @@ function renderInspectTab(t) {
 
   const tid = Math.round(t[bOff + 48]);
   const tkind = TARGET_NAMES[Math.round(t[bOff + 50])] || "Focus area";
-  const grid = Math.round(t[bOff + 60]) || 16;
+  const grid = Math.round(t[bOff + 60]);
   const ign = Math.round(clamp(t[bOff + 59], 0, 1) * 100);
   dom.st2.textContent =
     tid > 0
-      ? `${tkind} #${tid} · ${grid}×${grid} mask${ign > 1 ? ` (${ign}% ignored)` : ""}`
-      : `Fixed area · ${grid}×${grid} grid`;
+      ? grid > 0
+        ? `${tkind} #${tid} · ${grid}×${grid} mask${ign > 1 ? ` (${ign}% ignored)` : ""}`
+        : `${tkind} #${tid} · unmasked box`
+      : "Fixed center zone (unmasked)";
 
   const src = SOURCE_NAMES[Math.round(t[bOff + 69])] || "optical focus";
   const conf = Math.round(clamp(t[bOff + 72], 0, 100));
@@ -3995,7 +4430,10 @@ function buildCameraList() {
       nm.textContent = displayCameraName(cam.name);
       const eq = document.createElement("span");
       eq.className = "item-badge";
-      eq.textContent = `${Math.round(cam.equiv35Mm)} mm · ${fmtF(cam.minF)}`;
+      const hfov = Number.isFinite(cam.hfovDeg)
+        ? cam.hfovDeg
+        : computeHorizontalFovDeg(cam.sensorW, cam.focalMm);
+      eq.textContent = `${formatFocalFov(cam.focalMm, cam.equiv35Mm, hfov)} · ${fmtF(cam.minF)}`;
       top.append(nm, eq);
 
       const sub = document.createElement("span");
@@ -4064,9 +4502,32 @@ function buildSceneList() {
   }
 }
 
+// Mirrors `sim/wasm/src/plant.rs::resolve_camera_profile` + `LensSpec::at_focal_length_mm`:
+// when a custom focal length lies inside a zoom lens's `[zoomFocalW, zoomFocalT]`, linearly
+// interpolate its widest f-number between `zoomMinFW` and `zoomMinFT`.
+function effectiveLensMinF(cam) {
+  const baseMinF = Math.max(1.0, Number(cam.minF) || 2.8);
+  const maxF = Math.max(baseMinF, Number(cam.maxF) || 16);
+  if (
+    state.hwFocalMm !== null &&
+    Number.isFinite(cam.zoomFocalW) &&
+    Number.isFinite(cam.zoomFocalT) &&
+    Number.isFinite(cam.zoomMinFW) &&
+    Number.isFinite(cam.zoomMinFT)
+  ) {
+    const f = clamp(Number(state.hwFocalMm), 10, 135);
+    if (f >= cam.zoomFocalW && f <= cam.zoomFocalT) {
+      const span = Math.max(1e-9, cam.zoomFocalT - cam.zoomFocalW);
+      const frac = clamp((f - cam.zoomFocalW) / span, 0, 1);
+      return Math.min(maxF, Math.max(1.0, cam.zoomMinFW + frac * (cam.zoomMinFT - cam.zoomMinFW)));
+    }
+  }
+  return baseMinF;
+}
+
 function syncApertureDial() {
   const cam = currentCam();
-  const minF = Math.max(1.0, cam.minF || 2.8);
+  const minF = effectiveLensMinF(cam);
   const maxF = Math.max(minF, cam.maxF || 16);
   dom.dialAperture.min = Math.log2(minF).toFixed(4);
   dom.dialAperture.max = Math.log2(maxF).toFixed(4);
@@ -4112,20 +4573,26 @@ function selectCamera(idx) {
   cancelBatchIfRunning();
   state.cameraIdx = clamp(idx, 0, Math.max(0, state.cameras.length - 1));
   state.apertureOverride = null;
+  state.hwFocalMm = null;
+  state.hwSensorW = null;
   state.hwPhasePct = null;
   state.hwMotorScale = 1.0;
   state.hwShiftCap = 0;
   state.wasm.lab_set_camera(state.cameraIdx);
   const cam = currentCam();
+  if (dom.hwFocal) dom.hwFocal.value = String(clamp(Number(cam.focalMm) || 18.3, 10, 135));
+  if (dom.hwSensorW) dom.hwSensorW.value = String(clamp(Number(cam.sensorW) || 23.3, 8, 44));
   dom.hwPhase.value = String(Math.round(cam.phaseAreaPct));
   dom.valHwPhase.textContent = `Camera default (${Math.round(cam.phaseAreaPct)}%)`;
   dom.hwMotor.value = "1";
-  dom.valHwMotor.textContent = "1.00× stock";
+  dom.valHwMotor.textContent = "1.00× default";
   dom.hwShiftCap.value = "0";
   for (const el of dom.camList.querySelectorAll("[data-cam-idx]")) {
     el.setAttribute("aria-selected", String(Number(el.dataset.camIdx) === state.cameraIdx));
   }
   syncApertureDial();
+  syncAlgorithmAndOpticsUi();
+  invalidateRenderCaches();
   state.timeline.length = 0;
   renderViewfinders();
 }
@@ -4159,7 +4626,8 @@ function selectScene(idx, forcedMode = null) {
 
 function setApertureLive(f) {
   const cam = currentCam();
-  const clamped = clamp(f, cam.minF || 1.4, cam.maxF || 16);
+  const minF = effectiveLensMinF(cam);
+  const clamped = clamp(f, minF, Math.max(minF, cam.maxF || 16));
   state.apertureOverride = clamped;
   state.wasm.lab_set_aperture_live(clamped);
   renderViewfinders();
@@ -4232,6 +4700,16 @@ function setMotionSpeed(speed) {
       String(Math.abs(Number(btn.dataset.speed) - picked) < 0.01)
     );
   }
+}
+
+function applyOpticsOverrides() {
+  if (typeof state.wasm.lab_set_optics === "function") {
+    state.wasm.lab_set_optics(state.hwFocalMm ?? -1, state.hwSensorW ?? -1);
+  }
+  syncApertureDial();
+  invalidateRenderCaches();
+  state.timeline.length = 0;
+  renderViewfinders();
 }
 
 function applyHardwareOverrides() {
@@ -4484,8 +4962,9 @@ function openCaptureLoupe() {
 
   const biA = badgeInfo(t, aOff);
   const biB = badgeInfo(t, bOff);
-  const nameA = PRESET_SHORT[state.presetA] || "System A";
-  const nameB = PRESET_SHORT[state.presetB] || "System B";
+  const loupeCaps = effectiveHardwareCaps(t);
+  const nameA = presetPillLabel(state.presetA, loupeCaps);
+  const nameB = presetPillLabel(state.presetB, loupeCaps);
   const latA = `ID ${fmtMs(t[aOff + 106])} · Settle ${fmtMs(t[aOff + 107])}`;
   const latB = `ID ${fmtMs(t[bOff + 106])} · Settle ${fmtMs(t[bOff + 107])}`;
   dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
@@ -4710,6 +5189,12 @@ function batchRunButtonLabel() {
 
 function startBatch() {
   if (!state.wasm || state.batchRunning) return;
+  const caps = effectiveHardwareCaps();
+  state.batchRunLabels = {
+    labelA: `A · ${presetPillLabel(state.presetA, caps)}`,
+    labelB: `B · ${presetPillLabel(state.presetB, caps)}`,
+    camShort: displayCameraName(caps.cam.name),
+  };
   state.batchTotal = state.wasm.lab_batch_begin(100, state.batchScope, state.batchSeed);
   state.batchDone = 0;
   state.batchRunning = true;
@@ -4762,11 +5247,22 @@ function renderBatchReport(rep) {
   const aSettleText =
     a.medianSettleMs !== null && a.medianSettleMs > 0 ? fmtMs(a.medianSettleMs) : "—";
 
+  const caps = effectiveHardwareCaps();
+  const snap = state.batchRunLabels || {
+    labelA: `A · ${presetPillLabel(state.presetA, caps)}`,
+    labelB: `B · ${presetPillLabel(state.presetB, caps)}`,
+    camShort: displayCameraName(caps.cam.name),
+  };
+  const { labelA, labelB, camShort } = snap;
+  state.batchResultsLocked = true;
+  if (dom.batchThA) setText(dom.batchThA, labelA);
+  if (dom.batchThB) setText(dom.batchThB, labelB);
+
   if (rep.trackingStress && b.heldPct !== null && a.heldPct !== null) {
     dom.batchSummary.textContent =
-      `Across ${rep.trials} paired tracking runs on ${scopeWord}, System B held the target ` +
+      `Across ${rep.trials} paired tracking runs on ${scopeWord} (${camShort}), ${labelB} held the target ` +
       `${Math.round(b.heldPct)}% of frames (${Math.round(b.trackingSharpPct ?? 0)}% sharp, ` +
-      `${Math.round(b.swapsPer100 ?? 0)} swaps/100; ${bIdText}${bSettleText}) vs System A at ` +
+      `${Math.round(b.swapsPer100 ?? 0)} swaps/100; ${bIdText}${bSettleText}) vs ${labelA} at ` +
       `${Math.round(a.heldPct)}% held (${Math.round(a.trackingSharpPct ?? 0)}% sharp, ` +
       `${Math.round(a.swapsPer100 ?? 0)} swaps/100, settle ${aSettleText}; ${b.safetyViolations} safety issues).`;
   } else {
@@ -4775,8 +5271,8 @@ function renderBatchReport(rep) {
     const fgCount = Math.round(b.falseGreenPer100);
     const fgWord = fgCount === 1 ? "false green lock" : "false green locks";
     dom.batchSummary.textContent =
-      `Across ${rep.trials} paired shots on ${scopeWord}, System B delivered ` +
-      `${b.sharpPer100.toFixed(0)} sharp photos vs ${a.sharpPer100.toFixed(0)} for System A ` +
+      `Across ${rep.trials} paired shots on ${scopeWord} (${camShort}), ${labelB} delivered ` +
+      `${b.sharpPer100.toFixed(0)} sharp photos vs ${a.sharpPer100.toFixed(0)} for ${labelA} ` +
       `(${sign}${deltaSharp.toFixed(0)}), typical ${bIdText}${bSettleText} (vs ${aSettleText}), ` +
       `${fgCount} ${fgWord}, and ~${Math.round(b.estShots)} shots per charge (${b.safetyViolations} safety issues).`;
   }
@@ -5061,6 +5557,18 @@ function bindControls() {
     if (e.target === dom.loupeModal) closeCaptureLoupe();
   });
 
+  if (dom.hwFocal) {
+    dom.hwFocal.addEventListener("input", () => {
+      state.hwFocalMm = clamp(Number(dom.hwFocal.value), 10, 135);
+      applyOpticsOverrides();
+    });
+  }
+  if (dom.hwSensorW) {
+    dom.hwSensorW.addEventListener("input", () => {
+      state.hwSensorW = clamp(Number(dom.hwSensorW.value), 8, 44);
+      applyOpticsOverrides();
+    });
+  }
   dom.hwPhase.addEventListener("input", () => {
     state.hwPhasePct = Number(dom.hwPhase.value);
     dom.valHwPhase.textContent = `${Math.round(state.hwPhasePct)}% of frame`;
@@ -5068,7 +5576,7 @@ function bindControls() {
   });
   dom.hwMotor.addEventListener("input", () => {
     state.hwMotorScale = Number(dom.hwMotor.value);
-    dom.valHwMotor.textContent = `${state.hwMotorScale.toFixed(2)}× stock`;
+    dom.valHwMotor.textContent = `${state.hwMotorScale.toFixed(2)}× default`;
     applyHardwareOverrides();
   });
   dom.hwShiftCap.addEventListener("change", () => {
@@ -5414,7 +5922,13 @@ async function boot() {
   initGrainOverlays();
   buildCameraList();
   buildSceneList();
+  const bootCam = currentCam();
+  if (dom.hwFocal) dom.hwFocal.value = String(clamp(Number(bootCam.focalMm) || 18.3, 10, 135));
+  if (dom.hwSensorW) dom.hwSensorW.value = String(clamp(Number(bootCam.sensorW) || 23.3, 8, 44));
+  dom.hwPhase.value = String(Math.round(bootCam.phaseAreaPct));
+  dom.valHwPhase.textContent = `Camera default (${Math.round(bootCam.phaseAreaPct)}%)`;
   syncApertureDial();
+  syncAlgorithmAndOpticsUi();
   syncSceneControls();
   bindControls();
   setTheme(initialTheme, false);

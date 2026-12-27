@@ -1,12 +1,13 @@
 //! `#![forbid(unsafe_code)]`, zero-bindgen Rust/WebAssembly dual-instance interactive Autofocus Lab
 //! built directly on the camera-agnostic `#![no_std]` [`gr_af_core`] and [`gr_af_vision`] crates.
 //!
-//! Runs Side-by-Side **System A** (default: Stock Camera) vs. **System B** (default: Full 4-Stage
-//! Whole-System) at 60–240 Hz on bit-identical scene, gyro, and photon-noise stimuli across all 11
-//! built-in camera profiles, all 8 interactive real-world scenarios (plus 100%-local dropped photos
-//! and live webcam frames), all 4 physical Sensor-Shift AF modes, all 3 shooting modes, all 4
-//! battery modes, optical Depth-of-Field + EV simulation, full 4-stage Model/AF X-Ray telemetry,
-//! and an in-browser seeded 100-shot paired benchmark.
+//! Runs side-by-side **System A** (default: `Center Zone (Phase + Contrast)` baseline, plus fair
+//! `Face Track (Unmasked)`) vs. **System B** (default: `Cooperative + Sensor Shift` 4-stage
+//! pipeline, auto-adapting honestly on 0%-phase and fixed-sensor bodies) at 60–240 Hz on
+//! bit-identical rectilinear pinhole optical-FoV scene, gyro, and photon-noise stimuli across all
+//! 11 camera profiles, all 12 real-world scenarios, all 4 sensor-shift modes, all 4 shooting modes,
+//! all 4 battery modes, optical Depth-of-Field + EV simulation, full 4-stage X-Ray telemetry, and
+//! an in-browser seeded 100-shot paired benchmark.
 
 #![cfg_attr(not(target_arch = "wasm32"), forbid(unsafe_code))]
 #![cfg_attr(target_arch = "wasm32", deny(unsafe_code))]
@@ -26,11 +27,14 @@ use fmt_num::JsonBuf;
 use gr_af_core::PhaseDetectSpec;
 use plant::{
     body_has_native_ibis, coc_um_to_sensor_and_vf_px, compute_dof_band, distance_m_to_extension_um,
-    false_lock_coc_um, lab_camera_profile, pdaf_rect_norm, resolve_camera_profile, standard_coc_um,
-    BatteryModel, HardwareOverrides, LAB_CAMERA_PROFILES, ROI_GRID_CELLS,
+    equiv35_focal_mm, false_lock_coc_um, horizontal_fov_deg, pdaf_rect_norm, pinhole_fov_scale,
+    resolve_camera_profile, standard_coc_um, BatteryModel, HardwareOverrides, LAB_CAMERA_PROFILES,
+    ROI_GRID_CELLS,
 };
 use scene::{SceneFrame, SceneKind, SceneWorld, LV_RGB_BYTES};
-use sensor_shift::{SensorShiftCapability, SensorShiftMode};
+#[cfg(target_arch = "wasm32")]
+use sensor_shift::SensorShiftCapability;
+use sensor_shift::SensorShiftMode;
 use system::{
     AfPreset, AfSystemConfig, AfSystemInstance, BatteryMode, MaskGridSize, ShootingMode, StepInput,
     VisionWeightsBank,
@@ -43,8 +47,12 @@ const MAX_UPLOAD_BYTES: usize = 196_608;
 pub const TELEM_GLOBAL_F32S: usize = 64;
 /// Per-system telemetry `f32` block length (System A at `64..192`, System B at `192..320`).
 pub const TELEM_SYS_F32S: usize = 128;
-/// Total packed `f32` telemetry count (`64 + 2 * 128 = 320` floats = `1,280 B`, zero GC per frame).
-pub const TELEM_TOTAL_F32S: usize = TELEM_GLOBAL_F32S + 2 * TELEM_SYS_F32S;
+/// Active resolved optics & pinhole FoV telemetry block length (`320..328`).
+pub const TELEM_OPTICS_F32S: usize = 8;
+/// Starting index of the resolved optics & pinhole FoV telemetry block (`320`).
+pub const TELEM_OPTICS_OFFSET: usize = TELEM_GLOBAL_F32S + 2 * TELEM_SYS_F32S;
+/// Total packed `f32` telemetry count (`64 + 2 * 128 + 8 = 328` floats = `1,312 B`, zero GC/frame).
+pub const TELEM_TOTAL_F32S: usize = TELEM_OPTICS_OFFSET + TELEM_OPTICS_F32S;
 /// Packed `16×16` mask byte buffer (`[subj_a(256), obs_a(256), subj_b(256), obs_b(256)] = 1,024 B`).
 pub const MASK_BUF_BYTES: usize = ROI_GRID_CELLS * 4;
 
@@ -234,12 +242,18 @@ impl DualAfLab {
 
     pub fn set_camera(&mut self, idx: usize) {
         self.camera_idx = idx.min(LAB_CAMERA_PROFILES.len() - 1);
-        // Reset custom aperture & phase coverage to the selected camera's authentic defaults.
-        self.hw.aperture_f = None;
-        self.hw.phase_area_pct = None;
-        self.hw.motor_speed_scale = 1.0;
-        self.hw.sensor_shift_capability = SensorShiftCapability::AutoFromBody;
+        // Reset custom optics, aperture & phase coverage to the selected camera's authentic defaults.
+        self.hw = HardwareOverrides::default();
         self.rebuild_systems(true);
+    }
+
+    /// Updates custom lens focal length (`10..=135 mm`, or `None` for camera default) and/or custom
+    /// sensor active width (`8..=44 mm`, or `None` for camera default), re-projecting the scene's
+    /// rectilinear pinhole FoV and rebuilding both AF plants consistently.
+    pub fn set_custom_optics(&mut self, focal_mm: Option<f64>, sensor_w_mm: Option<f64>) {
+        self.hw.focal_length_mm = focal_mm.filter(|v| v.is_finite() && *v > 0.0);
+        self.hw.sensor_width_mm = sensor_w_mm.filter(|v| v.is_finite() && *v > 0.0);
+        self.rebuild_systems(false);
     }
 
     pub fn set_scene(&mut self, kind: SceneKind) {
@@ -263,7 +277,14 @@ impl DualAfLab {
         self.cfg_b.mark_custom_toggle();
         match toggle_id {
             0 => self.cfg_b.tracking_enabled = value != 0,
-            1 => self.cfg_b.mask_grid = MaskGridSize::from_u8(value),
+            1 => {
+                if value == 0 {
+                    self.cfg_b.obstacle_mask_enabled = false;
+                } else {
+                    self.cfg_b.obstacle_mask_enabled = true;
+                    self.cfg_b.mask_grid = MaskGridSize::from_u8(value);
+                }
+            }
             2 => self.cfg_b.phase_enabled = value != 0,
             3 => self.cfg_b.cross_zone_enabled = value != 0,
             4 => self.cfg_b.contrast_dfd_enabled = value != 0,
@@ -279,9 +300,11 @@ impl DualAfLab {
     /// (or `None` for lens wide-open default) smoothly in place WITHOUT wiping lens focus, lock
     /// status, active subject track, user tap, or cumulative energy (`AC 1b`).
     pub fn set_aperture_live(&mut self, aperture_f: Option<f64>) {
-        let base = lab_camera_profile(self.camera_idx);
-        let min_f = base.lens.min_f_number.max(0.7);
-        let max_f = base.lens.max_f_number.max(min_f);
+        let mut probe_hw = self.hw;
+        probe_hw.aperture_f = None;
+        let (resolved, _) = resolve_camera_profile(self.camera_idx, &probe_hw);
+        let min_f = resolved.lens.min_f_number.max(0.7);
+        let max_f = resolved.lens.max_f_number.max(min_f);
         self.hw.aperture_f =
             aperture_f.and_then(|f| (f.is_finite() && f > 0.0).then_some(f.clamp(min_f, max_f)));
         self.pack_telemetry();
@@ -534,7 +557,9 @@ impl DualAfLab {
                 .hypot(p.body.sensor.height_mm)
                 .max(4.0);
             let sensor_format = sensor_format_label(diag);
-            let equiv35 = p.lens.focal_length_mm * (43.266_615 / diag);
+            let equiv35 = equiv35_focal_mm(p);
+            let hfov_deg = horizontal_fov_deg(p);
+            let fov_scale = pinhole_fov_scale(p);
             jb.raw("{");
             jb.kv_u64("index", i as u64, true);
             jb.kv_str("id", p.id.as_str());
@@ -546,6 +571,8 @@ impl DualAfLab {
             for (k, v, dec) in [
                 ("focalMm", p.lens.focal_length_mm, 1u8),
                 ("equiv35Mm", equiv35, 0),
+                ("hfovDeg", hfov_deg, 2),
+                ("fovScale", fov_scale, 3),
                 ("minF", p.lens.min_f_number, 2),
                 ("maxF", p.lens.max_f_number, 1),
                 ("sensorW", p.body.sensor.width_mm, 1),
@@ -564,6 +591,14 @@ impl DualAfLab {
                 jb.kv_fixed(k, v, dec);
             }
             jb.kv_str("phaseKind", pd_kind);
+            if let (Some([fw, ft]), Some([nw, nt])) =
+                (p.lens.focal_range_mm, p.lens.zoom_min_f_range)
+            {
+                jb.kv_fixed("zoomFocalW", fw, 2);
+                jb.kv_fixed("zoomFocalT", ft, 2);
+                jb.kv_fixed("zoomMinFW", nw, 2);
+                jb.kv_fixed("zoomMinFT", nt, 2);
+            }
             jb.raw(",\"hasIbis\":");
             jb.boolean(body_has_native_ibis(p));
             jb.raw(",\"hasOis\":");
@@ -655,6 +690,7 @@ impl DualAfLab {
         g[47] = sf.foreground_distance_m as f32;
         // [48..64]: Crossing second-person geometry (single source of truth w/ lab.js) & Tracking mode.
         let at = sf.audit_target();
+        g[39] += 128.0 * f32::from(u8::from(at.in_frame));
         g[48] = f32::from(u8::from(sf.distractor_present));
         g[49] = sf.distractor_distance_m as f32;
         if sf.distractor_present {
@@ -683,13 +719,25 @@ impl DualAfLab {
             sf,
         );
         pack_one_system(
-            &mut self.telem[TELEM_GLOBAL_F32S + TELEM_SYS_F32S..TELEM_TOTAL_F32S],
+            &mut self.telem[TELEM_GLOBAL_F32S + TELEM_SYS_F32S..TELEM_OPTICS_OFFSET],
             &self.sys_b,
             &profile,
             aperture_f,
             self.battery_mode,
             sf,
         );
+
+        // [320..328]: Single-source-of-truth resolved optics & rectilinear pinhole FoV projection
+        // shared identically by `sim/wasm/src/scene.rs` and `web/af-lab/lab.js`.
+        let opt = &mut self.telem[TELEM_OPTICS_OFFSET..TELEM_TOTAL_F32S];
+        opt[0] = sf.fov_scale as f32;
+        opt[1] = profile.lens.focal_length_mm as f32;
+        opt[2] = profile.body.sensor.width_mm as f32;
+        opt[3] = profile.body.sensor.height_mm as f32;
+        opt[4] = equiv35_focal_mm(&profile) as f32;
+        opt[5] = horizontal_fov_deg(&profile) as f32;
+        opt[6] = sf.world_pan_xy[0] as f32;
+        opt[7] = sf.world_pan_xy[1] as f32;
 
         self.masks[0..256].copy_from_slice(&self.sys_a.last_mask.subject_weight);
         self.masks[256..512].copy_from_slice(&self.sys_a.last_mask.obstacle_ignore);
@@ -822,7 +870,11 @@ fn pack_one_system(
     out[57] = xr.size_sigma_m;
     out[58] = xr.mask_subject_frac;
     out[59] = xr.mask_obstacle_frac;
-    out[60] = f32::from(sys.cfg.mask_grid.side());
+    out[60] = if sys.cfg.tracking_enabled && sys.cfg.obstacle_mask_enabled {
+        f32::from(sys.cfg.mask_grid.side())
+    } else {
+        0.0
+    };
     out[61] = f32::from(sys.anchor_count);
 
     // [62..68]: Up to 2 cross-zone borrowed inner-phase anchors `(x, y, conf)`.
@@ -1038,6 +1090,16 @@ mod wasm_ffi {
     }
 
     #[no_mangle]
+    pub extern "C" fn lab_set_optics(focal_mm: f32, sensor_w_mm: f32) {
+        with_lab((), |lab| {
+            let f = (focal_mm.is_finite() && focal_mm > 0.0).then_some(f64::from(focal_mm));
+            let sw =
+                (sensor_w_mm.is_finite() && sensor_w_mm > 0.0).then_some(f64::from(sensor_w_mm));
+            lab.set_custom_optics(f, sw);
+        });
+    }
+
+    #[no_mangle]
     pub extern "C" fn lab_set_aperture_live(aperture_f: f32) {
         with_lab((), |lab| {
             let next =
@@ -1187,13 +1249,19 @@ mod wasm_ffi {
     #[no_mangle]
     pub extern "C" fn lab_drag_subject(nx: f32, ny: f32, dist_m: f32) {
         with_lab((), |lab| {
+            let (profile, _) = resolve_camera_profile(lab.camera_idx, &lab.hw);
             if nx >= 0.0 && ny >= 0.0 {
-                lab.world.set_subject_xy(f64::from(nx), f64::from(ny));
+                let m = if lab.world.custom_rgb_slice().is_some() {
+                    1.0
+                } else {
+                    pinhole_fov_scale(&profile)
+                };
+                lab.world
+                    .set_subject_xy_with_fov_scale(f64::from(nx), f64::from(ny), m);
             }
             if dist_m > 0.0 {
                 lab.world.set_subject_distance_m(f64::from(dist_m));
             }
-            let (profile, _) = resolve_camera_profile(lab.camera_idx, &lab.hw);
             let ts = lab.timestamp_ms;
             let seed = lab.seed;
             lab.last_scene =

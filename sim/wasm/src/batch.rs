@@ -411,11 +411,21 @@ impl BatchRunner {
             }
         }
 
-        // Score both arms at shutter opening (including real body shutter-release lag on moving subjects).
+        // Score both arms at shutter opening (including real body shutter-release lag on moving
+        // subjects; if a tight telephoto lens projects an off-axis target completely outside the
+        // `[0, 1]^2` sensor frame, score against the visible optical-axis surface inside the frame
+        // rather than penalizing a sharp in-frame lock for an invisible out-of-frame actor).
         let lag_s = profile.body.shutter_lag_ms() * 1e-3;
-        let shutter_subj_m = (last_scene.subject_distance_m
-            + last_scene.subject_radial_vel_m_s * lag_s)
-            .clamp(0.14, 30.0);
+        let end_gt = last_scene.audit_target();
+        let shutter_subj_m = if end_gt.in_frame {
+            (last_scene.subject_distance_m + last_scene.subject_radial_vel_m_s * lag_s)
+                .clamp(0.14, 30.0)
+        } else {
+            last_scene
+                .sample_underlying_point(0.50, 0.40)
+                .distance_m
+                .clamp(0.14, 30.0)
+        };
 
         let record_tracking = req.tracking_stress
             || matches!(eff_mode, ShootingMode::Tracking)

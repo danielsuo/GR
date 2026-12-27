@@ -10,12 +10,69 @@
 //!   and ego-motion gyro rotation + whip-pan) used strictly inside the forward optics plant and
 //!   post-hoc audit and never exposed to causal controllers.
 
+use crate::plant::{
+    pinhole_fov_scale_from_fov_x, REF_PINHOLE_FOV_X, REF_PINHOLE_SENSOR_H_MM,
+    REF_PINHOLE_SENSOR_W_MM,
+};
+
 /// Live-view width matching `gr-af-vision` (`128 px`).
 pub const LV_WIDTH: usize = 128;
 /// Live-view height matching `gr-af-vision` (`96 px`).
 pub const LV_HEIGHT: usize = 96;
 /// Packed RGB24 byte length (`128 * 96 * 3 = 36,864 B`).
 pub const LV_RGB_BYTES: usize = LV_WIDTH * LV_HEIGHT * 3;
+
+/// Shared rectilinear pinhole optical axis in normalized `[0, 1]^2` viewfinder coordinates
+/// (mirrored identically in `web/af-lab/lab.js` for 1:1 pixel-exact multi-focal-length framing).
+pub const PINHOLE_AXIS_X: f64 = 0.50;
+pub const PINHOLE_AXIS_Y: f64 = 0.40;
+
+/// Projects a reference `28 mm`-eq. horizontal coordinate into camera sensor space.
+#[inline]
+pub fn pinhole_proj_x(wx: f64, fov_scale: f64) -> f64 {
+    PINHOLE_AXIS_X + fov_scale * (wx - PINHOLE_AXIS_X)
+}
+
+/// Projects a reference `28 mm`-eq. vertical coordinate into camera sensor space.
+#[inline]
+pub fn pinhole_proj_y(wy: f64, fov_scale: f64) -> f64 {
+    PINHOLE_AXIS_Y + fov_scale * (wy - PINHOLE_AXIS_Y)
+}
+
+/// Inverse-projects a camera sensor horizontal coordinate back to reference `28 mm`-eq. world space.
+#[inline]
+pub fn pinhole_unproj_x(sx: f64, fov_scale: f64) -> f64 {
+    let m = fov_scale.max(1e-6);
+    PINHOLE_AXIS_X + (sx - PINHOLE_AXIS_X) / m
+}
+
+/// Inverse-projects a camera sensor vertical coordinate back to reference `28 mm`-eq. world space.
+#[inline]
+pub fn pinhole_unproj_y(sy: f64, fov_scale: f64) -> f64 {
+    let m = fov_scale.max(1e-6);
+    PINHOLE_AXIS_Y + (sy - PINHOLE_AXIS_Y) / m
+}
+
+/// Projects a reference `28 mm`-eq. axis-aligned rectangle `[x0, y0, x1, y1]` into camera sensor space.
+#[inline]
+pub fn pinhole_proj_rect(r: [f64; 4], fov_scale: f64) -> [f64; 4] {
+    [
+        pinhole_proj_x(r[0], fov_scale),
+        pinhole_proj_y(r[1], fov_scale),
+        pinhole_proj_x(r[2], fov_scale),
+        pinhole_proj_y(r[3], fov_scale),
+    ]
+}
+
+/// Clips an unclamped sensor-space bounding box to the visible `[0.0, 1.0]^2` sensor frame.
+#[inline]
+fn clip_sensor_box(b: [f64; 4]) -> [f64; 4] {
+    let x0 = b[0].clamp(0.0, 1.0);
+    let y0 = b[1].clamp(0.0, 1.0);
+    let x1 = b[2].clamp(x0, 1.0);
+    let y1 = b[3].clamp(y0, 1.0);
+    [x0, y0, x1, y1]
+}
 
 /// The 12 built-in real-world autofocus scenarios (preserving wire IDs `0..=7` and adding four
 /// purpose-built dynamic tracking scenarios `8..=11`).
@@ -492,8 +549,12 @@ pub struct SceneFrame {
     /// True when the passing pole covers >= 55% of the primary target.
     pub pole_occluding: bool,
     pub pole_occluding_distractor: bool,
-    /// Camera pan offset `[pan_x, pan_y]` (normalized frame shift) and rotation rates `[yaw, pitch]` (`rad/s`).
+    /// Camera pan offset `[pan_x, pan_y]` (normalized sensor frame shift), reference `28 mm`-eq.
+    /// world tangent pan `world_pan_xy`, rectilinear pinhole magnification `fov_scale`
+    /// (`(focal_mm / sensor_w_mm) / (18.3 / 23.5)`), and rotation rates `[yaw, pitch]` (`rad/s`).
     pub pan_xy: [f64; 2],
+    pub world_pan_xy: [f64; 2],
+    pub fov_scale: f64,
     pub gyro_rad_s: [f64; 2],
     /// True during an active high-rate whip-pan (`> 2.2 rad/s`).
     pub whip_pan_active: bool,
@@ -526,36 +587,42 @@ impl SceneFrame {
         self.face_box
     }
 
-    /// Near-foreground café table & ceramic cup (`[x0, y0, x1, y1]`, `~0.55–0.68 m`), mirrored
-    /// identically by the high-resolution viewfinder renderer in `web/af-lab/lab.js`.
+    /// Near-foreground café table & ceramic cup (`[x0, y0, x1, y1]`, `~0.55–0.68 m`), projected
+    /// through the active lens's pinhole FoV and mirrored 1:1 in `web/af-lab/lab.js`.
     pub fn foreground_rect(&self) -> Option<[f64; 4]> {
         if self.custom_source || matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
             return None;
         }
-        let px = self.pan_xy[0] * 1.15;
-        let py = self.pan_xy[1] * 1.15;
+        let px = self.world_pan_xy[0] * 1.15;
+        let py = self.world_pan_xy[1] * 1.15;
         let base = if matches!(self.kind, SceneKind::MacroToStreetJump) {
             [0.05, 0.72, 0.28, 0.99]
         } else {
             [0.04, 0.78, 0.25, 0.99]
         };
-        Some([base[0] + px, base[1] + py, base[2] + px, base[3] + py])
+        Some(pinhole_proj_rect(
+            [base[0] + px, base[1] + py, base[2] + px, base[3] + py],
+            self.fov_scale,
+        ))
     }
 
-    /// Midground café storefront & awning (`[x0, y0, x1, y1]`, `~3.4–4.6 m`), mirrored
-    /// identically by the high-resolution viewfinder renderer in `web/af-lab/lab.js`.
+    /// Midground café storefront & awning (`[x0, y0, x1, y1]`, `~3.4–4.6 m`), projected through
+    /// the active lens's pinhole FoV and mirrored 1:1 in `web/af-lab/lab.js`.
     pub fn midground_rect(&self) -> Option<[f64; 4]> {
         if self.custom_source || matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
             return None;
         }
-        let px = self.pan_xy[0] * 0.88;
-        let py = self.pan_xy[1] * 0.88;
+        let px = self.world_pan_xy[0] * 0.88;
+        let py = self.world_pan_xy[1] * 0.88;
         let base = match self.kind {
             SceneKind::OuterCornerPhaseBlind => [0.10, 0.42, 0.38, 0.84],
             SceneKind::DimBarAndNight | SceneKind::DimCafeWalk => [0.06, 0.44, 0.32, 0.86],
             _ => [0.70, 0.40, 0.97, 0.84],
         };
-        Some([base[0] + px, base[1] + py, base[2] + px, base[3] + py])
+        Some(pinhole_proj_rect(
+            [base[0] + px, base[1] + py, base[2] + px, base[3] + py],
+            self.fov_scale,
+        ))
     }
 
     /// Backlit evening signboard (`[x0, y0, x1, y1]`) in `DimBarAndNight` / `DimCafeWalk`, mirrored in `lab.js`.
@@ -568,9 +635,12 @@ impl SceneFrame {
         {
             return None;
         }
-        let px = self.pan_xy[0] * 0.80;
-        let py = self.pan_xy[1] * 0.80;
-        Some([0.68 + px, 0.16 + py, 0.86 + px, 0.30 + py])
+        let px = self.world_pan_xy[0] * 0.80;
+        let py = self.world_pan_xy[1] * 0.80;
+        Some(pinhole_proj_rect(
+            [0.68 + px, 0.16 + py, 0.86 + px, 0.30 + py],
+            self.fov_scale,
+        ))
     }
 
     /// True if `(nx, ny)` hits one of the warm background cafe string lights in `DimCafeWalk`.
@@ -578,12 +648,14 @@ impl SceneFrame {
         if self.custom_source || !matches!(self.kind, SceneKind::DimCafeWalk) {
             return false;
         }
-        let px = self.pan_xy[0] * 0.80;
-        let py = self.pan_xy[1] * 0.80;
-        // Account for 4:3 frame aspect so bulbs stay circular in pixel space.
+        let wx = pinhole_unproj_x(nx, self.fov_scale);
+        let wy = pinhole_unproj_y(ny, self.fov_scale);
+        let px = self.world_pan_xy[0] * 0.80;
+        let py = self.world_pan_xy[1] * 0.80;
+        // Account for 4:3 frame aspect so bulbs stay circular in pixel space across all focal lengths.
         for &[lx, ly, lr] in &CAFE_BOKEH_LIGHTS {
-            let dx = nx - (lx + px);
-            let dy = (ny - (ly + py)) * 0.75;
+            let dx = wx - (lx + px);
+            let dy = (wy - (ly + py)) * 0.75;
             if dx * dx + dy * dy <= lr * lr {
                 return true;
             }
@@ -702,19 +774,33 @@ impl SceneFrame {
             idx += 1;
         }
         if self.obstacles.branches {
-            out[idx] = Some(GroundTruthOccluder {
-                bbox: [0.12, 0.14, 0.88, 0.60],
-                distance_m: self.branch_distance_m,
-                opaque: false,
-            });
-            idx += 1;
+            let bb = clip_sensor_box(pinhole_proj_rect(
+                [
+                    0.12 + self.world_pan_xy[0] * 0.35,
+                    0.14 + self.world_pan_xy[1] * 0.35,
+                    0.88 + self.world_pan_xy[0] * 0.35,
+                    0.60 + self.world_pan_xy[1] * 0.35,
+                ],
+                self.fov_scale,
+            ));
+            if bb[2] > bb[0] + 1e-4 && bb[3] > bb[1] + 1e-4 {
+                out[idx] = Some(GroundTruthOccluder {
+                    bbox: bb,
+                    distance_m: self.branch_distance_m,
+                    opaque: false,
+                });
+                idx += 1;
+            }
         }
         if self.obstacles.glare {
-            out[idx] = Some(GroundTruthOccluder {
-                bbox: [0.22, 0.16, 0.90, 0.76],
-                distance_m: self.glare_distance_m,
-                opaque: false,
-            });
+            let gb = clip_sensor_box(pinhole_proj_rect([0.22, 0.16, 0.90, 0.76], self.fov_scale));
+            if gb[2] > gb[0] + 1e-4 && gb[3] > gb[1] + 1e-4 {
+                out[idx] = Some(GroundTruthOccluder {
+                    bbox: gb,
+                    distance_m: self.glare_distance_m,
+                    opaque: false,
+                });
+            }
         }
         out
     }
@@ -729,11 +815,10 @@ impl SceneFrame {
         if !self.obstacles.fence {
             return false;
         }
-        let u = (x - self.pan_xy[0] * 0.45) * 14.0
-            + (y - self.pan_xy[1] * 0.45) * 11.0
-            + self.obstacle_phase;
-        let v = (x - self.pan_xy[0] * 0.45) * 14.0 - (y - self.pan_xy[1] * 0.45) * 11.0
-            + self.obstacle_phase * 0.7;
+        let wx = pinhole_unproj_x(x, self.fov_scale) - self.world_pan_xy[0] * 0.45;
+        let wy = pinhole_unproj_y(y, self.fov_scale) - self.world_pan_xy[1] * 0.45;
+        let u = wx * 14.0 + wy * 11.0 + self.obstacle_phase;
+        let v = wx * 14.0 - wy * 11.0 + self.obstacle_phase * 0.7;
         (u - u.round()).abs() < 0.095 || (v - v.round()).abs() < 0.095
     }
 
@@ -742,8 +827,8 @@ impl SceneFrame {
         if !self.obstacles.branches {
             return false;
         }
-        let bx = x - self.pan_xy[0] * 0.35;
-        let by = y - self.pan_xy[1] * 0.35;
+        let bx = pinhole_unproj_x(x, self.fov_scale) - self.world_pan_xy[0] * 0.35;
+        let by = pinhole_unproj_y(y, self.fov_scale) - self.world_pan_xy[1] * 0.35;
         let twig1 =
             (by - (0.24 + 0.34 * bx + 0.025 * (bx * 19.0 + self.obstacle_phase).sin())).abs();
         let twig2 = (by - (0.56 - 0.38 * bx + 0.02 * (bx * 23.0).cos())).abs();
@@ -755,8 +840,10 @@ impl SceneFrame {
         if !self.obstacles.glare {
             return false;
         }
-        let band = (x * 0.85 + y * 0.55 - 0.64 - 0.04 * self.obstacle_phase.sin()).abs();
-        band < 0.036 && y > 0.16 && y < 0.76
+        let wx = pinhole_unproj_x(x, self.fov_scale);
+        let wy = pinhole_unproj_y(y, self.fov_scale);
+        let band = (wx * 0.85 + wy * 0.55 - 0.64 - 0.04 * self.obstacle_phase.sin()).abs();
+        band < 0.036 && wy > 0.16 && wy < 0.76
     }
 
     /// Computes exact geometric `(in_frame, visible_frac)` in `[0.0, 1.0]` for a target region at
@@ -868,17 +955,19 @@ impl SceneFrame {
                     };
                 }
                 let xy = self.tap_eval_xy.unwrap_or(self.distractor_xy);
-                let face = self.distractor_face_box;
-                let torso = self.distractor_torso_box;
+                let face = clip_sensor_box(self.distractor_face_box);
+                let eye = clip_sensor_box(self.distractor_eye_box);
+                let torso = clip_sensor_box(self.distractor_torso_box);
                 let body = union_box(face, torso);
                 let patch = patch_around(xy, GT_PATCH_HALF);
-                let fh = (face[3] - face[1]).max(0.02);
-                let tapped_body = dy > 0.55 * fh && xy[1] > face[3];
+                let raw_fh = (self.distractor_face_box[3] - self.distractor_face_box[1]).max(0.02);
+                let tapped_body =
+                    dy * self.fov_scale > 0.55 * raw_fh && xy[1] > self.distractor_face_box[3];
                 let raw_vis_box = if tapped_body {
                     let rxy = self.tap_raw_xy.unwrap_or(xy);
                     raw_patch_around(rxy, GT_PATCH_HALF)
                 } else {
-                    raw_head_box(self.distractor_raw_xy, self.distractor_distance_m)
+                    self.distractor_face_box
                 };
                 let (in_frame, visible_frac) = self.compute_zbuffered_visibility(
                     raw_vis_box,
@@ -891,7 +980,7 @@ impl SceneFrame {
                     is_person: true,
                     tapped_body,
                     target_xy: xy,
-                    eye_box: self.distractor_eye_box,
+                    eye_box: eye,
                     face_box: face,
                     torso_box: torso,
                     body_box: body,
@@ -903,12 +992,16 @@ impl SceneFrame {
                     occluded: in_frame && visible_frac < GT_VISIBLE_THRESH,
                     whip_pan_active: self.whip_pan_active,
                     unfocusable: self.ev <= -3.75,
-                    other_person: self.has_portrait.then(|| GroundTruthActor {
-                        eye_box: self.eye_box,
-                        face_box: self.face_box,
-                        torso_box: self.torso_box,
-                        body_box: union_box(self.face_box, self.torso_box),
-                        distance_m: self.subject_distance_m,
+                    other_person: self.has_portrait.then(|| {
+                        let pf = clip_sensor_box(self.face_box);
+                        let pt = clip_sensor_box(self.torso_box);
+                        GroundTruthActor {
+                            eye_box: clip_sensor_box(self.eye_box),
+                            face_box: pf,
+                            torso_box: pt,
+                            body_box: union_box(pf, pt),
+                            distance_m: self.subject_distance_m,
+                        }
                     }),
                     occluders,
                 }
@@ -975,8 +1068,9 @@ impl SceneFrame {
                     _ => (0, 0.0),
                 };
                 let xy = self.tap_eval_xy.unwrap_or(self.subject_xy);
-                let face = self.face_box;
-                let torso = self.torso_box;
+                let face = clip_sensor_box(self.face_box);
+                let eye = clip_sensor_box(self.eye_box);
+                let torso = clip_sensor_box(self.torso_box);
                 let body = if self.has_portrait {
                     union_box(face, torso)
                 } else {
@@ -987,50 +1081,69 @@ impl SceneFrame {
                 } else {
                     face
                 };
-                let fh = (face[3] - face[1]).max(0.02);
-                let tapped_body =
-                    self.has_portrait && code == 1 && dy > 0.55 * fh && xy[1] > face[3];
+                let raw_fh = (self.face_box[3] - self.face_box[1]).max(0.02);
+                let tapped_body = self.has_portrait
+                    && code == 1
+                    && dy * self.fov_scale > 0.55 * raw_fh
+                    && xy[1] > self.face_box[3];
                 let raw_vis_box = if !self.has_portrait {
+                    // Full-frame architectural wall / blinds / custom source fills the sensor frame;
+                    // clip projected target panel only when any portion overlaps `[0, 1]^2`.
                     [
-                        self.subject_raw_xy[0] - 0.16,
-                        self.subject_raw_xy[1] - 0.18,
-                        self.subject_raw_xy[0] + 0.16,
-                        self.subject_raw_xy[1] + 0.18,
+                        self.subject_raw_xy[0] - 0.16 * self.fov_scale,
+                        self.subject_raw_xy[1] - 0.18 * self.fov_scale,
+                        self.subject_raw_xy[0] + 0.16 * self.fov_scale,
+                        self.subject_raw_xy[1] + 0.18 * self.fov_scale,
                     ]
                 } else if tapped_body {
                     raw_patch_around(self.tap_raw_xy.unwrap_or(xy), GT_PATCH_HALF)
                 } else {
-                    raw_head_box(self.subject_raw_xy, self.subject_distance_m)
+                    self.face_box
                 };
                 let (in_frame, visible_frac) = self.compute_zbuffered_visibility(
-                    raw_vis_box,
+                    if !self.has_portrait {
+                        clip_sensor_box(raw_vis_box)
+                    } else {
+                        raw_vis_box
+                    },
                     self.has_portrait && !tapped_body,
                     self.subject_distance_m,
                     if self.has_portrait { 0 } else { 2 },
                 );
+                let wall_in_frame = if !self.has_portrait {
+                    let cb = clip_sensor_box(raw_vis_box);
+                    (cb[2] - cb[0]) * (cb[3] - cb[1]) >= 0.01 && in_frame
+                } else {
+                    in_frame
+                };
+                let eff_vis = if wall_in_frame { visible_frac } else { 0.0 };
                 AuditTarget {
                     binding_code: code,
                     is_person: self.has_portrait,
                     tapped_body,
                     target_xy: xy,
-                    eye_box: self.eye_box,
+                    eye_box: eye,
                     face_box: face,
                     torso_box: torso,
                     body_box: body,
                     patch_box: patch,
                     distance_m: self.subject_distance_m,
                     radial_vel_m_s: self.subject_radial_vel_m_s,
-                    in_frame,
-                    visible_frac,
-                    occluded: in_frame && visible_frac < GT_VISIBLE_THRESH,
+                    in_frame: wall_in_frame,
+                    visible_frac: eff_vis,
+                    occluded: wall_in_frame && eff_vis < GT_VISIBLE_THRESH,
                     whip_pan_active: self.whip_pan_active,
                     unfocusable: self.unfocusable,
-                    other_person: self.distractor_present.then(|| GroundTruthActor {
-                        eye_box: self.distractor_eye_box,
-                        face_box: self.distractor_face_box,
-                        torso_box: self.distractor_torso_box,
-                        body_box: union_box(self.distractor_face_box, self.distractor_torso_box),
-                        distance_m: self.distractor_distance_m,
+                    other_person: self.distractor_present.then(|| {
+                        let df = clip_sensor_box(self.distractor_face_box);
+                        let dt = clip_sensor_box(self.distractor_torso_box);
+                        GroundTruthActor {
+                            eye_box: clip_sensor_box(self.distractor_eye_box),
+                            face_box: df,
+                            torso_box: dt,
+                            body_box: union_box(df, dt),
+                            distance_m: self.distractor_distance_m,
+                        }
                     }),
                     occluders,
                 }
@@ -1214,9 +1327,10 @@ impl SceneFrame {
             let in_face = in_rect(x, y, self.face_box);
             // Iris & face sit on primary subject plane; outer shoulders sit slightly deeper so wide
             // apertures like 50 mm f/1.4 separate eye from shoulder.
+            let torso_w = (self.torso_box[2] - self.torso_box[0]).max(0.01);
             let d = if in_eye || in_face {
                 self.subject_distance_m
-            } else if (x - self.subject_xy[0]).abs() > 0.11 {
+            } else if (x - self.subject_raw_xy[0]).abs() > 0.24 * torso_w {
                 self.shoulder_distance_m
             } else {
                 self.subject_distance_m
@@ -1276,8 +1390,8 @@ impl SceneFrame {
         // 8. Distant architectural facade & sky plane (plus backlit night sign & cafe bokeh bulbs).
         let is_neon = self.neon_rect().is_some_and(|nr| in_rect(x, y, nr));
         let is_bokeh = self.in_cafe_bokeh(x, y);
-        let bx = x - self.pan_xy[0] * 0.80;
-        let by = y - self.pan_xy[1] * 0.80;
+        let bx = pinhole_unproj_x(x, self.fov_scale) - self.world_pan_xy[0] * 0.80;
+        let by = pinhole_unproj_y(y, self.fov_scale) - self.world_pan_xy[1] * 0.80;
         let open_sky = !is_neon && !is_bokeh && (0.35..0.67).contains(&bx) && by < 0.21;
         let night = ev_night_blend(self.ev);
         SurfacePoint {
@@ -1313,7 +1427,10 @@ impl SceneFrame {
     fn sample_distractor_point(&self, x: f64, y: f64) -> SurfacePoint {
         let in_eye = in_rect(x, y, self.distractor_eye_box);
         let in_face = in_rect(x, y, self.distractor_face_box);
-        let d = if in_eye || in_face || (x - self.distractor_xy[0]).abs() <= 0.11 {
+        let d = if in_eye
+            || in_face
+            || (x - self.distractor_raw_xy[0]).abs() <= 0.11 * self.fov_scale
+        {
             self.distractor_distance_m
         } else {
             self.distractor_distance_m + 0.09
@@ -1419,10 +1536,11 @@ impl SceneFrame {
     }
 
     fn render_synthetic_pixel(&self, nx: f64, ny: f64, ev_gain: f64, night: f64) -> [u8; 3] {
-        // Scene 8: full-frame architectural horizontal blinds, vertical louver stripes, or flat wall.
+        // Scene 8: full-frame architectural horizontal blinds, vertical louver stripes, or flat wall
+        // projected through the active lens's rectilinear pinhole FoV.
         if matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
-            let wx = nx - self.pan_xy[0];
-            let wy = ny - self.pan_xy[1];
+            let wx = pinhole_unproj_x(nx, self.fov_scale) - self.world_pan_xy[0];
+            let wy = pinhole_unproj_y(ny, self.fov_scale) - self.world_pan_xy[1];
             return match self.pattern {
                 PatternVariant::HorizontalBlinds => {
                     let s = (wy * 150.0).sin();
@@ -1557,9 +1675,10 @@ impl SceneFrame {
             return [252, 246, 188];
         }
 
-        // Distant architectural street facade, sky gradient, and stone pavement (shared w/ lab.js).
-        let bx = nx - self.pan_xy[0] * 0.80;
-        let by = ny - self.pan_xy[1] * 0.80;
+        // Distant architectural street facade, sky gradient, and stone pavement (shared 1:1 w/ lab.js,
+        // projected through the active lens's pinhole FoV with seamless wide-angle full bleed).
+        let bx = pinhole_unproj_x(nx, self.fov_scale) - self.world_pan_xy[0] * 0.80;
+        let by = pinhole_unproj_y(ny, self.fov_scale) - self.world_pan_xy[1] * 0.80;
         // Left limestone building rises to y=0.06; central roofline sits at y=0.24; right wing y=0.16.
         let roof_y = if bx < 0.34 {
             0.06
@@ -1588,7 +1707,8 @@ impl SceneFrame {
             ];
         }
         if by >= 0.84 {
-            let joint = ((bx * 12.0).fract() < 0.06) || ((by * 18.0).fract() < 0.08);
+            let joint =
+                ((bx * 12.0).rem_euclid(1.0) < 0.06) || ((by * 18.0).rem_euclid(1.0) < 0.08);
             let base = if joint { [84, 90, 96] } else { [102, 108, 114] };
             return tone_rgb(base, ev_gain, night);
         }
@@ -1909,19 +2029,6 @@ fn patch_around(xy: [f64; 2], half: f64) -> [f64; 4] {
     clamp_box(raw_patch_around(xy, half))
 }
 
-#[inline]
-fn raw_head_box(center_xy: [f64; 2], dist_m: f64) -> [f64; 4] {
-    let scale = (2.10 / dist_m.clamp(0.65, 8.0)).clamp(0.45, 1.65);
-    let hw = 0.075 * scale;
-    let hh = 0.112 * scale;
-    [
-        center_xy[0] - hw,
-        center_xy[1] - hh,
-        center_xy[0] + hw,
-        center_xy[1] + hh,
-    ]
-}
-
 /// Returns the fraction `[0, 1]` of an elliptical portrait head `target_face` occluded by a
 /// strictly closer foreground portrait `(occ_face, occ_torso)` (head + neck + rounded shoulders).
 #[inline]
@@ -2000,35 +2107,44 @@ fn head_occluded_frac_by_pole(target_face: [f64; 4], pole_x: f64, pole_half_w: f
 
 #[inline]
 fn build_portrait_boxes(
-    center_xy: [f64; 2],
+    world_center_xy: [f64; 2],
     dist_m: f64,
-    inward_shift: f64,
+    world_inward_shift: f64,
+    fov_scale: f64,
 ) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    // World-space portrait hierarchy in reference `28 mm`-eq. tangent space (`1/d` perspective),
+    // projected through the active lens's exact rectilinear pinhole magnification `fov_scale`
+    // without artificial border squashing so wide-angle (`23–24 mm`) and telephoto (`40–135 mm`)
+    // frames preserve isotropic proportions and smooth frame exit/re-entry.
     let scale = (2.10 / dist_m.clamp(0.65, 8.0)).clamp(0.45, 1.65);
     let hw = 0.075 * scale;
     let hh = 0.112 * scale;
-    let fb = clamp_box([
-        center_xy[0] - hw,
-        center_xy[1] - hh,
-        center_xy[0] + hw,
-        center_xy[1] + hh,
-    ]);
-    let ex = fb[0] + 0.33 * (fb[2] - fb[0]);
-    let ey = fb[1] + 0.45 * (fb[3] - fb[1]);
-    let eb = clamp_box([
-        ex - 0.024 * scale,
-        ey - 0.020 * scale,
-        ex + 0.024 * scale,
-        ey + 0.020 * scale,
-    ]);
-    let tcx = (center_xy[0] + inward_shift).clamp(0.10, 0.90);
-    let tb = clamp_box([
-        tcx - 0.155 * scale,
-        (fb[3] - 0.01).clamp(0.05, 0.92),
-        tcx + 0.155 * scale,
-        (fb[3] + 0.34 * scale).clamp(0.12, 0.98),
-    ]);
-    (fb, eb, tb)
+    let wfb = [
+        world_center_xy[0] - hw,
+        world_center_xy[1] - hh,
+        world_center_xy[0] + hw,
+        world_center_xy[1] + hh,
+    ];
+    let wex = wfb[0] + 0.33 * (wfb[2] - wfb[0]);
+    let wey = wfb[1] + 0.45 * (wfb[3] - wfb[1]);
+    let web = [
+        wex - 0.024 * scale,
+        wey - 0.020 * scale,
+        wex + 0.024 * scale,
+        wey + 0.020 * scale,
+    ];
+    let wtcx = world_center_xy[0] + world_inward_shift;
+    let wtb = [
+        wtcx - 0.155 * scale,
+        wfb[3] - 0.01,
+        wtcx + 0.155 * scale,
+        wfb[3] + 0.34 * scale,
+    ];
+    (
+        pinhole_proj_rect(wfb, fov_scale),
+        pinhole_proj_rect(web, fov_scale),
+        pinhole_proj_rect(wtb, fov_scale),
+    )
 }
 
 /// Evaluates a smooth cosine ease segment `a -> b` on `t in [t0, t1]` returning `(value, dval/dt)`.
@@ -2221,8 +2337,9 @@ impl SceneWorld {
     /// (used strictly for post-hoc `eval_target()` & Tracking HUD scoring — never read by controllers!).
     pub fn set_tap_on_frame(&mut self, xy: [f64; 2], frame: &SceneFrame) {
         let clamped = [xy[0].clamp(0.03, 0.97), xy[1].clamp(0.03, 0.97)];
+        let m = frame.fov_scale.max(1e-6);
         self.user_tap = Some(clamped);
-        self.tap_pan_origin = frame.pan_xy;
+        self.tap_pan_origin = frame.world_pan_xy;
         let on_pole = frame.in_pole(clamped[0]);
         let on_primary = !frame.custom_source
             && frame.has_portrait
@@ -2236,21 +2353,27 @@ impl SceneWorld {
             && (!on_secondary || frame.pole_distance_m < frame.distractor_distance_m)
             && (!on_primary || frame.pole_distance_m < frame.subject_distance_m)
         {
-            TapTargetBinding::ForegroundPole([clamped[0] - frame.pole_x, clamped[1]])
+            TapTargetBinding::ForegroundPole([
+                (clamped[0] - frame.pole_x) / m,
+                pinhole_unproj_y(clamped[1], m),
+            ])
         } else if on_secondary
             && (!on_primary || frame.distractor_distance_m < frame.subject_distance_m)
         {
             TapTargetBinding::SecondarySubject([
-                clamped[0] - frame.distractor_raw_xy[0],
-                clamped[1] - frame.distractor_raw_xy[1],
+                (clamped[0] - frame.distractor_raw_xy[0]) / m,
+                (clamped[1] - frame.distractor_raw_xy[1]) / m,
             ])
         } else if on_primary {
             TapTargetBinding::PrimarySubject([
-                clamped[0] - frame.subject_raw_xy[0],
-                clamped[1] - frame.subject_raw_xy[1],
+                (clamped[0] - frame.subject_raw_xy[0]) / m,
+                (clamped[1] - frame.subject_raw_xy[1]) / m,
             ])
         } else {
-            TapTargetBinding::WorldPoint(clamped)
+            TapTargetBinding::WorldPoint([
+                pinhole_unproj_x(clamped[0], m),
+                pinhole_unproj_y(clamped[1], m),
+            ])
         };
         self.tap_seq = self.tap_seq.wrapping_add(1);
         if self.custom_source {
@@ -2281,11 +2404,25 @@ impl SceneWorld {
             .clamp(-4.0, 15.0)
     }
 
-    pub fn set_subject_xy(&mut self, nx: f64, ny: f64) {
+    pub fn set_subject_xy_with_fov_scale(&mut self, nx: f64, ny: f64, fov_scale: f64) {
         if nx.is_finite() && ny.is_finite() {
-            self.subject_xy = [nx.clamp(0.06, 0.94), ny.clamp(0.07, 0.90)];
+            let m = if fov_scale.is_finite() && fov_scale > 0.0 {
+                fov_scale
+            } else {
+                1.0
+            };
+            let sx = nx.clamp(0.06, 0.94);
+            let sy = ny.clamp(0.07, 0.90);
+            self.subject_xy = [
+                pinhole_unproj_x(sx, m).clamp(-0.80, 1.80),
+                pinhole_unproj_y(sy, m).clamp(-0.80, 1.80),
+            ];
             self.manual_position = true;
         }
+    }
+
+    pub fn set_subject_xy(&mut self, nx: f64, ny: f64) {
+        self.set_subject_xy_with_fov_scale(nx, ny, 1.0);
     }
 
     pub fn set_subject_distance_m(&mut self, dist_m: f64) {
@@ -2409,13 +2546,21 @@ impl SceneWorld {
         self.custom_stats = (hv, contrast, periodic, clipped);
     }
 
-    /// Evaluates the exact world state at `t_ms` using default 28 mm-eq. APS-C FOV scaling.
+    /// Evaluates the exact world state at `t_ms` using the canonical 28 mm-equivalent pinhole FoV.
     pub fn evaluate(&mut self, t_ms: f64, frame_dt_ms: f64, seed: u64) -> SceneFrame {
-        self.evaluate_with_fov(t_ms, frame_dt_ms, seed, [23.5 / 18.3, 15.6 / 18.3])
+        self.evaluate_with_fov(
+            t_ms,
+            frame_dt_ms,
+            seed,
+            [
+                REF_PINHOLE_FOV_X,
+                REF_PINHOLE_SENSOR_H_MM / (REF_PINHOLE_SENSOR_W_MM / REF_PINHOLE_FOV_X),
+            ],
+        )
     }
 
-    /// Evaluates the exact world state at `t_ms` with physical pinhole `[sw / f, sh / f]` gyro
-    /// coupling (deterministic, zero side effects on photon-noise RNG).
+    /// Evaluates the exact world state at `t_ms` with physical rectilinear pinhole `[sw / f, sh / f]`
+    /// field-of-view projection and gyro coupling (deterministic, zero side effects on photon RNG).
     pub fn evaluate_with_fov(
         &mut self,
         t_ms: f64,
@@ -2424,24 +2569,29 @@ impl SceneWorld {
         fov_sw_sh_over_f: [f64; 2],
     ) -> SceneFrame {
         let dt_s = (frame_dt_ms.clamp(1.0, 200.0)) * 1e-3;
-        let fov_x = if fov_sw_sh_over_f[0].is_finite() {
-            fov_sw_sh_over_f[0].clamp(0.15, 4.0)
+        let fov_x = if fov_sw_sh_over_f[0].is_finite() && fov_sw_sh_over_f[0] > 0.0 {
+            fov_sw_sh_over_f[0].clamp(0.05, 6.0)
         } else {
-            1.28
+            REF_PINHOLE_FOV_X
         };
-        let fov_y = if fov_sw_sh_over_f[1].is_finite() {
-            fov_sw_sh_over_f[1].clamp(0.15, 4.0)
+        let fov_y = if fov_sw_sh_over_f[1].is_finite() && fov_sw_sh_over_f[1] > 0.0 {
+            fov_sw_sh_over_f[1].clamp(0.05, 6.0)
         } else {
             0.85
         };
+        let fov_scale = if self.custom_source {
+            1.0
+        } else {
+            pinhole_fov_scale_from_fov_x(fov_x)
+        };
+        let ref_fov_y = REF_PINHOLE_FOV_X * (fov_y / fov_x);
         let ev = self.effective_ev();
         let mut base_dist = self.subject_distance_m * self.distance_scale;
         let mut base_xy = self.subject_xy;
         let mut radial_vel = 0.0;
         let mut auto_pan = [0.0, 0.0];
         let mut gyro = [0.0, 0.0];
-        let mut pole_x = -1.0;
-        let mut pole_half_w = 0.068;
+        let mut world_pole_half_w = 0.068;
         let mut fixed_pole_d: Option<f64> = None;
         let mut fixed_fence_d: Option<f64> = None;
         let mut fixed_branch_d: Option<f64> = None;
@@ -2525,8 +2675,11 @@ impl SceneWorld {
                         gyro[0] += 3.35;
                         gyro[1] += 0.45;
                     } else {
-                        gyro[0] -= dpx * fov_x;
-                        gyro[1] += dpy * fov_y;
+                        // `auto_pan` is in reference `28 mm`-eq. tangent units, so camera rotation
+                        // is `omega = (-dpx * REF_FOV_X, +dpy * ref_fov_y)` and projected sensor
+                        // shift `m * auto_pan` equals exact `(-(f/sw)*yaw, +(f/sh)*pitch)`.
+                        gyro[0] -= dpx * REF_PINHOLE_FOV_X;
+                        gyro[1] += dpy * ref_fov_y;
                     }
                     if !self.manual_distance {
                         let theta = auto_pan[0] * 0.62;
@@ -2541,7 +2694,7 @@ impl SceneWorld {
                     auto_pan[0] = 0.30 * smooth;
                     if (260.0..=780.0).contains(&t_ms) {
                         let d_smooth = 6.0 * reframe_t * (1.0 - reframe_t) / 0.52;
-                        gyro[0] -= 0.30 * d_smooth * fov_x;
+                        gyro[0] -= 0.30 * d_smooth * REF_PINHOLE_FOV_X;
                     }
                     let theta = auto_pan[0] * 0.62;
                     base_dist /= theta.cos().max(0.75);
@@ -2581,10 +2734,11 @@ impl SceneWorld {
                 let y2 = 0.42;
                 let d2 = ((1.62 - 0.12 * phi.cos()) * self.distance_scale).clamp(1.15, 3.6);
                 let v2 = 0.12 * omega * phi.sin() * self.distance_scale;
-                if x2 <= 0.94 {
+                let x2_spawn_edge = (0.94_f64).max(PINHOLE_AXIS_X + 0.44 / fov_scale.max(0.65));
+                if x2 <= x2_spawn_edge {
                     distractor_kin = Some(([x2, y2], d2, v2));
                 }
-                pole_half_w = 0.048;
+                world_pole_half_w = 0.048;
                 fixed_pole_d = Some(0.98);
             }
             SceneKind::ErraticSprintAndStop => {
@@ -2645,25 +2799,6 @@ impl SceneWorld {
             _ => {}
         }
 
-        // Foreground architectural pillar (`PillarAndCrowdCrossover`) or sweeping street pole.
-        if self.obstacles.pole {
-            if matches!(self.kind, SceneKind::PillarAndCrowdCrossover) {
-                pole_x = 0.30 + (self.pan_xy[0] + auto_pan[0]) * 1.06;
-            } else {
-                let local_ms = if self.batch_mode && !self.tracking_motion {
-                    t_ms
-                } else {
-                    t_ms.rem_euclid(2_600.0)
-                };
-                let sweep_dur_ms = 420.0;
-                let rel = (local_ms - self.pole_start_ms) / sweep_dur_ms;
-                if (-0.35..=1.35).contains(&rel) {
-                    let target_x = (base_xy[0] + self.pan_xy[0] + auto_pan[0]).clamp(0.1, 0.9);
-                    pole_x = (target_x - 0.24) + rel * 0.48;
-                }
-            }
-        }
-
         // User-triggered whip-pan impulse (> 3.0 rad/s, steps to a new subject distance on completion).
         if self.whip_pan_until_ms > 0.0 {
             if t_ms <= self.whip_pan_until_ms {
@@ -2710,10 +2845,48 @@ impl SceneWorld {
         gyro[0] += omega_yaw;
         gyro[1] += omega_pitch;
 
-        let total_pan = [
-            (self.pan_xy[0] + auto_pan[0] - theta_yaw / fov_x).clamp(-0.44, 0.44),
-            (self.pan_xy[1] + auto_pan[1] + theta_pitch / fov_y).clamp(-0.36, 0.36),
+        // Unified pinhole world-tangent pan `world_pan_xy`:
+        // - `auto_pan` (camera angular reframe in `28 mm`-eq. tangent units) shifts sensor by `m * auto_pan = -(f/sw)*angle`;
+        // - `self.pan_xy` (screen-normalized user drag) tracks pointer 1:1 with `gyro = -d(pan)*sw/f`;
+        // - `theta_yaw/pitch` (angular hand tremor, rad) shifts sensor by `(-(f/sw)*theta_yaw, +(f/sh)*theta_pitch)`.
+        let tremor_screen_x = -theta_yaw / fov_x;
+        let tremor_screen_y = theta_pitch / fov_y;
+        let world_pan_xy = [
+            (auto_pan[0] + (self.pan_xy[0] + tremor_screen_x) / fov_scale).clamp(-1.20, 1.20),
+            (auto_pan[1] + (self.pan_xy[1] + tremor_screen_y) / fov_scale).clamp(-1.00, 1.00),
         ];
+        let total_pan = [
+            (world_pan_xy[0] * fov_scale).clamp(-2.40, 2.40),
+            (world_pan_xy[1] * fov_scale).clamp(-2.00, 2.00),
+        ];
+
+        // Foreground architectural pillar (`PillarAndCrowdCrossover`) or sweeping street pole,
+        // projected through the active lens's exact pinhole magnification `fov_scale`.
+        let mut pole_x = -4.0;
+        let pole_half_w = world_pole_half_w * fov_scale;
+        if self.obstacles.pole {
+            let world_pole_x = if matches!(self.kind, SceneKind::PillarAndCrowdCrossover) {
+                Some(0.30 + (self.pan_xy[0] / fov_scale + auto_pan[0]) * 1.06)
+            } else {
+                let local_ms = if self.batch_mode && !self.tracking_motion {
+                    t_ms
+                } else {
+                    t_ms.rem_euclid(2_600.0)
+                };
+                let sweep_dur_ms = 420.0;
+                let rel = (local_ms - self.pole_start_ms) / sweep_dur_ms;
+                if (-0.35..=1.35).contains(&rel) {
+                    let target_wx =
+                        (base_xy[0] + self.pan_xy[0] / fov_scale + auto_pan[0]).clamp(0.1, 0.9);
+                    Some((target_wx - 0.24) + rel * 0.48)
+                } else {
+                    None
+                }
+            };
+            if let Some(wpx) = world_pole_x {
+                pole_x = pinhole_proj_x(wpx, fov_scale);
+            }
+        }
 
         // Camera raise-to-eye gesture in first 120 ms (from 0.85 rad down to 0.0 rad level).
         let pitch_from_horizon_rad = if t_ms < 120.0 {
@@ -2722,13 +2895,18 @@ impl SceneWorld {
             0.02
         };
 
-        let subject_raw_xy = [base_xy[0] + total_pan[0], base_xy[1] + total_pan[1]];
+        let world_subj_xy = [base_xy[0] + world_pan_xy[0], base_xy[1] + world_pan_xy[1]];
+        let subject_raw_xy = [
+            pinhole_proj_x(world_subj_xy[0], fov_scale),
+            pinhole_proj_y(world_subj_xy[1], fov_scale),
+        ];
         let subj_xy = [
             subject_raw_xy[0].clamp(0.06, 0.94),
             subject_raw_xy[1].clamp(0.07, 0.90),
         ];
 
-        // Apparent head scale scales physically with subject distance (pinhole perspective).
+        // Apparent head scale scales physically with both subject distance `1/d` and lens pinhole
+        // magnification `fov_scale = (focal_mm / sensor_w_mm) / (18.3 / 23.5)`.
         let has_portrait =
             !self.custom_source && !matches!(self.kind, SceneKind::FlatBlindsAndStripes);
 
@@ -2738,10 +2916,10 @@ impl SceneWorld {
             let inward_shift = if (matches!(self.kind, SceneKind::OuterCornerPhaseBlind)
                 || (matches!(self.kind, SceneKind::ReframeAndWhipPan)
                     && self.tracking_motion
-                    && !(0.20..=0.80).contains(&subj_xy[0])))
+                    && !(0.20..=0.80).contains(&world_subj_xy[0])))
                 && !self.manual_position
             {
-                if subj_xy[0] > 0.5 {
+                if world_subj_xy[0] > 0.5 {
                     -0.095
                 } else {
                     0.095
@@ -2749,14 +2927,14 @@ impl SceneWorld {
             } else {
                 0.0
             };
-            build_portrait_boxes(subj_xy, base_dist, inward_shift)
+            build_portrait_boxes(world_subj_xy, base_dist, inward_shift, fov_scale)
         } else {
             // Keep target panel stationary in world coordinates; taps sample the tapped spot directly.
             let fb = clamp_box([
-                subj_xy[0] - 0.16,
-                subj_xy[1] - 0.18,
-                subj_xy[0] + 0.16,
-                subj_xy[1] + 0.18,
+                subject_raw_xy[0] - 0.16 * fov_scale,
+                subject_raw_xy[1] - 0.18 * fov_scale,
+                subject_raw_xy[0] + 0.16 * fov_scale,
+                subject_raw_xy[1] + 0.18 * fov_scale,
             ]);
             (fb, fb, fb)
         };
@@ -2771,9 +2949,13 @@ impl SceneWorld {
             distractor_distance_m,
             distractor_radial_vel_m_s,
         ) = if let (true, Some((dxy_raw, dd, dv))) = (has_portrait, distractor_kin) {
-            let raw = [dxy_raw[0] + total_pan[0], dxy_raw[1] + total_pan[1]];
+            let world_dxy = [dxy_raw[0] + world_pan_xy[0], dxy_raw[1] + world_pan_xy[1]];
+            let raw = [
+                pinhole_proj_x(world_dxy[0], fov_scale),
+                pinhole_proj_y(world_dxy[1], fov_scale),
+            ];
             let dxy = [raw[0].clamp(0.06, 0.94), raw[1].clamp(0.08, 0.90)];
-            let (dfb, deb, dtb) = build_portrait_boxes(dxy, dd, 0.0);
+            let (dfb, deb, dtb) = build_portrait_boxes(world_dxy, dd, 0.0, fov_scale);
             (true, raw, dxy, dfb, deb, dtb, dd, dv)
         } else {
             (
@@ -2809,24 +2991,31 @@ impl SceneWorld {
         };
         let tap_raw_xy = match self.tap_binding {
             TapTargetBinding::Auto => self.user_tap,
-            TapTargetBinding::PrimarySubject([dx, dy]) => {
-                Some([subject_raw_xy[0] + dx, subject_raw_xy[1] + dy])
-            }
+            TapTargetBinding::PrimarySubject([dx, dy]) => Some([
+                subject_raw_xy[0] + dx * fov_scale,
+                subject_raw_xy[1] + dy * fov_scale,
+            ]),
             TapTargetBinding::SecondarySubject([dx, dy]) => {
                 if distractor_present {
-                    Some([distractor_raw_xy[0] + dx, distractor_raw_xy[1] + dy])
+                    Some([
+                        distractor_raw_xy[0] + dx * fov_scale,
+                        distractor_raw_xy[1] + dy * fov_scale,
+                    ])
                 } else {
                     None
                 }
             }
-            TapTargetBinding::ForegroundPole([dx, y]) => {
-                let dpy = total_pan[1] - self.tap_pan_origin[1];
-                Some([pole_x + dx, y + dpy])
+            TapTargetBinding::ForegroundPole([dx, wy]) => {
+                let dpy = world_pan_xy[1] - self.tap_pan_origin[1];
+                Some([pole_x + dx * fov_scale, pinhole_proj_y(wy + dpy, fov_scale)])
             }
-            TapTargetBinding::WorldPoint([tx, ty]) => {
-                let dpx = total_pan[0] - self.tap_pan_origin[0];
-                let dpy = total_pan[1] - self.tap_pan_origin[1];
-                Some([tx + dpx, ty + dpy])
+            TapTargetBinding::WorldPoint([wx, wy]) => {
+                let dpx = world_pan_xy[0] - self.tap_pan_origin[0];
+                let dpy = world_pan_xy[1] - self.tap_pan_origin[1];
+                Some([
+                    pinhole_proj_x(wx + dpx, fov_scale),
+                    pinhole_proj_y(wy + dpy, fov_scale),
+                ])
             }
         };
         let tap_eval_xy = tap_raw_xy
@@ -2870,6 +3059,8 @@ impl SceneWorld {
             pole_occluding,
             pole_occluding_distractor,
             pan_xy: total_pan,
+            world_pan_xy,
+            fov_scale,
             gyro_rad_s: gyro,
             whip_pan_active: whip_pan,
             pitch_from_horizon_rad,
