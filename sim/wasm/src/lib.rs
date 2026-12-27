@@ -41,9 +41,9 @@ use system::{
 const MAX_UPLOAD_BYTES: usize = 196_608;
 /// Shared global telemetry `f32` header length.
 pub const TELEM_GLOBAL_F32S: usize = 64;
-/// Per-system telemetry `f32` block length (System A at `64..186`, System B at `186..308`).
-pub const TELEM_SYS_F32S: usize = 122;
-/// Total packed `f32` telemetry count (`64 + 2 * 122 = 308` floats = `1,232 B`, zero GC per frame).
+/// Per-system telemetry `f32` block length (System A at `64..192`, System B at `192..320`).
+pub const TELEM_SYS_F32S: usize = 128;
+/// Total packed `f32` telemetry count (`64 + 2 * 128 = 320` floats = `1,280 B`, zero GC per frame).
 pub const TELEM_TOTAL_F32S: usize = TELEM_GLOBAL_F32S + 2 * TELEM_SYS_F32S;
 /// Packed `16×16` mask byte buffer (`[subj_a(256), obs_a(256), subj_b(256), obs_b(256)] = 1,024 B`).
 pub const MASK_BUF_BYTES: usize = ROI_GRID_CELLS * 4;
@@ -672,6 +672,7 @@ impl DualAfLab {
         g[59] = f32::from(u8::from(at.occluded));
         g[60] = f32::from(self.shooting_mode as u8);
         g[61] = f32::from(u8::from(sf.kind.is_dynamic()));
+        g[63] = at.visible_frac as f32;
 
         pack_one_system(
             &mut self.telem[TELEM_GLOBAL_F32S..TELEM_GLOBAL_F32S + TELEM_SYS_F32S],
@@ -874,21 +875,22 @@ fn pack_one_system(
     // [104..106]: Near-foreground plane blur px & canonical format standard CoC (`µm`).
     out[104] = vf_blur(sf.foreground_distance_m);
     out[105] = standard_coc_um(profile) as f32;
-    // [106..122]: Split causal `id_ms` / physical `settle_ms` + post-hoc live Tracking HUD audit
-    // (absent/unresolved values are encoded strictly as `NaN`, never `-1` or fake `0 ms`).
+    // [106..128]: Split causal `id_ms` / physical `settle_ms` + post-hoc 3D ground-truth Tracking
+    // audit (absent/unresolved values are encoded strictly as `NaN`, never `-1`; `0.0 ms` is a
+    // valid completed re-lock when a behind-cover loss already recovers before full emergence).
     let au = &sys.audit;
     out[106] = opt_ms(sys.id_ms);
     out[107] = opt_ms(sys.settle_ms);
-    out[108] = opt_ms(au.last_re_id_ms);
-    out[109] = opt_ms(au.last_re_settle_ms);
-    out[110] = opt_ms(au.mean_relock_ms());
+    out[108] = opt_nonneg(au.last_re_id_ms);
+    out[109] = opt_nonneg(au.last_re_settle_ms);
+    out[110] = opt_nonneg(au.mean_relock_ms());
     out[111] = opt_nonneg(au.held_pct());
     out[112] = opt_nonneg(au.sharp_pct());
     out[113] = au.drops as f32;
     out[114] = au.swaps as f32;
     out[115] = opt_nonneg(au.live_err_cm);
     out[116] = opt_nonneg(au.rms_err_cm());
-    out[117] = au.visible_frames as f32;
+    out[117] = au.scored_frames() as f32;
     out[118] = au.relock_count as f32;
     out[119] = if sf.distractor_present {
         vf_blur(sf.distractor_distance_m)
@@ -901,6 +903,12 @@ fn pack_one_system(
         0.0
     };
     out[121] = f32::from(au.live_frame_state);
+    out[122] = opt_nonneg(au.visible_held_pct());
+    out[123] = opt_nonneg(au.occluded_held_pct());
+    out[124] = au.occluded_frames as f32;
+    out[125] = opt_nonneg(au.pending_relock_ms());
+    out[126] = opt_nonneg(au.pending_re_id_ms());
+    out[127] = f32::from(u8::from(au.is_in_loss()));
 }
 
 // =============================================================================

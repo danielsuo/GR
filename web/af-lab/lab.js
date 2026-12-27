@@ -5,7 +5,7 @@
 const DEFAULT_SEED_LO = 20261227;
 const DEFAULT_SEED_HI = 0;
 const TELEM_GLOBAL = 64;
-const TELEM_SYS = 122;
+const TELEM_SYS = 128;
 const LV_W = 128;
 const LV_H = 96;
 const LV_BYTES = LV_W * LV_H * 3;
@@ -2019,8 +2019,8 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
   // 6. Continuous bright-sun lift (ev > 13); low-light grain & natural optical vignette are
   //    composited at zero per-frame 2D draw cost by pre-baked `.vf-grain` and `.vf-frame::after`.
   activeSceneXf = null;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
   if (ev > 13.0) {
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
     const lift = clamp((ev - 13.0) / 8.5, 0, 0.22);
     ctx.fillStyle = `rgba(255, 252, 244, ${lift.toFixed(3)})`;
     ctx.fillRect(0, 0, viewW, viewH);
@@ -2821,21 +2821,63 @@ function makeHudRow(items) {
   return row;
 }
 
+function fmtRelockMs(ms, compact = false) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms < 0) return "—";
+  if (ms < 0.05) return compact ? "0ms" : "0\u00a0ms";
+  const s = compact ? fmtMsCompact(ms, true) : fmtMs(ms);
+  return compact ? s : s.replace(/ (ms|s)$/, "\u00a0$1");
+}
+
+// Rounds tracking Held/Sharp % without ever rounding a sub-100% run with >= 1 drop/swap up to "100%".
+function fmtTrackPct(pct, drops = 0, swaps = 0) {
+  if (pct === null || pct === undefined || !Number.isFinite(pct) || pct < 0) return "—";
+  const c = clamp(pct, 0, 100);
+  const r = Math.round(c);
+  return `${(drops > 0 || swaps > 0) && c < 100 ? Math.min(99, r) : r}%`;
+}
+
 function updateOneTrackingHud(hudEl, t, sOff, compact, isSplitPair) {
   const visN = Math.round(Math.max(0, t[sOff + 117] || 0));
   const held = t[sOff + 111];
   const sharp = t[sOff + 112];
   const drops = Math.round(Math.max(0, t[sOff + 113] || 0));
   const swaps = Math.round(Math.max(0, t[sOff + 114] || 0));
+  const relockCount = Math.round(Math.max(0, t[sOff + 118] || 0));
   const lastRelock = t[sOff + 109];
   const meanRelock = t[sOff + 110];
-  const relockMs = Number.isFinite(lastRelock) && lastRelock > 0 ? lastRelock : meanRelock;
+  const pendingMs = t[sOff + 125];
+  const inLoss = (t[sOff + 127] || 0) >= 0.5;
   const errCm = t[sOff + 115];
 
-  const heldStr = visN > 0 && Number.isFinite(held) && held >= 0 ? `${Math.round(clamp(held, 0, 100))}%` : "—";
-  const sharpStr = visN > 0 && Number.isFinite(sharp) && sharp >= 0 ? `${Math.round(clamp(sharp, 0, 100))}%` : "—";
-  const relockStr = compact ? fmtMsCompact(relockMs, true) : fmtMs(relockMs);
+  const heldStr = visN > 0 ? fmtTrackPct(held, drops, swaps) : "—";
+  const sharpStr = visN > 0 ? fmtTrackPct(sharp, drops, swaps) : "—";
   const errStr = fmtCm(errCm, compact);
+
+  // Coherent ground-truth Re-lock readout: strictly `—` when `drops === 0 && swaps === 0`;
+  // live unresolved elapsed / `Lost` while a drop is active; completed ms once re-settled.
+  let relockStr = "—";
+  let relockTone = "";
+  if (drops > 0 || swaps > 0) {
+    if (inLoss) {
+      if (Number.isFinite(pendingMs) && pendingMs >= 1000) {
+        relockStr = "Lost";
+        relockTone = "is-bad";
+      } else if (Number.isFinite(pendingMs) && pendingMs > 0) {
+        relockStr = `${fmtRelockMs(pendingMs, compact)}…`;
+        relockTone = pendingMs <= 500 ? "is-warn" : "is-bad";
+      } else {
+        relockStr = "Lost";
+        relockTone = "is-warn";
+      }
+    } else if (relockCount > 0) {
+      const doneMs =
+        Number.isFinite(lastRelock) && lastRelock >= 0 ? lastRelock : meanRelock;
+      if (Number.isFinite(doneMs) && doneMs >= 0) {
+        relockStr = fmtRelockMs(doneMs, compact);
+        relockTone = doneMs <= 180 ? "is-good" : doneMs <= 500 ? "is-warn" : "is-bad";
+      }
+    }
+  }
 
   const heldTone =
     visN < 6
@@ -2855,14 +2897,6 @@ function updateOneTrackingHud(hudEl, t, sOff, compact, isSplitPair) {
           : "is-bad";
   const dropTone = drops === 0 ? "" : drops <= 2 ? "is-warn" : "is-bad";
   const swapTone = swaps === 0 ? "" : "is-bad";
-  const relockTone =
-    !Number.isFinite(relockMs) || relockMs <= 0
-      ? ""
-      : relockMs <= 180
-        ? "is-good"
-        : relockMs <= 500
-          ? "is-warn"
-          : "is-bad";
   const errTone =
     !Number.isFinite(errCm) || errCm < 0
       ? ""
@@ -2918,7 +2952,7 @@ function updateOneTrackingHud(hudEl, t, sOff, compact, isSplitPair) {
     const [txt, tone] = values[i];
     const span = refs[i];
     if (span.textContent !== txt) span.textContent = txt;
-    const cls = tone ? `vf-hud-val ${tone}` : "vf-hud-val";
+    const cls = tone ? `vf-hud-v ${tone}` : "vf-hud-v";
     if (span.className !== cls) span.className = cls;
   }
 }
@@ -3166,6 +3200,7 @@ function updateSideFrameBuffer(side, w, h, dpr, t) {
         renderCache.sceneKeyB = sKey;
       }
     }
+    fctx.setTransform(1, 0, 0, 1, 0, 0);
     drawActiveOverlay(fctx, frameBuf, w, h, dpr, t, sOff, side);
   }
   drawCameraReticle(fctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
@@ -3432,8 +3467,18 @@ function describeWhy(t, sOff) {
   const code = Math.round(t[sOff + 18]);
   const trackState = Math.round(t[sOff + 49]);
 
+  const frameState = Math.round(t[sOff + 121] || 0);
   if (trackState === TRACK_STATE_COASTING && (state.modeIdx === 3 || state.modeIdx === 1)) {
-    return `Holding tracked trajectory at ${focus} across foreground occlusion (no identity swap).`;
+    if (frameState === 5) {
+      return `Coasting at ${focus} after drifting onto a competing foreground subject (target at ${targetM}).`;
+    }
+    if (frameState === 4) {
+      return `Coasting at ${focus}, lagging behind the ${targetLayer}'s true path (${targetM}); awaiting re-lock.`;
+    }
+    if (frameState === 1 || frameState === 2 || frameState === 3) {
+      return `Holding tracked trajectory at ${focus} behind foreground cover (aligned with target, no swap).`;
+    }
+    return `Coasting focus at ${focus} while subject is temporarily obscured or outside frame.`;
   }
   if (code === 2) {
     const timeStr =
@@ -3533,18 +3578,79 @@ function renderInspectTab(t) {
   const bReId = t[bOff + 108];
   const aReSettle = t[aOff + 109];
   const bReSettle = t[bOff + 109];
-  const hasRecovery = aReId > 0 || bReId > 0 || aReSettle > 0 || bReSettle > 0;
-  const fmtRecovery = (rid, rst) => {
-    if (!(rid > 0) && !(rst > 0)) return "—";
-    return `${fmtMs(rid)} / ${fmtMs(rst)}`;
+  const aDrops = Math.round(Math.max(0, t[aOff + 113] || 0));
+  const bDrops = Math.round(Math.max(0, t[bOff + 113] || 0));
+  const aSwaps = Math.round(Math.max(0, t[aOff + 114] || 0));
+  const bSwaps = Math.round(Math.max(0, t[bOff + 114] || 0));
+  const aScored = Math.round(Math.max(0, t[aOff + 117] || 0));
+  const bScored = Math.round(Math.max(0, t[bOff + 117] || 0));
+  const aHeld = t[aOff + 111];
+  const bHeld = t[bOff + 111];
+  const aInLoss = (t[aOff + 127] || 0) >= 0.5;
+  const bInLoss = (t[bOff + 127] || 0) >= 0.5;
+  const hasRecovery =
+    aDrops > 0 ||
+    bDrops > 0 ||
+    (Number.isFinite(aReSettle) && aReSettle >= 0) ||
+    (Number.isFinite(bReSettle) && bReSettle >= 0);
+
+  const fmtRecoveryCell = (off, drops, swaps, scored, held, inLoss, rid, rst) => {
+    if (drops === 0 && swaps === 0) {
+      if (!(scored > 0)) return "—";
+      if (!(Number.isFinite(held) && held > 0)) return "Not acquired";
+      return held >= 99.5 ? "Held throughout (0 drops)" : "— (0 drops)";
+    }
+    if (inLoss) {
+      const pendMs = t[off + 125];
+      const pendId = t[off + 126];
+      if (Number.isFinite(pendId) && pendId >= 0 && Number.isFinite(pendMs) && pendMs >= 0) {
+        return `${fmtRelockMs(pendId)} / settling (${fmtRelockMs(pendMs)})`;
+      }
+      if (Number.isFinite(pendMs) && pendMs > 0) return `Lost (${fmtRelockMs(pendMs)})`;
+      return "Lost (behind cover)";
+    }
+    if (!Number.isFinite(rid) && !Number.isFinite(rst)) return "—";
+    return `${fmtRelockMs(rid)} / ${fmtRelockMs(rst)}`;
   };
 
-  const winLowerMs = (va, vb, tol, aMissed = true, bMissed = true) => {
+  const fmtMeanRelockCell = (off, drops, swaps, scored, held, inLoss, meanMs) => {
+    if (drops === 0 && swaps === 0) {
+      if (!(scored > 0)) return "—";
+      return Number.isFinite(held) && held > 0 ? "— (0 drops)" : "Not acquired";
+    }
+    const hasMean = Number.isFinite(meanMs) && meanMs >= 0;
+    if (inLoss) {
+      if (hasMean) return `${fmtRelockMs(meanMs)} (lost)`;
+      const pendMs = t[off + 125];
+      return Number.isFinite(pendMs) && pendMs > 0
+        ? `Lost (${fmtRelockMs(pendMs)})`
+        : "Lost (behind cover)";
+    }
+    return hasMean ? fmtRelockMs(meanMs) : "—";
+  };
+
+  const winLowerMs = (va, vb, tol) => {
     const ha = Number.isFinite(va) && va > 0;
     const hb = Number.isFinite(vb) && vb > 0;
     if (ha && hb) return vb + tol < va ? 1 : va + tol < vb ? -1 : 0;
-    if (hb && !ha && aMissed) return 1;
-    if (ha && !hb && bMissed) return -1;
+    if (hb && !ha) return 1;
+    if (ha && !hb) return -1;
+    return 0;
+  };
+
+  const winRelock = (va, vb, tol, dropsA, dropsB, scoredA, scoredB, heldA, heldB, lossA, lossB) => {
+    const acqA = scoredA > 0 && Number.isFinite(heldA) && heldA > 0;
+    const acqB = scoredB > 0 && Number.isFinite(heldB) && heldB > 0;
+    const cleanA = acqA && dropsA === 0;
+    const cleanB = acqB && dropsB === 0;
+    if (cleanB && !cleanA && (dropsA > 0 || (scoredA > 0 && !acqA))) return 1;
+    if (cleanA && !cleanB && (dropsB > 0 || (scoredB > 0 && !acqB))) return -1;
+    if (!acqA && !acqB) return 0;
+    const ha = acqA && dropsA > 0 && !lossA && Number.isFinite(va) && va >= 0;
+    const hb = acqB && dropsB > 0 && !lossB && Number.isFinite(vb) && vb >= 0;
+    if (ha && hb) return vb + tol < va ? 1 : va + tol < vb ? -1 : 0;
+    if (hb && !ha && (dropsA > 0 || (scoredA > 0 && !acqA))) return 1;
+    if (ha && !hb && (dropsB > 0 || (scoredB > 0 && !acqB))) return -1;
     return 0;
   };
 
@@ -3555,42 +3661,54 @@ function renderInspectTab(t) {
   ];
 
   if (showTrack || hasRecovery) {
-    const aHadDrop = Math.round(t[aOff + 113] || 0) > 0;
-    const bHadDrop = Math.round(t[bOff + 113] || 0) > 0;
     rows.push([
       "Re-ID / Re-settle",
-      fmtRecovery(aReId, aReSettle),
-      fmtRecovery(bReId, bReSettle),
-      winLowerMs(aReSettle, bReSettle, 5, aHadDrop, bHadDrop),
+      fmtRecoveryCell(aOff, aDrops, aSwaps, aScored, aHeld, aInLoss, aReId, aReSettle),
+      fmtRecoveryCell(bOff, bDrops, bSwaps, bScored, bHeld, bInLoss, bReId, bReSettle),
+      winRelock(aReSettle, bReSettle, 5, aDrops, bDrops, aScored, bScored, aHeld, bHeld, aInLoss, bInLoss),
     ]);
   }
 
   if (showTrack) {
-    const aHeld = t[aOff + 111];
-    const bHeld = t[bOff + 111];
+    const aVisHeld = t[aOff + 122];
+    const bVisHeld = t[bOff + 122];
+    const aOccHeld = t[aOff + 123];
+    const bOccHeld = t[bOff + 123];
+    const aOccN = Math.round(Math.max(0, t[aOff + 124] || 0));
+    const bOccN = Math.round(Math.max(0, t[bOff + 124] || 0));
     const aSharpTrk = t[aOff + 112];
     const bSharpTrk = t[bOff + 112];
-    const aDrops = Math.round(Math.max(0, t[aOff + 113] || 0));
-    const bDrops = Math.round(Math.max(0, t[bOff + 113] || 0));
-    const aSwaps = Math.round(Math.max(0, t[aOff + 114] || 0));
-    const bSwaps = Math.round(Math.max(0, t[bOff + 114] || 0));
     const aMeanRelock = t[aOff + 110];
     const bMeanRelock = t[bOff + 110];
     const aErrLive = t[aOff + 115];
     const bErrLive = t[bOff + 115];
     const aErrAvg = t[aOff + 116];
     const bErrAvg = t[bOff + 116];
+    const occWin =
+      aOccN > 0 && bOccN > 0 && Number.isFinite(aOccHeld) && Number.isFinite(bOccHeld)
+        ? bOccHeld > aOccHeld + 1
+          ? 1
+          : aOccHeld > bOccHeld + 1
+            ? -1
+            : 0
+        : 0;
     rows.push(
       [
-        "Target held",
-        fmtPct(aHeld),
-        fmtPct(bHeld),
+        "Target held (all frames)",
+        fmtTrackPct(aHeld, aDrops, aSwaps),
+        fmtTrackPct(bHeld, bDrops, bSwaps),
         bHeld > aHeld + 1 ? 1 : aHeld > bHeld + 1 ? -1 : 0,
       ],
       [
+        "Visible / behind cover",
+        `${aOccN > 0 ? fmtPct(aVisHeld) : fmtTrackPct(aVisHeld, aDrops, aSwaps)} / ${aOccN > 0 ? fmtPct(aOccHeld) : "—"}`,
+        `${bOccN > 0 ? fmtPct(bVisHeld) : fmtTrackPct(bVisHeld, bDrops, bSwaps)} / ${bOccN > 0 ? fmtPct(bOccHeld) : "—"}`,
+        occWin,
+      ],
+      [
         "Sharp while tracking",
-        fmtPct(aSharpTrk),
-        fmtPct(bSharpTrk),
+        fmtTrackPct(aSharpTrk, aDrops, aSwaps),
+        fmtTrackPct(bSharpTrk, bDrops, bSwaps),
         bSharpTrk > aSharpTrk + 1 ? 1 : aSharpTrk > bSharpTrk + 1 ? -1 : 0,
       ],
       [
@@ -3601,9 +3719,9 @@ function renderInspectTab(t) {
       ],
       [
         "Mean re-lock time",
-        fmtMs(aMeanRelock),
-        fmtMs(bMeanRelock),
-        winLowerMs(aMeanRelock, bMeanRelock, 5, aDrops > 0, bDrops > 0),
+        fmtMeanRelockCell(aOff, aDrops, aSwaps, aScored, aHeld, aInLoss, aMeanRelock),
+        fmtMeanRelockCell(bOff, bDrops, bSwaps, bScored, bHeld, bInLoss, bMeanRelock),
+        winRelock(aMeanRelock, bMeanRelock, 5, aDrops, bDrops, aScored, bScored, aHeld, bHeld, aInLoss, bInLoss),
       ],
       [
         "Focus error (live / spread)",
@@ -3744,13 +3862,32 @@ function renderTrackHealthChart(t, aOff, bOff) {
     );
   });
 
-  const visN = Math.round(Math.max(0, t[bOff + 117] || 0));
+  const totN = Math.round(Math.max(0, t[bOff + 117] || 0));
+  const occN = Math.round(Math.max(0, t[bOff + 124] || 0));
   const bDrops = Math.round(Math.max(0, t[bOff + 113] || 0));
   const bSwaps = Math.round(Math.max(0, t[bOff + 114] || 0));
   const aSwaps = Math.round(Math.max(0, t[aOff + 114] || 0));
-  const bRelock = fmtMs(t[bOff + 109] > 0 ? t[bOff + 109] : t[bOff + 110]);
+  const bInLoss = (t[bOff + 127] || 0) >= 0.5;
+  const bPend = t[bOff + 125];
+  const bDone = Number.isFinite(t[bOff + 109]) && t[bOff + 109] >= 0 ? t[bOff + 109] : t[bOff + 110];
+  const bHeldSummary = t[bOff + 111];
+  const bRelockNote =
+    bDrops === 0 && bSwaps === 0
+      ? !(totN > 0)
+        ? "acquiring"
+        : !(Number.isFinite(bHeldSummary) && bHeldSummary > 0)
+          ? "not acquired"
+          : bHeldSummary >= 99.5
+            ? "held throughout"
+            : "0 drops"
+      : bInLoss
+        ? Number.isFinite(bPend) && bPend > 0
+          ? `recovering (${fmtRelockMs(bPend)})`
+          : "lost behind cover"
+        : `re-lock ${fmtRelockMs(bDone)}`;
+  const frameNote = occN > 0 ? `${totN} frames, ${occN} behind cover` : `${totN} frames`;
   dom.trackHealthSummary.textContent =
-    `Gray = A · Blue = B (${visN} frames) · B: ${bDrops} drops, ${bSwaps} swaps, re-lock ${bRelock} (A: ${aSwaps} swaps)`;
+    `Gray = A · Blue = B (${frameNote}, true 3D path & depth) · B: ${bDrops} drops, ${bSwaps} swaps, ${bRelockNote} (A: ${aSwaps} swaps; re-lock timed after loss/re-emergence)`;
 }
 
 function renderDofRuler(t, aOff, bOff) {
@@ -4842,6 +4979,29 @@ function renderBatchReport(rep) {
     return [label, ha ? fmtMs(va) : "—", hb ? fmtMs(vb) : "—", win];
   };
 
+  const relockRow = (label, va, vb, dropsA, dropsB, heldA, heldB, tol = 4) => {
+    const ha = va !== null && va !== undefined && Number.isFinite(va) && va >= 0;
+    const hb = vb !== null && vb !== undefined && Number.isFinite(vb) && vb >= 0;
+    const da = dropsA ?? 0;
+    const db = dropsB ?? 0;
+    const hasHeldA = heldA !== null && heldA !== undefined && Number.isFinite(heldA);
+    const hasHeldB = heldB !== null && heldB !== undefined && Number.isFinite(heldB);
+    const acqA = hasHeldA && heldA > 0;
+    const acqB = hasHeldB && heldB > 0;
+    const fmtZero = (hasH, acq) => (!hasH ? "—" : acq ? "— (0 drops)" : "Not acquired");
+    const fa = da <= 0 && !ha ? fmtZero(hasHeldA, acqA) : ha ? fmtRelockMs(va) : "Lost";
+    const fb = db <= 0 && !hb ? fmtZero(hasHeldB, acqB) : hb ? fmtRelockMs(vb) : "Lost";
+    const cleanA = acqA && da <= 0 && !ha;
+    const cleanB = acqB && db <= 0 && !hb;
+    let win = 0;
+    if (cleanB && !cleanA && (da > 0 || (hasHeldA && !acqA))) win = 1;
+    else if (cleanA && !cleanB && (db > 0 || (hasHeldB && !acqB))) win = -1;
+    else if (acqA && acqB && ha && hb && Math.abs(vb - va) > tol) win = vb < va ? 1 : -1;
+    else if (acqB && hb && !ha && (da > 0 || (hasHeldA && !acqA))) win = 1;
+    else if (acqA && ha && !hb && (db > 0 || (hasHeldB && !acqB))) win = -1;
+    return [label, fa, fb, win];
+  };
+
   const sumDropsSwapsA = (a.dropsPer100 ?? 0) + (a.swapsPer100 ?? 0);
   const sumDropsSwapsB = (b.dropsPer100 ?? 0) + (b.swapsPer100 ?? 0);
   const dropsSwapsWin =
@@ -4862,7 +5022,16 @@ function renderBatchReport(rep) {
             `${(b.dropsPer100 ?? 0).toFixed(0)} / ${(b.swapsPer100 ?? 0).toFixed(0)}`,
             dropsSwapsWin,
           ],
-          msRow("Post-occlusion re-lock", a.medianRelockMs, b.medianRelockMs, 4),
+          relockRow(
+            "Re-lock after loss (median)",
+            a.medianRelockMs,
+            b.medianRelockMs,
+            a.dropsPer100,
+            b.dropsPer100,
+            a.heldPct,
+            b.heldPct,
+            4
+          ),
           a.rmsErrCm !== null || b.rmsErrCm !== null
             ? [
                 "Tracking distance error",

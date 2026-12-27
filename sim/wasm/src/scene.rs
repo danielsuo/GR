@@ -318,6 +318,8 @@ pub enum TapTargetBinding {
     PrimarySubject([f64; 2]),
     /// User tapped on the crossing second person (`[dx, dy]` offset from `distractor_xy`).
     SecondarySubject([f64; 2]),
+    /// User tapped directly on a solid foreground pillar/pole (`[dx_from_pole, y]`).
+    ForegroundPole([f64; 2]),
     /// User tapped on a static world surface or landmark (`[x, y]` at `tap_pan_origin`).
     WorldPoint([f64; 2]),
 }
@@ -328,26 +330,69 @@ impl TapTargetBinding {
             Self::Auto => 0,
             Self::PrimarySubject(_) => 1,
             Self::SecondarySubject(_) => 2,
-            Self::WorldPoint(_) => 3,
+            Self::ForegroundPole(_) | Self::WorldPoint(_) => 3,
         }
     }
 }
 
-/// Post-hoc per-frame tracking ground truth (read strictly by post-hoc `TrackingAudit` and UI
+/// Minimum z-buffered visible area fraction `[0, 1]` for a target to count as visibly unoccluded
+/// rather than hidden behind a solid foreground occluder (pillar, pole, or closer crossing person).
+/// Partial see-through wire mesh (`~0.65`) and twigs (`~0.88`) stay `>= GT_VISIBLE_THRESH`, while
+/// solid pillar and behind-person crossovers drop below `GT_VISIBLE_THRESH` (down to `0.0`).
+pub const GT_VISIBLE_THRESH: f64 = 0.45;
+
+/// Half-size (in normalized frame units) of a non-person tapped ground-truth surface patch (`0.12×0.12`).
+pub const GT_PATCH_HALF: f64 = 0.06;
+
+/// Exact per-frame ground-truth 2D/3D geometry of a competing person (post-hoc audit only).
+#[derive(Debug, Clone, Copy)]
+pub struct GroundTruthActor {
+    pub eye_box: [f64; 4],
+    pub face_box: [f64; 4],
+    pub torso_box: [f64; 4],
+    pub body_box: [f64; 4],
+    pub distance_m: f64,
+}
+
+/// Exact per-frame ground-truth 2D/3D foreground occluder plane (post-hoc audit only).
+#[derive(Debug, Clone, Copy)]
+pub struct GroundTruthOccluder {
+    pub bbox: [f64; 4],
+    pub distance_m: f64,
+    /// `true` for solid opaque cover (pillar/pole); `false` for partial mesh/twigs/glare.
+    pub opaque: bool,
+}
+
+/// Post-hoc per-frame 3D tracking ground truth (read strictly by post-hoc `TrackingAudit` and UI
 /// telemetry packing — NEVER read by any live AF controller or Stage-2 tracker!).
 #[derive(Debug, Clone, Copy)]
 pub struct AuditTarget {
     pub binding_code: u8,
     pub is_person: bool,
+    /// True when the user tapped the tracked person's torso/body below their head/face box.
+    pub tapped_body: bool,
     pub target_xy: [f64; 2],
+    pub eye_box: [f64; 4],
     pub face_box: [f64; 4],
     pub torso_box: [f64; 4],
+    pub body_box: [f64; 4],
+    pub patch_box: [f64; 4],
     pub distance_m: f64,
     pub radial_vel_m_s: f64,
+    /// True iff at least 25% of the unclamped target geometry lies within the `[0, 1]^2` frame.
+    pub in_frame: bool,
+    /// Exact z-buffered visible target fraction in `[0.0, 1.0]` accounting for all closer occluders
+    /// (solid pillar/pole, closer crossing person when `z_other < z_target`, wire fence, branches).
+    pub visible_frac: f64,
+    /// True iff `in_frame && visible_frac < GT_VISIBLE_THRESH` (solid foreground occlusion only).
     pub occluded: bool,
+    /// True during a high-rate camera whip-pan (kept distinct from foreground `visible_frac`).
+    pub whip_pan_active: bool,
     pub unfocusable: bool,
-    /// Competing second person `(face_box, torso_box, distance_m)` when present in scene.
-    pub other_person: Option<([f64; 4], [f64; 4], f64)>,
+    /// Competing second person geometry and depth when present in scene.
+    pub other_person: Option<GroundTruthActor>,
+    /// Active foreground obstacle planes `(bbox, z_occ, opaque)` for exact swap attribution.
+    pub occluders: [Option<GroundTruthOccluder>; 4],
 }
 
 /// Shared warm background cafe bokeh lights (`[wx, wy, radius]`) for `DimCafeWalk`, mirrored 1:1
@@ -463,6 +508,9 @@ pub struct SceneFrame {
     /// across motion/crossover or follows a tapped world object across camera pan; never read by controllers).
     tap_binding: TapTargetBinding,
     tap_eval_xy: Option<[f64; 2]>,
+    tap_raw_xy: Option<[f64; 2]>,
+    subject_raw_xy: [f64; 2],
+    distractor_raw_xy: [f64; 2],
     /// Derived spatial stats of custom local photo/webcam inside subject box.
     pub custom_hv_ratio: f64,
     pub custom_contrast: f64,
@@ -576,7 +624,25 @@ impl SceneFrame {
                 };
                 (xy, sp, self.ev <= -3.75)
             }
-            TapTargetBinding::WorldPoint(_) | TapTargetBinding::SecondarySubject(_) => {
+            TapTargetBinding::ForegroundPole([dx, y]) if self.obstacles.pole => {
+                let xy = self
+                    .tap_eval_xy
+                    .unwrap_or([(self.pole_x + dx).clamp(0.02, 0.98), y.clamp(0.02, 0.98)]);
+                let sp = SurfacePoint {
+                    layer: SurfaceLayer::Pole,
+                    distance_m: self.pole_distance_m,
+                    contrast: 1.72,
+                    hv_ratio: 0.90,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: 0.62,
+                };
+                (xy, sp, self.ev <= -3.75)
+            }
+            TapTargetBinding::WorldPoint(_)
+            | TapTargetBinding::ForegroundPole(_)
+            | TapTargetBinding::SecondarySubject(_) => {
                 if let Some([tx, ty]) = self.tap_eval_xy.or(self.user_tap) {
                     let sp = self.sample_underlying_point(tx, ty);
                     let unfocus = self.ev <= -3.75 || sp.contrast < 0.04;
@@ -611,93 +677,362 @@ impl SceneFrame {
         }
     }
 
-    /// Returns the complete post-hoc tracking audit target for this frame (strictly post-hoc HUD
-    /// & benchmark evaluation; NEVER read by any causal controller or tracker!).
+    /// Collects all active foreground obstacle planes with exact 2D bounding boxes and depths.
+    fn foreground_occluders(&self) -> [Option<GroundTruthOccluder>; 4] {
+        let mut out = [None; 4];
+        let mut idx = 0usize;
+        if self.obstacles.pole {
+            let x0 = (self.pole_x - self.pole_half_w).clamp(0.0, 1.0);
+            let x1 = (self.pole_x + self.pole_half_w).clamp(0.0, 1.0);
+            if x1 > x0 + 1e-4 {
+                out[idx] = Some(GroundTruthOccluder {
+                    bbox: [x0, 0.0, x1, 1.0],
+                    distance_m: self.pole_distance_m,
+                    opaque: true,
+                });
+                idx += 1;
+            }
+        }
+        if self.obstacles.fence {
+            out[idx] = Some(GroundTruthOccluder {
+                bbox: [0.0, 0.0, 1.0, 1.0],
+                distance_m: self.fence_distance_m,
+                opaque: false,
+            });
+            idx += 1;
+        }
+        if self.obstacles.branches {
+            out[idx] = Some(GroundTruthOccluder {
+                bbox: [0.12, 0.14, 0.88, 0.60],
+                distance_m: self.branch_distance_m,
+                opaque: false,
+            });
+            idx += 1;
+        }
+        if self.obstacles.glare {
+            out[idx] = Some(GroundTruthOccluder {
+                bbox: [0.22, 0.16, 0.90, 0.76],
+                distance_m: self.glare_distance_m,
+                opaque: false,
+            });
+        }
+        out
+    }
+
+    #[inline]
+    fn in_pole(&self, x: f64) -> bool {
+        self.obstacles.pole && (x - self.pole_x).abs() <= self.pole_half_w
+    }
+
+    #[inline]
+    fn in_fence_wire(&self, x: f64, y: f64) -> bool {
+        if !self.obstacles.fence {
+            return false;
+        }
+        let u = (x - self.pan_xy[0] * 0.45) * 14.0
+            + (y - self.pan_xy[1] * 0.45) * 11.0
+            + self.obstacle_phase;
+        let v = (x - self.pan_xy[0] * 0.45) * 14.0 - (y - self.pan_xy[1] * 0.45) * 11.0
+            + self.obstacle_phase * 0.7;
+        (u - u.round()).abs() < 0.095 || (v - v.round()).abs() < 0.095
+    }
+
+    #[inline]
+    fn in_branch_twig(&self, x: f64, y: f64) -> bool {
+        if !self.obstacles.branches {
+            return false;
+        }
+        let bx = x - self.pan_xy[0] * 0.35;
+        let by = y - self.pan_xy[1] * 0.35;
+        let twig1 =
+            (by - (0.24 + 0.34 * bx + 0.025 * (bx * 19.0 + self.obstacle_phase).sin())).abs();
+        let twig2 = (by - (0.56 - 0.38 * bx + 0.02 * (bx * 23.0).cos())).abs();
+        (twig1 < 0.022 && bx > 0.12 && bx < 0.88) || (twig2 < 0.019 && bx > 0.18 && bx < 0.82)
+    }
+
+    #[inline]
+    fn in_glare_band(&self, x: f64, y: f64) -> bool {
+        if !self.obstacles.glare {
+            return false;
+        }
+        let band = (x * 0.85 + y * 0.55 - 0.64 - 0.04 * self.obstacle_phase.sin()).abs();
+        band < 0.036 && y > 0.16 && y < 0.76
+    }
+
+    /// Computes exact geometric `(in_frame, visible_frac)` in `[0.0, 1.0]` for a target region at
+    /// depth `z_gt` via deterministic `8×8` stratified z-buffer integration over all strictly
+    /// closer foreground occluders (solid pillar/pole, closer crossing person silhouette when
+    /// `z_other < z_gt`, partial see-through chain-link wire mesh, overhanging twigs, and nearer
+    /// opaque world props). `role`: `0 = primary person, 1 = secondary person, 2 = world patch`.
+    fn compute_zbuffered_visibility(
+        &self,
+        raw_region: [f64; 4],
+        elliptical_head: bool,
+        z_gt: f64,
+        role: u8,
+    ) -> (bool, f64) {
+        const GRID: usize = 8;
+        const Z_EPS_M: f64 = 0.02;
+        let [x0, y0, x1, y1] = raw_region;
+        let w = (x1 - x0).max(1e-4);
+        let h = (y1 - y0).max(1e-4);
+        let cx = 0.5 * (x0 + x1);
+        let cy = 0.5 * (y0 + y1);
+        let rx = 0.5 * w;
+        let ry = 0.5 * h;
+        let primary_can_occlude = role != 0
+            && self.has_portrait
+            && !self.custom_source
+            && !matches!(self.kind, SceneKind::FlatBlindsAndStripes)
+            && self.subject_distance_m + Z_EPS_M < z_gt;
+        let secondary_can_occlude =
+            role != 1 && self.distractor_present && self.distractor_distance_m + Z_EPS_M < z_gt;
+        let pole_can_occlude = self.obstacles.pole && self.pole_distance_m + Z_EPS_M < z_gt;
+        let fence_can_occlude = self.obstacles.fence && self.fence_distance_m + Z_EPS_M < z_gt;
+        let branch_can_occlude = self.obstacles.branches && self.branch_distance_m + Z_EPS_M < z_gt;
+        let fg_occluder = if role == 2 && self.foreground_distance_m + Z_EPS_M < z_gt {
+            self.foreground_rect()
+        } else {
+            None
+        };
+
+        let mut total_pts = 0u32;
+        let mut in_frame_pts = 0u32;
+        let mut visible_pts = 0u32;
+        for iy in 0..GRID {
+            let y = y0 + h * ((iy as f64 + 0.5) / GRID as f64);
+            let dy = (y - cy) / ry;
+            for ix in 0..GRID {
+                let x = x0 + w * ((ix as f64 + 0.5) / GRID as f64);
+                if elliptical_head {
+                    let dx = (x - cx) / rx;
+                    if dx * dx + dy * dy > 1.0 {
+                        continue;
+                    }
+                }
+                total_pts += 1;
+                if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+                    continue;
+                }
+                in_frame_pts += 1;
+                let blocked = (pole_can_occlude && self.in_pole(x))
+                    || (secondary_can_occlude && self.is_on_distractor(x, y))
+                    || (primary_can_occlude && self.is_on_subject(x, y))
+                    || (fence_can_occlude && self.in_fence_wire(x, y))
+                    || (branch_can_occlude && self.in_branch_twig(x, y))
+                    || fg_occluder.is_some_and(|fg| in_rect(x, y, fg));
+                if !blocked {
+                    visible_pts += 1;
+                }
+            }
+        }
+        if total_pts == 0 {
+            return (false, 0.0);
+        }
+        let in_frame = in_frame_pts * 4 >= total_pts;
+        let visible_frac = if in_frame {
+            (f64::from(visible_pts) / f64::from(in_frame_pts.max(1))).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (in_frame, visible_frac)
+    }
+
+    /// Returns the complete post-hoc 3D tracking ground truth for this frame (strictly post-hoc
+    /// HUD & benchmark evaluation; NEVER read by any causal controller or tracker!).
     pub fn audit_target(&self) -> AuditTarget {
+        let occluders = self.foreground_occluders();
         match self.tap_binding {
-            TapTargetBinding::SecondarySubject(_) if self.distractor_present => {
+            TapTargetBinding::SecondarySubject([_, dy]) => {
+                if !self.distractor_present {
+                    let z = [0.0; 4];
+                    return AuditTarget {
+                        binding_code: 2,
+                        is_person: true,
+                        tapped_body: false,
+                        target_xy: [0.98, 0.42],
+                        eye_box: z,
+                        face_box: z,
+                        torso_box: z,
+                        body_box: z,
+                        patch_box: z,
+                        distance_m: self.distractor_distance_m.max(1.0),
+                        radial_vel_m_s: 0.0,
+                        in_frame: false,
+                        visible_frac: 0.0,
+                        occluded: false,
+                        whip_pan_active: self.whip_pan_active,
+                        unfocusable: self.ev <= -3.75,
+                        other_person: None,
+                        occluders,
+                    };
+                }
                 let xy = self.tap_eval_xy.unwrap_or(self.distractor_xy);
-                let primary_in_front = self.has_portrait
-                    && self.subject_distance_m + 0.05 < self.distractor_distance_m
-                    && box_horiz_occluded(self.distractor_face_box, self.face_box);
+                let face = self.distractor_face_box;
+                let torso = self.distractor_torso_box;
+                let body = union_box(face, torso);
+                let patch = patch_around(xy, GT_PATCH_HALF);
+                let fh = (face[3] - face[1]).max(0.02);
+                let tapped_body = dy > 0.55 * fh && xy[1] > face[3];
+                let raw_vis_box = if tapped_body {
+                    let rxy = self.tap_raw_xy.unwrap_or(xy);
+                    raw_patch_around(rxy, GT_PATCH_HALF)
+                } else {
+                    raw_head_box(self.distractor_raw_xy, self.distractor_distance_m)
+                };
+                let (in_frame, visible_frac) = self.compute_zbuffered_visibility(
+                    raw_vis_box,
+                    !tapped_body,
+                    self.distractor_distance_m,
+                    1,
+                );
                 AuditTarget {
                     binding_code: 2,
                     is_person: true,
+                    tapped_body,
                     target_xy: xy,
-                    face_box: self.distractor_face_box,
-                    torso_box: self.distractor_torso_box,
+                    eye_box: self.distractor_eye_box,
+                    face_box: face,
+                    torso_box: torso,
+                    body_box: body,
+                    patch_box: patch,
                     distance_m: self.distractor_distance_m,
                     radial_vel_m_s: self.distractor_radial_vel_m_s,
-                    occluded: self.pole_occluding_distractor
-                        || primary_in_front
-                        || self.whip_pan_active,
+                    in_frame,
+                    visible_frac,
+                    occluded: in_frame && visible_frac < GT_VISIBLE_THRESH,
+                    whip_pan_active: self.whip_pan_active,
                     unfocusable: self.ev <= -3.75,
-                    other_person: self.has_portrait.then_some((
-                        self.face_box,
-                        self.torso_box,
-                        self.subject_distance_m,
-                    )),
+                    other_person: self.has_portrait.then(|| GroundTruthActor {
+                        eye_box: self.eye_box,
+                        face_box: self.face_box,
+                        torso_box: self.torso_box,
+                        body_box: union_box(self.face_box, self.torso_box),
+                        distance_m: self.subject_distance_m,
+                    }),
+                    occluders,
                 }
             }
-            TapTargetBinding::WorldPoint(_) => {
+            TapTargetBinding::ForegroundPole(_) | TapTargetBinding::WorldPoint(_) => {
                 let (xy, sp, unfocus) = self.eval_target();
-                let box_r = clamp_box([xy[0] - 0.07, xy[1] - 0.07, xy[0] + 0.07, xy[1] + 0.07]);
-                let pole_hit =
-                    self.obstacles.pole && (xy[0] - self.pole_x).abs() <= self.pole_half_w;
+                let raw_xy = self.tap_raw_xy.unwrap_or(xy);
+                let patch = patch_around(xy, GT_PATCH_HALF);
+                let raw_patch = raw_patch_around(raw_xy, GT_PATCH_HALF);
+                let (in_frame, visible_frac) =
+                    self.compute_zbuffered_visibility(raw_patch, false, sp.distance_m, 2);
                 AuditTarget {
                     binding_code: 3,
                     is_person: false,
+                    tapped_body: false,
                     target_xy: xy,
-                    face_box: box_r,
-                    torso_box: box_r,
+                    eye_box: patch,
+                    face_box: patch,
+                    torso_box: patch,
+                    body_box: patch,
+                    patch_box: patch,
                     distance_m: sp.distance_m,
                     radial_vel_m_s: 0.0,
-                    occluded: pole_hit || self.whip_pan_active,
+                    in_frame,
+                    visible_frac,
+                    occluded: in_frame && visible_frac < GT_VISIBLE_THRESH,
+                    whip_pan_active: self.whip_pan_active,
                     unfocusable: unfocus,
                     other_person: None,
+                    occluders,
                 }
             }
-            TapTargetBinding::PrimarySubject(_)
-            | TapTargetBinding::Auto
-            | TapTargetBinding::SecondarySubject(_) => {
-                let code = if matches!(self.tap_binding, TapTargetBinding::PrimarySubject(_)) {
-                    1
-                } else {
-                    0
-                };
+            TapTargetBinding::PrimarySubject(_) | TapTargetBinding::Auto => {
                 if matches!(self.tap_binding, TapTargetBinding::Auto) && self.user_tap.is_some() {
                     let (xy, sp, unfocus) = self.eval_target();
-                    let box_r = clamp_box([xy[0] - 0.07, xy[1] - 0.07, xy[0] + 0.07, xy[1] + 0.07]);
+                    let raw_xy = self.tap_raw_xy.unwrap_or(xy);
+                    let patch = patch_around(xy, GT_PATCH_HALF);
+                    let raw_patch = raw_patch_around(raw_xy, GT_PATCH_HALF);
+                    let (in_frame, visible_frac) =
+                        self.compute_zbuffered_visibility(raw_patch, false, sp.distance_m, 2);
                     return AuditTarget {
                         binding_code: 3,
                         is_person: false,
+                        tapped_body: false,
                         target_xy: xy,
-                        face_box: box_r,
-                        torso_box: box_r,
+                        eye_box: patch,
+                        face_box: patch,
+                        torso_box: patch,
+                        body_box: patch,
+                        patch_box: patch,
                         distance_m: sp.distance_m,
                         radial_vel_m_s: 0.0,
-                        occluded: self.whip_pan_active,
+                        in_frame,
+                        visible_frac,
+                        occluded: in_frame && visible_frac < GT_VISIBLE_THRESH,
+                        whip_pan_active: self.whip_pan_active,
                         unfocusable: unfocus,
                         other_person: None,
+                        occluders,
                     };
                 }
+                let (code, dy) = match self.tap_binding {
+                    TapTargetBinding::PrimarySubject([_, dy]) => (1, dy),
+                    _ => (0, 0.0),
+                };
+                let xy = self.tap_eval_xy.unwrap_or(self.subject_xy);
+                let face = self.face_box;
+                let torso = self.torso_box;
+                let body = if self.has_portrait {
+                    union_box(face, torso)
+                } else {
+                    face
+                };
+                let patch = if self.has_portrait {
+                    patch_around(xy, GT_PATCH_HALF)
+                } else {
+                    face
+                };
+                let fh = (face[3] - face[1]).max(0.02);
+                let tapped_body =
+                    self.has_portrait && code == 1 && dy > 0.55 * fh && xy[1] > face[3];
+                let raw_vis_box = if !self.has_portrait {
+                    [
+                        self.subject_raw_xy[0] - 0.16,
+                        self.subject_raw_xy[1] - 0.18,
+                        self.subject_raw_xy[0] + 0.16,
+                        self.subject_raw_xy[1] + 0.18,
+                    ]
+                } else if tapped_body {
+                    raw_patch_around(self.tap_raw_xy.unwrap_or(xy), GT_PATCH_HALF)
+                } else {
+                    raw_head_box(self.subject_raw_xy, self.subject_distance_m)
+                };
+                let (in_frame, visible_frac) = self.compute_zbuffered_visibility(
+                    raw_vis_box,
+                    self.has_portrait && !tapped_body,
+                    self.subject_distance_m,
+                    if self.has_portrait { 0 } else { 2 },
+                );
                 AuditTarget {
                     binding_code: code,
                     is_person: self.has_portrait,
-                    target_xy: self.tap_eval_xy.unwrap_or(self.subject_xy),
-                    face_box: self.face_box,
-                    torso_box: self.torso_box,
+                    tapped_body,
+                    target_xy: xy,
+                    eye_box: self.eye_box,
+                    face_box: face,
+                    torso_box: torso,
+                    body_box: body,
+                    patch_box: patch,
                     distance_m: self.subject_distance_m,
                     radial_vel_m_s: self.subject_radial_vel_m_s,
-                    occluded: self.pole_occluding
-                        || self.distractor_occluding_primary
-                        || self.whip_pan_active,
+                    in_frame,
+                    visible_frac,
+                    occluded: in_frame && visible_frac < GT_VISIBLE_THRESH,
+                    whip_pan_active: self.whip_pan_active,
                     unfocusable: self.unfocusable,
-                    other_person: self.distractor_present.then_some((
-                        self.distractor_face_box,
-                        self.distractor_torso_box,
-                        self.distractor_distance_m,
-                    )),
+                    other_person: self.distractor_present.then(|| GroundTruthActor {
+                        eye_box: self.distractor_eye_box,
+                        face_box: self.distractor_face_box,
+                        torso_box: self.distractor_torso_box,
+                        body_box: union_box(self.distractor_face_box, self.distractor_torso_box),
+                        distance_m: self.distractor_distance_m,
+                    }),
+                    occluders,
                 }
             }
         }
@@ -718,8 +1053,8 @@ impl SceneFrame {
         let y = ny.clamp(0.0, 1.0);
 
         if include_obstacles {
-            // 1. Passing vertical street pole (closest opaque occluder).
-            if self.obstacles.pole && (x - self.pole_x).abs() <= self.pole_half_w {
+            // 1. Passing vertical street pole / solid stone pillar (closest opaque occluder).
+            if self.in_pole(x) {
                 let edge = ((x - self.pole_x).abs() / self.pole_half_w.max(1e-3)).clamp(0.0, 1.0);
                 return SurfacePoint {
                     layer: SurfaceLayer::Pole,
@@ -734,67 +1069,45 @@ impl SceneFrame {
             }
 
             // 2. Chain-link diamond fence (high-contrast metallic foreground mesh with clear openings).
-            if self.obstacles.fence {
-                let u = (x - self.pan_xy[0] * 0.45) * 14.0
-                    + (y - self.pan_xy[1] * 0.45) * 11.0
-                    + self.obstacle_phase;
-                let v = (x - self.pan_xy[0] * 0.45) * 14.0 - (y - self.pan_xy[1] * 0.45) * 11.0
-                    + self.obstacle_phase * 0.7;
-                let du = (u - u.round()).abs();
-                let dv = (v - v.round()).abs();
-                if du < 0.095 || dv < 0.095 {
-                    return SurfacePoint {
-                        layer: SurfaceLayer::Fence,
-                        distance_m: self.fence_distance_m,
-                        contrast: 2.15,
-                        hv_ratio: 0.72,
-                        periodic_alias: 0.35,
-                        alias_offset_um: 120.0,
-                        clipped: 0.02,
-                        luma: 0.76,
-                    };
-                }
+            if self.in_fence_wire(x, y) {
+                return SurfacePoint {
+                    layer: SurfaceLayer::Fence,
+                    distance_m: self.fence_distance_m,
+                    contrast: 2.15,
+                    hv_ratio: 0.72,
+                    periodic_alias: 0.35,
+                    alias_offset_um: 120.0,
+                    clipped: 0.02,
+                    luma: 0.76,
+                };
             }
 
             // 3. Foreground overhanging branches (diagonal woody twigs).
-            if self.obstacles.branches {
-                let bx = x - self.pan_xy[0] * 0.35;
-                let by = y - self.pan_xy[1] * 0.35;
-                let twig1 = (by
-                    - (0.24 + 0.34 * bx + 0.025 * (bx * 19.0 + self.obstacle_phase).sin()))
-                .abs();
-                let twig2 = (by - (0.56 - 0.38 * bx + 0.02 * (bx * 23.0).cos())).abs();
-                if (twig1 < 0.022 && bx > 0.12 && bx < 0.88)
-                    || (twig2 < 0.019 && bx > 0.18 && bx < 0.82)
-                {
-                    return SurfacePoint {
-                        layer: SurfaceLayer::Branches,
-                        distance_m: self.branch_distance_m,
-                        contrast: 1.90,
-                        hv_ratio: 0.62,
-                        periodic_alias: 0.0,
-                        alias_offset_um: 0.0,
-                        clipped: 0.0,
-                        luma: 0.20,
-                    };
-                }
+            if self.in_branch_twig(x, y) {
+                return SurfacePoint {
+                    layer: SurfaceLayer::Branches,
+                    distance_m: self.branch_distance_m,
+                    contrast: 1.90,
+                    hv_ratio: 0.62,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: 0.20,
+                };
             }
 
             // 4. Window reflection / specular glare ribbon.
-            if self.obstacles.glare {
-                let band = (x * 0.85 + y * 0.55 - 0.64 - 0.04 * self.obstacle_phase.sin()).abs();
-                if band < 0.036 && y > 0.16 && y < 0.76 {
-                    return SurfacePoint {
-                        layer: SurfaceLayer::Glare,
-                        distance_m: self.glare_distance_m,
-                        contrast: 2.30,
-                        hv_ratio: 0.74,
-                        periodic_alias: 0.0,
-                        alias_offset_um: 0.0,
-                        clipped: 0.72,
-                        luma: 0.96,
-                    };
-                }
+            if self.in_glare_band(x, y) {
+                return SurfacePoint {
+                    layer: SurfaceLayer::Glare,
+                    distance_m: self.glare_distance_m,
+                    contrast: 2.30,
+                    hv_ratio: 0.74,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.72,
+                    luma: 0.96,
+                };
             }
 
             // 5. Eyeglass frames sitting slightly closer than the iris/eye plane.
@@ -1577,14 +1890,112 @@ fn render_portrait_pixel(
 }
 
 #[inline]
-fn box_horiz_occluded(target: [f64; 4], occluder: [f64; 4]) -> bool {
-    let ox0 = target[0].max(occluder[0]);
-    let ox1 = target[2].min(occluder[2]);
-    let oy0 = target[1].max(occluder[1]);
-    let oy1 = target[3].min(occluder[3]);
-    let area = (ox1 - ox0).max(0.0) * (oy1 - oy0).max(0.0);
-    let t_area = ((target[2] - target[0]).max(0.01)) * ((target[3] - target[1]).max(0.01));
-    area >= 0.45 * t_area
+fn union_box(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
+#[inline]
+fn raw_patch_around(xy: [f64; 2], half: f64) -> [f64; 4] {
+    [xy[0] - half, xy[1] - half, xy[0] + half, xy[1] + half]
+}
+
+#[inline]
+fn patch_around(xy: [f64; 2], half: f64) -> [f64; 4] {
+    clamp_box(raw_patch_around(xy, half))
+}
+
+#[inline]
+fn raw_head_box(center_xy: [f64; 2], dist_m: f64) -> [f64; 4] {
+    let scale = (2.10 / dist_m.clamp(0.65, 8.0)).clamp(0.45, 1.65);
+    let hw = 0.075 * scale;
+    let hh = 0.112 * scale;
+    [
+        center_xy[0] - hw,
+        center_xy[1] - hh,
+        center_xy[0] + hw,
+        center_xy[1] + hh,
+    ]
+}
+
+/// Returns the fraction `[0, 1]` of an elliptical portrait head `target_face` occluded by a
+/// strictly closer foreground portrait `(occ_face, occ_torso)` (head + neck + rounded shoulders).
+#[inline]
+fn head_occluded_frac_by_portrait(
+    target_face: [f64; 4],
+    occ_face: [f64; 4],
+    occ_torso: [f64; 4],
+) -> f64 {
+    const N: usize = 8;
+    let [x0, y0, x1, y1] = target_face;
+    let w = (x1 - x0).max(1e-4);
+    let h = (y1 - y0).max(1e-4);
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let rx = 0.5 * w;
+    let ry = 0.5 * h;
+    let mut tot = 0u32;
+    let mut hit = 0u32;
+    for iy in 0..N {
+        let y = y0 + h * ((iy as f64 + 0.5) / N as f64);
+        let dy = (y - cy) / ry;
+        for ix in 0..N {
+            let x = x0 + w * ((ix as f64 + 0.5) / N as f64);
+            let dx = (x - cx) / rx;
+            if dx * dx + dy * dy > 1.0 {
+                continue;
+            }
+            tot += 1;
+            if is_on_portrait_body(x, y, occ_face, occ_torso) {
+                hit += 1;
+            }
+        }
+    }
+    if tot == 0 {
+        0.0
+    } else {
+        f64::from(hit) / f64::from(tot)
+    }
+}
+
+/// Returns the fraction `[0, 1]` of an elliptical portrait head `target_face` occluded by a
+/// vertical opaque pillar/pole `[pole_x - pole_half_w, pole_x + pole_half_w]`.
+#[inline]
+fn head_occluded_frac_by_pole(target_face: [f64; 4], pole_x: f64, pole_half_w: f64) -> f64 {
+    const N: usize = 8;
+    let [x0, y0, x1, y1] = target_face;
+    let w = (x1 - x0).max(1e-4);
+    let h = (y1 - y0).max(1e-4);
+    let cx = 0.5 * (x0 + x1);
+    let cy = 0.5 * (y0 + y1);
+    let rx = 0.5 * w;
+    let ry = 0.5 * h;
+    let mut tot = 0u32;
+    let mut hit = 0u32;
+    for iy in 0..N {
+        let y = y0 + h * ((iy as f64 + 0.5) / N as f64);
+        let dy = (y - cy) / ry;
+        for ix in 0..N {
+            let x = x0 + w * ((ix as f64 + 0.5) / N as f64);
+            let dx = (x - cx) / rx;
+            if dx * dx + dy * dy > 1.0 {
+                continue;
+            }
+            tot += 1;
+            if (x - pole_x).abs() <= pole_half_w {
+                hit += 1;
+            }
+        }
+    }
+    if tot == 0 {
+        0.0
+    } else {
+        f64::from(hit) / f64::from(tot)
+    }
 }
 
 #[inline]
@@ -1812,24 +2223,31 @@ impl SceneWorld {
         let clamped = [xy[0].clamp(0.03, 0.97), xy[1].clamp(0.03, 0.97)];
         self.user_tap = Some(clamped);
         self.tap_pan_origin = frame.pan_xy;
+        let on_pole = frame.in_pole(clamped[0]);
         let on_primary = !frame.custom_source
             && frame.has_portrait
             && frame.is_on_subject(clamped[0], clamped[1]);
         let on_secondary = !frame.custom_source
             && frame.distractor_present
             && frame.is_on_distractor(clamped[0], clamped[1]);
-        // Respect physical depth ordering when both people overlap at the tapped pixel.
-        self.tap_binding = if on_secondary
+        // Respect physical z-buffer depth ordering (solid foreground pillar > closer person > farther
+        // person > static world landmark; see-through wire fence / twigs pass taps through to target).
+        self.tap_binding = if on_pole
+            && (!on_secondary || frame.pole_distance_m < frame.distractor_distance_m)
+            && (!on_primary || frame.pole_distance_m < frame.subject_distance_m)
+        {
+            TapTargetBinding::ForegroundPole([clamped[0] - frame.pole_x, clamped[1]])
+        } else if on_secondary
             && (!on_primary || frame.distractor_distance_m < frame.subject_distance_m)
         {
             TapTargetBinding::SecondarySubject([
-                clamped[0] - frame.distractor_xy[0],
-                clamped[1] - frame.distractor_xy[1],
+                clamped[0] - frame.distractor_raw_xy[0],
+                clamped[1] - frame.distractor_raw_xy[1],
             ])
         } else if on_primary {
             TapTargetBinding::PrimarySubject([
-                clamped[0] - frame.subject_xy[0],
-                clamped[1] - frame.subject_xy[1],
+                clamped[0] - frame.subject_raw_xy[0],
+                clamped[1] - frame.subject_raw_xy[1],
             ])
         } else {
             TapTargetBinding::WorldPoint(clamped)
@@ -2304,9 +2722,10 @@ impl SceneWorld {
             0.02
         };
 
+        let subject_raw_xy = [base_xy[0] + total_pan[0], base_xy[1] + total_pan[1]];
         let subj_xy = [
-            (base_xy[0] + total_pan[0]).clamp(0.06, 0.94),
-            (base_xy[1] + total_pan[1]).clamp(0.07, 0.90),
+            subject_raw_xy[0].clamp(0.06, 0.94),
+            subject_raw_xy[1].clamp(0.07, 0.90),
         ];
 
         // Apparent head scale scales physically with subject distance (pinhole perspective).
@@ -2344,6 +2763,7 @@ impl SceneWorld {
 
         let (
             distractor_present,
+            distractor_raw_xy,
             distractor_xy,
             distractor_face_box,
             distractor_eye_box,
@@ -2351,29 +2771,30 @@ impl SceneWorld {
             distractor_distance_m,
             distractor_radial_vel_m_s,
         ) = if let (true, Some((dxy_raw, dd, dv))) = (has_portrait, distractor_kin) {
-            let dxy = [
-                (dxy_raw[0] + total_pan[0]).clamp(0.06, 0.94),
-                (dxy_raw[1] + total_pan[1]).clamp(0.08, 0.90),
-            ];
+            let raw = [dxy_raw[0] + total_pan[0], dxy_raw[1] + total_pan[1]];
+            let dxy = [raw[0].clamp(0.06, 0.94), raw[1].clamp(0.08, 0.90)];
             let (dfb, deb, dtb) = build_portrait_boxes(dxy, dd, 0.0);
-            (true, dxy, dfb, deb, dtb, dd, dv)
+            (true, raw, dxy, dfb, deb, dtb, dd, dv)
         } else {
-            (false, [0.0; 2], [0.0; 4], [0.0; 4], [0.0; 4], 0.0, 0.0)
+            (
+                false, [0.0; 2], [0.0; 2], [0.0; 4], [0.0; 4], [0.0; 4], 0.0, 0.0,
+            )
         };
 
-        let pole_covers = |fb: [f64; 4]| -> bool {
-            let overlap_x0 = fb[0].max(pole_x - pole_half_w);
-            let overlap_x1 = fb[2].min(pole_x + pole_half_w);
-            let overlap = (overlap_x1 - overlap_x0).max(0.0);
-            overlap >= 0.52 * (fb[2] - fb[0]).max(0.01)
-        };
-        let pole_occluding = self.obstacles.pole && pole_covers(face_box);
-        let pole_occluding_distractor =
-            self.obstacles.pole && distractor_present && pole_covers(distractor_face_box);
+        let subj_d = base_dist.clamp(0.14, 30.0);
+        let eff_pole_d = fixed_pole_d.unwrap_or_else(|| (subj_d * 0.46).clamp(0.65, 1.20));
+        let min_occ_frac = 1.0 - GT_VISIBLE_THRESH;
+        let pole_occluding = self.obstacles.pole
+            && eff_pole_d + 0.02 < subj_d
+            && head_occluded_frac_by_pole(face_box, pole_x, pole_half_w) > min_occ_frac;
+        let pole_occluding_distractor = self.obstacles.pole
+            && distractor_present
+            && eff_pole_d + 0.02 < distractor_distance_m
+            && head_occluded_frac_by_pole(distractor_face_box, pole_x, pole_half_w) > min_occ_frac;
         let distractor_occluding_primary = distractor_present
-            && distractor_distance_m + 0.05 < base_dist
-            && (box_horiz_occluded(face_box, distractor_face_box)
-                || box_horiz_occluded(face_box, distractor_torso_box));
+            && distractor_distance_m + 0.02 < subj_d
+            && head_occluded_frac_by_portrait(face_box, distractor_face_box, distractor_torso_box)
+                > min_occ_frac;
 
         let unfocusable = ev <= -3.75
             || (!self.custom_source
@@ -2381,34 +2802,36 @@ impl SceneWorld {
                 && matches!(self.pattern, PatternVariant::FlatWall))
             || (self.custom_source && self.custom_stats.1 < 0.04);
 
-        let subj_d = base_dist.clamp(0.14, 30.0);
         let fg_d = if matches!(self.kind, SceneKind::MacroToStreetJump) {
             0.54
         } else {
             (subj_d * 0.32).clamp(0.48, 0.78)
         };
-        let tap_eval_xy = match self.tap_binding {
+        let tap_raw_xy = match self.tap_binding {
             TapTargetBinding::Auto => self.user_tap,
-            TapTargetBinding::PrimarySubject([dx, dy]) => Some([
-                (subj_xy[0] + dx).clamp(0.02, 0.98),
-                (subj_xy[1] + dy).clamp(0.02, 0.98),
-            ]),
+            TapTargetBinding::PrimarySubject([dx, dy]) => {
+                Some([subject_raw_xy[0] + dx, subject_raw_xy[1] + dy])
+            }
             TapTargetBinding::SecondarySubject([dx, dy]) => {
                 if distractor_present {
-                    Some([
-                        (distractor_xy[0] + dx).clamp(0.02, 0.98),
-                        (distractor_xy[1] + dy).clamp(0.02, 0.98),
-                    ])
+                    Some([distractor_raw_xy[0] + dx, distractor_raw_xy[1] + dy])
                 } else {
-                    self.user_tap
+                    None
                 }
+            }
+            TapTargetBinding::ForegroundPole([dx, y]) => {
+                let dpy = total_pan[1] - self.tap_pan_origin[1];
+                Some([pole_x + dx, y + dpy])
             }
             TapTargetBinding::WorldPoint([tx, ty]) => {
                 let dpx = total_pan[0] - self.tap_pan_origin[0];
                 let dpy = total_pan[1] - self.tap_pan_origin[1];
-                Some([(tx + dpx).clamp(0.02, 0.98), (ty + dpy).clamp(0.02, 0.98)])
+                Some([tx + dpx, ty + dpy])
             }
         };
+        let tap_eval_xy = tap_raw_xy
+            .map(|[rx, ry]| [rx.clamp(0.02, 0.98), ry.clamp(0.02, 0.98)])
+            .or(self.user_tap);
         SceneFrame {
             kind: self.kind,
             pattern: self.pattern,
@@ -2441,7 +2864,7 @@ impl SceneWorld {
             // Glasses frame sits ~7–14 cm forward in effective optical plane (rim + temple edge).
             glasses_distance_m: (subj_d - 0.18).max(0.14),
             glare_distance_m: (subj_d * 0.48).clamp(0.50, 1.35),
-            pole_distance_m: fixed_pole_d.unwrap_or_else(|| (subj_d * 0.46).clamp(0.65, 1.20)),
+            pole_distance_m: eff_pole_d,
             pole_x,
             pole_half_w,
             pole_occluding,
@@ -2455,6 +2878,9 @@ impl SceneWorld {
             tap_seq: self.tap_seq,
             tap_binding: self.tap_binding,
             tap_eval_xy,
+            tap_raw_xy,
+            subject_raw_xy,
+            distractor_raw_xy,
             custom_hv_ratio: self.custom_stats.0,
             custom_contrast: self.custom_stats.1,
             custom_periodic: self.custom_stats.2,

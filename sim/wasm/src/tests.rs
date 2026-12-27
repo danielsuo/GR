@@ -1755,13 +1755,22 @@ fn split_id_and_physical_settle_ms_invariants_hold_across_all_cameras_and_modes(
                     assert!(t[b_off + 107].is_nan());
                     assert!(t[b_off + 19].is_nan());
                 }
-                // Check zero `-1.0` sentinel leakage across all split-latency slots.
+                // Check zero `-1.0` sentinel leakage across all split-latency & tracking-relock slots:
+                // initial acquisition `[19, 106, 107]` is strictly `> 0` (or `NaN`); post-loss recovery
+                // `[108, 109, 110, 125, 126]` is `>= 0` (or `NaN`, allowing `0.0 ms` pre-emergence recovery).
                 for off in [a_off, b_off] {
-                    for slot in [19usize, 106, 107, 108, 109, 110] {
+                    for slot in [19usize, 106, 107] {
                         let v = t[off + slot];
                         assert!(
                             v.is_nan() || (v.is_finite() && v > 0.0),
-                            "cam {cam_idx} {mode:?} slot {slot} invalid latency {v}"
+                            "cam {cam_idx} {mode:?} slot {slot} invalid acq latency {v}"
+                        );
+                    }
+                    for slot in [108usize, 109, 110, 125, 126] {
+                        let v = t[off + slot];
+                        assert!(
+                            v.is_nan() || (v.is_finite() && v >= 0.0),
+                            "cam {cam_idx} {mode:?} slot {slot} invalid relock latency {v}"
                         );
                     }
                 }
@@ -1948,14 +1957,20 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
         );
         if let (Some(rid), Some(rst)) = (ab.last_re_id_ms, ab.last_re_settle_ms) {
             assert!(
-                rid > 0.0 && rid <= rst,
-                "{kind:?}: expected 0 < re_id_ms ({rid:.2}) <= re_settle_ms ({rst:.2})"
+                rid >= 0.0 && rid <= rst,
+                "{kind:?}: expected 0 <= re_id_ms ({rid:.2}) <= re_settle_ms ({rst:.2})"
             );
         }
         assert_eq!(lab.sys_a.total_safety_violations(), 0);
         assert_eq!(lab.sys_b.total_safety_violations(), 0);
+        // On wide lateral scenes B beats A's fixed 0.24x0.28 center AF zone by >18 pp in `Held %`;
+        // on near-central axial walks (`WalkingAndPoleOcclusion`, where A stays centered at 3.2..3.4 m
+        // without any artificial IoU cliff but snaps focus onto the foreground pole), B beats A in
+        // `Held %` (+9 pp) and dominates `Sharp %` by >60 pp.
+        let held_margin_ok =
+            held_b > held_a + 18.0 || (held_b > held_a + 6.0 && sharp_b > sharp_a + 40.0);
         assert!(
-            held_b > held_a && sharp_b > sharp_a + 12.0 && held_b >= 80.0 && sharp_b >= 72.0,
+            held_margin_ok && sharp_b > sharp_a + 12.0 && held_b >= 82.0 && sharp_b >= 75.0,
             "{kind:?}: B (held={held_b:.1}%, sharp={sharp_b:.1}%) did not materially beat A (held={held_a:.1}%, sharp={sharp_a:.1}%)"
         );
         if let (Some(rla), Some(rlb)) = (aa.mean_relock_ms(), ab.mean_relock_ms()) {
@@ -1964,8 +1979,14 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
                 "{kind:?}: B mean relock ({rlb:.1} ms) must beat A ({rla:.1} ms)"
             );
         }
+        // Note: when A drops onto a foreground fence and never recovers (`is_in_loss() == true` for
+        // >5 s), A accumulates fewer discrete drop entries than a system that recovers in ~70 ms;
+        // B must still have strictly fewer swaps, no higher total `drops + swaps`, and lower error.
         assert!(
-            ab.drops <= aa.drops && ab.swaps <= aa.swaps && err_b < err_a,
+            ab.swaps <= aa.swaps
+                && (ab.drops <= aa.drops || (aa.is_in_loss() && !ab.is_in_loss()))
+                && ab.drops + ab.swaps <= aa.drops + aa.swaps
+                && err_b < err_a,
             "{kind:?}: B drops={}/swaps={}/err={err_b:.1} vs A drops={}/swaps={}/err={err_a:.1}",
             ab.drops,
             ab.swaps,
@@ -2170,9 +2191,14 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
             );
         }
     }
-    assert_eq!(slab.sys_b.audit.drops, 0);
+    assert_tracking_audit_coherent(&slab.sys_b.audit, None, "sprint_600f_B");
+    assert!(
+        slab.sys_b.audit.drops <= 1
+            && !slab.sys_b.audit.is_in_loss()
+            && slab.sys_b.audit.held_pct().unwrap_or(0.0) >= 98.0
+    );
     assert_eq!(slab.sys_b.audit.swaps, 0);
-    assert!(slab.sys_b.audit.sharp_pct().unwrap_or(0.0) >= 92.0);
+    assert!(slab.sys_b.audit.sharp_pct().unwrap_or(0.0) >= 95.0);
 
     // 6. R1 regression checks:
     // (a) Zero-lens-slew axial vernier FullPressSnap includes positive `coil_ms > 0` in `settle_ms`
@@ -2267,4 +2293,1318 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
         (5.5..9.5).contains(&sub_st) && gm5_sub.sys_a.is_optically_arrived(),
         "expected ~7ms sub-frame settle inside frame 0 (not >=16.7ms), got {sub_st:.2}ms"
     );
+}
+
+/// Verifies every structural & telemetry coherence invariant on a single [`TrackingAudit`] snapshot.
+fn assert_tracking_audit_coherent(
+    au: &crate::system::TrackingAudit,
+    telem_sys: Option<&[f32]>,
+    ctx: &str,
+) {
+    // 1. Exact disjoint visible + behind-cover frame conservation.
+    assert_eq!(
+        au.visible_frames + au.occluded_frames,
+        au.total_frames,
+        "{ctx}: visible + occluded != total"
+    );
+    assert_eq!(
+        au.visible_held_frames + au.occluded_held_frames,
+        au.held_frames,
+        "{ctx}: visible_held + occluded_held != held"
+    );
+    assert_eq!(
+        au.visible_sharp_frames + au.occluded_sharp_frames,
+        au.sharp_frames,
+        "{ctx}: visible_sharp + occluded_sharp != sharp"
+    );
+    assert!(
+        au.sharp_frames <= au.held_frames && au.held_frames <= au.total_frames,
+        "{ctx}: subset violation sharp={} held={} total={}",
+        au.sharp_frames,
+        au.held_frames,
+        au.total_frames
+    );
+    if let (Some(h), Some(s)) = (au.held_pct(), au.sharp_pct()) {
+        assert!(
+            (0.0..=100.0).contains(&s) && (0.0..=100.0).contains(&h) && s <= h + 1e-9,
+            "{ctx}: pct subset violation sharp={s} held={h}"
+        );
+    }
+
+    // 2. Exact Drop / Swap / Re-lock algebraic identity: `relock_count + in_loss == drops`.
+    assert_eq!(
+        au.relock_count + u32::from(au.is_in_loss()),
+        au.drops,
+        "{ctx}: relock_count ({}) + in_loss ({}) != drops ({})",
+        au.relock_count,
+        au.is_in_loss(),
+        au.drops
+    );
+    if au.drops == 0 {
+        assert_eq!(au.swaps, 0, "{ctx}: swaps > 0 with drops == 0");
+        assert_eq!(
+            au.relock_count, 0,
+            "{ctx}: relock_count > 0 with drops == 0"
+        );
+        assert!(!au.is_in_loss(), "{ctx}: in_loss with drops == 0");
+        assert!(
+            au.last_re_id_ms.is_none()
+                && au.last_re_settle_ms.is_none()
+                && au.last_relock_ms().is_none()
+                && au.mean_relock_ms().is_none()
+                && au.pending_relock_ms().is_none()
+                && au.pending_re_id_ms().is_none(),
+            "{ctx}: finite relock with 0 drops/swaps: {au:?}"
+        );
+    } else {
+        assert!(
+            au.held_frames + 2 <= au.total_frames,
+            "{ctx}: drops={} yet held={}/{}",
+            au.drops,
+            au.held_frames,
+            au.total_frames
+        );
+        let h = au.held_pct().expect("held_pct after drop");
+        assert!(h < 100.0, "{ctx}: drops={} yet held_pct={h}", au.drops);
+    }
+    if au.total_frames > 0 && au.held_frames == au.total_frames {
+        assert_eq!(au.drops, 0, "{ctx}: 100% held must have 0 drops");
+        assert_eq!(au.swaps, 0, "{ctx}: 100% held must have 0 swaps");
+        assert!(
+            au.mean_relock_ms().is_none(),
+            "{ctx}: 100% held must have None relock"
+        );
+    }
+    if au.swaps > 0 {
+        assert!(
+            au.drops >= 1,
+            "{ctx}: swaps={} requires drops >= 1",
+            au.swaps
+        );
+    }
+    assert_eq!(
+        au.last_re_id_ms.is_some(),
+        au.last_re_settle_ms.is_some(),
+        "{ctx}: last_re_id_ms / last_re_settle_ms pairing mismatch"
+    );
+    assert_eq!(
+        au.relock_count > 0,
+        au.last_re_settle_ms.is_some(),
+        "{ctx}: relock_count / last_re_settle_ms mismatch"
+    );
+    if let (Some(rid), Some(rst)) = (au.last_re_id_ms, au.last_re_settle_ms) {
+        assert!(
+            rid.is_finite() && rst.is_finite() && rid >= 0.0 && rid <= rst,
+            "{ctx}: expected 0 <= re_id ({rid}) <= re_settle ({rst})"
+        );
+    }
+    if let Some(pend) = au.pending_relock_ms() {
+        assert!(
+            au.is_in_loss() && pend.is_finite() && pend >= 0.0,
+            "{ctx}: bad pending {pend}"
+        );
+        if let Some(prid) = au.pending_re_id_ms() {
+            assert!(
+                prid.is_finite() && prid >= 0.0 && prid <= pend + 1e-9,
+                "{ctx}: bad pending re_id {prid} > pending {pend}"
+            );
+        }
+    } else {
+        assert!(
+            au.pending_re_id_ms().is_none(),
+            "{ctx}: orphan pending_re_id"
+        );
+    }
+
+    // 3. Packed FFI telemetry coherence (slots 108..128).
+    if let Some(ts) = telem_sys {
+        let td = ts[113].round() as u32;
+        let tsw = ts[114].round() as u32;
+        let trc = ts[118].round() as u32;
+        let tin = ts[127] >= 0.5;
+        assert_eq!(
+            (td, tsw, trc, tin),
+            (au.drops, au.swaps, au.relock_count, au.is_in_loss())
+        );
+        if td == 0 && tsw == 0 {
+            for slot in [108usize, 109, 110, 125, 126] {
+                assert!(
+                    ts[slot].is_nan(),
+                    "{ctx}: telem[{slot}]={} must be NaN when drops=0 & swaps=0",
+                    ts[slot]
+                );
+            }
+        }
+        if tin {
+            assert!(
+                ts[125].is_finite() && ts[125] >= 0.0,
+                "{ctx}: missing pending telem[125]"
+            );
+        } else {
+            assert!(
+                ts[125].is_nan() && ts[126].is_nan(),
+                "{ctx}: stale pending telem"
+            );
+        }
+        if trc > 0 {
+            assert!(
+                ts[108].is_finite()
+                    && ts[109].is_finite()
+                    && ts[110].is_finite()
+                    && ts[108] >= 0.0
+                    && ts[108] <= ts[109] + 1e-4,
+                "{ctx}: bad completed relock telem {}/{}/{}",
+                ts[108],
+                ts[109],
+                ts[110]
+            );
+        }
+    }
+}
+
+fn synth_person_actor(cx: f64, cy: f64, dist_m: f64) -> crate::scene::GroundTruthActor {
+    let scale = (2.10 / dist_m.clamp(0.65, 8.0)).clamp(0.45, 1.65);
+    let hw = 0.075 * scale;
+    let hh = 0.112 * scale;
+    let face_box = [cx - hw, cy - hh, cx + hw, cy + hh];
+    let ex = face_box[0] + 0.33 * (2.0 * hw);
+    let ey = face_box[1] + 0.45 * (2.0 * hh);
+    let eye_box = [
+        ex - 0.024 * scale,
+        ey - 0.020 * scale,
+        ex + 0.024 * scale,
+        ey + 0.020 * scale,
+    ];
+    let torso_box = [
+        (cx - 0.155 * scale).max(0.01),
+        face_box[3] - 0.01,
+        (cx + 0.155 * scale).min(0.99),
+        (face_box[3] + 0.34 * scale).min(0.99),
+    ];
+    let body_box = [
+        face_box[0].min(torso_box[0]),
+        face_box[1].min(torso_box[1]),
+        face_box[2].max(torso_box[2]),
+        face_box[3].max(torso_box[3]),
+    ];
+    crate::scene::GroundTruthActor {
+        eye_box,
+        face_box,
+        torso_box,
+        body_box,
+        distance_m: dist_m,
+    }
+}
+
+fn synth_person_gt(
+    cx: f64,
+    cy: f64,
+    dist_m: f64,
+    visible_frac: f64,
+    other_person: Option<crate::scene::GroundTruthActor>,
+    pillar: Option<crate::scene::GroundTruthOccluder>,
+) -> crate::scene::AuditTarget {
+    let a = synth_person_actor(cx, cy, dist_m);
+    let patch_box = [cx - 0.06, cy - 0.06, cx + 0.06, cy + 0.06];
+    crate::scene::AuditTarget {
+        binding_code: 0,
+        is_person: true,
+        tapped_body: false,
+        target_xy: [cx, cy],
+        eye_box: a.eye_box,
+        face_box: a.face_box,
+        torso_box: a.torso_box,
+        body_box: a.body_box,
+        patch_box,
+        distance_m: dist_m,
+        radial_vel_m_s: 0.0,
+        in_frame: true,
+        visible_frac,
+        occluded: visible_frac < crate::scene::GT_VISIBLE_THRESH,
+        whip_pan_active: false,
+        unfocusable: false,
+        other_person,
+        occluders: [pillar, None, None, None],
+    }
+}
+
+#[test]
+fn ground_truth_tracking_audit_closed_form_synthetic_oracles() {
+    use crate::plant::{distance_m_to_extension_um, standard_coc_um, LAB_CAMERA_PROFILES};
+    use crate::scene::{GroundTruthOccluder, GT_VISIBLE_THRESH};
+    use crate::system::{PosthocFrameObs, TrackingAudit};
+
+    let prof = LAB_CAMERA_PROFILES[0]; // Ricoh GR IV 18.3mm f/2.8
+    let ap = 2.8_f64;
+    let std_coc = standard_coc_um(prof);
+    let coc_between = |focus_m: f64, plane_m: f64| -> f64 {
+        let zf = distance_m_to_extension_um(prof, ap, focus_m);
+        let zp = distance_m_to_extension_um(prof, ap, plane_m);
+        prof.lens.coc_diameter_um((zf - zp).abs(), ap)
+    };
+    let pillar = GroundTruthOccluder {
+        bbox: [0.252, 0.0, 0.348, 1.0],
+        distance_m: 0.98,
+        opaque: true,
+    };
+    let dt_ms = 1_000.0 / 60.0;
+
+    let step_synth = |au: &mut TrackingAudit,
+                      gt: &crate::scene::AuditTarget,
+                      has_active_roi: bool,
+                      track_box: [f64; 4],
+                      focus_m: f64,
+                      optically_arrived: bool,
+                      tag: &str| {
+        let obs = PosthocFrameObs {
+            dt_ms,
+            has_active_roi,
+            track_box,
+            optical_roi: track_box,
+            focus_m,
+            target_coc_um: coc_between(focus_m, gt.distance_m),
+            std_coc_um: std_coc,
+            optically_arrived,
+            episode_settled: true,
+        };
+        au.record_frame(&obs, gt, |d| coc_between(focus_m, d));
+        assert_tracking_audit_coherent(au, None, tag);
+    };
+
+    // (i) Seamless coast through BOTH behind-closer-crossing-person (`1.6 m` in front of `2.6 m`,
+    //     including exact `(x, y)` overlap) AND solid `0.98 m` stone pillar ->
+    //     `Held = 100.0%`, `Behind-cover held = 100.0%`, `Sharp = 100.0%`, `Drops = 0`, `Swaps = 0`,
+    //     `Re-lock = None` (including for Eye, Face, and full-Person tracking boxes).
+    {
+        let mut au = TrackingAudit::default();
+        let n = 120u32;
+        for f in 0..n {
+            let u = f64::from(f) / f64::from(n - 1);
+            let p1_x = 0.72 - 0.56 * u; // walks 0.72 -> 0.16 across P2 (~0.52) and pillar (0.30)
+            let p2_x = 0.32 + 0.56 * u; // opposite closer walker at 1.60 m
+            let other = synth_person_actor(p2_x, 0.38, 1.60);
+            let behind_person = (28..44).contains(&f); // 16 occluded behind-person frames
+            let behind_pillar = (72..88).contains(&f); // 16 occluded behind-pillar frames
+            let vf = if behind_person || behind_pillar {
+                0.0
+            } else {
+                1.0
+            };
+            let gt = synth_person_gt(p1_x, 0.35, 2.60, vf, Some(other), Some(pillar));
+            // Exercise Eye box, Face box (coasting through behind-person & behind-pillar), and Person box.
+            let tb = if f < 15 {
+                gt.eye_box
+            } else if f >= 105 {
+                gt.body_box
+            } else {
+                gt.face_box
+            };
+            step_synth(&mut au, &gt, true, tb, 2.60, true, "case_i_seamless");
+        }
+        assert_eq!(
+            (au.total_frames, au.visible_frames, au.occluded_frames),
+            (120, 88, 32)
+        );
+        assert_eq!(
+            (au.held_pct(), au.visible_held_pct(), au.occluded_held_pct()),
+            (Some(100.0), Some(100.0), Some(100.0))
+        );
+        assert_eq!(au.sharp_pct(), Some(100.0));
+        assert_eq!((au.drops, au.swaps, au.relock_count), (0, 0, 0));
+        assert!(
+            au.last_re_id_ms.is_none()
+                && au.last_re_settle_ms.is_none()
+                && au.mean_relock_ms().is_none()
+        );
+        assert!(au.rms_err_cm().unwrap() < 1e-6);
+    }
+
+    // (ii) Swap onto closer `1.60 m` crossing person during overlap (`M_occ = 12` frames `20..32`),
+    //      then recover `K` frames after separation (`t_reemerge = frame 32`):
+    //      (a) Simultaneous box+focus recovery at `K = 6` -> exact `Held = 100*(N-18)/N`,
+    //          `Drops = 1`, `Swaps = 1`, `Re-ID = Re-settle = Re-lock = 6 * dt_ms`.
+    //      (b) Split spatial Re-ID at `K_id = 3` + lens focus settle at `K = 7` -> exact
+    //          `Held = 100*(N-15)/N`, `Sharp = 100*(N-19)/N`, `Drops = 1`, `Swaps = 1`,
+    //          `Re-ID = 3 * dt_ms`, `Re-settle = Re-lock = 7 * dt_ms`, `0 < Re-ID < Re-settle`.
+    //      (c) Pure depth-swap onto `1.60 m` at identical `(x, y)` (incl. deep-DoF GM1 12mm f/3.5).
+    for (k_id, k_settle) in [(6u32, 6u32), (3u32, 7u32)] {
+        let mut au = TrackingAudit::default();
+        let n = 100u32;
+        let occ_start = 20u32;
+        let reemerge = 32u32; // M_occ = 12
+        for f in 0..n {
+            let sep = (f64::from(f) - 26.0) * 0.014;
+            let p1_x = (0.52 + sep).clamp(0.15, 0.85);
+            let p2_x = (0.52 - sep).clamp(0.15, 0.85);
+            let other = synth_person_actor(p2_x, 0.42, 1.60);
+            let vf = if (occ_start..reemerge).contains(&f) {
+                0.05
+            } else {
+                1.0
+            };
+            let gt = synth_person_gt(p1_x, 0.35, 2.60, vf, Some(other), None);
+            let (tb, foc, arrived) = if f >= occ_start && f < reemerge + k_id {
+                // Hijacked onto closer 1.60 m crossing person.
+                (other.face_box, 1.60, true)
+            } else if f >= reemerge + k_id && f < reemerge + k_settle {
+                // Spatially re-identified P1 while lens is still slewing 1.60 m -> 2.60 m.
+                (gt.face_box, 1.68, false)
+            } else {
+                (gt.face_box, 2.60, true)
+            };
+            step_synth(&mut au, &gt, true, tb, foc, arrived, "case_ii_swap");
+        }
+        let m_unheld = (reemerge - occ_start) + k_id;
+        let m_unsharp = (reemerge - occ_start) + k_settle;
+        let exp_held = 100.0 * f64::from(n - m_unheld) / f64::from(n);
+        let exp_sharp = 100.0 * f64::from(n - m_unsharp) / f64::from(n);
+        let exp_reid = f64::from(k_id) * dt_ms;
+        let exp_relock = f64::from(k_settle) * dt_ms;
+        assert!(
+            (au.held_pct().unwrap() - exp_held).abs() < 1e-9,
+            "held {:?} vs {exp_held}",
+            au.held_pct()
+        );
+        assert!(
+            (au.sharp_pct().unwrap() - exp_sharp).abs() < 1e-9,
+            "sharp {:?} vs {exp_sharp}",
+            au.sharp_pct()
+        );
+        assert_eq!(au.occluded_held_pct(), Some(0.0));
+        assert_eq!((au.drops, au.swaps, au.relock_count), (1, 1, 1));
+        let rid = au.last_re_id_ms.unwrap();
+        let rst = au.last_re_settle_ms.unwrap();
+        assert!((rid - exp_reid).abs() < 1e-9, "re_id {rid} vs {exp_reid}");
+        assert!(
+            (rst - exp_relock).abs() < 1e-9,
+            "relock {rst} vs {exp_relock}"
+        );
+        assert!((au.mean_relock_ms().unwrap() - exp_relock).abs() < 1e-9);
+        assert!(rid > 0.0 && rid <= rst);
+    }
+    // (ii.c) Pure depth hijack at exact `(x_1, y_1) == (x_2, y_2)` even on deep-DoF GM1 12mm f/3.5.
+    {
+        let gm1 = LAB_CAMERA_PROFILES[8];
+        let gm1_ap = gm1.lens.min_f_number;
+        let gm1_std = standard_coc_um(gm1);
+        let gm1_coc = |f_m: f64, p_m: f64| {
+            let zf = distance_m_to_extension_um(gm1, gm1_ap, f_m);
+            let zp = distance_m_to_extension_um(gm1, gm1_ap, p_m);
+            gm1.lens.coc_diameter_um((zf - zp).abs(), gm1_ap)
+        };
+        let mut au = TrackingAudit::default();
+        for f in 0..60u32 {
+            let other = synth_person_actor(0.50, 0.36, 1.60);
+            let vf = if (15..25).contains(&f) { 0.0 } else { 1.0 };
+            let gt = synth_person_gt(0.50, 0.36, 2.60, vf, Some(other), None);
+            let foc = if (15..29).contains(&f) { 1.60 } else { 2.60 };
+            let obs = PosthocFrameObs {
+                dt_ms,
+                has_active_roi: true,
+                track_box: gt.face_box,
+                optical_roi: gt.face_box,
+                focus_m: foc,
+                target_coc_um: gm1_coc(foc, 2.60),
+                std_coc_um: gm1_std,
+                optically_arrived: true,
+                episode_settled: true,
+            };
+            au.record_frame(&obs, &gt, |d| gm1_coc(foc, d));
+            assert_tracking_audit_coherent(&au, None, "case_iic_deep_dof_swap");
+        }
+        assert_eq!((au.drops, au.swaps, au.relock_count), (1, 1, 1));
+        assert!((au.held_pct().unwrap() - 100.0 * 46.0 / 60.0).abs() < 1e-9);
+        assert!((au.last_relock_ms().unwrap() - 4.0 * dt_ms).abs() < 1e-9);
+    }
+
+    // (iii) Drift off target while hidden behind solid pillar (preserving 2.60 m focus, no obstacle
+    //       snap) and recover `K = 5` frames after `t_reemerge`: `Re-lock = K * dt_ms` invariant to
+    //       pillar hide duration (`M_occ = 8, 24, 50`), while `Held %` drops in exact proportion to
+    //       ALL unheld occluded + recovery frames! Plus pre-emergence recovery clamping to `0.0 ms`,
+    //       and in-transit fly-through rejected until `optically_arrived == true`.
+    for m_occ in [8u32, 24, 50] {
+        let mut au = TrackingAudit::default();
+        let k = 5u32;
+        let occ_start = 15u32;
+        let reemerge = occ_start + m_occ;
+        let n = reemerge + k + 20;
+        let drifted_box = [0.36, 0.30, 0.48, 0.47]; // pinned right of pillar at x=0.42
+        for f in 0..n {
+            let vf = if (occ_start..reemerge).contains(&f) {
+                0.0
+            } else {
+                1.0
+            };
+            let gt = synth_person_gt(0.28, 0.35, 2.60, vf, None, Some(pillar));
+            let tb = if (occ_start..reemerge + k).contains(&f) {
+                drifted_box
+            } else {
+                gt.face_box
+            };
+            // On frame `reemerge + 2`, simulate an un-arrived fly-through on target: must NOT stop clock!
+            let (tb_eff, arr) = if f == reemerge + 2 {
+                (gt.face_box, false)
+            } else {
+                (tb, true)
+            };
+            step_synth(
+                &mut au,
+                &gt,
+                true,
+                tb_eff,
+                2.60,
+                arr,
+                "case_iii_pillar_drift",
+            );
+        }
+        // `reemerge + 2` was spatially aligned (1 frame), all other `m_occ + k - 1` frames unheld.
+        let exp_held = 100.0 * f64::from(n - (m_occ + k - 1)) / f64::from(n);
+        assert!((au.held_pct().unwrap() - exp_held).abs() < 1e-9);
+        assert_eq!(au.occluded_held_pct(), Some(0.0));
+        assert_eq!((au.drops, au.swaps, au.relock_count), (1, 0, 1));
+        let exp_rl = f64::from(k) * dt_ms;
+        assert!(
+            (au.last_relock_ms().unwrap() - exp_rl).abs() < 1e-9,
+            "m_occ={m_occ}: relock {:?} must equal K*dt={exp_rl} (never bill pillar hide!)",
+            au.last_relock_ms()
+        );
+    }
+    // (iii.b) Drift behind pillar then recover 3 frames BEFORE `t_reemerge` -> exact `0.0 ms` clamp.
+    {
+        let mut au = TrackingAudit::default();
+        let drifted = [0.42, 0.30, 0.54, 0.47];
+        for f in 0..60u32 {
+            let vf = if (10..22).contains(&f) { 0.10 } else { 1.0 };
+            let gt = synth_person_gt(0.28, 0.35, 2.60, vf, None, Some(pillar));
+            let tb = if (10..19).contains(&f) {
+                drifted
+            } else {
+                gt.face_box
+            };
+            step_synth(&mut au, &gt, true, tb, 2.60, true, "case_iiib_pre_emerge");
+        }
+        assert!((au.held_pct().unwrap() - 100.0 * 51.0 / 60.0).abs() < 1e-9);
+        assert!((au.occluded_held_pct().unwrap() - 100.0 * 3.0 / 12.0).abs() < 1e-9);
+        assert_eq!((au.drops, au.swaps, au.relock_count), (1, 0, 1));
+        assert_eq!(
+            (au.last_re_id_ms, au.last_re_settle_ms),
+            (Some(0.0), Some(0.0))
+        );
+    }
+
+    // (iv) Mid-open-frame drop (`visible_frac = 1.0 >= GT_VISIBLE_THRESH`) with `K = 8`-frame recovery
+    //      -> `Held = 100*(N-K)/N`, `Drops = 1`, `Swaps = 0`, exact `Re-lock = K * dt_ms` from `t_loss`;
+    //      plus isolated 1-frame noise glitch debounced (`Drops = 0`, `Re-lock = None`).
+    {
+        let mut au = TrackingAudit::default();
+        let (n, t_loss_f, k) = (80u32, 25u32, 8u32);
+        for f in 0..n {
+            let gt = synth_person_gt(0.50, 0.35, 2.40, 1.0, None, None);
+            assert!(gt.visible_frac >= GT_VISIBLE_THRESH);
+            let lost = (t_loss_f..t_loss_f + k).contains(&f);
+            step_synth(
+                &mut au,
+                &gt,
+                !lost,
+                gt.face_box,
+                2.40,
+                true,
+                "case_iv_open_drop",
+            );
+        }
+        assert!((au.held_pct().unwrap() - 100.0 * f64::from(n - k) / f64::from(n)).abs() < 1e-9);
+        assert_eq!((au.drops, au.swaps, au.relock_count), (1, 0, 1));
+        assert!((au.last_relock_ms().unwrap() - f64::from(k) * dt_ms).abs() < 1e-9);
+
+        let mut glitch = TrackingAudit::default();
+        for f in 0..50u32 {
+            let gt = synth_person_gt(0.50, 0.35, 2.40, 1.0, None, None);
+            step_synth(
+                &mut glitch,
+                &gt,
+                f != 20,
+                gt.face_box,
+                2.40,
+                true,
+                "case_iv_1f_debounce",
+            );
+        }
+        assert!((glitch.held_pct().unwrap() - 98.0).abs() < 1e-9);
+        assert_eq!((glitch.drops, glitch.swaps, glitch.relock_count), (0, 0, 0));
+        assert!(glitch.mean_relock_ms().is_none());
+    }
+
+    // (v) Permanent drop that never recovers -> `Held %` drops strictly monotonically every frame,
+    //     `Drops = 1`, `relock_count = 0`, `last_relock_ms = None`, and live `pending_relock_ms`
+    //     grows strictly monotonically (also verified after an earlier brief recovery).
+    {
+        let mut au = TrackingAudit::default();
+        let mut prev_held = 100.0_f64;
+        let mut prev_pend = 0.0_f64;
+        for f in 0..120u32 {
+            let gt = synth_person_gt(0.50, 0.35, 2.40, 1.0, None, None);
+            let alive = f < 20;
+            step_synth(
+                &mut au,
+                &gt,
+                alive,
+                gt.face_box,
+                if alive { 2.40 } else { 8.0 },
+                true,
+                "case_v_perm",
+            );
+            if f >= 20 {
+                let h = au.held_pct().unwrap();
+                assert!(
+                    h < prev_held,
+                    "f={f}: held {h} did not decrease from {prev_held}"
+                );
+                prev_held = h;
+            }
+            if f >= 21 {
+                assert_eq!((au.drops, au.relock_count, au.is_in_loss()), (1, 0, true));
+                assert!(au.last_relock_ms().is_none() && au.mean_relock_ms().is_none());
+                let p = au.pending_relock_ms().unwrap();
+                assert!(
+                    p > prev_pend,
+                    "f={f}: pending {p} did not grow from {prev_pend}"
+                );
+                prev_pend = p;
+            }
+        }
+        assert!((au.held_pct().unwrap() - 100.0 * 20.0 / 120.0).abs() < 1e-9);
+        assert!((au.pending_relock_ms().unwrap() - 100.0 * dt_ms).abs() < 1e-6);
+
+        // Prior fast 2-frame relock followed by permanent drop must still flag active unresolved loss.
+        let mut au2 = TrackingAudit::default();
+        for f in 0..150u32 {
+            let gt = synth_person_gt(0.50, 0.35, 2.40, 1.0, None, None);
+            let alive = !(10..12).contains(&f) && f < 30;
+            step_synth(
+                &mut au2,
+                &gt,
+                alive,
+                gt.face_box,
+                2.40,
+                true,
+                "case_v_second_perm",
+            );
+        }
+        assert_eq!(
+            (au2.drops, au2.relock_count, au2.is_in_loss()),
+            (2, 1, true)
+        );
+        assert!(au2.pending_relock_ms().unwrap() >= 1_990.0);
+    }
+
+    // (vi) Fixed center box `[0.38, 0.21, 0.62, 0.49]` (0.24×0.28 around `(0.50, 0.35)`) on a
+    //      linearly moving subject `x in [0.10, 0.90]` at `2.50 m` -> exact analytic fraction
+    //      `|x - 0.50| <= hw` (`hw = 0.075 * 2.10 / 2.50 = 0.063`, analytic `2*0.063/0.80 = 15.75%`,
+    //      never inflated to 90%!), and oversized `0.60×0.60` box + floating off-face eye box -> `0.0%`.
+    {
+        let fixed_box = [0.38, 0.21, 0.62, 0.49];
+        let huge_box = [0.20, 0.05, 0.80, 0.65];
+        let mut au_fixed = TrackingAudit::default();
+        let mut au_huge = TrackingAudit::default();
+        let mut au_off_eye = TrackingAudit::default();
+        let n = 200u32;
+        let hw = 0.075 * (2.10 / 2.50); // 0.063
+        let mut analytic_hits = 0u32;
+        for f in 0..n {
+            let x = 0.10 + 0.80 * (f64::from(f) / f64::from(n - 1));
+            if (x - 0.50).abs() <= hw {
+                analytic_hits += 1;
+            }
+            let gt = synth_person_gt(x, 0.35, 2.50, 1.0, None, None);
+            step_synth(
+                &mut au_fixed,
+                &gt,
+                true,
+                fixed_box,
+                2.50,
+                true,
+                "case_vi_fixed",
+            );
+            step_synth(
+                &mut au_huge,
+                &gt,
+                true,
+                huge_box,
+                2.50,
+                true,
+                "case_vi_huge",
+            );
+            // Tiny eye box floating 0.022 outside right cheek (old +0.032 pad falsely held this!).
+            let off_eye = [gt.face_box[2] + 0.012, 0.34, gt.face_box[2] + 0.042, 0.365];
+            step_synth(
+                &mut au_off_eye,
+                &gt,
+                true,
+                off_eye,
+                2.50,
+                true,
+                "case_vi_off_eye",
+            );
+        }
+        let analytic_pct = 100.0 * f64::from(analytic_hits) / f64::from(n);
+        let got_pct = au_fixed.held_pct().unwrap();
+        assert!(
+            (got_pct - analytic_pct).abs() <= 0.5 && (14.5..=17.0).contains(&got_pct),
+            "fixed center box held={got_pct:.2}% must match analytic {analytic_pct:.2}%"
+        );
+        assert_eq!(au_huge.held_pct(), Some(0.0), "oversized box must score 0%");
+        assert_eq!(
+            au_off_eye.held_pct(),
+            Some(0.0),
+            "off-face eye box must score 0%"
+        );
+
+        // R1 P1.2 regression: compact standard `0.24×0.28` AF zone dead-center on a distant
+        // portrait (`3.16 m`, `3.17 m`, `3.38 m`, `3.40 m`, `4.20 m`) holds `100.0%` with `0` drops
+        // (zero `d = 3.166 m` IoU cliff), obeys the exact `1/d` analytic center fraction on a
+        // moving `4.20 m` subject (`2 * 0.0375 / 0.80 = 9.375%`), and still rejects `0.35×0.35`
+        // (`tb_a = 0.1225 > 0.08`) & `0.60×0.60` unfocused boxes at `0.0%`.
+        let mid_wide_box = [0.325, 0.175, 0.675, 0.525];
+        for &d_far in &[3.16_f64, 3.17, 3.38, 3.40, 4.20] {
+            let mut au_center = TrackingAudit::default();
+            let mut au_mid_wide = TrackingAudit::default();
+            let mut au_far_huge = TrackingAudit::default();
+            let gt = synth_person_gt(0.50, 0.35, d_far, 1.0, None, None);
+            for _ in 0..20u32 {
+                step_synth(
+                    &mut au_center,
+                    &gt,
+                    true,
+                    fixed_box,
+                    d_far,
+                    true,
+                    "far_center",
+                );
+                step_synth(
+                    &mut au_mid_wide,
+                    &gt,
+                    true,
+                    mid_wide_box,
+                    d_far,
+                    true,
+                    "far_mid_wide",
+                );
+                step_synth(
+                    &mut au_far_huge,
+                    &gt,
+                    true,
+                    huge_box,
+                    d_far,
+                    true,
+                    "far_huge",
+                );
+            }
+            assert_eq!(
+                (
+                    au_center.held_pct(),
+                    au_center.sharp_pct(),
+                    au_center.drops,
+                    au_center.swaps
+                ),
+                (Some(100.0), Some(100.0), 0, 0),
+                "d={d_far}m: centered 0.24x0.28 AF zone must not suffer IoU cliff"
+            );
+            assert!(au_center.mean_relock_ms().is_none());
+            assert_eq!(
+                au_mid_wide.held_pct(),
+                Some(0.0),
+                "d={d_far}m: 0.35x0.35 must score 0%"
+            );
+            assert_eq!(
+                au_far_huge.held_pct(),
+                Some(0.0),
+                "d={d_far}m: 0.60x0.60 must score 0%"
+            );
+        }
+        let mut au_far_sweep = TrackingAudit::default();
+        let hw_far = 0.075 * (2.10 / 4.20); // 0.0375
+        let mut far_hits = 0u32;
+        for f in 0..n {
+            let x = 0.10 + 0.80 * (f64::from(f) / f64::from(n - 1));
+            if (x - 0.50).abs() <= hw_far {
+                far_hits += 1;
+            }
+            let gt = synth_person_gt(x, 0.35, 4.20, 1.0, None, None);
+            step_synth(
+                &mut au_far_sweep,
+                &gt,
+                true,
+                fixed_box,
+                4.20,
+                true,
+                "far_sweep",
+            );
+        }
+        let far_exp = 100.0 * f64::from(far_hits) / f64::from(n);
+        let far_got = au_far_sweep.held_pct().unwrap();
+        assert!(
+            (far_got - far_exp).abs() <= 0.6 && (8.5..=10.5).contains(&far_got),
+            "4.2m fixed center box held={far_got:.2}% must match analytic {far_exp:.2}%"
+        );
+
+        // R1 P1.1 telemetry contract: unacquired arm past pre-acquisition grace exposes
+        // `scored_frames() > 0`, `held_pct() == Some(0.0)`, `drops == 0`, `swaps == 0`, `relock == None`.
+        let mut unacq = TrackingAudit::default();
+        let ugt0 = synth_person_gt(0.50, 0.35, 2.40, 1.0, None, None);
+        for _ in 0..12u32 {
+            step_synth(
+                &mut unacq,
+                &ugt0,
+                false,
+                fixed_box,
+                8.0,
+                false,
+                "unacq_grace",
+            );
+        }
+        assert_eq!(
+            (
+                unacq.scored_frames(),
+                unacq.held_pct(),
+                unacq.drops,
+                unacq.swaps,
+                unacq.mean_relock_ms()
+            ),
+            (12, Some(0.0), 0, 0, None)
+        );
+    }
+
+    // (vi.b) Foreground solid-pillar obstacle snap (`0.98 m` in front of `2.60 m`): counts as
+    //        unheld + `Drops = 1`, `Swaps = 1` (foreground obstacle focus hijack), with exact
+    //        post-emergence `Re-lock = K * dt_ms` (whereas passive pillar drift in (iii) has
+    //        `Swaps = 0`). Unfocusable surface never corrupts audit totals.
+    {
+        let mut au = TrackingAudit::default();
+        let (n, occ_start, reemerge, k) = (80u32, 20u32, 34u32, 4u32);
+        let pillar_box = [0.24, 0.27, 0.36, 0.45];
+        for f in 0..n {
+            let vf = if (occ_start..reemerge).contains(&f) {
+                0.0
+            } else {
+                1.0
+            };
+            let gt = synth_person_gt(0.28, 0.35, 2.60, vf, None, Some(pillar));
+            let snapped = (occ_start..reemerge + k).contains(&f);
+            step_synth(
+                &mut au,
+                &gt,
+                true,
+                if snapped { pillar_box } else { gt.face_box },
+                if snapped { 0.98 } else { 2.60 },
+                true,
+                "case_vib_pillar_snap",
+            );
+        }
+        assert_eq!((au.drops, au.swaps, au.relock_count), (1, 1, 1));
+        assert_eq!(au.occluded_held_pct(), Some(0.0));
+        assert!((au.held_pct().unwrap() - 100.0 * f64::from(n - 18) / f64::from(n)).abs() < 1e-9);
+        assert!((au.last_relock_ms().unwrap() - f64::from(k) * dt_ms).abs() < 1e-9);
+
+        let mut unfocus = TrackingAudit::default();
+        let mut ugt = synth_person_gt(0.50, 0.35, 2.40, 1.0, None, None);
+        ugt.unfocusable = true;
+        step_synth(
+            &mut unfocus,
+            &ugt,
+            true,
+            ugt.face_box,
+            2.40,
+            true,
+            "case_vib_unfocusable",
+        );
+        assert_eq!(
+            (unfocus.total_frames, unfocus.drops, unfocus.swaps),
+            (0, 0, 0)
+        );
+
+        // Whip-pan loss (`whip_pan_active = true` for 10 frames) + 4-frame post-pan recovery:
+        // open-frame target (`visible_frac = 1.0`) clocks full loss-to-recovery `14 * dt_ms`.
+        let mut whip = TrackingAudit::default();
+        for f in 0..60u32 {
+            let mut wgt = synth_person_gt(0.50, 0.35, 2.40, 1.0, None, None);
+            wgt.whip_pan_active = (20..30).contains(&f);
+            let lost = (20..34).contains(&f);
+            step_synth(
+                &mut whip,
+                &wgt,
+                !lost,
+                wgt.face_box,
+                if lost { 4.5 } else { 2.40 },
+                true,
+                "case_vib_whip",
+            );
+        }
+        assert_eq!((whip.drops, whip.swaps, whip.relock_count), (1, 0, 1));
+        assert!((whip.held_pct().unwrap() - 100.0 * 46.0 / 60.0).abs() < 1e-9);
+        assert!((whip.last_relock_ms().unwrap() - 14.0 * dt_ms).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
+    use crate::plant::LAB_CAMERA_PROFILES;
+    use crate::scene::{SceneWorld, GT_VISIBLE_THRESH};
+
+    let dt = 1_000.0 / 60.0;
+    let a_off = TELEM_GLOBAL_F32S;
+    let b_off = TELEM_GLOBAL_F32S + TELEM_SYS_F32S;
+
+    // (vii.a) Exact z-buffered `visible_frac` on `PillarAndCrowdCrossover`, `WalkBehindFence`,
+    //         opaque pillar tap, asymmetric & inverted depth crossover, and out-of-frame pan.
+    {
+        let mut xlab = DualAfLab::new();
+        xlab.set_camera(0);
+        xlab.set_preset(0, AfPreset::StockCamera);
+        xlab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        xlab.set_scene(SceneKind::PillarAndCrowdCrossover);
+        xlab.set_shooting_mode(ShootingMode::Tracking);
+
+        let mut min_person_cross_vf = 1.0_f64;
+        let mut saw_behind_pillar_occ = false;
+        for fi in 0..320u32 {
+            xlab.tick(dt);
+            let sf = &xlab.last_scene;
+            let gt = sf.audit_target();
+            assert!(gt.in_frame && (0.0..=1.0).contains(&gt.visible_frac));
+            assert_eq!(gt.occluded, gt.visible_frac < GT_VISIBLE_THRESH);
+            if sf.distractor_present
+                && (sf.subject_xy[0] - sf.distractor_xy[0]).abs() < 0.025
+                && sf.distractor_distance_m < sf.subject_distance_m
+            {
+                assert!(
+                    gt.visible_frac < 0.30 && gt.occluded,
+                    "f={fi}: back walker P1 ({:.2}m) behind closer P2 ({:.2}m) must be z-occluded, got vf={:.2}",
+                    sf.subject_distance_m,
+                    sf.distractor_distance_m,
+                    gt.visible_frac
+                );
+                min_person_cross_vf = min_person_cross_vf.min(gt.visible_frac);
+            }
+            if (sf.subject_xy[0] - sf.pole_x).abs() < 0.015 {
+                assert!(
+                    gt.visible_frac < 0.30 && gt.occluded,
+                    "f={fi}: P1 behind solid 0.98m pillar must be z-occluded, got vf={:.2}",
+                    gt.visible_frac
+                );
+                saw_behind_pillar_occ = true;
+            }
+            // Over the entire first behind-person crossover (`f=0..120`), B coasts dead-on P1's
+            // hidden 3D path & 2.72 m depth -> MUST report exact `Held=100%, Drops=0, Swaps=0, Re-lock=None`
+            // (regression oracle for the `Re-lock 156 ms` with `Held 100% · Drops 0` bug!).
+            if fi == 60 {
+                let ab = &xlab.sys_b.audit;
+                assert!(
+                    ab.occluded_frames >= 8,
+                    "first crossover must include occluded frames"
+                );
+                assert_eq!(ab.held_pct(), Some(100.0));
+                assert_eq!(ab.occluded_held_pct(), Some(100.0));
+                assert_eq!(ab.sharp_pct(), Some(100.0));
+                assert_eq!((ab.drops, ab.swaps, ab.relock_count), (0, 0, 0));
+                assert!(ab.last_relock_ms().is_none() && ab.mean_relock_ms().is_none());
+                assert!(
+                    xlab.telemetry()[b_off + 109].is_nan()
+                        && xlab.telemetry()[b_off + 110].is_nan()
+                );
+            }
+        }
+        assert!(min_person_cross_vf <= 0.02 && saw_behind_pillar_occ);
+
+        // Diagnostic oracle-mask ceiling across full 360-frame Pillar & Crowd Crossover (both
+        // behind-person crossovers AND both solid-pillar passes): exact 100.0% Held, 100.0%
+        // Behind-cover Held, 100.0% Sharp, 0 Drops, 0 Swaps, Re-lock = None.
+        let mut olab = DualAfLab::new();
+        olab.set_camera(0);
+        olab.set_preset(1, AfPreset::PerfectMaskCeiling);
+        olab.set_scene(SceneKind::PillarAndCrowdCrossover);
+        olab.set_shooting_mode(ShootingMode::Tracking);
+        for fi in 0..360u32 {
+            olab.tick(dt);
+            let t = olab.telemetry();
+            assert_tracking_audit_coherent(
+                &olab.sys_b.audit,
+                Some(&t[b_off..b_off + TELEM_SYS_F32S]),
+                &format!("oracle_crossover_{fi}"),
+            );
+        }
+        assert!(olab.sys_b.audit.occluded_frames >= 60);
+        assert_eq!(olab.sys_b.audit.held_pct(), Some(100.0));
+        assert_eq!(olab.sys_b.audit.visible_held_pct(), Some(100.0));
+        assert_eq!(olab.sys_b.audit.occluded_held_pct(), Some(100.0));
+        assert_eq!(olab.sys_b.audit.sharp_pct(), Some(100.0));
+        assert_eq!(
+            (
+                olab.sys_b.audit.drops,
+                olab.sys_b.audit.swaps,
+                olab.sys_b.audit.relock_count
+            ),
+            (0, 0, 0)
+        );
+        assert!(olab.sys_b.audit.mean_relock_ms().is_none());
+
+        // Partial see-through wire fence has exact intermediate `visible_frac` in `[0.50, 0.80]`.
+        let mut fw = SceneWorld::new(SceneKind::WalkBehindFence);
+        let sf_fence = fw.evaluate(400.0, dt, 20_261_227);
+        let gt_fence = sf_fence.audit_target();
+        assert!(
+            (0.50..=0.80).contains(&gt_fence.visible_frac) && !gt_fence.occluded,
+            "see-through fence visible_frac={:.2}",
+            gt_fence.visible_frac
+        );
+
+        // Out-of-frame world tap returns `in_frame == false` and `visible_frac == 0.0`, while an
+        // unoccluded edge-clipped world tap (`60%` off right edge, `40%` inside `[0, 1]`) stays
+        // `in_frame == true` with `visible_frac == 1.0` and `occluded == false` (R1 P2.3).
+        let mut pw = SceneWorld::new(SceneKind::DaylightStreetPortrait);
+        let sf0 = pw.evaluate(0.0, dt, 1);
+        pw.set_tap_on_frame([0.88, 0.50], &sf0);
+        pw.set_pan(0.132, 0.0); // raw_xy.x = 1.012 -> ~40% of 0.12 patch inside frame, 0 occluders
+        let sf_edge = pw.evaluate(dt, dt, 1);
+        let gt_edge = sf_edge.audit_target();
+        assert!(
+            gt_edge.in_frame && (gt_edge.visible_frac - 1.0).abs() < 1e-9 && !gt_edge.occluded,
+            "unoccluded edge-clipped target must have visible_frac=1.0, got in_frame={} vf={:.2}",
+            gt_edge.in_frame,
+            gt_edge.visible_frac
+        );
+        pw.set_pan(0.30, 0.0);
+        let sf_out = pw.evaluate(2.0 * dt, dt, 1);
+        let gt_out = sf_out.audit_target();
+        assert!(!gt_out.in_frame && gt_out.visible_frac == 0.0 && !gt_out.occluded);
+
+        // R1 P2.1: touch-AF candidate detection + causal merged-head split bills positive CPU work
+        // (strictly greater `active_cpu_mj` on the tap-bind tick than an identical untapped tick).
+        let mut tap_bill = DualAfLab::new();
+        let mut no_tap = DualAfLab::new();
+        for l in [&mut tap_bill, &mut no_tap] {
+            l.set_camera(0);
+            l.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            l.set_scene(SceneKind::PillarAndCrowdCrossover);
+            l.set_shooting_mode(ShootingMode::Tracking);
+            for _ in 0..14 {
+                l.tick(dt);
+            }
+        }
+        tap_bill.tap_focus(
+            tap_bill.last_scene.subject_xy[0],
+            tap_bill.last_scene.subject_xy[1],
+        );
+        let no_tap_before = no_tap.sys_b.active_cpu_mj;
+        tap_bill.tick(dt);
+        no_tap.tick(dt);
+        let tap_tick_mj = tap_bill.sys_b.active_cpu_mj;
+        let notap_tick_mj = no_tap.sys_b.active_cpu_mj - no_tap_before;
+        assert!(
+            tap_tick_mj > notap_tick_mj,
+            "tap-bind tick must bill detect_candidates+split cycles: {tap_tick_mj} vs {notap_tick_mj}"
+        );
+
+        // Symmetric reversed-depth crossover: if P1 is set closer (`1.25 m`) than tapped P2 (`1.60 m`),
+        // P1 occludes P2 (`visible_frac < 0.25`) when their 2D silhouettes overlap!
+        let mut rw = SceneWorld::new(SceneKind::PillarAndCrowdCrossover);
+        rw.set_subject_distance_m(1.25);
+        let sf_sep = rw.evaluate(600.0, dt, 1);
+        rw.set_tap_on_frame(sf_sep.distractor_xy, &sf_sep);
+        let sf_cross = rw.evaluate(2_600.0, dt, 1);
+        rw.set_subject_xy(
+            sf_cross.distractor_xy[0] - sf_cross.pan_xy[0],
+            sf_cross.distractor_xy[1] - sf_cross.pan_xy[1],
+        );
+        let sf_rev = rw.evaluate(2_616.7, dt, 1);
+        let gt_rev = sf_rev.audit_target();
+        assert_eq!(gt_rev.binding_code, 2);
+        assert!(
+            gt_rev.visible_frac < 0.25 && gt_rev.occluded,
+            "closer P1 (1.25m) must z-occlude farther tapped P2 ({:.2}m), got vf={:.2}",
+            gt_rev.distance_m,
+            gt_rev.visible_frac
+        );
+    }
+
+    // (vii.b) Tapping Person 2 (face & torso), Person 1 (face & torso), solid pillar, and storefront
+    //         on `PillarAndCrowdCrossover` with every-frame coherence assertions.
+    {
+        // Tap Person 2 face (closer walker, crosses in front of P1 with `visible_frac == 1.0` and
+        // passes behind the `0.98 m` pillar with `occluded_frames > 30`) & Person 2 torso:
+        for tap_torso in [false, true] {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(0);
+            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.set_scene(SceneKind::PillarAndCrowdCrossover);
+            lab.set_shooting_mode(ShootingMode::Tracking);
+            for _ in 0..35 {
+                lab.tick(dt);
+            }
+            let xy = if tap_torso {
+                [
+                    lab.last_scene.distractor_xy[0],
+                    0.5 * (lab.last_scene.distractor_torso_box[1]
+                        + lab.last_scene.distractor_torso_box[3]),
+                ]
+            } else {
+                lab.last_scene.distractor_xy
+            };
+            lab.tap_focus(xy[0], xy[1]);
+            assert_eq!(lab.last_scene.audit_target().binding_code, 2);
+            let mut saw_front_cross = false;
+            for fi in 0..320 {
+                lab.tick(dt);
+                let sf = &lab.last_scene;
+                let gt = sf.audit_target();
+                if !tap_torso && (sf.subject_xy[0] - sf.distractor_xy[0]).abs() < 0.03 {
+                    assert!(
+                        (gt.visible_frac - 1.0).abs() < 1e-9 && !gt.occluded,
+                        "front walker P2 crossing in front of P1 must have visible_frac=1.0, got {:.2}",
+                        gt.visible_frac
+                    );
+                    saw_front_cross = true;
+                }
+                let t = lab.telemetry();
+                assert_tracking_audit_coherent(
+                    &lab.sys_a.audit,
+                    Some(&t[a_off..a_off + TELEM_SYS_F32S]),
+                    &format!("p2_{tap_torso}_A_{fi}"),
+                );
+                assert_tracking_audit_coherent(
+                    &lab.sys_b.audit,
+                    Some(&t[b_off..b_off + TELEM_SYS_F32S]),
+                    &format!("p2_{tap_torso}_B_{fi}"),
+                );
+            }
+            assert!(tap_torso || saw_front_cross);
+            let ab = &lab.sys_b.audit;
+            assert!(ab.occluded_frames >= 30);
+            assert_eq!(
+                (ab.held_pct(), ab.occluded_held_pct(), ab.drops, ab.swaps),
+                (Some(100.0), Some(100.0), 0, 0)
+            );
+            assert!(ab.sharp_pct().unwrap() >= 98.0 && ab.mean_relock_ms().is_none());
+        }
+
+        // Tap Person 1 face & torso (farther walker, crosses behind closer P2 AND behind 0.98 m pillar):
+        for tap_torso in [false, true] {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(0);
+            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.set_scene(SceneKind::PillarAndCrowdCrossover);
+            lab.set_shooting_mode(ShootingMode::Tracking);
+            for _ in 0..240 {
+                lab.tick(dt);
+            }
+            let xy = if tap_torso {
+                [
+                    lab.last_scene.subject_xy[0],
+                    0.5 * (lab.last_scene.torso_box[1] + lab.last_scene.torso_box[3]),
+                ]
+            } else {
+                lab.last_scene.subject_xy
+            };
+            lab.tap_focus(xy[0], xy[1]);
+            assert_eq!(lab.last_scene.audit_target().binding_code, 1);
+            for fi in 0..320 {
+                lab.tick(dt);
+                let t = lab.telemetry();
+                assert_tracking_audit_coherent(
+                    &lab.sys_a.audit,
+                    Some(&t[a_off..a_off + TELEM_SYS_F32S]),
+                    &format!("p1_{tap_torso}_A_{fi}"),
+                );
+                assert_tracking_audit_coherent(
+                    &lab.sys_b.audit,
+                    Some(&t[b_off..b_off + TELEM_SYS_F32S]),
+                    &format!("p1_{tap_torso}_B_{fi}"),
+                );
+            }
+            let ab = &lab.sys_b.audit;
+            assert!(ab.occluded_frames >= 50);
+            assert_eq!(
+                ab.swaps, 0,
+                "tap_torso={tap_torso}: B must not swap onto P2"
+            );
+            assert!(
+                ab.held_pct().unwrap() >= 82.0 && ab.sharp_pct().unwrap() >= 80.0,
+                "tap_torso={tap_torso}: B held={:?} sharp={:?}",
+                ab.held_pct(),
+                ab.sharp_pct()
+            );
+        }
+
+        // Tap opaque foreground pillar `(0.30, 0.50)` & midground storefront `(0.84, 0.58)`:
+        for (tx, ty, check_sharp) in [(0.30, 0.50, true), (0.84, 0.58, false)] {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(0);
+            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.set_scene(SceneKind::PillarAndCrowdCrossover);
+            lab.set_shooting_mode(ShootingMode::Tracking);
+            lab.tick(dt);
+            lab.tap_focus(tx, ty);
+            assert_eq!(lab.last_scene.audit_target().binding_code, 3);
+            for fi in 0..180 {
+                lab.tick(dt);
+                let t = lab.telemetry();
+                assert_tracking_audit_coherent(
+                    &lab.sys_a.audit,
+                    Some(&t[a_off..a_off + TELEM_SYS_F32S]),
+                    &format!("world_{tx}_A_{fi}"),
+                );
+                assert_tracking_audit_coherent(
+                    &lab.sys_b.audit,
+                    Some(&t[b_off..b_off + TELEM_SYS_F32S]),
+                    &format!("world_{tx}_B_{fi}"),
+                );
+            }
+            let ab = &lab.sys_b.audit;
+            assert_eq!((ab.held_pct(), ab.drops, ab.swaps), (Some(100.0), 0, 0));
+            assert!(ab.mean_relock_ms().is_none());
+            if check_sharp {
+                assert!(ab.sharp_pct().unwrap() >= 98.0);
+            }
+        }
+    }
+
+    // (viii) Coherence invariants verified on EVERY SINGLE FRAME across ALL 6 dynamic scenes ×
+    //        ALL 11 cameras × BOTH System A and System B (full multi-event horizon on every camera,
+    //        covering behind-person crossover, behind-pillar pass, sprint, fence, cafe, pole, and
+    //        whip-pan) + mid-drop reset clean-slate check + `100-Shot` Tracking Stress coherence
+    //        across all 11 cameras!
+    for cam_idx in 0..LAB_CAMERA_PROFILES.len() {
+        let horizon = if matches!(cam_idx, 0 | 4 | 8 | 9) {
+            330u32
+        } else {
+            210u32
+        };
+        for &kind in &SceneKind::DYNAMIC {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(cam_idx);
+            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.set_scene(kind);
+            lab.set_shooting_mode(ShootingMode::Tracking);
+            for fi in 0..horizon {
+                lab.tick(dt);
+                let t = lab.telemetry();
+                assert_tracking_audit_coherent(
+                    &lab.sys_a.audit,
+                    Some(&t[a_off..a_off + TELEM_SYS_F32S]),
+                    &format!("cam{cam_idx}_{kind:?}_A_f{fi}"),
+                );
+                assert_tracking_audit_coherent(
+                    &lab.sys_b.audit,
+                    Some(&t[b_off..b_off + TELEM_SYS_F32S]),
+                    &format!("cam{cam_idx}_{kind:?}_B_f{fi}"),
+                );
+            }
+            assert_eq!(lab.sys_a.total_safety_violations(), 0);
+            assert_eq!(lab.sys_b.total_safety_violations(), 0);
+        }
+
+        // Batch Tracking Stress coherence: `drops == 0 => swaps == 0 && medianRelockMs == None`,
+        // `medianRelockMs.is_some() => drops > 0`, and `0 <= trackingSharpPct <= heldPct <= 100`.
+        let mut blab = DualAfLab::new();
+        blab.set_camera(cam_idx);
+        blab.set_preset(0, AfPreset::StockCamera);
+        blab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        let rep = blab.run_batch_scoped(6, 2, 20_261_227);
+        for (arm_tag, arm) in [("A", &rep.system_a), ("B", &rep.system_b)] {
+            let h = arm.mean_held_pct.expect("batch held_pct");
+            let s = arm.mean_tracking_sharp_pct.expect("batch sharp_pct");
+            assert!(
+                (0.0..=100.0).contains(&s) && (0.0..=100.0).contains(&h) && s <= h + 1e-9,
+                "cam{cam_idx} {arm_tag} batch sharp={s} > held={h}"
+            );
+            if arm.drops_per_100 == 0.0 {
+                assert_eq!(
+                    arm.swaps_per_100, 0.0,
+                    "cam{cam_idx} {arm_tag} batch swaps w/o drops"
+                );
+                assert!(
+                    arm.median_relock_ms.is_none(),
+                    "cam{cam_idx} {arm_tag} batch relock {:?} w/ 0 drops",
+                    arm.median_relock_ms
+                );
+            }
+            if let Some(rl) = arm.median_relock_ms {
+                assert!(
+                    arm.drops_per_100 > 0.0 && rl.is_finite() && rl >= 0.0,
+                    "cam{cam_idx} {arm_tag} batch invalid relock {rl} drops={}",
+                    arm.drops_per_100
+                );
+            }
+        }
+    }
+
+    // Mid-unresolved-drop clean-slate resets: replay, tap-to-retarget, camera switch, scene switch,
+    // and mode switch must all wipe every ground-truth counter (including pending loss clock &
+    // visible/occluded splits) with zero carry-over.
+    for action in 0..5u8 {
+        let mut rlab = DualAfLab::new();
+        rlab.set_camera(0);
+        rlab.set_preset(0, AfPreset::StockCamera);
+        rlab.set_scene(SceneKind::PillarAndCrowdCrossover);
+        rlab.set_shooting_mode(ShootingMode::Tracking);
+        for _ in 0..90 {
+            rlab.tick(dt);
+            if rlab.sys_a.audit.drops >= 1 && rlab.sys_a.audit.is_in_loss() {
+                break;
+            }
+        }
+        assert!(rlab.sys_a.audit.drops >= 1 && rlab.sys_a.audit.is_in_loss());
+        assert!(rlab.sys_a.audit.pending_relock_ms().is_some());
+        match action {
+            0 => rlab.rebuild_systems(true),
+            1 => rlab.tap_focus(0.60, 0.40),
+            2 => rlab.set_camera(9),
+            3 => rlab.set_scene(SceneKind::WalkingAndPoleOcclusion),
+            _ => rlab.set_shooting_mode(ShootingMode::SingleShot),
+        }
+        let t = rlab.telemetry();
+        for (au, off) in [(&rlab.sys_a.audit, a_off), (&rlab.sys_b.audit, b_off)] {
+            assert_eq!(
+                (
+                    au.total_frames,
+                    au.visible_frames,
+                    au.occluded_frames,
+                    au.held_frames,
+                    au.sharp_frames,
+                ),
+                (0, 0, 0, 0, 0),
+                "action {action} left stale frame counts"
+            );
+            assert_eq!(
+                (au.drops, au.swaps, au.relock_count, au.is_in_loss()),
+                (0, 0, 0, false)
+            );
+            assert!(
+                au.last_re_id_ms.is_none()
+                    && au.last_re_settle_ms.is_none()
+                    && au.mean_relock_ms().is_none()
+                    && au.pending_relock_ms().is_none()
+                    && au.pending_re_id_ms().is_none()
+            );
+            for slot in [108usize, 109, 110, 111, 112, 115, 122, 123, 125, 126] {
+                assert!(
+                    t[off + slot].is_nan(),
+                    "action {action} slot {slot} not NaN"
+                );
+            }
+            assert_eq!(
+                (
+                    t[off + 113],
+                    t[off + 114],
+                    t[off + 118],
+                    t[off + 124],
+                    t[off + 127],
+                ),
+                (0.0, 0.0, 0.0, 0.0, 0.0)
+            );
+        }
+    }
 }

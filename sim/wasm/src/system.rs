@@ -3,10 +3,10 @@
 
 use crate::plant::{
     coc_to_sharpness, diagnostic_oracle_mask, distance_m_to_extension_um, expand_coarse_to_16x16,
-    extension_um_to_distance_m, false_lock_coc_um, observe_inner_phase_anchor, observe_roi,
-    pdaf_rect_norm, standard_coc_um, BatteryModel, LensPlant, ObserveParams, ROI_GRID_CELLS,
+    extension_um_to_distance_m, observe_inner_phase_anchor, observe_roi, pdaf_rect_norm,
+    standard_coc_um, BatteryModel, LensPlant, ObserveParams, ROI_GRID_CELLS,
 };
-use crate::scene::{SceneFrame, LV_HEIGHT, LV_RGB_BYTES, LV_WIDTH};
+use crate::scene::{AuditTarget, SceneFrame, GT_VISIBLE_THRESH, LV_HEIGHT, LV_RGB_BYTES, LV_WIDTH};
 use crate::sensor_shift::{
     SensorShiftCapability, SensorShiftMode, SensorShiftStage, ShiftProvenance,
 };
@@ -527,19 +527,74 @@ struct HillClimbObs {
     sub_ts_ms: f64,
 }
 
-/// Strictly post-hoc live tracking retention & recovery audit accumulator.
+/// Minimum pre-acquisition frame count (`~100 ms` at `60 Hz`) after which a system that has never
+/// spatially aligned with an in-frame target reports `0%` held/sharp instead of indeterminate `—`.
+const PRE_ACQ_GRACE_FRAMES: u32 = 6;
+
+/// Immutable snapshot of a system's finished per-frame outputs passed to the strictly post-hoc
+/// [`TrackingAudit::record_frame`] ground-truth scorer. Identical, arm-agnostic contract for A & B.
+#[derive(Debug, Clone, Copy)]
+pub struct PosthocFrameObs {
+    /// Elapsed simulation step (`ms`).
+    pub dt_ms: f64,
+    /// True iff the system has an active track/focus ROI (`false` on `Lost`/`Searching`/`Failed`).
+    pub has_active_roi: bool,
+    /// Predicted target or active focus box `[x0, y0, x1, y1]` in frame-normalized `[0, 1]^2`.
+    pub track_box: [f64; 4],
+    /// Active optical measurement ROI `[x0, y0, x1, y1]` in frame-normalized `[0, 1]^2`.
+    pub optical_roi: [f64; 4],
+    /// Effective focused object distance `z_actual(t)` (`m`).
+    pub focus_m: f64,
+    /// Physical circle-of-confusion diameter (`µm`) on the ground-truth plane `z_gt(t)`.
+    pub target_coc_um: f64,
+    /// Format standard depth-of-field circle-of-confusion limit (`µm`).
+    pub std_coc_um: f64,
+    /// True iff both main lens motor and axial sensor-shift stage have physically arrived.
+    pub optically_arrived: bool,
+    /// True iff initial episode focus settle has completed (gates settled RMS error window).
+    pub episode_settled: bool,
+}
+
+/// Strictly post-hoc 3D ground-truth tracking retention & recovery audit accumulator.
 ///
 /// Computed exclusively AFTER all causal vision, fusion, servo, and actuator outputs finish for
-/// each tick — ZERO fields of [`TrackingAudit`] are ever read by any controller or tracker!
+/// each tick via [`TrackingAudit::record_frame`] — ZERO fields of [`TrackingAudit`] are ever read
+/// by any live controller, tracker, fuser, or servo!
+///
+/// ### Frame-by-frame structural invariants
+/// - `total_frames == visible_frames + occluded_frames`
+/// - `held_frames == visible_held_frames + occluded_held_frames`
+/// - `sharp_frames == visible_sharp_frames + occluded_sharp_frames`
+/// - `sharp_frames <= held_frames <= total_frames` (`0 <= sharp_pct <= held_pct <= 100`)
+/// - `relock_count + u32::from(is_in_loss()) == drops`
+/// - `drops == 0` => `swaps == 0`, `relock_count == 0`, `!is_in_loss()`, and all re-lock times `None`
+/// - `drops > 0` => `held_frames + 2 <= total_frames` (`held_pct < 100%`)
+/// - `0.0 <= re_id_ms <= re_settle_ms` on every completed recovery (`re_settle_ms == relock_ms`)
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TrackingAudit {
+    /// All scored post-acquisition in-frame ticks (`visible_frames + occluded_frames`).
+    pub total_frames: u32,
+    /// Post-acquisition in-frame ticks with `visible_frac >= GT_VISIBLE_THRESH`.
     pub visible_frames: u32,
+    /// Post-acquisition in-frame ticks hidden behind solid cover (`visible_frac < GT_VISIBLE_THRESH`).
+    pub occluded_frames: u32,
+    /// All post-acquisition in-frame ticks where `spatially_held(t)` held (`visible + occluded`).
     pub held_frames: u32,
+    pub visible_held_frames: u32,
+    pub occluded_held_frames: u32,
+    /// All post-acquisition in-frame ticks where `spatially_held(t) && in_dof(t)` held.
     pub sharp_frames: u32,
+    pub visible_sharp_frames: u32,
+    pub occluded_sharp_frames: u32,
+    /// Confirmed post-acquisition target-lock loss episodes (1-frame noise debounce; includes swaps).
     pub drops: u32,
+    /// Confirmed wrong-target identity/depth hijack episodes (competing person or foreground obstacle).
     pub swaps: u32,
+    /// Completed recoveries (`spatially_held && in_dof && optically_arrived`) after confirmed drops.
     pub relock_count: u32,
+    /// Most recent completed recovery's visible-time spatial re-acquisition latency (`ms`, `>= 0`).
     pub last_re_id_ms: Option<f64>,
+    /// Most recent completed recovery's visible-time optical settle latency (`ms`, `>= last_re_id_ms`).
     pub last_re_settle_ms: Option<f64>,
     relock_sum_ms: f64,
     pub live_err_cm: Option<f64>,
@@ -547,37 +602,125 @@ pub struct TrackingAudit {
     err_samples: u32,
     settled_err_sq_sum_m2: f64,
     settled_err_samples: u32,
-    /// `0=acquiring, 1=held+sharp, 2=held+soft, 3=coasting_occluded, 4=dropped, 5=swapped`.
+    /// `0=acquiring/out_of_frame, 1=held+sharp, 2=held+soft, 3=occluded_held+sharp, 4=dropped, 5=swapped, 6=occluded_held+soft`.
     pub live_frame_state: u8,
-    ever_held: bool,
-    ever_settled: bool,
-    prev_occluded: bool,
-    in_drop: bool,
+    ever_acquired: bool,
+    ever_locked: bool,
+    ever_focused_near_gt: bool,
+    pre_acq_frames: u32,
+    pre_acq_visible: u32,
+    pre_acq_occluded: u32,
+    in_loss: bool,
     off_streak: u8,
-    on_streak: u8,
+    first_off_vis_dt_ms: f64,
+    loss_visible_ms: f64,
+    pending_re_id_ms: Option<f64>,
     in_swap: bool,
     swap_streak: u8,
     clear_swap_streak: u8,
-    recovery_start_ms: Option<f64>,
-    pending_re_id_ms: Option<f64>,
 }
 
 impl TrackingAudit {
+    /// Total scored in-frame ticks (post-acquisition `total_frames`, or pre-acquisition ticks once
+    /// a non-acquiring system exceeds [`PRE_ACQ_GRACE_FRAMES`]).
+    #[inline]
+    pub const fn scored_frames(&self) -> u32 {
+        if self.total_frames > 0 {
+            self.total_frames
+        } else if self.pre_acq_frames >= PRE_ACQ_GRACE_FRAMES {
+            self.pre_acq_frames
+        } else {
+            0
+        }
+    }
+
+    /// Ground-truth `Held %` across ALL post-acquisition in-frame ticks (including behind pillar
+    /// and behind a closer crossing person).
     pub fn held_pct(&self) -> Option<f64> {
-        (self.visible_frames > 0).then(|| {
-            (100.0 * f64::from(self.held_frames) / f64::from(self.visible_frames)).clamp(0.0, 100.0)
-        })
+        let denom = self.scored_frames();
+        (denom > 0)
+            .then(|| (100.0 * f64::from(self.held_frames) / f64::from(denom)).clamp(0.0, 100.0))
     }
 
+    /// Ground-truth `Held %` restricted to visibly unoccluded in-frame ticks (`visible_frac >= GT_VISIBLE_THRESH`).
+    pub fn visible_held_pct(&self) -> Option<f64> {
+        if self.visible_frames > 0 {
+            Some(
+                (100.0 * f64::from(self.visible_held_frames) / f64::from(self.visible_frames))
+                    .clamp(0.0, 100.0),
+            )
+        } else if !self.ever_acquired
+            && self.pre_acq_frames >= PRE_ACQ_GRACE_FRAMES
+            && self.pre_acq_visible > 0
+        {
+            Some(0.0)
+        } else {
+            None
+        }
+    }
+
+    /// Ground-truth `Held %` restricted to behind-cover in-frame ticks (`visible_frac < GT_VISIBLE_THRESH`:
+    /// solid pillar/pole or behind a closer crossing person).
+    pub fn occluded_held_pct(&self) -> Option<f64> {
+        if self.occluded_frames > 0 {
+            Some(
+                (100.0 * f64::from(self.occluded_held_frames) / f64::from(self.occluded_frames))
+                    .clamp(0.0, 100.0),
+            )
+        } else if !self.ever_acquired
+            && self.pre_acq_frames >= PRE_ACQ_GRACE_FRAMES
+            && self.pre_acq_occluded > 0
+        {
+            Some(0.0)
+        } else {
+            None
+        }
+    }
+
+    /// Ground-truth `Sharp %` (`spatially_held(t) && in_dof(z_actual(t), z_gt(t))`) across ALL
+    /// post-acquisition in-frame ticks (including behind pillar and behind a closer crossing person).
     pub fn sharp_pct(&self) -> Option<f64> {
-        (self.visible_frames > 0).then(|| {
-            (100.0 * f64::from(self.sharp_frames) / f64::from(self.visible_frames))
-                .clamp(0.0, 100.0)
-        })
+        let denom = self.scored_frames();
+        (denom > 0)
+            .then(|| (100.0 * f64::from(self.sharp_frames) / f64::from(denom)).clamp(0.0, 100.0))
     }
 
+    /// Mean completed `Re-lock ms` (`None` whenever `relock_count == 0`, including when `drops == 0`).
     pub fn mean_relock_ms(&self) -> Option<f64> {
-        (self.relock_count > 0).then(|| self.relock_sum_ms / f64::from(self.relock_count))
+        (self.relock_count > 0)
+            .then(|| (self.relock_sum_ms / f64::from(self.relock_count)).max(0.0))
+    }
+
+    /// Most recent completed `Re-lock ms` (`== last_re_settle_ms`; `None` if `relock_count == 0`).
+    #[inline]
+    pub const fn last_relock_ms(&self) -> Option<f64> {
+        self.last_re_settle_ms
+    }
+
+    /// True iff the system is currently inside an unresolved target-loss episode (`Drop` or `Swap`).
+    #[inline]
+    pub const fn is_in_loss(&self) -> bool {
+        self.in_loss
+    }
+
+    /// Live visible-time elapsed (`ms`, `>= 0`) of an active unresolved loss (`None` unless `is_in_loss()`).
+    #[inline]
+    pub const fn pending_relock_ms(&self) -> Option<f64> {
+        if self.in_loss {
+            Some(self.loss_visible_ms)
+        } else {
+            None
+        }
+    }
+
+    /// In-flight spatial `Re-ID ms` while an active loss is waiting on physical focus settle (`None` otherwise).
+    #[inline]
+    pub const fn pending_re_id_ms(&self) -> Option<f64> {
+        if self.in_loss {
+            self.pending_re_id_ms
+        } else {
+            None
+        }
     }
 
     pub fn rms_err_cm(&self) -> Option<f64> {
@@ -594,6 +737,420 @@ impl TrackingAudit {
         } else {
             None
         }
+    }
+
+    /// Scores one completed frame against 3D ground truth `gt` (`coc_at_m(d)` evaluates physical
+    /// blur circle diameter in `µm` for a plane at `d` meters at the current optical state).
+    pub fn record_frame(
+        &mut self,
+        obs: &PosthocFrameObs,
+        gt: &AuditTarget,
+        coc_at_m: impl Fn(f64) -> f64,
+    ) {
+        if gt.unfocusable || !gt.in_frame {
+            self.live_err_cm = None;
+            self.live_frame_state = 0;
+            return;
+        }
+
+        let err_m = (obs.focus_m - gt.distance_m).abs().clamp(0.0, 25.0);
+        self.live_err_cm = Some(err_m * 100.0);
+
+        let in_dof = obs.target_coc_um <= obs.std_coc_um;
+        let is_visible = gt.visible_frac >= GT_VISIBLE_THRESH;
+
+        // 1. Scale-appropriate symmetric spatial alignment against `gt` (identical for A and B).
+        let (raw_aligns_gt, gt_fit) = if !obs.has_active_roi {
+            (false, 0.0)
+        } else if gt.is_person {
+            let (p_ok, p_fit) = gt_aligns_person(
+                obs.track_box,
+                gt.eye_box,
+                gt.face_box,
+                gt.torso_box,
+                gt.body_box,
+            );
+            if p_ok {
+                (true, p_fit)
+            } else if gt.tapped_body && gt_aligns_patch(obs.track_box, gt.patch_box) {
+                (true, 0.65)
+            } else {
+                (false, p_fit)
+            }
+        } else {
+            let ok = gt_aligns_patch(obs.track_box, gt.patch_box);
+            (ok, if ok { 0.75 } else { 0.0 })
+        };
+
+        // 2. Competing-person & foreground-obstacle hijack attribution (handles both separated
+        //    walkers and behind-person `(x, y)` overlap at distinct depths `z_other != z_gt`).
+        let swapped_to_other = gt.other_person.is_some_and(|other| {
+            let (other_box_ok, other_fit) = if obs.has_active_roi {
+                gt_aligns_person(
+                    obs.track_box,
+                    other.eye_box,
+                    other.face_box,
+                    other.torso_box,
+                    other.body_box,
+                )
+            } else {
+                (false, 0.0)
+            };
+            let other_body_grab = obs.has_active_roi && !raw_aligns_gt && {
+                let tb_a = gt_box_area(obs.track_box).max(1e-6);
+                let body_prec = gt_box_inter(obs.track_box, other.body_box) / tb_a;
+                let [tcx, tcy] = gt_box_center(obs.track_box);
+                let [ocx, ocy] = gt_box_center(other.face_box);
+                let [fcx, fcy] = gt_box_center(gt.face_box);
+                body_prec >= 0.45
+                    && (tcx - ocx).hypot(tcy - ocy) + 0.03 < (tcx - fcx).hypot(tcy - fcy)
+            };
+
+            let depth_sep = (other.distance_m - gt.distance_m).abs();
+            let err_other = (obs.focus_m - other.distance_m).abs();
+            let err_gt = (obs.focus_m - gt.distance_m).abs();
+            let other_coc = coc_at_m(other.distance_m);
+            let roi_a = gt_box_area(obs.optical_roi).max(1e-6);
+            let tb_a_cur = gt_box_area(obs.track_box).max(1e-6);
+            let roi_hits_other = gt_box_inter(obs.optical_roi, other.body_box) >= 0.15 * roi_a
+                || (obs.has_active_roi
+                    && gt_box_inter(obs.track_box, other.body_box) >= 0.15 * tb_a_cur);
+
+            // (a) Separated spatial hijack: predicted box moved off `gt` onto `other`. When the
+            //     two people sit at well-separated depths (`depth_sep > 0.35 m`), distinguish an
+            //     actual hijack onto `other` (focus favors `other`'s plane, OR focus has left
+            //     `gt`'s sharp zone `!in_dof` while the box tightly centers on `other`) from a
+            //     passive coast-lag drop staying sharp at `gt`'s depth as `other` walks past in 2D
+            //     (counted as a `Drop`, not a false identity `Swap`).
+            let locked_on_other_center = obs.has_active_roi && {
+                let [tcx, tcy] = gt_box_center(obs.track_box);
+                let [ocx, ocy] = gt_box_center(other.face_box);
+                let ofw = (other.face_box[2] - other.face_box[0]).max(0.02);
+                let ofh = (other.face_box[3] - other.face_box[1]).max(0.02);
+                other_fit >= 0.68
+                    && (tcx - ocx).abs() <= 0.28 * ofw
+                    && (tcy - ocy).abs() <= 0.28 * ofh
+            };
+            let sep_depth_or_lock_ok =
+                depth_sep <= 0.35 || err_other < err_gt || (!in_dof && locked_on_other_center);
+            let sep_box_hijack =
+                ((other_box_ok && !raw_aligns_gt) || other_body_grab) && sep_depth_or_lock_ok;
+            // (b) Overlap spatial+scale hijack: during crossover both faces overlap, but box
+            //     decisively matches `other`'s position/scale AND focus favors `other`'s plane.
+            let overlap_box_hijack = other_box_ok
+                && raw_aligns_gt
+                && other_fit > gt_fit + 0.22
+                && (depth_sep <= 0.25 || err_other + 0.10 < err_gt);
+            // (c) Depth hijack: focus pulled decisively onto `other`'s depth plane (even on the
+            //     exact frame `(x_1, y_1) == (x_2, y_2)`), including wide-angle deep-DoF lenses.
+            let dof_depth_hijack = depth_sep > 0.30
+                && roi_hits_other
+                && !in_dof
+                && other_coc <= obs.std_coc_um
+                && err_other < 0.50 * err_gt
+                && (obs.optically_arrived || self.ever_locked);
+            let deep_dof_hijack = depth_sep >= 0.65
+                && roi_hits_other
+                && self.ever_focused_near_gt
+                && other_coc <= 0.35 * obs.std_coc_um
+                && err_other <= 0.14
+                && err_gt >= 0.65
+                && err_other < 0.22 * err_gt;
+
+            sep_box_hijack || overlap_box_hijack || dof_depth_hijack || deep_dof_hijack
+        });
+
+        let swapped_to_obstacle = (obs.optically_arrived || self.ever_locked)
+            && obs.target_coc_um > obs.std_coc_um * 1.10
+            && gt.occluders.iter().flatten().any(|occ| {
+                let depth_sep = gt.distance_m - occ.distance_m;
+                if depth_sep <= 0.35 || gt_box_inter(obs.optical_roi, occ.bbox) <= 1e-5 {
+                    return false;
+                }
+                let err_occ = (obs.focus_m - occ.distance_m).abs();
+                let err_gt = (obs.focus_m - gt.distance_m).abs();
+                err_occ < 0.50 * err_gt && coc_at_m(occ.distance_m) <= obs.std_coc_um
+            });
+
+        let swapped = swapped_to_other || swapped_to_obstacle;
+        let spatially_held = obs.has_active_roi && raw_aligns_gt && !swapped;
+        let sharp_held = spatially_held && in_dof;
+        let dt = if obs.dt_ms.is_finite() {
+            obs.dt_ms.max(0.0)
+        } else {
+            0.0
+        };
+
+        // 3. Initial acquisition gate: count every in-frame tick after initial acquisition (folding
+        //    in pre-acquisition missed ticks whenever acquisition took > 3 frames so fixed boxes or
+        //    late acquirers reflect their exact true in-frame alignment fraction).
+        if !self.ever_acquired {
+            if !spatially_held {
+                self.pre_acq_frames = self.pre_acq_frames.saturating_add(1);
+                if is_visible {
+                    self.pre_acq_visible = self.pre_acq_visible.saturating_add(1);
+                } else {
+                    self.pre_acq_occluded = self.pre_acq_occluded.saturating_add(1);
+                }
+                self.err_sq_sum_m2 += err_m * err_m;
+                self.err_samples = self.err_samples.saturating_add(1);
+                self.live_frame_state = if swapped { 5 } else { 0 };
+                return;
+            }
+            self.ever_acquired = true;
+            if self.pre_acq_frames > 3 {
+                self.total_frames = self.total_frames.saturating_add(self.pre_acq_frames);
+                self.visible_frames = self.visible_frames.saturating_add(self.pre_acq_visible);
+                self.occluded_frames = self.occluded_frames.saturating_add(self.pre_acq_occluded);
+            }
+            self.pre_acq_frames = 0;
+            self.pre_acq_visible = 0;
+            self.pre_acq_occluded = 0;
+        }
+
+        // 4. Score ALL post-acquisition in-frame ticks (visible + behind-cover alike).
+        self.total_frames = self.total_frames.saturating_add(1);
+        if is_visible {
+            self.visible_frames = self.visible_frames.saturating_add(1);
+        } else {
+            self.occluded_frames = self.occluded_frames.saturating_add(1);
+        }
+        if spatially_held {
+            self.held_frames = self.held_frames.saturating_add(1);
+            if is_visible {
+                self.visible_held_frames = self.visible_held_frames.saturating_add(1);
+            } else {
+                self.occluded_held_frames = self.occluded_held_frames.saturating_add(1);
+            }
+        }
+        if sharp_held {
+            self.sharp_frames = self.sharp_frames.saturating_add(1);
+            if is_visible {
+                self.visible_sharp_frames = self.visible_sharp_frames.saturating_add(1);
+            } else {
+                self.occluded_sharp_frames = self.occluded_sharp_frames.saturating_add(1);
+            }
+            if obs.optically_arrived {
+                self.ever_locked = true;
+                if err_m <= 0.35 {
+                    self.ever_focused_near_gt = true;
+                }
+            }
+        }
+
+        self.err_sq_sum_m2 += err_m * err_m;
+        self.err_samples = self.err_samples.saturating_add(1);
+        if self.ever_locked && obs.episode_settled {
+            self.settled_err_sq_sum_m2 += err_m * err_m;
+            self.settled_err_samples = self.settled_err_samples.saturating_add(1);
+        }
+
+        // 5. Coherent Drop + visible-time Re-lock (`Re-ID` / `Re-settle`) state machine.
+        //    - Triggered ONLY by an actual confirmed loss (`off_streak >= 2`), NEVER by coasting
+        //      that stays on `(gt_target(t), z_gt(t))`.
+        //    - Starts at `t_loss` if target is visible, or `t_reemerge` if lost behind solid cover
+        //      (never billing physical behind-pillar/behind-person hide duration; clamps to `0 ms`
+        //      if recovered before emergence).
+        //    - Stops strictly when `spatially_held && in_dof && optically_arrived`.
+        if !self.in_loss {
+            if spatially_held {
+                self.off_streak = 0;
+                self.first_off_vis_dt_ms = 0.0;
+            } else {
+                if self.off_streak == 0 {
+                    self.first_off_vis_dt_ms = if is_visible { dt } else { 0.0 };
+                }
+                self.off_streak = self.off_streak.saturating_add(1);
+                if self.off_streak >= 2 {
+                    self.in_loss = true;
+                    self.drops = self.drops.saturating_add(1);
+                    self.loss_visible_ms =
+                        self.first_off_vis_dt_ms + if is_visible { dt } else { 0.0 };
+                    self.first_off_vis_dt_ms = 0.0;
+                    self.pending_re_id_ms = None;
+                }
+            }
+        } else {
+            if spatially_held {
+                if self.pending_re_id_ms.is_none() {
+                    self.pending_re_id_ms = Some(self.loss_visible_ms.max(0.0));
+                }
+            } else {
+                self.pending_re_id_ms = None;
+            }
+
+            if sharp_held && obs.optically_arrived {
+                let relock = self.loss_visible_ms.max(0.0);
+                let re_id = self.pending_re_id_ms.unwrap_or(relock).clamp(0.0, relock);
+                self.last_re_id_ms = Some(re_id);
+                self.last_re_settle_ms = Some(relock);
+                self.relock_sum_ms += relock;
+                self.relock_count = self.relock_count.saturating_add(1);
+                self.in_loss = false;
+                self.off_streak = 0;
+                self.loss_visible_ms = 0.0;
+                self.pending_re_id_ms = None;
+                self.in_swap = false;
+                self.swap_streak = 0;
+                self.clear_swap_streak = 0;
+            } else if is_visible {
+                self.loss_visible_ms += dt;
+            }
+        }
+
+        // 6. Debounced wrong-target Swap counter (strictly within `in_loss` so `swaps > 0 => drops >= 1`).
+        if swapped {
+            self.clear_swap_streak = 0;
+            self.swap_streak = self.swap_streak.saturating_add(1);
+            if self.in_loss && !self.in_swap && self.swap_streak >= 2 {
+                self.in_swap = true;
+                self.swaps = self.swaps.saturating_add(1);
+            }
+        } else {
+            self.swap_streak = 0;
+            if self.in_swap {
+                self.clear_swap_streak = self.clear_swap_streak.saturating_add(1);
+                if self.clear_swap_streak >= 2 {
+                    self.in_swap = false;
+                    self.clear_swap_streak = 0;
+                }
+            }
+        }
+
+        self.live_frame_state = if swapped {
+            5
+        } else if sharp_held {
+            if is_visible {
+                1
+            } else {
+                3
+            }
+        } else if spatially_held {
+            if is_visible {
+                2
+            } else {
+                6
+            }
+        } else {
+            4
+        };
+    }
+}
+
+#[inline]
+fn gt_box_area(b: [f64; 4]) -> f64 {
+    (b[2] - b[0]).max(0.0) * (b[3] - b[1]).max(0.0)
+}
+
+#[inline]
+fn gt_box_center(b: [f64; 4]) -> [f64; 2] {
+    [0.5 * (b[0] + b[2]), 0.5 * (b[1] + b[3])]
+}
+
+#[inline]
+fn gt_box_inter(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let w = (a[2].min(b[2]) - a[0].max(b[0])).max(0.0);
+    let h = (a[3].min(b[3]) - a[1].max(b[1])).max(0.0);
+    w * h
+}
+
+#[inline]
+fn gt_box_iou(a: [f64; 4], b: [f64; 4]) -> f64 {
+    let inter = gt_box_inter(a, b);
+    if inter <= 0.0 {
+        return 0.0;
+    }
+    let union = (gt_box_area(a) + gt_box_area(b) - inter).max(1e-9);
+    (inter / union).clamp(0.0, 1.0)
+}
+
+/// Scale-appropriate symmetric spatial alignment of predicted box `tb` against a ground-truth
+/// person hierarchy `(eye_box, face_box, torso_box, body_box)` plus continuous fit score `[0, 1]`.
+/// Rejects oversized unfocused boxes, floating off-face eye boxes, and shallow corner overlaps.
+fn gt_aligns_person(
+    tb: [f64; 4],
+    eye_box: [f64; 4],
+    face_box: [f64; 4],
+    torso_box: [f64; 4],
+    body_box: [f64; 4],
+) -> (bool, f64) {
+    let tb_a = gt_box_area(tb);
+    if tb_a <= 1e-6 {
+        return (false, 0.0);
+    }
+    let fb_a = gt_box_area(face_box).max(1e-6);
+    let eb_a = gt_box_area(eye_box).max(1e-6);
+    let [tcx, tcy] = gt_box_center(tb);
+    let [fcx, fcy] = gt_box_center(face_box);
+    let fw = (face_box[2] - face_box[0]).max(0.015);
+    let fh = (face_box[3] - face_box[1]).max(0.015);
+    let nx = (tcx - fcx).abs() / (0.5 * fw);
+    let ny = (tcy - fcy).abs() / (0.5 * fh);
+    let center_fit = (1.0 - 0.5 * (nx.min(1.5) / 1.5) - 0.5 * (ny.min(1.5) / 1.5)).clamp(0.0, 1.0);
+
+    // Tier 1: Sub-face / eye box strictly inside the true head/face (1-px quantization tolerance).
+    if tb_a <= 0.65 * fb_a {
+        let fb_tol = pad_box(face_box, 0.008);
+        let in_face = tcx >= fb_tol[0] && tcx <= fb_tol[2] && tcy >= fb_tol[1] && tcy <= fb_tol[3];
+        let prec = (gt_box_inter(tb, fb_tol) / tb_a).clamp(0.0, 1.0);
+        let eye_iou = gt_box_iou(tb, eye_box);
+        let ok = tb_a >= 0.12 * eb_a && in_face && prec >= 0.60;
+        let fit = (0.50 * prec + 0.35 * center_fit + 0.15 * eye_iou).clamp(0.0, 1.0);
+        return (ok, fit);
+    }
+
+    // Tier 2: Head / face / compact AF zone (1/d-scaled symmetric center + >= 42% full-head recall
+    // [allowing skin-face boxes below dark hair crown] + either >= 0.22 IoU [<= 4.55x face_box at
+    // near/mid range] OR a compact standard AF zone `tb_a <= 0.08` covering >= 85% of a distant
+    // >= 3.2 m face so stock 0.24x0.28 zones suffer no IoU cliff while oversized boxes still fail).
+    let face_rec = (gt_box_inter(tb, face_box) / fb_a).clamp(0.0, 1.0);
+    let face_iou = gt_box_iou(tb, face_box);
+    let face_fit = (0.60 * face_iou + 0.40 * center_fit).clamp(0.0, 1.0);
+    let face_scale_ok = face_iou >= 0.22 || (tb_a <= 0.08 && face_rec >= 0.85);
+    if nx <= 1.0 && ny <= 1.0 && face_rec >= 0.42 && face_scale_ok {
+        return (true, face_fit);
+    }
+
+    // Tier 3: Tight full-body person box symmetrically framing both head and torso.
+    let torso_a = gt_box_area(torso_box).max(1e-6);
+    let torso_rec = (gt_box_inter(tb, torso_box) / torso_a).clamp(0.0, 1.0);
+    let body_iou = gt_box_iou(tb, body_box);
+    let [bcx, bcy] = gt_box_center(body_box);
+    let bw = (body_box[2] - body_box[0]).max(0.02);
+    let bh = (body_box[3] - body_box[1]).max(0.02);
+    let body_ok = body_iou >= 0.48
+        && face_rec >= 0.55
+        && torso_rec >= 0.50
+        && (tcx - bcx).abs() <= 0.35 * bw
+        && (tcy - bcy).abs() <= 0.35 * bh;
+    let fit = if body_ok {
+        (0.65 * body_iou + 0.35 * face_rec).clamp(0.0, 1.0)
+    } else {
+        face_fit
+    };
+    (body_ok, fit)
+}
+
+/// Scale-appropriate symmetric spatial alignment of predicted box `tb` against a ground-truth
+/// non-person / tapped surface patch `patch_box`.
+fn gt_aligns_patch(tb: [f64; 4], patch_box: [f64; 4]) -> bool {
+    let tb_a = gt_box_area(tb);
+    let pb_a = gt_box_area(patch_box).max(1e-6);
+    if tb_a <= 1e-6 {
+        return false;
+    }
+    let [tcx, tcy] = gt_box_center(tb);
+    let [pcx, pcy] = gt_box_center(patch_box);
+    let pw = (patch_box[2] - patch_box[0]).max(0.02);
+    let ph = (patch_box[3] - patch_box[1]).max(0.02);
+    if (tcx - pcx).abs() > 0.55 * pw || (tcy - pcy).abs() > 0.55 * ph {
+        return false;
+    }
+    let inter = gt_box_inter(tb, patch_box);
+    if tb_a <= pb_a {
+        tb_a >= 0.08 * pb_a && (inter / tb_a) >= 0.60
+    } else {
+        (inter / pb_a) >= 0.50 && gt_box_iou(tb, patch_box) >= 0.18
     }
 }
 
@@ -1730,7 +2287,8 @@ impl AfSystemInstance {
 
         let mut backend = CausalReIdBackend {
             inner: backend,
-            active: matches!(inp.shooting_mode, ShootingMode::Tracking),
+            active: inp.shooting_mode.is_continuous_like(),
+            split_merged: false,
         };
 
         // Apply new user touch-AF tap selection (or clear when user clears tap), keyed by
@@ -1747,13 +2305,21 @@ impl AfSystemInstance {
                 };
                 // Filter out oversized near-full-frame coarse `Person` expansions (> 42% frame
                 // area) on touch-AF so tapping foreground/sidewalk objects beside a portrait
-                // selects a tight LandmarkTap/SpotTap while taps on Eye/Face/Head/real Person
-                // boxes still bind cleanly via SemanticTap (preserving causal re-ID embedding!).
+                // selects a tight LandmarkTap/SpotTap while taps on Eye/Face/Head/connected torso
+                // still bind cleanly via SemanticTap (preserving causal re-ID embedding!).
                 let mut raw_cands = [gr_af_vision::tracker::SubjectCandidate::EMPTY;
                     gr_af_vision::tracker::MAX_CANDIDATES];
-                let raw_n = backend
+                backend.split_merged = true;
+                let (raw_n, tap_det_work) = backend
                     .detect_candidates(&frame, None, &mut raw_cands)
-                    .map_or(0, |(n, _)| n.min(raw_cands.len()));
+                    .map_or(
+                        (0, gr_af_vision::tracker::BackendWork::default()),
+                        |(n, w)| (n.min(raw_cands.len()), w),
+                    );
+                backend.split_merged = false;
+                if tap_det_work.cycles_est > 0 {
+                    self.bill_cpu_us(profile, tap_det_work.cycles_est as f64 / 800.0);
+                }
                 let mut kept = [gr_af_vision::tracker::SubjectCandidate::EMPTY;
                     gr_af_vision::tracker::MAX_CANDIDATES];
                 let mut kept_n = 0usize;
@@ -1769,6 +2335,15 @@ impl AfSystemInstance {
                     }
                     kept[kept_n] = c;
                     kept_n += 1;
+                }
+                if kept_n == 0 {
+                    if let Some(person_c) =
+                        causal_torso_tap_candidate(&frame, [tx, ty], &raw_cands[..raw_n])
+                    {
+                        self.bill_cpu_us(profile, 18.0);
+                        kept[0] = person_c;
+                        kept_n = 1;
+                    }
                 }
                 self.tracker
                     .select_tap_with_candidates(
@@ -3475,9 +4050,9 @@ impl AfSystemInstance {
         self.finish_single_shot(gr_af_core::AfStatus::Locked, 0.0, 1_000.0 / 240.0, false);
     }
 
-    /// Updates strictly post-hoc live Tracking HUD metrics (`Held %`, `Sharp %`, `Drops`, `Swaps`,
-    /// `Re-lock ms` [`re_id_ms` / `re_settle_ms`], and `Err cm`) AFTER all causal control is done.
-    /// Zero fields of `self.audit` are ever read by any controller, fuser, servo, or tracker!
+    /// Updates strictly post-hoc 3D ground-truth Tracking metrics (`Held %`, visible/behind-cover
+    /// split, `Sharp %`, `Drops`, `Swaps`, `Re-lock ms` [`Re-ID` / `Re-settle`], and `Err cm`)
+    /// AFTER all causal control finishes. Zero fields of `self.audit` are ever read by control!
     fn record_posthoc_tracking_audit(
         &mut self,
         profile: &CameraProfile,
@@ -3485,230 +4060,29 @@ impl AfSystemInstance {
         scene: &SceneFrame,
         dt_ms: f64,
     ) {
-        let at = scene.audit_target();
-        if at.unfocusable {
-            self.audit.live_err_cm = None;
-            self.audit.live_frame_state = 0;
-            return;
-        }
-
+        let gt = scene.audit_target();
+        let tracking_sys = self.cfg.tracking_enabled || self.cfg.oracle_mask;
+        let has_active_roi = !matches!(self.badge, LockBadge::Failed)
+            && (!tracking_sys || self.track_state.has_active_track());
         let focus_m = self.focused_distance_m(profile, aperture_f);
-        let err_m = (focus_m - at.distance_m).abs().clamp(0.0, 25.0);
-        self.audit.live_err_cm = Some(err_m * 100.0);
-
-        let std_coc = standard_coc_um(profile);
-        let fl_coc = false_lock_coc_um(profile);
-        let (coc_um, _) = self.plane_blur_and_sharpness(profile, aperture_f, at.distance_m);
-        let in_dof = coc_um <= std_coc;
-
-        // Spatial target-box alignment against the true active target.
-        let tb = self.track_box;
-        let tcx = 0.5 * (tb[0] + tb[2]);
-        let tcy = 0.5 * (tb[1] + tb[3]);
-        let box_on_target = if matches!(self.track_state, TrackState::Lost)
-            || matches!(self.badge, LockBadge::Failed)
-        {
-            false
-        } else if at.is_person {
-            // Identical arm-agnostic geometric predicate for both System A and System B: focus box
-            // center falls on the subject's head/face, or a compact box tightly frames the face.
-            let pad_face = pad_box(at.face_box, 0.032);
-            let tb_area = ((tb[2] - tb[0]).max(0.01)) * ((tb[3] - tb[1]).max(0.01));
-            let center_on_face = tcx >= pad_face[0]
-                && tcx <= pad_face[2]
-                && tcy >= pad_face[1]
-                && tcy <= pad_face[3];
-            let tight_face_frame = tb_area <= 0.10
-                && box_overlap_frac(at.face_box, tb) >= 0.50
-                && box_overlap_frac(tb, pad_face) >= 0.52;
-            center_on_face || tight_face_frame
-        } else {
-            (tcx - at.target_xy[0]).hypot(tcy - at.target_xy[1]) <= 0.11
+        let std_coc_um = standard_coc_um(profile);
+        let (target_coc_um, _) = self.plane_blur_and_sharpness(profile, aperture_f, gt.distance_m);
+        let eff_z = self.effective_z_um();
+        let obs = PosthocFrameObs {
+            dt_ms,
+            has_active_roi,
+            track_box: self.track_box,
+            optical_roi: self.active_roi,
+            focus_m,
+            target_coc_um,
+            std_coc_um,
+            optically_arrived: self.is_optically_arrived(),
+            episode_settled: self.settle_ms.is_some(),
         };
-
-        // Wrong-subject (crossing person) or foreground-obstacle identity/focus swap detection.
-        let swapped_to_other_person = at.other_person.is_some_and(|(ofb, otb, od_m)| {
-            let ocx = 0.5 * (ofb[0] + ofb[2]);
-            let ocy = 0.5 * (ofb[1] + ofb[3]);
-            let fcx = 0.5 * (at.face_box[0] + at.face_box[2]);
-            let fcy = 0.5 * (at.face_box[1] + at.face_box[3]);
-            let sep = (ocx - fcx).hypot(ocy - fcy);
-            let d_other = (tcx - ocx).hypot(tcy - ocy);
-            let d_self = (tcx - fcx).hypot(tcy - fcy);
-            let box_hijacked = sep > 0.08
-                && d_other + 0.035 < d_self
-                && (box_overlap_frac(ofb, tb) >= 0.25
-                    || (tcx >= otb[0] && tcx <= otb[2] && tcy >= ofb[1] && tcy <= otb[3]));
-            let (other_coc, _) = self.plane_blur_and_sharpness(profile, aperture_f, od_m);
-            let depth_hijacked = (od_m - at.distance_m).abs() > 0.40
-                && coc_um > fl_coc
-                && other_coc <= std_coc * 0.92
-                && !matches!(self.badge, LockBadge::Coasting);
-            box_hijacked || depth_hijacked
+        self.audit.record_frame(&obs, &gt, |d_m| {
+            let zp = distance_m_to_extension_um(profile, aperture_f, d_m);
+            profile.lens.coc_diameter_um((eff_z - zp).abs(), aperture_f)
         });
-
-        let mut swapped_to_obstacle = false;
-        if coc_um > fl_coc && !matches!(self.badge, LockBadge::Coasting) {
-            let mut check_obs = |enabled: bool, obs_d: f64, overlaps_roi: bool| {
-                if enabled && overlaps_roi && (at.distance_m - obs_d) > 0.35 {
-                    let (oc, _) = self.plane_blur_and_sharpness(profile, aperture_f, obs_d);
-                    if oc <= std_coc * 0.95
-                        && (focus_m - obs_d).abs() < (focus_m - at.distance_m).abs() * 0.55
-                    {
-                        swapped_to_obstacle = true;
-                    }
-                }
-            };
-            let pole_in_roi = self.active_roi[2] >= scene.pole_x - scene.pole_half_w
-                && self.active_roi[0] <= scene.pole_x + scene.pole_half_w;
-            check_obs(scene.obstacles.pole, scene.pole_distance_m, pole_in_roi);
-            check_obs(scene.obstacles.fence, scene.fence_distance_m, true);
-            check_obs(
-                scene.obstacles.branches,
-                scene.branch_distance_m,
-                self.active_roi[1] < 0.42,
-            );
-            check_obs(scene.obstacles.glare, scene.glare_distance_m, true);
-        }
-
-        let hijacked = swapped_to_other_person || swapped_to_obstacle;
-
-        // Debounced swap transition counter (counts distinct hijack episodes on both visible & occluded frames).
-        if self.audit.ever_held || self.settle_ms.is_some() || self.audit.visible_frames >= 4 {
-            if hijacked {
-                self.audit.clear_swap_streak = 0;
-                self.audit.swap_streak = self.audit.swap_streak.saturating_add(1);
-                if !self.audit.in_swap && self.audit.swap_streak >= 2 {
-                    self.audit.in_swap = true;
-                    self.audit.swaps = self.audit.swaps.saturating_add(1);
-                }
-            } else {
-                self.audit.swap_streak = 0;
-                if self.audit.in_swap {
-                    self.audit.clear_swap_streak = self.audit.clear_swap_streak.saturating_add(1);
-                    if self.audit.clear_swap_streak >= 3 {
-                        self.audit.in_swap = false;
-                    }
-                }
-            }
-        }
-
-        // Occluded / active whip-pan frame: do not penalize visible `Held %` for clean coasting,
-        // and arm post-occlusion `Re-ID / Re-settle` stopwatch upon emergence.
-        if at.occluded {
-            // Snapping focus onto the occluder during occlusion also triggers a target loss!
-            if swapped_to_obstacle && self.audit.ever_held && !self.audit.in_drop {
-                self.audit.in_drop = true;
-                self.audit.drops = self.audit.drops.saturating_add(1);
-            }
-            self.audit.prev_occluded = true;
-            self.audit.live_frame_state = if hijacked { 5 } else { 3 };
-            return;
-        }
-
-        let just_emerged = self.audit.prev_occluded;
-        self.audit.prev_occluded = false;
-        if just_emerged
-            && (self.audit.ever_settled || self.audit.ever_held)
-            && self.audit.recovery_start_ms.is_none()
-        {
-            self.audit.recovery_start_ms = Some(scene.timestamp_ms);
-            self.audit.pending_re_id_ms = None;
-        }
-
-        let on_target = box_on_target && !hijacked;
-        let sharp_and_held = on_target && in_dof;
-
-        self.audit.visible_frames = self.audit.visible_frames.saturating_add(1);
-        self.audit.err_sq_sum_m2 += err_m * err_m;
-        self.audit.err_samples = self.audit.err_samples.saturating_add(1);
-        if self.audit.ever_settled {
-            self.audit.settled_err_sq_sum_m2 += err_m * err_m;
-            self.audit.settled_err_samples = self.audit.settled_err_samples.saturating_add(1);
-        }
-
-        if on_target {
-            self.audit.held_frames = self.audit.held_frames.saturating_add(1);
-            self.audit.ever_held = true;
-            self.audit.off_streak = 0;
-            if self.audit.in_drop {
-                self.audit.on_streak = self.audit.on_streak.saturating_add(1);
-                if self.audit.on_streak >= 2 {
-                    self.audit.in_drop = false;
-                    self.audit.on_streak = 0;
-                }
-            }
-        } else if self.audit.ever_held {
-            self.audit.on_streak = 0;
-            self.audit.off_streak = self.audit.off_streak.saturating_add(1);
-            if !self.audit.in_drop && self.audit.off_streak >= 2 {
-                self.audit.in_drop = true;
-                self.audit.drops = self.audit.drops.saturating_add(1);
-                if self.audit.recovery_start_ms.is_none() {
-                    // Back-date by 1 frame to the exact start of the target-loss event.
-                    self.audit.recovery_start_ms = Some((scene.timestamp_ms - dt_ms).max(0.0));
-                    self.audit.pending_re_id_ms = None;
-                }
-            }
-        }
-
-        let arrived = self.is_optically_arrived();
-        if sharp_and_held {
-            self.audit.sharp_frames = self.audit.sharp_frames.saturating_add(1);
-            if arrived && self.settle_ms.is_some() {
-                self.audit.ever_settled = true;
-            }
-        }
-
-        // Complete post-occlusion / post-whip-pan / post-drop `Re-ID` & `Re-settle` stopwatch.
-        if let Some(rec_t0) = self.audit.recovery_start_ms {
-            let rec_elapsed = (scene.timestamp_ms - rec_t0).max(0.0);
-            let has_id = self.has_valid_causal_target_id();
-            if self.audit.pending_re_id_ms.is_none() && has_id && on_target {
-                let id_within = (self.frame_arrival_ms + self.stage2_id_cpu_ms).clamp(0.4, dt_ms);
-                let rid = rec_elapsed + id_within;
-                self.audit.pending_re_id_ms = Some(rid);
-                self.audit.last_re_id_ms = Some(rid);
-                // Clear prior recovery's `last_re_settle_ms` while this recovery's optical settle
-                // is still in flight so `Inspect` never transiently shows `Re-ID > Re-settle`
-                // (while the corner Tracking HUD falls back cleanly to `mean_relock_ms`).
-                self.audit.last_re_settle_ms = None;
-            }
-            let tracking_sys = self.cfg.tracking_enabled || self.cfg.oracle_mask;
-            let id_ready = !tracking_sys || has_id;
-            if sharp_and_held && arrived && id_ready {
-                let stage34_ms =
-                    (f64::from(self.xray.frame_cpu_ms) - self.stage2_id_cpu_ms).max(0.18);
-                let coil_ms = self.shift.last_axial_move_ms.max(0.0);
-                let motor_ms = self.lens.last_step_drive_ms.max(0.0);
-                let sub_done =
-                    (self.frame_arrival_ms + self.stage2_id_cpu_ms + stage34_ms + coil_ms)
-                        .max(motor_ms)
-                        .clamp(0.6, dt_ms);
-                let min_after_reid = self
-                    .audit
-                    .pending_re_id_ms
-                    .map_or(0.6, |rid| rid + stage34_ms + coil_ms);
-                let relock = (rec_elapsed + sub_done).max(min_after_reid);
-                self.audit.last_re_settle_ms = Some(relock);
-                self.audit.relock_sum_ms += relock;
-                self.audit.relock_count = self.audit.relock_count.saturating_add(1);
-                self.audit.recovery_start_ms = None;
-                self.audit.pending_re_id_ms = None;
-            }
-        }
-
-        self.audit.live_frame_state = if hijacked {
-            5
-        } else if sharp_and_held {
-            1
-        } else if on_target {
-            2
-        } else if self.audit.ever_held {
-            4
-        } else {
-            0
-        };
     }
 
     fn bill_cpu_us(&mut self, profile: &CameraProfile, ref_us_at_800mhz: f64) {
@@ -3938,17 +4312,6 @@ fn pad_box(b: [f64; 4], pad: f64) -> [f64; 4] {
     [x0, y0, x1, y1]
 }
 
-/// Fraction of `target`'s area covered by `probe` (post-hoc audit helper).
-fn box_overlap_frac(target: [f64; 4], probe: [f64; 4]) -> f64 {
-    let ix0 = target[0].max(probe[0]);
-    let iy0 = target[1].max(probe[1]);
-    let ix1 = target[2].min(probe[2]);
-    let iy1 = target[3].min(probe[3]);
-    let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
-    let tarea = ((target[2] - target[0]).max(1e-4)) * ((target[3] - target[1]).max(1e-4));
-    (inter / tarea).clamp(0.0, 1.0)
-}
-
 /// Strictly causal pixel-gradient energy inside a normalized sub-patch of `128×96` RGB24 live view
 /// (used by unmasked stock zone-follower in `Tracking` mode; zero ground-truth inputs).
 fn sample_rgb_patch_contrast(
@@ -3991,26 +4354,104 @@ fn sample_rgb_patch_contrast(
     }
 }
 
-/// Strictly pixel-causal [`MaskTrackBackend`] adapter wrapping [`ClassicalMaskBackend`] to attach
-/// a scale-invariant 32-D Q7 hair+face+collar+torso appearance descriptor (`embed_q7`) derived
-/// solely from `frame: &FrameView<'_>` RGB pixels (with honest `BackendWork` cycle billing and
-/// ZERO ground-truth reads) for multi-person crossover re-identification in `Tracking` mode.
+/// Strictly pixel-causal [`MaskTrackBackend`] adapter wrapping [`ClassicalMaskBackend`] to split
+/// merged two-head coarse skin blobs along their vertical YCbCr skin-density valley and attach a
+/// scale-invariant 32-D Q7 hair+face+collar+torso appearance descriptor (`embed_q7`). Derived 100%
+/// from `frame: &FrameView<'_>` RGB pixels (honest `BackendWork` cycle billing; ZERO ground-truth
+/// or `SceneFrame` reads).
 struct CausalReIdBackend<'a> {
     inner: ClassicalMaskBackend<'a>,
     active: bool,
+    split_merged: bool,
 }
 
 impl CausalReIdBackend<'_> {
-    fn attach_reid(
+    fn refine_and_attach_reid(
         &self,
         frame: &FrameView<'_>,
-        cands: &mut [gr_af_vision::tracker::SubjectCandidate],
+        cands: &mut [gr_af_vision::tracker::SubjectCandidate;
+                 gr_af_vision::tracker::MAX_CANDIDATES],
+        n: usize,
         mut work: gr_af_vision::tracker::BackendWork,
-    ) -> gr_af_vision::tracker::BackendWork {
+    ) -> (usize, gr_af_vision::tracker::BackendWork) {
+        let count = n.min(cands.len());
         if !self.active {
-            return work;
+            return (count, work);
         }
-        for c in cands.iter_mut() {
+        let mut refined =
+            [gr_af_vision::tracker::SubjectCandidate::EMPTY; gr_af_vision::tracker::MAX_CANDIDATES];
+        let mut out_n = 0usize;
+        let mut split_boxes = [[0.0_f64; 4]; gr_af_vision::tracker::MAX_CANDIDATES];
+        let mut split_n = 0usize;
+
+        // Pass 1: split merged two-head coarse skin blobs along a genuine non-skin interior valley.
+        for &c in &cands[..count] {
+            if matches!(c.kind, TargetKind::Face | TargetKind::Head) && c.bbox.is_valid() {
+                let b = rect_to_norm(c.bbox);
+                let bw = (b[2] - b[0]).max(0.0);
+                let bh = (b[3] - b[1]).max(0.0);
+                if self.split_merged && bw > 0.92 * bh && bw >= 0.20 {
+                    let (split, cyc) = split_merged_face_blob_causal(frame, c);
+                    work.cycles_est = work.cycles_est.saturating_add(u64::from(cyc));
+                    if let Some([c0, c1]) = split {
+                        split_boxes[split_n] = b;
+                        split_n += 1;
+                        for sc in [c0, c1] {
+                            if out_n < refined.len() {
+                                refined[out_n] = sc;
+                                out_n += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+            if out_n < refined.len() {
+                refined[out_n] = c;
+                out_n += 1;
+            }
+        }
+
+        // Pass 2: drop merged `Person` / orphan `Eye` children of split blobs and attach 32-D Q7 re-ID.
+        let mut final_n = 0usize;
+        for i in 0..out_n {
+            let mut c = refined[i];
+            if split_n > 0 && matches!(c.kind, TargetKind::Eye(_) | TargetKind::Person) {
+                let cb = rect_to_norm(c.bbox);
+                let [ccx, ccy] = gt_box_center(cb);
+                let orphan = split_boxes[..split_n].iter().any(|db| match c.kind {
+                    TargetKind::Eye(_) => {
+                        let inside_split =
+                            ccx >= db[0] && ccx <= db[2] && ccy >= db[1] && ccy <= db[3];
+                        let inside_sub = (0..out_n).any(|j| {
+                            matches!(refined[j].kind, TargetKind::Face | TargetKind::Head) && {
+                                let fb = rect_to_norm(refined[j].bbox);
+                                ccx >= fb[0] && ccx <= fb[2] && ccy >= fb[1] && ccy <= fb[3]
+                            }
+                        });
+                        inside_split && !inside_sub
+                    }
+                    TargetKind::Person => {
+                        let pw = (cb[2] - cb[0]).max(0.01);
+                        let dw = (db[2] - db[0]).max(0.01);
+                        ccx >= db[0] - 0.04 && ccx <= db[2] + 0.04 && pw >= dw * 0.90
+                    }
+                    _ => false,
+                });
+                if orphan {
+                    continue;
+                }
+            }
+            if split_n > 0 {
+                let [ccx, ccy] = gt_box_center(rect_to_norm(c.bbox));
+                let from_split = split_boxes[..split_n]
+                    .iter()
+                    .any(|db| ccx >= db[0] && ccx <= db[2] && ccy >= db[1] && ccy <= db[3]);
+                if from_split {
+                    c.person_box = None;
+                    c.head_or_face_box = None;
+                }
+            }
             if c.embed_q7.is_none()
                 && matches!(
                     c.kind,
@@ -4022,8 +4463,10 @@ impl CausalReIdBackend<'_> {
                     work.cycles_est = work.cycles_est.saturating_add(6_400);
                 }
             }
+            cands[final_n] = c;
+            final_n += 1;
         }
-        work
+        (final_n, work)
     }
 }
 
@@ -4036,8 +4479,7 @@ impl MaskTrackBackend for CausalReIdBackend<'_> {
     ) -> Result<(usize, gr_af_vision::tracker::BackendWork), gr_af_vision::tracker::TrackerError>
     {
         let (n, work) = self.inner.detect_candidates(frame, search_hint, out)?;
-        let work = self.attach_reid(frame, &mut out[..n], work);
-        Ok((n, work))
+        Ok(self.refine_and_attach_reid(frame, out, n, work))
     }
 
     fn detect_candidates_for_tap(
@@ -4050,8 +4492,7 @@ impl MaskTrackBackend for CausalReIdBackend<'_> {
         let (n, work) = self
             .inner
             .detect_candidates_for_tap(frame, search_hint, out)?;
-        let work = self.attach_reid(frame, &mut out[..n], work);
-        Ok((n, work))
+        Ok(self.refine_and_attach_reid(frame, out, n, work))
     }
 
     fn extract_mask_and_embed(
@@ -4081,6 +4522,190 @@ impl MaskTrackBackend for CausalReIdBackend<'_> {
     fn sram_bytes(&self) -> u32 {
         self.inner.sram_bytes()
     }
+}
+
+/// Pure-pixel split of an abnormally wide skin candidate (`w > 0.92 * h && w >= 0.20`) on touch-AF
+/// when two adjacent heads bridge across a coarse detector cell (reads ONLY `frame` YCbCr pixels;
+/// zero scene/GT reads).
+fn split_merged_face_blob_causal(
+    frame: &FrameView<'_>,
+    cand: gr_af_vision::tracker::SubjectCandidate,
+) -> (Option<[gr_af_vision::tracker::SubjectCandidate; 2]>, u32) {
+    const MAX_SPAN: usize = 128;
+    let w = frame.width();
+    let h = frame.height();
+    if w < 16 || h < 16 {
+        return (None, 0);
+    }
+    let b = rect_to_norm(cand.bbox);
+    let px0 = ((b[0] * w as f64).floor() as usize).min(w - 1);
+    let px1 = ((b[2] * w as f64).ceil() as usize).clamp(px0 + 1, w);
+    let py0 = ((b[1] * h as f64).floor() as usize).min(h - 1);
+    let py1 = ((b[3] * h as f64).ceil() as usize).clamp(py0 + 1, h);
+    let span = (px1 - px0).min(MAX_SPAN);
+    if span < 12 {
+        return (None, 0);
+    }
+    let mut col_cnt = [0u16; MAX_SPAN];
+    let mut col_y0 = [u16::MAX; MAX_SPAN];
+    let mut col_y1 = [0u16; MAX_SPAN];
+    for (i, px) in (px0..px0 + span).enumerate() {
+        for py in py0..py1 {
+            let [y, cb, cr] = frame.sample_ycbcr_i8(px, py);
+            if y >= -96 && (-36..=-3).contains(&cb) && (8..=56).contains(&cr) {
+                col_cnt[i] = col_cnt[i].saturating_add(1);
+                let py_u = py as u16;
+                if py_u < col_y0[i] {
+                    col_y0[i] = py_u;
+                }
+                if py_u + 1 > col_y1[i] {
+                    col_y1[i] = py_u + 1;
+                }
+            }
+        }
+    }
+    let cycles = ((span * (py1 - py0) * 10) as u32).max(320);
+
+    // Find deepest interior skin-density valley between two substantial head lobes.
+    let margin = (span / 5).max(3);
+    if 2 * margin + 2 >= span {
+        return (None, cycles);
+    }
+    let mut best_split: Option<(usize, u32)> = None;
+    for vi in margin..(span - margin) {
+        let l_peak = col_cnt[..vi].iter().copied().max().unwrap_or(0);
+        let r_peak = col_cnt[vi + 1..span].iter().copied().max().unwrap_or(0);
+        let min_peak = l_peak.min(r_peak);
+        if min_peak < 4 {
+            continue;
+        }
+        let v = col_cnt[vi];
+        // Split strictly at a true non-skin gap (`v == 0`) between two distinct >= 6-px head lobes,
+        // never across partial-occlusion overlap where foreground/background templates mix.
+        if v == 0 && min_peak >= 6 {
+            let prom = u32::from(min_peak) * 16 + u32::from(l_peak + r_peak);
+            if best_split.is_none_or(|(_, bp)| prom > bp) {
+                best_split = Some((vi, prom));
+            }
+        }
+    }
+    let Some((vi, _)) = best_split else {
+        return (None, cycles);
+    };
+
+    let build_sub = |s: usize, e: usize| -> Option<gr_af_vision::tracker::SubjectCandidate> {
+        let mut sx0 = None;
+        let mut sx1 = 0usize;
+        let mut sy0 = u16::MAX;
+        let mut sy1 = 0u16;
+        for i in s..e {
+            if col_cnt[i] >= 2 {
+                if sx0.is_none() {
+                    sx0 = Some(i);
+                }
+                sx1 = i + 1;
+                sy0 = sy0.min(col_y0[i]);
+                sy1 = sy1.max(col_y1[i]);
+            }
+        }
+        let x_start = px0 + sx0?;
+        let x_end = px0 + sx1;
+        if x_end <= x_start + 3 || sy1 <= sy0 + 4 {
+            return None;
+        }
+        let rect = RectQ16::from_norm(
+            (x_start as f64 / w as f64).clamp(0.0, 0.98),
+            (f64::from(sy0) / h as f64).clamp(0.0, 0.98),
+            (x_end as f64 / w as f64).clamp(0.02, 1.0),
+            (f64::from(sy1) / h as f64).clamp(0.02, 1.0),
+        )
+        .ok()?;
+        if !rect.is_valid() {
+            return None;
+        }
+        let mut sc = cand;
+        sc.bbox = rect;
+        sc.person_box = None;
+        sc.head_or_face_box = None;
+        sc.embed_q7 = None;
+        Some(sc)
+    };
+
+    match (build_sub(0, vi), build_sub(vi + 1, span)) {
+        (Some(a), Some(b)) => (Some([a, b]), cycles),
+        _ => (None, cycles),
+    }
+}
+
+/// Pure-pixel torso-to-head connector for touch-AF: when a user taps on a person's coat/torso below
+/// a detected `Face`/`Head` and the tapped patch matches the upper-chest coat chroma below that
+/// head, synthesizes a tight `Person` candidate carrying that person's causal re-ID descriptor.
+fn causal_torso_tap_candidate(
+    frame: &FrameView<'_>,
+    [tx, ty]: [f64; 2],
+    cands: &[gr_af_vision::tracker::SubjectCandidate],
+) -> Option<gr_af_vision::tracker::SubjectCandidate> {
+    let w = frame.width();
+    let h = frame.height();
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let patch_yuv = |nx: f64, ny: f64| -> [f64; 3] {
+        let cx = ((nx.clamp(0.01, 0.989) * w as f64) as isize).clamp(1, w as isize - 2);
+        let cy = ((ny.clamp(0.01, 0.989) * h as f64) as isize).clamp(1, h as isize - 2);
+        let mut s = [0.0_f64; 3];
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let p = frame.sample_ycbcr_i8((cx + dx) as usize, (cy + dy) as usize);
+                s[0] += f64::from(p[0]);
+                s[1] += f64::from(p[1]);
+                s[2] += f64::from(p[2]);
+            }
+        }
+        [s[0] / 9.0, s[1] / 9.0, s[2] / 9.0]
+    };
+    let tap_c = patch_yuv(tx, ty);
+    let mut best: Option<(gr_af_vision::tracker::SubjectCandidate, f64)> = None;
+    for &c in cands {
+        if !matches!(c.kind, TargetKind::Face | TargetKind::Head) || !c.bbox.is_valid() {
+            continue;
+        }
+        let fb = rect_to_norm(c.bbox);
+        let fw = (fb[2] - fb[0]).max(0.03);
+        let fh = (fb[3] - fb[1]).max(0.04);
+        let fcx = 0.5 * (fb[0] + fb[2]);
+        let max_y = (fb[3] + 2.15 * fh).min(0.985);
+        if (tx - fcx).abs() > 1.05 * fw || ty < fb[3] - 0.02 || ty > max_y {
+            continue;
+        }
+        let chest_c = patch_yuv(fcx, (fb[3] + 0.45 * fh).min(0.975));
+        let chroma_d = (tap_c[1] - chest_c[1]).abs() + (tap_c[2] - chest_c[2]).abs();
+        let luma_d = (tap_c[0] - chest_c[0]).abs();
+        if chroma_d > 18.0 || luma_d > 34.0 {
+            continue;
+        }
+        let Ok(person_rect) = RectQ16::from_norm(
+            (fcx - 1.05 * fw).clamp(0.01, 0.96),
+            fb[1].clamp(0.01, 0.95),
+            (fcx + 1.05 * fw).clamp(0.04, 0.99),
+            max_y.clamp(0.05, 0.99),
+        ) else {
+            continue;
+        };
+        let mut pc = gr_af_vision::tracker::SubjectCandidate::new(
+            TargetKind::Person,
+            person_rect,
+            c.score_q16,
+        );
+        pc.embed_q7 = c
+            .embed_q7
+            .or_else(|| extract_causal_person_reid_q7(frame, c.bbox, c.kind));
+        let dist = (tx - fcx).abs() + 0.02 * chroma_d;
+        if best.is_none_or(|(_, bd)| dist < bd) {
+            best = Some((pc, dist));
+        }
+    }
+    best.map(|(c, _)| c)
 }
 
 /// Computes a pure-pixel 32-D L2-normalized Q7 appearance embedding over a detected portrait's

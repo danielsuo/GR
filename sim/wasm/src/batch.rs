@@ -545,9 +545,9 @@ fn record_trial(acc: &mut ArmAccum, sys: &AfSystemInstance, ctx: &ScoreCtx<'_>) 
         if let Some(rl) = sys
             .audit
             .mean_relock_ms()
-            .filter(|v| v.is_finite() && *v > 0.0)
+            .filter(|v| v.is_finite() && *v >= 0.0)
         {
-            acc.relocks_ms.push(rl.clamp(0.5, 3_000.0));
+            acc.relocks_ms.push(rl.clamp(0.0, 10_000.0));
         }
         if let Some(err_cm) = sys.audit.rms_err_cm().filter(|v| v.is_finite()) {
             acc.rms_err_cm_sum += err_cm;
