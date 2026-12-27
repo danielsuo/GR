@@ -6,9 +6,6 @@ const DEFAULT_SEED_LO = 20261227;
 const DEFAULT_SEED_HI = 0;
 const TELEM_GLOBAL = 64;
 const TELEM_SYS = 128;
-const LV_W = 128;
-const LV_H = 96;
-const LV_BYTES = LV_W * LV_H * 3;
 const PHYSICS_DT_MS = 1000 / 60;
 const TAP_SLOP_PX = 10;
 const HOLD_LOCK_MS = 450;
@@ -122,14 +119,13 @@ const SCENES = [
   },
 ];
 
-// Grouped Scene menu ordering: Dynamic Tracking (6, Sprint & Stop first) and Still & Obstacles (6),
-// rendered right beneath the top-level Live Camera option.
+// Grouped Scene menu ordering: Dynamic Tracking (6, Erratic Sprint & Stop first) and Still & Obstacles (6).
 const SCENE_GROUPS = [
   { heading: "Dynamic Tracking", indices: [9, 8, 10, 11, 4, 5] },
   { heading: "Still & Obstacles", indices: [0, 1, 2, 3, 6, 7] },
 ];
 
-const DEFAULT_SIM_SCENE = 9;
+const FLAGSHIP_TRACKING_SCENE = 9;
 const NARROW_SCENE_SHORT = {
   0: "Portrait",
   1: "Close-Up",
@@ -146,8 +142,6 @@ function shortSceneTitle(sceneIdx, ultraCompact = false) {
   if (ultraCompact && NARROW_SCENE_SHORT[sceneIdx]) return NARROW_SCENE_SHORT[sceneIdx];
   return SCENES[sceneIdx].short;
 }
-const FLAGSHIP_TRACKING_SCENE = 9;
-const LIVE_CAMERA_BACKING_SCENE = 0;
 
 const PRESET_SHORT = [
   "Stock",
@@ -315,7 +309,7 @@ const state = {
   mem: null,
   cameras: [],
   cameraIdx: 0,
-  sceneIdx: DEFAULT_SIM_SCENE,
+  sceneIdx: FLAGSHIP_TRACKING_SCENE,
   patternIdx: 0,
   obstacleBits: 0,
   presetA: 0,
@@ -328,8 +322,7 @@ const state = {
   hwMotorScale: 1.0,
   hwShiftCap: 0,
   overlay: "off",
-  viewMode: window.innerWidth > 1024 ? "dual" : "split",
-  userPickedView: false,
+  viewMode: "dual",
   singleSide: "b",
   splitRatio: 0.5,
   playing: true,
@@ -352,19 +345,6 @@ const state = {
   batchTotal: 100,
   batchDone: 0,
   batchSeed: DEFAULT_SEED_LO,
-  customMediaKind: null,
-  customSourceCanvas: null,
-  customSourceW: 0,
-  customSourceH: 0,
-  webcamStream: null,
-  cameraFacing: "environment",
-  canRotateCamera: false,
-  cameraReqGen: 0,
-  activeDeviceId: "",
-  videoDevices: [],
-  lastWebcamVideoTime: -1,
-  lastWebcamIngestMs: -1e9,
-  customFrameSeq: 0,
   splitDragging: false,
   panning: false,
   prevRafMs: 0,
@@ -472,7 +452,6 @@ function acquireLayerCache(pool, key) {
   oldest.stamp = layerCacheTick;
   return { slot: oldest, hit: false };
 }
-const lvRgbBuf = new Uint8Array(LV_BYTES);
 const renderCache = {
   sceneKeyA: "",
   sceneKeyB: "",
@@ -508,10 +487,6 @@ peakOut.height = 180;
 const peakCtx = peakBuf.getContext("2d", { willReadFrequently: true });
 const peakOutCtx = peakOut.getContext("2d");
 const peakImg = peakOutCtx.createImageData(240, 180);
-const resampleBuf = document.createElement("canvas");
-resampleBuf.width = LV_W;
-resampleBuf.height = LV_H;
-const resampleCtx = resampleBuf.getContext("2d", { willReadFrequently: true });
 
 // Pre-baked organic monochrome sensor grain tile (128x128) for smooth low-light rendering.
 const grainTile = document.createElement("canvas");
@@ -562,7 +537,6 @@ const dom = {
   lblExposure: $("lbl-exposure"),
   btnAuto: $("btn-auto"),
   btnShutter: $("btn-shutter"),
-  btnCamFlip: $("btn-cam-flip"),
   btnTracking: $("btn-tracking"),
   lblTracking: $("lbl-tracking"),
   btnOverlay: $("btn-overlay"),
@@ -608,10 +582,6 @@ const dom = {
   chipObsPole: $("chip-obs-pole"),
   btnWhipPan: $("btn-whip-pan"),
   btnSceneReset: $("btn-scene-reset"),
-  inputPhoto: $("input-photo"),
-  btnWebcam: $("btn-webcam"),
-  btnClearMedia: $("btn-clear-media"),
-  mediaStatus: $("media-status"),
   dialAperture: $("dial-aperture"),
   valAperture: $("val-aperture"),
   apertureStops: $("aperture-stops"),
@@ -662,7 +632,6 @@ const dom = {
   loupeB: $("loupe-b"),
   loupeCapA: $("loupe-cap-a"),
   loupeCapB: $("loupe-cap-b"),
-  webcamVideo: $("webcam-video"),
 };
 
 // ---- Engine views & JSON reader ----
@@ -771,9 +740,6 @@ function fmtCm(cm, compact = false) {
 }
 
 function isTrackingHudVisible() {
-  // Real local photos & live camera feeds have no synthetic 3D depth ground truth; keep the
-  // display strictly honest (real camera pixels + real tracker/mask/overlays + ID/Settle latency).
-  if (state.customMediaKind) return false;
   if (state.modeIdx === 3) return true;
   if (state.modeIdx === 1 && Boolean(SCENES[state.sceneIdx]?.dynamic)) {
     return true;
@@ -898,16 +864,16 @@ function lerp(a, b, t) {
 }
 
 // ---- Exact world plane rectangles matching sim/wasm/src/scene.rs ----
-function foregroundRect(kind, panX, panY, custom) {
-  if (custom || kind === 7) return null;
+function foregroundRect(kind, panX, panY) {
+  if (kind === 7) return null;
   const px = panX * 1.15;
   const py = panY * 1.15;
   const b = kind === 1 ? [0.05, 0.72, 0.28, 0.99] : [0.04, 0.78, 0.25, 0.99];
   return [b[0] + px, b[1] + py, b[2] + px, b[3] + py];
 }
 
-function midgroundRect(kind, panX, panY, custom) {
-  if (custom || kind === 7) return null;
+function midgroundRect(kind, panX, panY) {
+  if (kind === 7) return null;
   const px = panX * 0.88;
   const py = panY * 0.88;
   const b =
@@ -919,53 +885,20 @@ function midgroundRect(kind, panX, panY, custom) {
   return [b[0] + px, b[1] + py, b[2] + px, b[3] + py];
 }
 
-function neonRect(kind, panX, panY, custom) {
-  if (custom || (kind !== 6 && kind !== 11)) return null;
+function neonRect(kind, panX, panY) {
+  if (kind !== 6 && kind !== 11) return null;
   const px = panX * 0.8;
   const py = panY * 0.8;
   return [0.68 + px, 0.16 + py, 0.86 + px, 0.3 + py];
 }
 
-// ---- Isotropic viewfinder framing (true video/photo aspect or 4:3 scene) & fast optical blur ----
+// ---- Isotropic 4:3 viewfinder framing & fast optical blur ----
 const SCENE_ASPECT = 4 / 3;
 let activeSceneXf = null;
-
-function activeMediaAspect() {
-  if (state.customMediaKind && state.customSourceW > 0 && state.customSourceH > 0) {
-    return state.customSourceW / state.customSourceH;
-  }
-  return SCENE_ASPECT;
-}
-
-function drawCustomSource(ctx, dx, dy, dw, dh) {
-  const src = state.customSourceCanvas;
-  if (!src) return;
-  // Mirror horizontally ONLY on front/selfie ("user") live camera; shared by viewfinder rendering,
-  // 128x96 WASM RGB ingestion, overlays, and 1:1 capture loupe so tap-to-focus stays 1:1 exact.
-  if (state.customMediaKind === "webcam" && state.cameraFacing === "user") {
-    ctx.save();
-    ctx.translate(dx + dw, dy);
-    ctx.scale(-1, 1);
-    ctx.drawImage(src, 0, 0, dw, dh);
-    ctx.restore();
-  } else {
-    ctx.drawImage(src, dx, dy, dw, dh);
-  }
-}
 
 function stageTransform(viewW, viewH, kind = 0) {
   const vw = Math.max(1, viewW);
   const vh = Math.max(1, viewH);
-  if (state.customMediaKind && state.customSourceCanvas) {
-    // True source-aspect isotropic cover: zero stretch on portrait (720x1280) or landscape feeds.
-    const aspect = activeMediaAspect();
-    const scale = Math.max(vw / aspect, vh);
-    const sw = scale * aspect;
-    const sh = scale;
-    const ox = (vw - sw) * 0.5;
-    const oy = (vh - sh) * 0.5;
-    return { vw, vh, sw, sh, ox, oy };
-  }
   // Uniform isotropic 4:3 cover scale: zero aspect-ratio distortion on desktop dual/split,
   // tablet, and portrait phone while filling 100% of the live viewfinder canvas.
   const scale = Math.max(vw / SCENE_ASPECT, vh);
@@ -1129,29 +1062,10 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
 
   const pattern = Math.round(t[41]);
   const obsBits = Math.round(t[30]);
-  const flags = Math.round(t[39]);
-  const custom = (flags & 64) !== 0 && state.customSourceCanvas !== null;
   const panX = t[33];
   const panY = t[34];
 
-  if (custom) {
-    if (Math.abs(panX) > 0.05 || Math.abs(panY) > 0.05) {
-      ctx.fillStyle = rgbCss(toneRgb(82, 92, 104, gain, night));
-      ctx.fillRect(0, 0, w, h);
-    }
-    drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
-      const panned = Math.abs(panX) > 1e-4 || Math.abs(panY) > 1e-4;
-      const over = panned ? 0.04 : 0;
-      const zoom = 1 + over * 2;
-      drawCustomSource(
-        c,
-        -over * w + panX * w * 0.6,
-        -over * h + panY * h * 0.6,
-        w * zoom,
-        h * zoom
-      );
-    });
-  } else if (kind === 7) {
+  if (kind === 7) {
     drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
       if (pattern === 0) {
         const slats = 26;
@@ -1191,7 +1105,7 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
     });
   } else {
     // 1 + 2. Shared 4-slot LRU cached blurred static distant street + midground café + bokeh + grain.
-    const mg = midgroundRect(kind, panX, panY, false);
+    const mg = midgroundRect(kind, panX, panY);
     const bgQuant = quantizePlaneBlur(bgBlur);
     const midQuant = mg ? quantizePlaneBlur(midBlur) : -1;
     const minBgBlur = mg ? Math.min(bgQuant, midQuant) : bgQuant;
@@ -1315,7 +1229,7 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       c.fillRect(-pad, py0, w + pad * 2, Math.max(2, h * 0.006));
 
       // DimBarAndNight ONLY (kind === 6): warm backlit bistro sign & evening streetlamp bokeh.
-      const nr = neonRect(kind, panX, panY, false);
+      const nr = neonRect(kind, panX, panY);
       if (nr) {
         const nx = nr[0] * w;
         const ny = nr[1] * h;
@@ -1783,7 +1697,7 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
     }
 
     // 4. Near-foreground café bistro table & ceramic espresso cup (fgBlur, cached).
-    const fg = foregroundRect(kind, panX, panY, false);
+    const fg = foregroundRect(kind, panX, panY);
     if (fg) {
       const fgQuant = quantizePlaneBlur(fgBlur);
       const fgBounds = [fg[0] * w - 6, fg[1] * h - 6, fg[2] * w + 6, fg[3] * h + h * 0.12 + 6];
@@ -2361,9 +2275,8 @@ function drawActiveOverlay(ctx, sceneBuf, w, h, realDpr, t, sOff, side, clipRang
   const dpr = Math.max(1, realDpr);
   const kind = Math.round(t[40]);
   const xf = stageTransform(w, h, kind);
-  const custom = (Math.round(t[39]) & 64) !== 0;
   const faceRect =
-    !custom && kind !== 7
+    kind !== 7
       ? [
           xf.ox + t[20] * xf.sw,
           xf.oy + t[21] * xf.sh,
@@ -2957,6 +2870,12 @@ function updateOneTrackingHud(hudEl, t, sOff, compact, isSplitPair) {
   }
 }
 
+function isStackedDualLayout() {
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  return vw <= 1024 && vh > vw;
+}
+
 function syncViewfinderHuds(t) {
   const aOff = TELEM_GLOBAL;
   const bOff = TELEM_GLOBAL + TELEM_SYS;
@@ -2965,8 +2884,9 @@ function syncViewfinderHuds(t) {
   dom.shell.dataset.trackHud = showTrack ? "on" : "off";
 
   if (state.viewMode === "dual") {
-    const dualTier = vw >= 920 ? "full" : vw >= 600 ? "medium" : "compact";
-    const dualCompact = vw < 600;
+    const paneW = isStackedDualLayout() ? vw - 16 : (vw - 32) * 0.5;
+    const dualTier = paneW >= 460 ? "full" : paneW >= 290 ? "medium" : "compact";
+    const dualCompact = paneW < 340;
     dom.pillDualA.hidden = false;
     dom.pillDualB.hidden = false;
     updateOneCornerPill(dom.pillDualA, dom.dotDualA, dom.txtDualA, t, aOff, 0, dualTier, false);
@@ -3004,7 +2924,7 @@ function syncViewfinderHuds(t) {
     return;
   }
 
-  // Interactive Split-Curtain mode (tablet & phone default).
+  // Interactive Split-Curtain mode (1 tap from top bar or V).
   const splitTier = vw >= 880 ? "full" : vw >= 600 ? "medium" : "compact";
   const splitCompact = vw < 640;
   dom.pillSplitA.hidden = false;
@@ -3087,18 +3007,12 @@ function buildSceneDirtyKey(w, h, t, sOff) {
   const kind = Math.round(t[40]);
   const pattern = Math.round(t[41]);
   const obsBits = Math.round(t[30]);
-  const flags = Math.round(t[39]);
-  const custom = (flags & 64) !== 0 && state.customSourceCanvas !== null;
   const ev = t[2];
   const isDyn = Boolean(SCENES[kind]?.dynamic);
-  const isSettledStill =
-    !custom && !isDyn && !state.panning && Math.round(t[sOff + 18]) !== 1;
+  const isSettledStill = !isDyn && !state.panning && Math.round(t[sOff + 18]) !== 1;
   // Filter out < 0.35 px idle gyro noise on locked still scenes so they do 0 redraws, while
   // tracking every sub-pixel motion on live dynamic scenes, active focus racks, and manual pans.
   const posQ = isSettledStill ? 180 : 1200;
-  if (custom) {
-    return `C|${w}x${h}|${state.customSourceW}x${state.customSourceH}|${state.cameraFacing}|${state.customFrameSeq}|${obsBits}|${qf(ev, 20)}|${qf(t[33], posQ)}|${qf(t[34], posQ)}|${quantizePlaneBlur(t[sOff + 6])}|${quantizePlaneBlur(t[sOff + 10])}|${quantizePlaneBlur(t[sOff + 11])}|${quantizePlaneBlur(t[sOff + 13])}|${quantizePlaneBlur(t[sOff + 14])}|${qf(t[28], posQ)}|${qf(t[29], posQ)}`;
-  }
   const hasSec = t[48] > 0.5 && t[52] > 0.01;
   const secPart = hasSec
     ? `${qf(t[49], 200)},${qf(t[50], posQ)},${qf(t[51], posQ)},${qf(t[52], posQ)},${qf(t[53], posQ)},${qf(t[54], posQ)},${qf(t[55], posQ)},${qf(t[56], posQ)},${qf(t[57], posQ)},${quantizePlaneBlur(t[sOff + 119])},${quantizePlaneBlur(t[sOff + 120])}`
@@ -3130,9 +3044,8 @@ function buildFrameDirtyKey(sceneKey, dpr, side, t, sOff) {
     ovExtra = `V${state.cameraIdx},${qf(t[sOff], 100)},${qf(t[sOff + 1], 2)},${qf(t[sOff + 15], 100)},${qf(t[sOff + 16], 100)},${qf(t[sOff + 80], 2)},${qf(t[sOff + 81], 2)},${qf(t[sOff + 82], 200)},${qf(t[sOff + 89], 2)},${Math.round(t[sOff + 91] || 0)}`;
   }
   const kind = Math.round(t[40]);
-  const custom = (Math.round(t[39]) & 64) !== 0;
   const boxQ =
-    !custom && !SCENES[kind]?.dynamic && !state.panning && Math.round(t[sOff + 18]) !== 1
+    !SCENES[kind]?.dynamic && !state.panning && Math.round(t[sOff + 18]) !== 1
       ? 180
       : 1200;
   return `${sceneKey}#${qf(dpr, 100)}|${state.modeIdx}|${state.overlay}|${isTrackingHudVisible() ? 1 : 0}|${Math.round(t[39])}|${qf(t[42], 2)},${qf(t[43], boxQ)},${qf(t[44], boxQ)}|${Math.round(t[sOff + 18])},${qf(t[sOff + 107], 4)},${Math.round(t[sOff + 49])},${Math.round(t[sOff + 50])}|${qf(t[sOff + 36], boxQ)},${qf(t[sOff + 37], boxQ)},${qf(t[sOff + 38], boxQ)},${qf(t[sOff + 39], boxQ)},${qf(t[sOff + 40], boxQ)},${qf(t[sOff + 41], boxQ)},${qf(t[sOff + 42], boxQ)},${qf(t[sOff + 43], boxQ)}|${tapBucket}|${ovExtra}`;
@@ -3170,8 +3083,8 @@ function updateSideFrameBuffer(side, w, h, dpr, t) {
     fctx.drawImage(sceneBuf, 0, 0);
     drawActiveOverlay(fctx, sceneBuf, w, h, dpr, t, sOff, side);
   } else {
-    // When both systems share identical optical plane blurs (e.g. settled Live Camera or static scene),
-    // blit A's freshly rendered scene straight into B before drawing A's overlay/reticle (1 decode).
+    // When both systems share identical optical plane blurs (e.g. settled static scene in Split view),
+    // blit A's freshly rendered scene straight into B before drawing A's overlay/reticle.
     if (
       !isA &&
       renderCache.prefilledSceneKeyB === sKey &&
@@ -3359,24 +3272,16 @@ function syncLiveReadouts(t) {
   const afLocked = (Math.round(t[39]) & 32) !== 0;
   const phone = window.innerWidth <= 600;
   const narrowPhone = window.innerWidth <= 430;
-  const showFlip = state.customMediaKind === "webcam" && state.canRotateCamera;
   const showAuto = tapActive || afLocked;
 
   setText(dom.lblCamera, shortCameraTitle(cam, phone, narrowPhone));
-  setText(
-    dom.lblScene,
-    state.customMediaKind === "photo"
-      ? "Your Photo"
-      : state.customMediaKind === "webcam"
-        ? "Live Camera"
-        : shortSceneTitle(state.sceneIdx, narrowPhone)
-  );
+  setText(dom.lblScene, shortSceneTitle(state.sceneIdx, narrowPhone));
 
   const modeWord = MODE_NAMES[state.modeIdx];
   setText(
     dom.lblExposure,
     phone
-      ? showAuto || showFlip || (narrowPhone && state.modeIdx === 1)
+      ? showAuto || (narrowPhone && state.modeIdx === 1)
         ? fmtF(ap)
         : `${fmtF(ap)} · ${modeWord}`
       : `${fmtF(ap)} · ${lightWord(ev)} · ${modeWord}`
@@ -3385,11 +3290,11 @@ function syncLiveReadouts(t) {
   const ovShort = OVERLAY_META[state.overlay].short;
   const ovCompact =
     {
-      off: showFlip && showAuto ? "Off" : "Overlay",
+      off: "Overlay",
       mask: "Mask",
       tracker: "Tracker",
       phase: "Phase",
-      peaking: showFlip && showAuto ? "Peak" : "Peaking",
+      peaking: "Peaking",
       curve: "Curve",
     }[state.overlay] || ovShort;
   setText(
@@ -3404,13 +3309,12 @@ function syncLiveReadouts(t) {
   );
 
   if (dom.lblTracking) {
-    setText(dom.lblTracking, narrowPhone && showFlip && showAuto ? "Track" : "Tracking");
+    setText(dom.lblTracking, "Tracking");
   }
   setAttr(dom.btnTracking, "aria-pressed", String(state.modeIdx === 3));
   setHidden(dom.btnAuto, !showAuto);
   const grainTier = ev >= 5.5 ? "off" : ev >= 2.2 ? "low" : ev >= -1.0 ? "mid" : "high";
   if (dom.shell.dataset.grain !== grainTier) dom.shell.dataset.grain = grainTier;
-  syncCameraFlipControl();
   syncViewfinderHuds(t);
 
   if (OVERLAY_META[state.overlay].legend) {
@@ -3491,9 +3395,7 @@ function describeWhy(t, sOff) {
     return `Locked sharply on ${tkind.toLowerCase()} at ${focus}${timeStr} using ${src}${ignStr}.`;
   }
   if (code === 3) {
-    return state.customMediaKind
-      ? `Focus missed at ${focus} on live camera frame.`
-      : `False green lock at ${focus} while the ${targetLayer} sits at ${targetM} (${fmtPct(t[sOff + 3])} sharp).`;
+    return `False green lock at ${focus} while the ${targetLayer} sits at ${targetM} (${fmtPct(t[sOff + 3])} sharp).`;
   }
   const unfocusable = (Math.round(t[39]) & 16) !== 0;
   if (code === 4 || (code === 5 && unfocusable && state.modeIdx !== 2)) {
@@ -3503,9 +3405,7 @@ function describeWhy(t, sOff) {
   }
   if (code === 5) {
     const stStr = settleMs > 0 ? ` in ${fmtMs(settleMs)}` : "";
-    return state.customMediaKind
-      ? `Snap focus settled at ${focus}${stStr}.`
-      : `Snap focus settled at ${focus}${stStr} (${fmtPct(t[sOff + 3])} sharp on ${targetLayer}).`;
+    return `Snap focus settled at ${focus}${stStr} (${fmtPct(t[sOff + 3])} sharp on ${targetLayer}).`;
   }
   if (code === 6) {
     return `Holding subject trajectory at ${focus} across foreground occlusion.`;
@@ -3738,25 +3638,21 @@ function renderInspectTab(t) {
     );
   }
 
-  rows.push(["Focused distance", fmtDist(t[aOff]), fmtDist(t[bOff]), 0]);
-  if (!state.customMediaKind) {
-    rows.push(
-      ["Target distance", fmtDist(t[45]), fmtDist(t[45]), 0],
-      [
-        "Target sharpness",
-        fmtPct(t[aOff + 3]),
-        fmtPct(t[bOff + 3]),
-        t[bOff + 3] > t[aOff + 3] + 1 ? 1 : t[aOff + 3] > t[bOff + 3] + 1 ? -1 : 0,
-      ],
-      [
-        "Blur circle",
-        `${t[aOff + 4].toFixed(1)} µm`,
-        `${t[bOff + 4].toFixed(1)} µm`,
-        t[bOff + 4] + 0.5 < t[aOff + 4] ? 1 : t[aOff + 4] + 0.5 < t[bOff + 4] ? -1 : 0,
-      ]
-    );
-  }
   rows.push(
+    ["Focused distance", fmtDist(t[aOff]), fmtDist(t[bOff]), 0],
+    ["Target distance", fmtDist(t[45]), fmtDist(t[45]), 0],
+    [
+      "Target sharpness",
+      fmtPct(t[aOff + 3]),
+      fmtPct(t[bOff + 3]),
+      t[bOff + 3] > t[aOff + 3] + 1 ? 1 : t[aOff + 3] > t[bOff + 3] + 1 ? -1 : 0,
+    ],
+    [
+      "Blur circle",
+      `${t[aOff + 4].toFixed(1)} µm`,
+      `${t[bOff + 4].toFixed(1)} µm`,
+      t[bOff + 4] + 0.5 < t[aOff + 4] ? 1 : t[aOff + 4] + 0.5 < t[bOff + 4] ? -1 : 0,
+    ],
     [
       "Sharp depth zone",
       `${fmtDist(t[aOff + 15])}–${fmtDist(t[aOff + 16])}`,
@@ -3950,19 +3846,17 @@ function renderDofRuler(t, aOff, bOff) {
   drawTrack(yA, "A", aOff, pal.aBand, pal.a);
   drawTrack(yB, "B", bOff, pal.bBand, pal.b);
 
-  if (!state.customMediaKind) {
-    const xt = xOf(t[45]);
-    const dr = Math.max(4, 4.5 * dpr);
-    ctx.fillStyle = pal.ok;
-    for (const y of [yA, yB]) {
-      ctx.beginPath();
-      ctx.moveTo(xt, y - dr);
-      ctx.lineTo(xt + dr * 0.9, y);
-      ctx.lineTo(xt, y + dr);
-      ctx.lineTo(xt - dr * 0.9, y);
-      ctx.closePath();
-      ctx.fill();
-    }
+  const xt = xOf(t[45]);
+  const dr = Math.max(4, 4.5 * dpr);
+  ctx.fillStyle = pal.ok;
+  for (const y of [yA, yB]) {
+    ctx.beginPath();
+    ctx.moveTo(xt, y - dr);
+    ctx.lineTo(xt + dr * 0.9, y);
+    ctx.lineTo(xt, y + dr);
+    ctx.lineTo(xt - dr * 0.9, y);
+    ctx.closePath();
+    ctx.fill();
   }
 
   ctx.font = `500 ${cssFontPx(12, dpr)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
@@ -4128,43 +4022,6 @@ function buildCameraList() {
 function buildSceneList() {
   dom.sceneList.replaceChildren();
 
-  // Prominent top-of-menu Live Camera option (100% on-device main/rear default + selfie rotate).
-  const liveGroup = document.createElement("div");
-  liveGroup.className = "list-group";
-  liveGroup.setAttribute("role", "group");
-  liveGroup.setAttribute("aria-labelledby", "scene-group-live");
-
-  const liveHead = document.createElement("div");
-  liveHead.className = "vendor-heading";
-  liveHead.id = "scene-group-live";
-  liveHead.setAttribute("role", "presentation");
-  liveHead.textContent = "Live Camera";
-  liveGroup.append(liveHead);
-
-  const liveBtn = document.createElement("button");
-  liveBtn.type = "button";
-  liveBtn.className = "scene-item";
-  liveBtn.setAttribute("role", "option");
-  liveBtn.dataset.sceneLive = "1";
-  liveBtn.setAttribute("aria-selected", String(state.customMediaKind === "webcam"));
-
-  const liveName = document.createElement("span");
-  liveName.className = "item-name";
-  liveName.textContent = "Live Camera";
-  const liveSub = document.createElement("span");
-  liveSub.className = "item-sub";
-  liveSub.textContent = "On-device main camera with selfie flip when available (never uploaded)";
-  liveBtn.append(liveName, liveSub);
-  liveBtn.addEventListener("click", () => {
-    if (state.customMediaKind === "webcam") {
-      closePopovers();
-      return;
-    }
-    startLiveCamera("environment", { silentFallback: false, closeOnOpen: true });
-  });
-  liveGroup.append(liveBtn);
-  dom.sceneList.append(liveGroup);
-
   let scGrpIdx = 0;
   for (const grp of SCENE_GROUPS) {
     const groupEl = document.createElement("div");
@@ -4188,10 +4045,7 @@ function buildSceneList() {
       btn.className = "scene-item";
       btn.setAttribute("role", "option");
       btn.dataset.sceneIdx = String(sc.idx);
-      btn.setAttribute(
-        "aria-selected",
-        String(state.customMediaKind === null && sc.idx === state.sceneIdx)
-      );
+      btn.setAttribute("aria-selected", String(sc.idx === state.sceneIdx));
 
       const nm = document.createElement("span");
       nm.className = "item-name";
@@ -4239,28 +4093,19 @@ function syncSceneControls() {
   const t = telemView();
   state.obstacleBits = Math.round(t[30]);
   state.patternIdx = Math.round(t[41]);
-  const isLive = state.customMediaKind === "webcam";
-  const isSim = state.customMediaKind === null;
-  for (const el of dom.sceneList.querySelectorAll("[data-scene-live]")) {
-    el.setAttribute("aria-selected", String(isLive));
-  }
   for (const el of dom.sceneList.querySelectorAll("[data-scene-idx]")) {
-    el.setAttribute(
-      "aria-selected",
-      String(isSim && Number(el.dataset.sceneIdx) === state.sceneIdx)
-    );
+    el.setAttribute("aria-selected", String(Number(el.dataset.sceneIdx) === state.sceneIdx));
   }
-  dom.patternBlock.hidden = state.sceneIdx !== 7 || !isSim;
+  dom.patternBlock.hidden = state.sceneIdx !== 7;
   for (const btn of dom.patternBlock.querySelectorAll("[data-pattern]")) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.pattern) === state.patternIdx));
   }
-  dom.chipObsPole.hidden = !isSim || (state.sceneIdx !== 4 && state.sceneIdx !== 8);
+  dom.chipObsPole.hidden = state.sceneIdx !== 4 && state.sceneIdx !== 8;
   dom.chipObsPole.textContent = state.sceneIdx === 8 ? "Stone Pillar" : "Passing Pole";
   for (const btn of dom.popScene.querySelectorAll("[data-obs]")) {
     const bit = Number(btn.dataset.obs);
     btn.setAttribute("aria-pressed", String((state.obstacleBits & bit) !== 0));
   }
-  dom.btnClearMedia.hidden = isSim;
 }
 
 function selectCamera(idx) {
@@ -4287,11 +4132,6 @@ function selectCamera(idx) {
 
 function selectScene(idx, forcedMode = null) {
   cancelBatchIfRunning();
-  const hadCustom = state.customMediaKind !== null;
-  stopCustomMedia(false);
-  if (hadCustom && state.wasm) {
-    state.wasm.lab_clear_custom_rgb();
-  }
   state.sceneIdx = clamp(idx, 0, SCENES.length - 1);
   state.lightOverride = null;
   state.panX = 0;
@@ -4350,7 +4190,7 @@ function setFocusMode(mode) {
   const next = clamp(mode, 0, 3);
   if (next === 3) {
     if (!state.playing) setPlaying(true);
-    if (!state.customMediaKind && !SCENES[state.sceneIdx]?.dynamic) {
+    if (!SCENES[state.sceneIdx]?.dynamic) {
       selectScene(FLAGSHIP_TRACKING_SCENE, 3);
       return;
     }
@@ -4439,10 +4279,12 @@ function syncViewControls() {
     );
   }
   if (dom.btnViewCycle && dom.lblViewCycle) {
-    const cycleWord = mode === "dual" ? "A|B" : mode === "split" ? "Split" : `Single`;
+    const cycleWord = mode === "dual" ? "A|B" : mode === "split" ? "Split" : "Single";
     const cycleDesc =
       mode === "dual"
-        ? "A and B side by side"
+        ? isStackedDualLayout()
+          ? "A and B stacked"
+          : "A and B side by side"
         : mode === "split"
           ? "Split curtain"
           : `Single System ${sideUpper}`;
@@ -4462,11 +4304,10 @@ function setSingleSide(side) {
   renderViewfinders();
 }
 
-function setViewMode(mode, byUser = true) {
+function setViewMode(mode) {
   if (!["dual", "split", "single"].includes(mode)) return;
   const changed = state.viewMode !== mode;
   state.viewMode = mode;
-  if (byUser) state.userPickedView = true;
   dom.shell.dataset.view = mode;
   dom.dualGrid.hidden = mode !== "dual";
   dom.singleWrap.hidden = mode === "dual";
@@ -4482,9 +4323,9 @@ function setViewMode(mode, byUser = true) {
 }
 
 function cycleViewMode() {
-  const order = window.innerWidth <= 600 ? ["split", "dual", "single"] : ["dual", "split", "single"];
+  const order = ["dual", "split", "single"];
   const idx = order.indexOf(state.viewMode);
-  setViewMode(order[(idx + 1) % order.length], true);
+  setViewMode(order[(idx + 1) % order.length]);
 }
 
 function syncBTogglesFromPreset(presetIdx) {
@@ -4647,31 +4488,14 @@ function openCaptureLoupe() {
   const nameB = PRESET_SHORT[state.presetB] || "System B";
   const latA = `ID ${fmtMs(t[aOff + 106])} · Settle ${fmtMs(t[aOff + 107])}`;
   const latB = `ID ${fmtMs(t[bOff + 106])} · Settle ${fmtMs(t[bOff + 107])}`;
-  if (state.customMediaKind) {
-    dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])}`;
-    dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])}`;
-  } else {
-    dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
-    dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
-  }
+  dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
+  dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
 
   const tapped = t[42] > 0.5;
-  if (state.customMediaKind) {
-    const srcWord =
-      state.customMediaKind === "webcam"
-        ? state.cameraFacing === "user"
-          ? "live selfie camera"
-          : "live main camera"
-        : "your photo";
-    dom.loupeSub.textContent = tapped
-      ? `Magnified 1:1 crop at your tapped point on ${srcWord} at ${fmtF(t[1])}.`
-      : `Magnified 1:1 crop at the active focus point on ${srcWord} at ${fmtF(t[1])}.`;
-  } else {
-    const layer = LAYER_NAMES[Math.round(t[46])] || "target";
-    dom.loupeSub.textContent = tapped
-      ? `Magnified 1:1 crop at your tapped ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`
-      : `Magnified 1:1 crop at the ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`;
-  }
+  const layer = LAYER_NAMES[Math.round(t[46])] || "target";
+  dom.loupeSub.textContent = tapped
+    ? `Magnified 1:1 crop at your tapped ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`
+    : `Magnified 1:1 crop at the ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`;
 
   closePopovers();
   state.loupeOpen = true;
@@ -4841,8 +4665,7 @@ function attachViewfinderGestures(canvas, isSplitCanvas) {
 
     state.lastTapTime = now;
     state.lastTapClient = [e.clientX, e.clientY];
-    // Exact analytical inverse of isotropic `stageTransform()` so touch maps 1:1 to tapped pixel
-    // (including mirrored selfie camera, since mirroring is baked into `customSourceCanvas`).
+    // Exact analytical inverse of isotropic `stageTransform()` so touch maps 1:1 to scene space.
     const xf = stageTransform(geom.cssW, geom.cssH, state.sceneIdx);
     const nx = clamp((e.clientX - geom.left - xf.ox) / xf.sw, 0.02, 0.98);
     const ny = clamp((e.clientY - geom.top - xf.oy) / xf.sh, 0.02, 0.98);
@@ -5097,453 +4920,6 @@ function renderBatchReport(rep) {
   );
 }
 
-// ---- 100%-local custom photo & live camera feed (main/rear default + selfie rotate) ----
-function pushSourceToEngine() {
-  if (!state.customSourceCanvas) return;
-  resampleCtx.setTransform(1, 0, 0, 1, 0, 0);
-  drawCustomSource(resampleCtx, 0, 0, LV_W, LV_H);
-  const rgba = resampleCtx.getImageData(0, 0, LV_W, LV_H).data;
-  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
-    lvRgbBuf[j] = rgba[i];
-    lvRgbBuf[j + 1] = rgba[i + 1];
-    lvRgbBuf[j + 2] = rgba[i + 2];
-  }
-  if (uploadBytes(lvRgbBuf)) {
-    state.wasm.lab_set_custom_rgb(LV_BYTES);
-  }
-}
-
-function stopStreamTracks(stream) {
-  if (!stream) return;
-  for (const track of stream.getTracks()) {
-    try {
-      track.stop();
-    } catch {
-      // Ignore already-stopped tracks.
-    }
-  }
-}
-
-function syncCameraFlipControl() {
-  const show = state.customMediaKind === "webcam" && state.canRotateCamera;
-  if (dom.shell) {
-    const nextFlag = show ? "on" : "off";
-    if (dom.shell.dataset.camFlip !== nextFlag) dom.shell.dataset.camFlip = nextFlag;
-  }
-  if (!dom.btnCamFlip) return;
-  setHidden(dom.btnCamFlip, !show);
-  const facing = state.cameraFacing === "user" ? "user" : "environment";
-  setAttr(dom.btnCamFlip, "data-facing", facing);
-  const label = facing === "user" ? "Switch to main camera" : "Switch to selfie camera";
-  setAttr(dom.btnCamFlip, "aria-label", label);
-  setAttr(dom.btnCamFlip, "title", label);
-}
-
-function inferTrackFacing(track, requestedFacing) {
-  const settings = typeof track?.getSettings === "function" ? track.getSettings() : {};
-  const fm = typeof settings?.facingMode === "string" ? settings.facingMode.toLowerCase() : "";
-  if (fm === "environment") return "environment";
-  if (fm === "user") return "user";
-  const label = String(track?.label || "");
-  if (
-    /\b(front|selfie|facetime|truedepth|user)\b/i.test(label) &&
-    !/\b(back|rear|environment|world)\b/i.test(label)
-  ) {
-    return "user";
-  }
-  if (/\b(back|rear|environment|world|main)\b/i.test(label)) {
-    return "environment";
-  }
-  return requestedFacing === "user" ? "user" : "environment";
-}
-
-async function refreshCameraRotationSupport(stream, activeFacing) {
-  const track = stream?.getVideoTracks?.()?.[0] || null;
-  const settings = typeof track?.getSettings === "function" ? track.getSettings() : {};
-  const caps = typeof track?.getCapabilities === "function" ? track.getCapabilities() : {};
-  const activeId = typeof settings?.deviceId === "string" ? settings.deviceId : "";
-
-  let videoInputs = [];
-  if (navigator.mediaDevices?.enumerateDevices) {
-    try {
-      const all = await navigator.mediaDevices.enumerateDevices();
-      const seen = new Set();
-      for (const dev of all || []) {
-        if (!dev || dev.kind !== "videoinput") continue;
-        const key = dev.deviceId ? `id:${dev.deviceId}` : `idx:${videoInputs.length}:${dev.label || ""}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        videoInputs.push({
-          deviceId: dev.deviceId || "",
-          label: dev.label || "",
-        });
-      }
-    } catch {
-      videoInputs = [];
-    }
-  }
-
-  const opposite = activeFacing === "user" ? "environment" : "user";
-  const capModes = Array.isArray(caps?.facingMode)
-    ? caps.facingMode.map((m) => String(m).toLowerCase())
-    : [];
-  const hasOppositeCap =
-    capModes.includes(opposite) ||
-    (capModes.includes("environment") && capModes.includes("user"));
-  const hasMultipleDevices = videoInputs.length >= 2;
-
-  return {
-    activeId,
-    videoInputs,
-    canRotate: hasMultipleDevices || hasOppositeCap,
-  };
-}
-
-function pickAlternateDeviceId(devices, prevDeviceId, targetFacing) {
-  if (!Array.isArray(devices) || devices.length < 2) return "";
-  const candidates = devices.filter((d) => d.deviceId && d.deviceId !== prevDeviceId);
-  if (candidates.length === 0) return "";
-  const wantRe =
-    targetFacing === "user"
-      ? /\b(front|selfie|facetime|truedepth|user)\b/i
-      : /\b(back|rear|environment|world|main|wide)\b/i;
-  const matched = candidates.find((d) => wantRe.test(d.label || ""));
-  return (matched || candidates[0]).deviceId;
-}
-
-async function waitForVideoReady(video, timeoutMs = 1500) {
-  if (video.readyState >= 2 && video.videoWidth > 0 && video.videoHeight > 0) return;
-  await new Promise((resolve) => {
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      video.removeEventListener("loadeddata", done);
-      video.removeEventListener("loadedmetadata", onMeta);
-      resolve();
-    };
-    const onMeta = () => {
-      if (video.videoWidth > 0 && video.videoHeight > 0 && video.readyState >= 2) done();
-    };
-    const timer = window.setTimeout(done, timeoutMs);
-    video.addEventListener("loadeddata", done, { once: true });
-    video.addEventListener("loadedmetadata", onMeta);
-  });
-}
-
-function syncWebcamFrame(now, force = false) {
-  const video = dom.webcamVideo;
-  if (!video || video.readyState < 2) return false;
-  const rawW = video.videoWidth || 640;
-  const rawH = video.videoHeight || 480;
-  if (rawW < 2 || rawH < 2) return false;
-
-  const dimsChanged = state.customSourceW !== rawW || state.customSourceH !== rawH;
-  const vt = video.currentTime;
-  if (
-    !force &&
-    !dimsChanged &&
-    Number.isFinite(vt) &&
-    vt > 0 &&
-    vt === state.lastWebcamVideoTime
-  ) {
-    return false;
-  }
-  state.customSourceCanvas = video;
-  state.customSourceW = rawW;
-  state.customSourceH = rawH;
-  state.lastWebcamVideoTime = Number.isFinite(vt) ? vt : -1;
-  state.customFrameSeq = (state.customFrameSeq + 1) | 0;
-
-  if (force || dimsChanged || now - state.lastWebcamIngestMs >= 32) {
-    state.lastWebcamIngestMs = now;
-    pushSourceToEngine();
-  }
-  return true;
-}
-
-async function openCameraStreamForFacing(targetFacing, isSwitch, prevDeviceId, prevDevices, reqGen) {
-  const md = navigator.mediaDevices;
-  const sizeIdeal = { width: { ideal: 1280 }, height: { ideal: 960 } };
-  const attempts = [];
-  if (isSwitch) {
-    attempts.push({ video: { facingMode: { exact: targetFacing }, ...sizeIdeal }, audio: false });
-    const altId = pickAlternateDeviceId(prevDevices, prevDeviceId, targetFacing);
-    if (altId) {
-      attempts.push({ video: { deviceId: { exact: altId }, ...sizeIdeal }, audio: false });
-    }
-    attempts.push({ video: { facingMode: { ideal: targetFacing }, ...sizeIdeal }, audio: false });
-  } else {
-    attempts.push({ video: { facingMode: { ideal: targetFacing }, ...sizeIdeal }, audio: false });
-    attempts.push({ video: true, audio: false });
-  }
-
-  let lastErr = null;
-  for (const constraints of attempts) {
-    if (reqGen !== state.cameraReqGen) return null;
-    try {
-      const stream = await md.getUserMedia(constraints);
-      if (reqGen !== state.cameraReqGen) {
-        stopStreamTracks(stream);
-        return null;
-      }
-      return stream;
-    } catch (err) {
-      lastErr = err;
-      // Do not retry if the user explicitly denied camera permission.
-      const name = String(err?.name || "");
-      if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
-        break;
-      }
-    }
-  }
-  throw lastErr || new Error("Camera unavailable");
-}
-
-async function startLiveCamera(
-  requestedFacing = "environment",
-  { silentFallback = false, isSwitch = false, closeOnOpen = false } = {}
-) {
-  const targetFacing = requestedFacing === "user" ? "user" : "environment";
-  if (!navigator.mediaDevices?.getUserMedia) {
-    if (!silentFallback) {
-      dom.mediaStatus.textContent = "Live camera is unavailable in this browser.";
-      dom.mediaStatus.hidden = false;
-    }
-    return false;
-  }
-
-  const prevDeviceId = state.activeDeviceId;
-  const prevFacing = state.cameraFacing;
-  const prevDevices = state.videoDevices;
-  const wasWebcam = state.customMediaKind === "webcam";
-  const reqGen = ++state.cameraReqGen;
-
-  // Release any previous camera tracks before requesting a new stream (required on iOS Safari
-  // when flipping between main and selfie cameras).
-  if (state.webcamStream) {
-    stopStreamTracks(state.webcamStream);
-    state.webcamStream = null;
-  }
-  dom.webcamVideo.srcObject = null;
-
-  let stream = null;
-  try {
-    stream = await openCameraStreamForFacing(
-      targetFacing,
-      isSwitch,
-      prevDeviceId,
-      prevDevices,
-      reqGen
-    );
-    if (!stream || reqGen !== state.cameraReqGen) {
-      stopStreamTracks(stream);
-      return false;
-    }
-
-    const track = stream.getVideoTracks()[0] || null;
-    if (!track) {
-      stopStreamTracks(stream);
-      throw new Error("No video track");
-    }
-    const resolvedFacing = inferTrackFacing(track, targetFacing);
-
-    dom.webcamVideo.muted = true;
-    dom.webcamVideo.srcObject = stream;
-    try {
-      await dom.webcamVideo.play();
-    } catch {
-      // Autoplay on muted playsinline video may already be running.
-    }
-    if (reqGen !== state.cameraReqGen) {
-      stopStreamTracks(stream);
-      return false;
-    }
-    await waitForVideoReady(dom.webcamVideo);
-    if (reqGen !== state.cameraReqGen) {
-      stopStreamTracks(stream);
-      return false;
-    }
-
-    const rot = await refreshCameraRotationSupport(stream, resolvedFacing);
-    if (reqGen !== state.cameraReqGen) {
-      stopStreamTracks(stream);
-      return false;
-    }
-
-    cancelBatchIfRunning();
-    state.webcamStream = stream;
-    state.cameraFacing = resolvedFacing;
-    state.activeDeviceId = rot.activeId;
-    state.videoDevices = rot.videoInputs;
-    state.canRotateCamera = rot.canRotate;
-    state.lastWebcamVideoTime = -1;
-    state.lastWebcamIngestMs = -1e9;
-    state.customSourceCanvas = dom.webcamVideo;
-    state.customSourceW = dom.webcamVideo.videoWidth || 640;
-    state.customSourceH = dom.webcamVideo.videoHeight || 480;
-    state.customMediaKind = "webcam";
-    state.panX = 0;
-    state.panY = 0;
-    state.lightOverride = null;
-
-    // Stage a stationary planar depth base so live camera focus reflects real camera RGB pixels
-    // & touch targets without phantom synthetic sprint motion, while keeping `state.sceneIdx`
-    // ready for instant return to built-in scenes.
-    if (state.wasm) {
-      state.wasm.lab_set_scene(LIVE_CAMERA_BACKING_SCENE);
-      state.wasm.lab_set_shooting_mode(state.modeIdx);
-      state.wasm.lab_set_af_lock(0);
-      syncWebcamFrame(performance.now(), true);
-      state.wasm.lab_reset();
-      state.wasm.lab_step(PHYSICS_DT_MS);
-      state.timeline.length = 0;
-      recordTimelineSample(telemView());
-    }
-
-    dom.btnWebcam.textContent = "Stop Camera";
-    dom.btnClearMedia.hidden = false;
-    const camLabel = resolvedFacing === "user" ? "Selfie camera" : "Main camera";
-    dom.mediaStatus.textContent = `${camLabel} running on device (never uploaded).`;
-    dom.mediaStatus.hidden = false;
-    invalidateRenderCaches();
-    syncSceneControls();
-    syncCameraFlipControl();
-    if (closeOnOpen) closePopovers();
-    renderViewfinders();
-    return true;
-  } catch {
-    stopStreamTracks(stream);
-    if (reqGen !== state.cameraReqGen) return false;
-    // If a mid-session camera flip failed, try restoring the previous facing camera cleanly;
-    // otherwise fall back seamlessly to the pre-staged simulated scene (Erratic Sprint & Stop).
-    if (isSwitch && wasWebcam) {
-      try {
-        const fallbackStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: prevFacing }, width: { ideal: 1280 }, height: { ideal: 960 } },
-          audio: false,
-        });
-        if (reqGen !== state.cameraReqGen) {
-          stopStreamTracks(fallbackStream);
-          return false;
-        }
-        state.webcamStream = fallbackStream;
-        state.cameraFacing = prevFacing;
-        dom.webcamVideo.srcObject = fallbackStream;
-        await dom.webcamVideo.play().catch(() => {});
-        await waitForVideoReady(dom.webcamVideo);
-        if (reqGen !== state.cameraReqGen) {
-          stopStreamTracks(fallbackStream);
-          return false;
-        }
-        syncWebcamFrame(performance.now(), true);
-        syncCameraFlipControl();
-        renderViewfinders();
-        return false;
-      } catch {
-        // Fall through to clean simulated-scene fallback.
-      }
-    }
-    if (state.customMediaKind === "webcam") {
-      stopCustomMedia(true);
-    } else {
-      syncCameraFlipControl();
-    }
-    if (!silentFallback) {
-      dom.mediaStatus.textContent = "Camera permission was declined or no camera was found.";
-      dom.mediaStatus.hidden = false;
-    }
-    return false;
-  }
-}
-
-async function rotateLiveCamera() {
-  if (state.customMediaKind !== "webcam" || !state.canRotateCamera) return;
-  const nextFacing = state.cameraFacing === "user" ? "environment" : "user";
-  await startLiveCamera(nextFacing, { silentFallback: true, isSwitch: true, closeOnOpen: false });
-}
-
-async function handlePhotoFile(file) {
-  if (!file) return;
-  stopCustomMedia(false);
-  try {
-    const bmp = await createImageBitmap(file);
-    const maxDim = 960;
-    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
-    const c = document.createElement("canvas");
-    c.width = Math.max(64, Math.round(bmp.width * scale));
-    c.height = Math.max(48, Math.round(bmp.height * scale));
-    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
-    bmp.close?.();
-    state.customSourceCanvas = c;
-    state.customSourceW = c.width;
-    state.customSourceH = c.height;
-    state.customMediaKind = "photo";
-    state.customFrameSeq = (state.customFrameSeq + 1) | 0;
-    state.panX = 0;
-    state.panY = 0;
-    state.wasm.lab_set_scene(LIVE_CAMERA_BACKING_SCENE);
-    state.wasm.lab_set_shooting_mode(state.modeIdx);
-    pushSourceToEngine();
-    state.wasm.lab_reset();
-    state.wasm.lab_step(PHYSICS_DT_MS);
-    state.timeline.length = 0;
-    dom.mediaStatus.textContent = `Loaded "${file.name}" on device. Tap anywhere to focus.`;
-    dom.mediaStatus.hidden = false;
-    dom.btnClearMedia.hidden = false;
-    invalidateRenderCaches();
-    syncSceneControls();
-    closePopovers();
-    renderViewfinders();
-  } catch {
-    dom.mediaStatus.textContent = "Could not decode that image file.";
-    dom.mediaStatus.hidden = false;
-  }
-}
-
-async function toggleWebcam() {
-  if (state.customMediaKind === "webcam") {
-    stopCustomMedia(true);
-    return;
-  }
-  await startLiveCamera("environment", { silentFallback: false, closeOnOpen: true });
-}
-
-function stopCustomMedia(notifyEngine) {
-  // Invalidate any in-flight getUserMedia / rotate request and immediately release OS camera tracks.
-  state.cameraReqGen += 1;
-  if (state.webcamStream) {
-    stopStreamTracks(state.webcamStream);
-    state.webcamStream = null;
-  }
-  if (dom.webcamVideo.srcObject) {
-    dom.webcamVideo.srcObject = null;
-  }
-  dom.btnWebcam.textContent = "Live Camera";
-  state.customMediaKind = null;
-  state.customSourceCanvas = null;
-  state.customSourceW = 0;
-  state.customSourceH = 0;
-  state.canRotateCamera = false;
-  state.activeDeviceId = "";
-  state.lastWebcamVideoTime = -1;
-  dom.btnClearMedia.hidden = true;
-  dom.mediaStatus.hidden = true;
-  syncCameraFlipControl();
-  if (notifyEngine && state.wasm) {
-    state.wasm.lab_clear_custom_rgb();
-    state.wasm.lab_set_scene(state.sceneIdx);
-    state.wasm.lab_set_shooting_mode(state.modeIdx);
-    state.panX = 0;
-    state.panY = 0;
-    state.timeline.length = 0;
-    invalidateRenderCaches();
-    syncSceneControls();
-    renderViewfinders();
-  }
-}
-
 // ---- Optional trained subject/mask weight loading ----
 async function loadWeightsBytes(u8, kind, label) {
   if (!uploadBytes(u8)) {
@@ -5581,12 +4957,6 @@ function bindControls() {
   dom.btnLab.addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
   dom.btnLabClose.addEventListener("click", () => setDrawerOpen(false));
   dom.btnAuto.addEventListener("click", () => clearTapToAuto(true));
-  if (dom.btnCamFlip) {
-    dom.btnCamFlip.addEventListener("click", () => {
-      closePopovers();
-      rotateLiveCamera();
-    });
-  }
   if (dom.topViewGroup) {
     for (const btn of dom.topViewGroup.querySelectorAll("[data-top-view]")) {
       btn.addEventListener("click", () => {
@@ -5594,7 +4964,7 @@ function bindControls() {
         if (target === "single" && state.viewMode === "single") {
           setSingleSide(state.singleSide === "b" ? "a" : "b");
         } else {
-          setViewMode(target, true);
+          setViewMode(target);
         }
       });
     }
@@ -5734,13 +5104,6 @@ function bindControls() {
     resetSession();
     closePopovers();
   });
-  dom.inputPhoto.addEventListener("change", () => {
-    const f = dom.inputPhoto.files?.[0];
-    if (f) handlePhotoFile(f);
-    dom.inputPhoto.value = "";
-  });
-  dom.btnWebcam.addEventListener("click", toggleWebcam);
-  dom.btnClearMedia.addEventListener("click", () => stopCustomMedia(true));
 
   dom.dialAperture.addEventListener("input", () => {
     const f = Math.pow(2, Number(dom.dialAperture.value));
@@ -5781,7 +5144,7 @@ function bindControls() {
   }
 
   for (const btn of dom.drawer.querySelectorAll("[data-view-mode]")) {
-    btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode, true));
+    btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode));
   }
   for (const btn of dom.drawer.querySelectorAll("[data-single-side]")) {
     btn.addEventListener("click", () => setSingleSide(btn.dataset.singleSide));
@@ -5870,40 +5233,9 @@ function bindControls() {
     vfResizeObs.observe(dom.vfSplit);
   }
 
-  window.addEventListener("dragover", (e) => e.preventDefault());
-  window.addEventListener("drop", (e) => {
-    e.preventDefault();
-    const f = e.dataTransfer?.files?.[0];
-    if (f && f.type.startsWith("image/")) handlePhotoFile(f);
-  });
-
-  // Immediately stop active camera tracks when leaving/hiding the page so the OS indicator clears.
-  window.addEventListener("pagehide", () => {
-    state.cameraReqGen += 1;
-    if (state.customMediaKind === "webcam" || state.webcamStream) {
-      stopCustomMedia(true);
-    }
-  });
-
-  if (navigator.mediaDevices?.addEventListener) {
-    navigator.mediaDevices.addEventListener("devicechange", async () => {
-      if (state.customMediaKind !== "webcam" || !state.webcamStream) return;
-      const gen = state.cameraReqGen;
-      const rot = await refreshCameraRotationSupport(state.webcamStream, state.cameraFacing);
-      if (gen !== state.cameraReqGen || state.customMediaKind !== "webcam") return;
-      state.videoDevices = rot.videoInputs;
-      state.canRotateCamera = rot.canRotate;
-      syncCameraFlipControl();
-      if (state.wasm) syncLiveReadouts(telemView());
-    });
-  }
-
   window.addEventListener("resize", () => {
     invalidateCanvasGeom();
-    if (!state.userPickedView) {
-      const next = window.innerWidth > 1024 ? "dual" : "split";
-      if (next !== state.viewMode) setViewMode(next, false);
-    }
+    syncViewControls();
     updateScrim();
     renderViewfinders();
   });
@@ -5980,9 +5312,6 @@ function resetSession() {
   setMotionSpeed(1.0);
   state.wasm.lab_set_af_lock(0);
   state.wasm.lab_set_ev(0, 0);
-  if (state.customMediaKind === "webcam") {
-    syncWebcamFrame(performance.now(), true);
-  }
   state.wasm.lab_reset();
   state.timeline.length = 0;
   invalidateRenderCaches();
@@ -6002,16 +5331,6 @@ function onFrame(now) {
     stepBatchChunk();
   }
 
-  let newVideoFrame = false;
-  if (
-    state.customMediaKind === "webcam" &&
-    state.customSourceCanvas &&
-    !state.loupeOpen &&
-    dom.webcamVideo.readyState >= 2
-  ) {
-    newVideoFrame = syncWebcamFrame(now, false);
-  }
-
   if (state.playing && !state.loupeOpen) {
     state.simAccumMs += wallDt * state.motionSpeed;
     let steps = 0;
@@ -6022,9 +5341,7 @@ function onFrame(now) {
       recordTimelineSample(telemView());
       steps += 1;
     }
-    if (steps > 0 || newVideoFrame) renderViewfinders();
-  } else if (newVideoFrame) {
-    renderViewfinders();
+    if (steps > 0) renderViewfinders();
   }
 
   window.requestAnimationFrame(onFrame);
@@ -6083,14 +5400,12 @@ async function boot() {
   state.maskHeadLoaded = Boolean(cat.maskHeadLoaded);
   updateWeightsStatus();
 
-  // Pre-stage Erratic Sprint & Stop in Tracking mode for instant zero-blank-screen first paint
-  // (and seamless fallback when no camera is available or permission is declined), then open the
-  // 100%-on-device main (rear) camera immediately.
-  state.sceneIdx = DEFAULT_SIM_SCENE;
+  // Boot straight into Erratic Sprint & Stop in Tracking mode with A|B dual view across all screens.
+  state.sceneIdx = FLAGSHIP_TRACKING_SCENE;
   state.presetA = 0;
   state.presetB = 6;
   state.wasm.lab_set_camera(0);
-  state.wasm.lab_set_scene(DEFAULT_SIM_SCENE);
+  state.wasm.lab_set_scene(FLAGSHIP_TRACKING_SCENE);
   state.wasm.lab_set_preset(0, 0);
   state.wasm.lab_set_preset(1, 6);
   applyFocusMode(3);
@@ -6103,16 +5418,12 @@ async function boot() {
   syncSceneControls();
   bindControls();
   setTheme(initialTheme, false);
-  setViewMode(window.innerWidth > 1024 ? "dual" : "split", false);
+  setViewMode("dual");
 
   state.wasm.lab_step(PHYSICS_DT_MS);
   recordTimelineSample(telemView());
   renderViewfinders();
   window.requestAnimationFrame(onFrame);
-
-  // Immediately initiate 100%-local main/rear camera (zero audio, zero uploads); stays seamlessly
-  // on Erratic Sprint & Stop (Tracking) if permission is pending, declined, or unavailable.
-  startLiveCamera("environment", { silentFallback: true, closeOnOpen: false });
 }
 
 boot().catch((err) => {

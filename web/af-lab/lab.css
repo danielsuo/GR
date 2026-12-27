@@ -178,7 +178,6 @@ input {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
 }
 
 /* Tactile camera pills */
@@ -409,43 +408,6 @@ input {
   transform: scale(0.82);
   background: var(--shutter-active);
   border-color: var(--shutter-active);
-}
-
-/* Circular main/selfie camera rotate button (shown only when a second camera is available) */
-.cam-flip-btn {
-  flex: 0 0 auto;
-  width: 44px;
-  height: 44px;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0;
-  border-radius: 50%;
-  background: var(--surface);
-  color: var(--ink);
-  border: 1px solid var(--border);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  user-select: none;
-  touch-action: manipulation;
-  -webkit-tap-highlight-color: transparent;
-  transition: background-color 120ms ease, border-color 120ms ease;
-}
-
-.cam-flip-btn:hover {
-  background: var(--surface-2);
-  border-color: var(--border-strong);
-}
-
-.cam-flip-btn[data-facing="user"] {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-}
-
-.cam-flip-icon {
-  display: block;
-  flex: 0 0 auto;
 }
 
 /* Live viewfinder stage (>= 80% of screen area) */
@@ -1524,7 +1486,10 @@ input[type="range"] {
   #pop-exposure {
     max-height: min(360px, 38dvh);
   }
+}
 
+/* Portrait tablet & phone: stack full-width A (top) over B (bottom) so each ~4:3 pane stays wide & legible */
+@media (max-width: 1024px) and (orientation: portrait) {
   .dual-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: repeat(2, minmax(0, 1fr));
@@ -1630,10 +1595,6 @@ input[type="range"] {
   .track-pill {
     padding: 0 9px;
     gap: 5px;
-  }
-
-  .shell[data-cam-flip="on"] .pill-btn {
-    padding: 0 8px;
   }
 
   .shutter-btn {

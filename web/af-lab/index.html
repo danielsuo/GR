@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; media-src 'none'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#f4f2ee">
   <title>Autofocus Lab — Interactive Camera Focus Comparison</title>
@@ -30,8 +30,8 @@
         <button type="button" class="view-seg-btn" data-top-view="single" id="btn-top-single" aria-pressed="false" aria-label="Single viewfinder: System B (shortcut V)">Single</button>
       </div>
 
-      <button type="button" class="pill-btn view-cycle-btn" id="btn-view-cycle" aria-label="Viewfinder layout: Split. Tap to switch A|B, Split, or Single">
-        <span class="pill-label" id="lbl-view-cycle">Split</span>
+      <button type="button" class="pill-btn view-cycle-btn" id="btn-view-cycle" aria-label="Viewfinder layout: A and B. Tap to switch A|B, Split, or Single">
+        <span class="pill-label" id="lbl-view-cycle">A|B</span>
       </button>
 
       <button type="button" class="pill-btn lab-btn" id="btn-lab" aria-haspopup="dialog" aria-expanded="false" aria-controls="lab-drawer" aria-label="Open Lab controls and measurements">
@@ -40,9 +40,9 @@
       </button>
     </header>
 
-    <!-- Main live camera viewfinder stage (>= 80% of screen, zero scroll) -->
-    <main class="stage" id="vf-stage" aria-label="Live camera viewfinder">
-      <!-- Side-by-side dual view (default on desktop) -->
+    <!-- Main camera viewfinder stage (>= 85% of screen, zero scroll) -->
+    <main class="stage" id="vf-stage" aria-label="Camera viewfinder">
+      <!-- Side-by-side / stacked A|B dual view (default across desktop, tablet, and phone) -->
       <div class="dual-grid" id="dual-grid">
         <div class="vf-frame" id="frame-a">
           <canvas id="vf-a" class="vf-canvas" width="960" height="720" role="img" aria-label="System A live viewfinder. Tap anywhere to focus, drag to reframe, hold to lock focus, double-tap for automatic focus."></canvas>
@@ -64,7 +64,7 @@
         </div>
       </div>
 
-      <!-- Interactive split-curtain & single full-bleed view (default on tablet and phone) -->
+      <!-- Interactive split-curtain & single full-bleed view (1 tap from top bar or V) -->
       <div class="single-wrap" id="single-wrap" hidden>
         <div class="vf-frame vf-frame-full" id="frame-split">
           <canvas id="vf-split" class="vf-canvas" width="960" height="720" tabindex="0" role="slider" aria-label="Split comparison viewfinder. Tap anywhere to focus, drag the center handle or press Left, Right, Home, and End keys to compare System A and System B." aria-valuemin="10" aria-valuemax="90" aria-valuenow="50"></canvas>
@@ -107,12 +107,6 @@
       <div class="dock-center">
         <button type="button" class="shutter-btn" id="btn-shutter" aria-label="Shutter: hold to half-press and focus, click to capture and inspect full-resolution sharpness">
           <span class="shutter-core" aria-hidden="true"></span>
-        </button>
-        <button type="button" class="cam-flip-btn" id="btn-cam-flip" data-facing="environment" aria-label="Switch to selfie camera" hidden>
-          <svg class="cam-flip-icon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M20 11A8.1 8.1 0 0 0 4.5 9M4 5v4h4"></path>
-            <path d="M4 13a8.1 8.1 0 0 0 15.5 2m.5 4v-4h-4"></path>
-          </svg>
         </button>
       </div>
 
@@ -175,7 +169,7 @@
     </div>
   </section>
 
-  <!-- 2. Scene popover: all 12 scenes (Still & Obstacles + Dynamic Tracking), pattern, obstacles, pan/reset, local media -->
+  <!-- 2. Scene popover: all 12 scenes (Dynamic Tracking + Still & Obstacles), pattern, obstacles, pan/reset -->
   <section class="popover pop-top pop-center" id="pop-scene" role="dialog" aria-modal="false" aria-labelledby="title-scene" hidden>
     <div class="pop-head">
       <h2 class="pop-title" id="title-scene">Scene</h2>
@@ -209,17 +203,6 @@
           <button type="button" class="ghost-btn" id="btn-whip-pan">Quick Camera Pan</button>
           <button type="button" class="ghost-btn" id="btn-scene-reset">Reset Scene</button>
         </div>
-      </div>
-
-      <div class="sub-block">
-        <div class="sub-label">Your own photo or camera (stays on device)</div>
-        <div class="action-pair">
-          <label class="ghost-btn file-btn" for="input-photo">Choose Photo</label>
-          <input type="file" id="input-photo" class="sr-only" accept="image/*">
-          <button type="button" class="ghost-btn" id="btn-webcam">Live Camera</button>
-        </div>
-        <button type="button" class="ghost-btn full-btn mt-gap" id="btn-clear-media" hidden>Return to Built-In Scene</button>
-        <p class="hint-text" id="media-status" hidden></p>
       </div>
     </div>
   </section>
@@ -605,9 +588,6 @@
       </div>
     </div>
   </div>
-
-  <!-- Hidden local webcam capture element (never leaves browser) -->
-  <video id="webcam-video" autoplay playsinline muted hidden></video>
 
   <script type="module" src="./lab.js"></script>
 </body>
