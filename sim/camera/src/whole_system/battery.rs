@@ -369,7 +369,11 @@ impl EnergyLedger {
                 break;
             }
         }
-        let sum_ms: f64 = self.preview_moves.iter().map(|&(_, ms)| ms).sum();
+        let sum_ms: f64 = self
+            .preview_moves
+            .iter()
+            .map(|&(end_t, ms)| (end_t - cutoff).min(ms).max(0.0))
+            .sum();
         (sum_ms / PRE_TRIGGER_DUTY_WINDOW_MS).clamp(0.0, 1.0)
     }
 

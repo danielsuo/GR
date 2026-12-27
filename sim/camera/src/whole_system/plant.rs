@@ -8,8 +8,8 @@ use super::scene::{
     RoiMask, SceneLayerKind, SceneSnapshot, TextureOverride, VideoSceneSpec,
 };
 use super::{
-    CORR_HALF_TAPS, CORR_TAPS, MAX_CROSS_ZONE_ANCHORS, MAX_PHASE_PEAKS, ROI_MASK_CELLS,
-    ROI_MASK_SIDE, THUMB_H, THUMB_W,
+    CORR_HALF_TAPS, CORR_TAPS, MAX_CROSS_ZONE_ANCHORS, MAX_PHASE_PEAKS, ROI_CROP_SIDE,
+    ROI_MASK_CELLS, ROI_MASK_SIDE, THUMB_H, THUMB_W,
 };
 use crate::{LeadscrewPlant, PlantConfig, SimRng};
 use gr_af_core::{
@@ -305,6 +305,12 @@ pub struct CausalFrameObs {
     pub thumb_rgb8: Vec<u8>,
     /// Causal defocused + noisy `16×16` ROI RGB8 patch (`16 * 16 * 3`).
     pub roi_patch_rgb8: Vec<u8>,
+    /// Causal defocused + noisy `32×32` ISP AF-ROI RGB8 crop (`ROI_CROP_SIDE * ROI_CROP_SIDE * 3`).
+    ///
+    /// Rendered purely from physical optical properties (defocus-attenuated linear RGB, oriented
+    /// sub-pixel gradient contrast scaled by the physical CDAF OTF, specular ADC saturation, and
+    /// EV-dependent photon/read noise) with zero semantic layer labels.
+    pub roi_patch32_rgb8: Vec<u8>,
     // Public sensor-derived phase metadata needed by `reduce_with_mask`.
     phase_active: bool,
     phase_is_cross: bool,
@@ -573,6 +579,9 @@ pub struct WholeSystemPlant {
     energy: EnergyLedger,
     safety: PlantSafetyAudit,
     rng: SimRng,
+    /// Independent RNG stream for `roi_patch32_rgb8` shot/read noise so existing tile/phase/thumb
+    /// draws remain bit-exact with the locked `whole_system` v1.0 baseline.
+    crop_rng: SimRng,
     // Active-phase motion tracking.
     active_started: bool,
     s1_opt: i32,
@@ -621,6 +630,7 @@ impl WholeSystemPlant {
         // anti-backlash seating or sub-DoF trim is not misclassified as a visible hunt.
         let large_rev_thresh_steps = ((0.04 * stroke).round() as u32).max(10);
         let mut rng = SimRng::from_seed(cfg.seed ^ 0x94D0_49BB_1331_11EB);
+        let crop_rng = SimRng::from_seed(cfg.seed ^ 0xC20B_32A7_55AA_19E3);
         let noise_scale = if cfg.noise_scale.is_finite() {
             cfg.noise_scale.max(0.0)
         } else {
@@ -646,6 +656,7 @@ impl WholeSystemPlant {
             energy: EnergyLedger::default(),
             safety: PlantSafetyAudit::default(),
             rng,
+            crop_rng,
             active_started: false,
             s1_opt: init_opt,
             min_opt: init_opt,
@@ -1599,8 +1610,10 @@ impl WholeSystemPlant {
             });
         }
 
-        // Render causal 32×24 live-view RGB8 thumbnail (with subject, extension, obstacle, occluder).
+        // Render causal 32×24 live-view RGB8 thumbnail (with subject, extension, obstacle, occluder)
+        // and strictly causal 32×32 ISP AF-ROI RGB8 crop (pure physical OTF + shot/read noise).
         let thumb_rgb8 = self.render_thumbnail(scene, &snap, &cdaf_tpl, rgb_noise_sd);
+        let roi_patch32_rgb8 = self.render_roi_crop32(scene, &snap, roi, &cdaf_tpl, rgb_noise_sd);
 
         // Compute true subject occlusion fraction (strictly for `OracleSideInfo`).
         let occluded_fraction = match snap.occluder_box_norm {
@@ -1674,6 +1687,7 @@ impl WholeSystemPlant {
             thumb_h: THUMB_H as u16,
             thumb_rgb8,
             roi_patch_rgb8,
+            roi_patch32_rgb8,
             phase_active: phase_meta.active,
             phase_is_cross: phase_meta.is_cross,
             phase_lag_step_px: phase_meta.lag_step_px,
@@ -1732,6 +1746,70 @@ impl WholeSystemPlant {
                         (v + (self.rng.next_f64() - 0.5) * 3.464 * rgb_noise_sd).clamp(0.0, 1.0)
                     } else {
                         v.clamp(0.0, 1.0)
+                    };
+                    out[di + ch] = lin_to_srgb_u8(noisy);
+                }
+            }
+        }
+        out
+    }
+
+    /// Renders a strictly causal `32×32` ISP AF-ROI RGB8 crop using ONLY physical layer optical
+    /// properties (`CellProps` + defocus OTF `cdaf_tpl` + EV shot/read noise) — zero semantic
+    /// layer branches, so any two layers with matching optical properties and depth produce
+    /// byte-for-byte identical output.
+    fn render_roi_crop32(
+        &mut self,
+        scene: &VideoSceneSpec,
+        snap: &SceneSnapshot,
+        roi: [f64; 4],
+        cdaf_tpl: &[LayerCdafTemplate; NUM_LAYERS],
+        rgb_noise_sd: f64,
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; ROI_CROP_SIDE * ROI_CROP_SIDE * 3];
+        let rw = roi[2] - roi[0];
+        let rh = roi[3] - roi[1];
+        let inv_n = 1.0 / (ROI_CROP_SIDE as f64);
+        for v in 0..ROI_CROP_SIDE {
+            let ny = roi[1] + ((v as f64 + 0.5) * inv_n) * rh;
+            let r = (v * ROI_MASK_SIDE) / ROI_CROP_SIDE;
+            let sy = if (v & 1) == 1 { 1.0 } else { -1.0 };
+            for u in 0..ROI_CROP_SIDE {
+                let nx = roi[0] + ((u as f64 + 0.5) * inv_n) * rw;
+                let c = (u * ROI_MASK_SIDE) / ROI_CROP_SIDE;
+                let sx = if (u & 1) == 1 { 1.0 } else { -1.0 };
+                let cell_idx = r * ROI_MASK_SIDE + c;
+                let layer = scene.layer_at(snap, nx, ny);
+                let li = layer_index(layer);
+                let props = sample_cell_props(scene, layer, cell_idx);
+                let otf = cdaf_tpl[li];
+
+                let blur_mix = (1.0 - otf.lo_factor).clamp(0.0, 0.55) as f32;
+                let mean_l = 0.2126 * props.rgb[0] + 0.7152 * props.rgb[1] + 0.0722 * props.rgb[2];
+                // Zero-mean oriented sub-pixel contrast strictly attenuated by physical defocus OTF.
+                let hf_amp = (0.11 * props.contrast * otf.hi_factor
+                    + 0.05 * props.contrast * otf.lo_factor)
+                    .clamp(0.0, 0.34);
+                let hv = props.hv_ratio.clamp(0.0, 1.0);
+                let orient_mod =
+                    std::f64::consts::FRAC_1_SQRT_2 * (sx * hv.sqrt() + sy * (1.0 - hv).sqrt());
+                // Physical specular highlight peak when ADC clipping is present on this cell.
+                let spec_add = if props.clipped > 0.0 && (v & 1) == 0 && (u & 1) == 1 {
+                    (0.45 * props.clipped * otf.lo_factor).clamp(0.0, 0.45)
+                } else {
+                    0.0
+                };
+                let delta = hf_amp * orient_mod + spec_add;
+
+                let di = (v * ROI_CROP_SIDE + u) * 3;
+                for ch in 0..3 {
+                    let base = f64::from(props.rgb[ch] * (1.0 - blur_mix) + mean_l * blur_mix);
+                    let px = base + delta;
+                    let noisy = if rgb_noise_sd > 0.0 {
+                        (px + (self.crop_rng.next_f64() - 0.5) * 3.464 * rgb_noise_sd)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        px.clamp(0.0, 1.0)
                     };
                     out[di + ch] = lin_to_srgb_u8(noisy);
                 }

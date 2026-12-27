@@ -53,11 +53,14 @@ pub use kalman::{
     compute_ray_pair, point_to_ray_tan_q16, predict_gyro_shift_q16, KalmanBox2D, KalmanPrediction,
     RayPairMetrics, WhipPanDetector,
 };
+#[cfg(feature = "alloc")]
+pub use mask_head::OwnedMaskEmbedHead;
 pub use mask_head::{
     refine_roi_classical, write_grmk_header_and_crc, BackendWork, ClassicalMaskBackend,
-    MaskEmbedHead, MaskEmbedOutput, MaskEmbedSpec, MaskTrackBackend, MASK_HEAD_FLAG_RESIDUAL,
-    MASK_HEAD_HEADER_BYTES, MASK_HEAD_MAGIC, MASK_HEAD_MAX_BLOCKS, MASK_HEAD_MAX_CHANNELS,
-    MASK_HEAD_OUT_CH, MASK_HEAD_ROI_SIDE, MASK_HEAD_STEM_CIN, MASK_HEAD_VERSION,
+    MaskEmbedHead, MaskEmbedOutput, MaskEmbedSpec, MaskTrackBackend, MASK_HEAD_FLAG_MOE,
+    MASK_HEAD_FLAG_RESIDUAL, MASK_HEAD_HEADER_BYTES, MASK_HEAD_MAGIC, MASK_HEAD_MAX_BLOCKS,
+    MASK_HEAD_MAX_CHANNELS, MASK_HEAD_MAX_EXPERTS, MASK_HEAD_OUT_CH, MASK_HEAD_ROI_SIDE,
+    MASK_HEAD_STEM_CIN, MASK_HEAD_VERSION,
 };
 pub use types::{
     candidates_from_decode, combine_subject_obstacle_q8, cosine_similarity_q7_q15,

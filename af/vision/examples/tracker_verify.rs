@@ -196,11 +196,25 @@ fn build_grmk(spec: MaskEmbedSpec, seed: u64) -> Vec<u8> {
     };
 
     write_conv(&mut buf, &mut cur, &mut rng, c, MASK_HEAD_STEM_CIN, false);
-    for _ in 0..spec.num_blocks {
-        write_conv(&mut buf, &mut cur, &mut rng, c, 9, true);
-        write_conv(&mut buf, &mut cur, &mut rng, c, c, false);
+    let e = spec.num_experts as usize;
+    if e > 1 {
+        for i in 0..(e * c) {
+            buf[cur + i] = (((rng.next_u64() % 95) as i32) - 47) as i8 as u8;
+        }
+        cur += align8(e * c);
+        for k in 0..e {
+            let b = ((rng.next_u64() % 513) as i32) - 256;
+            buf[cur + k * 4..cur + k * 4 + 4].copy_from_slice(&b.to_le_bytes());
+        }
+        cur += align8(e * 4);
     }
-    write_conv(&mut buf, &mut cur, &mut rng, MASK_HEAD_OUT_CH, c, false);
+    for _ in 0..e {
+        for _ in 0..spec.num_blocks {
+            write_conv(&mut buf, &mut cur, &mut rng, c, 9, true);
+            write_conv(&mut buf, &mut cur, &mut rng, c, c, false);
+        }
+        write_conv(&mut buf, &mut cur, &mut rng, MASK_HEAD_OUT_CH, c, false);
+    }
     for i in 0..(EMBED_DIM * c) {
         buf[cur + i] = (((rng.next_u64() % 95) as i32) - 47) as i8 as u8;
     }
@@ -377,10 +391,13 @@ fn run_parity(aapcs: bool, weights_path: Option<&str>) -> Result<(), String> {
         MaskEmbedSpec {
             channels: 64,
             num_blocks: 6,
+            num_experts: 1,
             residual: true,
             eye_score_thr_q16: 36_000,
         },
+        MaskEmbedSpec::SMALL_250K,
         MaskEmbedSpec::STANDARD_512K,
+        MaskEmbedSpec::MED_1_5M,
     ];
     let optics = TrackerOptics::from_mm(18.3, 23.5, 15.6, Some(pdaf)).map_err(|e| e.to_string())?;
     for (si, &spec) in specs.iter().enumerate() {
@@ -577,12 +594,202 @@ fn run_trace_mask_head(iters: usize) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_external_grmk(path: &str, aapcs: bool) -> Result<(), String> {
+    if aapcs {
+        set_aapcs_guard(true);
+        reset_aapcs_stats();
+    }
+    let raw = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let head =
+        MaskEmbedHead::from_bytes(&raw, MASK_HEAD_MAX_SRAM_BYTES).map_err(|e| e.to_string())?;
+    let sp = head.spec();
+    let mut scratch = vec![0i8; head.scratch_len()];
+    let mut h = Fnv64::new();
+    h.u32(head.crc32());
+    h.u64(head.weight_bytes() as u64);
+    h.u64(head.sram_bytes() as u64);
+    h.u64(head.active_macs());
+    h.u64(head.cycles_est());
+
+    // 1. Direct 32-patch inference sweep across diverse appearances, fences, rims, glare & noise
+    //    (exercises all routed experts as well as dense trunks).
+    let mut rng = SplitMix64(0x4752_4D4B_5631_0001);
+    let mut prior_tpl = None;
+    for case in 0..32u32 {
+        let mut crop = vec![0u8; 32 * 32 * 3];
+        let base_r = (rng.next_u64() % 200 + 28) as u8;
+        let base_g = (rng.next_u64() % 200 + 28) as u8;
+        let base_b = (rng.next_u64() % 200 + 28) as u8;
+        for v in 0..32usize {
+            for u in 0..32usize {
+                let r = v / 2;
+                let c = u / 2;
+                let n = ((rng.next_u64() % 21) as i16) - 10;
+                let mut px = [
+                    (i16::from(base_r) + n).clamp(0, 255) as u8,
+                    (i16::from(base_g) + n).clamp(0, 255) as u8,
+                    (i16::from(base_b) + n).clamp(0, 255) as u8,
+                ];
+                match case % 5 {
+                    1 if (1..4).contains(&r)
+                        || (12..15).contains(&r)
+                        || (1..4).contains(&c)
+                        || (12..15).contains(&c) =>
+                    {
+                        px = [22, 22, 28];
+                    }
+                    2 if c % 5 < 2 => px = [58, 48, 36],
+                    3 if c % 4 == 1 || r % 4 == 1 => px = [46, 72, 34],
+                    4 if c < 7 => px = [248, 250, 254],
+                    _ => {}
+                }
+                let o = (v * 32 + u) * 3;
+                crop[o..o + 3].copy_from_slice(&px);
+            }
+        }
+        let fv = FrameView::from_rgb(&crop, 32, 32).map_err(|e| e.to_string())?;
+        let mut out = MaskEmbedOutput::EMPTY;
+        let w = head
+            .infer(
+                &fv,
+                RectQ16::FULL,
+                prior_tpl.as_ref(),
+                &mut scratch,
+                &mut out,
+            )
+            .map_err(|e| e.to_string())?;
+        h.bytes(&out.mask.subject_weight);
+        h.bytes(&out.mask.obstacle_ignore);
+        for &eb in &out.template.embed_q7 {
+            h.u8(eb as u8);
+        }
+        h.u8(out.occluded_frac_q8);
+        h.u64(w.active_macs);
+        h.u64(w.cycles_est);
+        let mut proj = TileMaskProjection::empty(16, 16);
+        for side in [16usize, 8, 4] {
+            out.mask
+                .project_to_tiles(RectQ16::FULL, side, side, &mut proj)
+                .map_err(|e| e.to_string())?;
+            h.bytes(proj.subject_slice());
+            h.bytes(proj.obstacle_slice());
+            h.bytes(proj.effective_slice());
+        }
+        prior_tpl = if case % 4 == 0 {
+            Some(out.template)
+        } else {
+            None
+        };
+    }
+
+    // 2. End-to-end 12-frame `SubjectTracker` coupling (tap + crop + gyro reframe + occlusion).
+    let profile = gr_af_core::profiles::RICOH_GR4;
+    let optics = TrackerOptics::from_camera_profile(&profile).map_err(|e| e.to_string())?;
+    let mut tracker = SubjectTracker::new(TrackerConfig::default()).map_err(|e| e.to_string())?;
+    let tap_box = RectQ16::new(26_000, 24_000, 40_000, 42_000).map_err(|e| e.to_string())?;
+    let mut last_cost_ms = 0.0f32;
+    let mut last_energy_uj = 0.0f32;
+    for t in 0..12u32 {
+        let cx = (33_000i32 + (t as i32) * 350) as u16;
+        let occ = (6..9).contains(&t);
+        let fence = t % 2 == 0;
+        let rgb = render_portrait_rgb(64, 48, cx, fence, occ);
+        let fv = FrameView::from_rgb(&rgb, 64, 48).map_err(|e| e.to_string())?;
+        let mut backend = ClassicalMaskBackend::new()
+            .with_mask_head(head, &mut scratch)
+            .map_err(|e| e.to_string())?;
+        let out = if t == 0 {
+            tracker
+                .select_tap(&fv, TapRequest::from_box(tap_box), &optics, &mut backend)
+                .map_err(|e| e.to_string())?
+        } else {
+            let gyro =
+                GyroSample::from_rad_s(0.0, -0.018, 0.0, 16_667).map_err(|e| e.to_string())?;
+            tracker
+                .step(&fv, &optics, gyro, &mut backend)
+                .map_err(|e| e.to_string())?
+        };
+        if out.ran_detection {
+            last_cost_ms = out.cost.latency_ms;
+            last_energy_uj = out.cost.energy_uj;
+        }
+        h.output(&out);
+    }
+
+    let (aapcs_calls, aapcs_mask) = if aapcs {
+        let st = aapcs_stats();
+        set_aapcs_guard(false);
+        if active_backend() == "armv7-neon" && st.calls_checked == 0 {
+            return Err("expected non-zero ARMv7 NEON AAPCS-checked calls".to_owned());
+        }
+        (st.calls_checked, st.kernel_mask)
+    } else {
+        (0, 0)
+    };
+    let head_ms_800mhz = (head.cycles_est() as f64) / 800_000.0;
+    let head_mj_gr4 = head_ms_800mhz * profile.compute().active_power_mw * 1e-3;
+    println!(
+        "GRMK_VERIFY_OK backend={} path={} C={} B={} E={} residual={} crc32=0x{:08x} weight_bytes={} scratch_bytes={} sram_bytes={} active_macs={} cycles_est={} head_ms_800mhz={head_ms_800mhz:.4} head_mj_gr4={head_mj_gr4:.4} tracker_ms={last_cost_ms:.4} tracker_uj={last_energy_uj:.2} aapcs_calls={aapcs_calls} aapcs_mask=0x{aapcs_mask:x} digest=0x{:016x}",
+        active_backend(),
+        path,
+        sp.channels,
+        sp.num_blocks,
+        sp.num_experts,
+        u8::from(sp.residual),
+        head.crc32(),
+        head.weight_bytes(),
+        head.scratch_len(),
+        head.sram_bytes(),
+        head.active_macs(),
+        head.cycles_est(),
+        h.0
+    );
+    Ok(())
+}
+
+#[inline(never)]
+fn run_trace_external_grmk(path: &str, iters: usize) -> Result<(), String> {
+    let raw = fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
+    let head =
+        MaskEmbedHead::from_bytes(&raw, MASK_HEAD_MAX_SRAM_BYTES).map_err(|e| e.to_string())?;
+    let mut scratch = vec![0i8; head.scratch_len()];
+    let rgb = render_portrait_rgb(32, 32, 32_768, true, false);
+    let fv = FrameView::from_rgb(&rgb, 32, 32).map_err(|e| e.to_string())?;
+    let mut out = MaskEmbedOutput::EMPTY;
+    let mut acc = 0u32;
+    let mut last_cost = 0u64;
+    for _ in 0..iters {
+        let w = head
+            .infer(
+                black_box(&fv),
+                black_box(RectQ16::FULL),
+                None,
+                &mut scratch,
+                &mut out,
+            )
+            .map_err(|e| e.to_string())?;
+        acc = acc
+            .wrapping_add(u32::from(out.mask.subject_weight[136]))
+            .wrapping_add(u32::from(out.mask.obstacle_ignore[18]))
+            .wrapping_add(out.template.embed_q7[0] as u8 as u32);
+        last_cost = w.cycles_est;
+    }
+    println!(
+        "TRACE_GRMK_OK iters={iters} acc={acc} weight_bytes={} sram_bytes={} macs={} cycles_est={last_cost}",
+        head.weight_bytes(),
+        head.sram_bytes(),
+        head.active_macs()
+    );
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("parity");
     let mut aapcs = false;
     let mut iters = 1usize;
     let mut weights: Option<String> = None;
+    let mut grmk: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -612,6 +819,14 @@ fn main() -> ExitCode {
                 weights = Some(v.clone());
                 i += 2;
             }
+            "--grmk" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("missing value for --grmk");
+                    return ExitCode::FAILURE;
+                };
+                grmk = Some(v.clone());
+                i += 2;
+            }
             other => {
                 eprintln!("unknown argument: {other}");
                 return ExitCode::FAILURE;
@@ -624,6 +839,14 @@ fn main() -> ExitCode {
         "trace-classical" => run_trace_classical(iters),
         "trace-gyro" => run_trace_gyro(iters),
         "trace-mask-head" => run_trace_mask_head(iters),
+        "verify-grmk" => match grmk.as_deref() {
+            Some(p) => verify_external_grmk(p, aapcs),
+            None => Err("verify-grmk requires --grmk <path>".to_owned()),
+        },
+        "trace-grmk" => match grmk.as_deref() {
+            Some(p) => run_trace_external_grmk(p, iters),
+            None => Err("trace-grmk requires --grmk <path>".to_owned()),
+        },
         other => Err(format!("unknown mode: {other}")),
     };
     match res {

@@ -31,6 +31,8 @@ pub const MASK_HEAD_VERSION: u16 = 1;
 pub const MASK_HEAD_HEADER_BYTES: usize = 32;
 /// Header flag enabling residual skip connections across `16×16×C` DW-PW blocks.
 pub const MASK_HEAD_FLAG_RESIDUAL: u16 = 1 << 0;
+/// Header flag enabling conditional top-1 `U5a` NEON expert routing (`header[26] = num_experts`).
+pub const MASK_HEAD_FLAG_MOE: u16 = 1 << 1;
 /// ROI input resolution sampled into [`MaskEmbedHead`] and classical masking (`32×32`).
 pub const MASK_HEAD_ROI_SIDE: usize = 32;
 /// Space-to-depth (`2×2` of 4-ch `[Y, Cb, Cr, Grad]`) stem input channels (`16`).
@@ -41,6 +43,8 @@ pub const MASK_HEAD_OUT_CH: usize = 4;
 pub const MASK_HEAD_MAX_CHANNELS: usize = 192;
 /// Maximum supported depthwise-separable block count for [`MaskEmbedHead`] (`16`).
 pub const MASK_HEAD_MAX_BLOCKS: usize = 16;
+/// Maximum supported top-1 conditional expert count for [`MaskEmbedHead`] (`16`, multiple of 4).
+pub const MASK_HEAD_MAX_EXPERTS: usize = 16;
 
 /// Pinned Cortex-A7 `a7_strict_64b` milli-cycles/MAC constants (matching `crate::afqw::cost`).
 const MCYC_PW_I8: u64 = 506;
@@ -188,6 +192,9 @@ pub struct MaskEmbedSpec {
     pub channels: u8,
     /// Number of `16×16×C` depthwise-3×3 + pointwise-1×1 residual blocks (`1..=16`).
     pub num_blocks: u8,
+    /// Number of top-1 conditional expert trunks (`1` for dense, or multiple of 4 in `4..=16`
+    /// routed via ARMv7 NEON `U5a` with `MASK_HEAD_FLAG_MOE`).
+    pub num_experts: u8,
     /// Enables saturating symmetric-`s8` residual skip connections on each block.
     pub residual: bool,
     /// Eye-keypoint activation threshold on the `SIGMOID_LUT_Q16` eye channels (`Q16`).
@@ -195,26 +202,47 @@ pub struct MaskEmbedSpec {
 }
 
 impl MaskEmbedSpec {
-    /// Compact `~14 KiB` weight / `~42 KiB` total-SRAM INT8 configuration (`C=32, B=4`).
+    /// Ultra-compact `~10.6 KB` weight / `38.4 KB` total-SRAM INT8 tier (`C=32, B=4, E=1`, `~1.5 ms`).
     pub const NANO: Self = Self {
         channels: 32,
         num_blocks: 4,
+        num_experts: 1,
         residual: true,
         eye_score_thr_q16: 39_321,
     };
 
-    /// Mid-tier `~580 KiB` total-SRAM INT8 configuration (`C=192, B=12`, inside `0.5–5 MiB`).
+    /// Small `~204 KB` weight / `~262 KB` total-SRAM conditional INT8 tier (`C=64, B=8, E=4`, `~7.9 ms`).
+    pub const SMALL_250K: Self = Self {
+        channels: 64,
+        num_blocks: 8,
+        num_experts: 4,
+        residual: true,
+        eye_score_thr_q16: 39_321,
+    };
+
+    /// Mid-tier `~580 KiB` dense total-SRAM INT8 configuration (`C=192, B=12, E=1`, inside `0.5–5 MiB`).
     pub const STANDARD_512K: Self = Self {
         channels: 192,
         num_blocks: 12,
+        num_experts: 1,
         residual: true,
         eye_score_thr_q16: 39_321,
     };
 
-    /// Validates channel alignment and block count bounds.
+    /// Medium `~1.50 MB` weight / `~1.62 MB` total-SRAM conditional INT8 tier (`C=128, B=9, E=8`, `~29.4 ms`).
+    pub const MED_1_5M: Self = Self {
+        channels: 128,
+        num_blocks: 9,
+        num_experts: 8,
+        residual: true,
+        eye_score_thr_q16: 39_321,
+    };
+
+    /// Validates channel alignment, block count, and expert count bounds.
     pub const fn validate(&self) -> Result<(), TrackerError> {
         let c = self.channels as usize;
         let b = self.num_blocks as usize;
+        let e = self.num_experts as usize;
         if c < 16 || c > MASK_HEAD_MAX_CHANNELS || !c.is_multiple_of(16) {
             return Err(TrackerError::InvalidMaskHead(
                 "channels must be a multiple of 16 in 16..=192",
@@ -223,6 +251,11 @@ impl MaskEmbedSpec {
         if b == 0 || b > MASK_HEAD_MAX_BLOCKS {
             return Err(TrackerError::InvalidMaskHead(
                 "num_blocks must be in 1..=16",
+            ));
+        }
+        if e != 1 && (e < 4 || e > MASK_HEAD_MAX_EXPERTS || !e.is_multiple_of(4)) {
+            return Err(TrackerError::InvalidMaskHead(
+                "num_experts must be 1 or a multiple of 4 in 4..=16",
             ));
         }
         if self.eye_score_thr_q16 == 0 {
@@ -238,13 +271,16 @@ impl MaskEmbedSpec {
     /// Layout: `buf_a[256*C] + buf_b[256*C] + pad[18*18*C] + w_stage[max_layer_w]`.
     pub const fn scratch_len(&self) -> usize {
         let c = self.channels as usize;
+        let e = self.num_experts as usize;
         let feat = MASK_CELLS * c;
         let pad = (MASK_SIDE + 2) * (MASK_SIDE + 2) * c;
         let max_w1 = c * c;
         let max_w2 = EMBED_DIM * c;
         let max_w3 = MASK_HEAD_STEM_CIN * c;
+        let max_w4 = e * c;
         let m12 = if max_w1 > max_w2 { max_w1 } else { max_w2 };
-        let w_stage = if m12 > max_w3 { m12 } else { max_w3 };
+        let m123 = if m12 > max_w3 { m12 } else { max_w3 };
+        let w_stage = if m123 > max_w4 { m123 } else { max_w4 };
         feat * 2 + pad + w_stage
     }
 
@@ -253,6 +289,7 @@ impl MaskEmbedSpec {
         self.validate()?;
         let c = self.channels as usize;
         let b = self.num_blocks as usize;
+        let e = self.num_experts as usize;
         let layer_bytes = |w_len: usize, c_out: usize| -> Option<usize> {
             let rq = c_out.checked_mul(12)?; // bias_i32 + mult_i32 + shift_i32
             align8(w_len)?.checked_add(align8(rq)?)
@@ -265,24 +302,32 @@ impl MaskEmbedSpec {
                     .ok_or(TrackerError::InvalidMaskHead("stem size overflow"))?,
             )
             .ok_or(TrackerError::InvalidMaskHead("container overflow"))?;
-        // B blocks: DW3x3(C) + PW1x1(C -> C)
+        // Optional conditional top-1 router: U5a(D=C, K=E) + bias_i32[E]
+        if e > 1 {
+            let rtr_b = align8(e * c)
+                .and_then(|w| w.checked_add(align8(e * 4)?))
+                .ok_or(TrackerError::InvalidMaskHead("router bytes overflow"))?;
+            total = total
+                .checked_add(rtr_b)
+                .ok_or(TrackerError::InvalidMaskHead("container overflow"))?;
+        }
+        // `E` expert trunks, each: `B` x (DW3x3(C) + PW1x1(C -> C)) + mask head K1a(K=C, N=4)
         let dw_b = layer_bytes(9 * c, c).ok_or(TrackerError::InvalidMaskHead("dw overflow"))?;
         let pw_b = layer_bytes(c * c, c).ok_or(TrackerError::InvalidMaskHead("pw overflow"))?;
-        let blk_b = dw_b
+        let msk_b = layer_bytes(c * MASK_HEAD_OUT_CH, MASK_HEAD_OUT_CH)
+            .ok_or(TrackerError::InvalidMaskHead("mask head overflow"))?;
+        let one_exp = dw_b
             .checked_add(pw_b)
             .and_then(|v| v.checked_mul(b))
-            .ok_or(TrackerError::InvalidMaskHead("block bytes overflow"))?;
+            .and_then(|v| v.checked_add(msk_b))
+            .ok_or(TrackerError::InvalidMaskHead("expert bytes overflow"))?;
+        let all_exp = one_exp
+            .checked_mul(e)
+            .ok_or(TrackerError::InvalidMaskHead("all-experts bytes overflow"))?;
         total = total
-            .checked_add(blk_b)
+            .checked_add(all_exp)
             .ok_or(TrackerError::InvalidMaskHead("container overflow"))?;
-        // Mask head: K1a(K=C, N=4)
-        total = total
-            .checked_add(
-                layer_bytes(c * MASK_HEAD_OUT_CH, MASK_HEAD_OUT_CH)
-                    .ok_or(TrackerError::InvalidMaskHead("mask head overflow"))?,
-            )
-            .ok_or(TrackerError::InvalidMaskHead("container overflow"))?;
-        // Re-ID embedding head: U5a GEMV(D=C, K=EMBED_DIM) + bias_i32[EMBED_DIM]
+        // Shared-space re-ID embedding head: U5a GEMV(D=C, K=EMBED_DIM) + bias_i32[EMBED_DIM]
         let emb_b = align8(EMBED_DIM * c)
             .and_then(|w| w.checked_add(align8(EMBED_DIM * 4)?))
             .ok_or(TrackerError::InvalidMaskHead("embed head overflow"))?;
@@ -291,16 +336,18 @@ impl MaskEmbedSpec {
             .ok_or(TrackerError::InvalidMaskHead("container overflow"))
     }
 
-    /// Exact active INT8 MACs per ROI forward pass.
+    /// Exact active INT8 MACs per ROI forward pass (only 1 routed expert executes when `E > 1`).
     pub const fn active_macs(&self) -> u64 {
         let m = MASK_CELLS as u64;
         let c = self.channels as u64;
         let b = self.num_blocks as u64;
+        let e = self.num_experts as u64;
         let stem = m * (MASK_HEAD_STEM_CIN as u64) * c;
+        let router = if e > 1 { c * e } else { 0 };
         let blocks = b * (m * c * 9 + m * c * c);
         let mask = m * c * (MASK_HEAD_OUT_CH as u64);
         let embed = c * (EMBED_DIM as u64);
-        stem + blocks + mask + embed
+        stem + router + blocks + mask + embed
     }
 
     /// Conservative Cortex-A7 `a7_strict_64b` integer cycle estimate per ROI forward pass.
@@ -308,7 +355,13 @@ impl MaskEmbedSpec {
         let m = MASK_CELLS as u64;
         let c = self.channels as u64;
         let b = self.num_blocks as u64;
+        let e = self.num_experts as u64;
         let stem_cyc = ceil_mcyc(m * (MASK_HEAD_STEM_CIN as u64) * c, MCYC_PW_I8);
+        let router_cyc = if e > 1 {
+            m * c * 2 + ceil_mcyc(c * e, MCYC_GEMV_I8) + 128
+        } else {
+            0
+        };
         let dw_cyc = ceil_mcyc(m * c * 9, MCYC_DW3_S1);
         let pw_cyc = ceil_mcyc(m * c * c, MCYC_PW_I8);
         let nonmac_blk = m * c * 3; // pad + ReLU + residual add
@@ -316,6 +369,7 @@ impl MaskEmbedSpec {
         let pool_emb_cyc = m * c * 2 + ceil_mcyc(c * (EMBED_DIM as u64), MCYC_GEMV_I8) + 256;
         CYC_ROI_32X32_EXTRACT
             .saturating_add(stem_cyc)
+            .saturating_add(router_cyc)
             .saturating_add(b.saturating_mul(dw_cyc + pw_cyc + nonmac_blk))
             .saturating_add(mask_cyc)
             .saturating_add(pool_emb_cyc)
@@ -343,14 +397,32 @@ pub struct MaskEmbedHead<'a> {
     crc32: u32,
     sram_bytes: usize,
     stem: LayerSlice,
+    router_w_off: usize,
+    router_b_off: usize,
+    /// Byte stride between consecutive experts (`0` when `num_experts == 1`).
+    expert_stride: usize,
+    /// Expert-0 block slices; expert `e` sits at `offset + e * expert_stride`.
     blocks: [(LayerSlice, LayerSlice); MASK_HEAD_MAX_BLOCKS],
+    /// Expert-0 mask-output slice; expert `e` sits at `offset + e * expert_stride`.
     mask_out: LayerSlice,
     embed_w_off: usize,
     embed_b_off: usize,
 }
 
+impl LayerSlice {
+    #[inline]
+    const fn shifted(self, delta: usize) -> Self {
+        Self {
+            w_off: self.w_off + delta,
+            w_len: self.w_len,
+            rq_off: self.rq_off + delta,
+            c_out: self.c_out,
+        }
+    }
+}
+
 /// Encodes a deterministic, valid `GRMK v1` container header and updates its IEEE 802.3
-/// CRC-32 in-place (zero heap; caller fills layer payload bytes before calling `finalize_grmk_container`).
+/// CRC-32 in-place (zero heap; caller fills layer payload bytes before calling).
 pub fn write_grmk_header_and_crc(buf: &mut [u8], spec: MaskEmbedSpec) -> Result<u32, TrackerError> {
     spec.validate()?;
     let total = spec.container_bytes()?;
@@ -369,11 +441,14 @@ pub fn write_grmk_header_and_crc(buf: &mut [u8], spec: MaskEmbedSpec) -> Result<
             budget: MASK_HEAD_MAX_SRAM_BYTES,
         });
     }
-    let flags = if spec.residual {
+    let mut flags = if spec.residual {
         MASK_HEAD_FLAG_RESIDUAL
     } else {
         0
     };
+    if spec.num_experts > 1 {
+        flags |= MASK_HEAD_FLAG_MOE;
+    }
     buf[0..4].copy_from_slice(&MASK_HEAD_MAGIC);
     buf[4..6].copy_from_slice(&MASK_HEAD_VERSION.to_le_bytes());
     buf[6..8].copy_from_slice(&flags.to_le_bytes());
@@ -385,7 +460,12 @@ pub fn write_grmk_header_and_crc(buf: &mut [u8], spec: MaskEmbedSpec) -> Result<
     buf[16..20].copy_from_slice(&(total as u32).to_le_bytes());
     buf[20..24].copy_from_slice(&(sram as u32).to_le_bytes());
     buf[24..26].copy_from_slice(&spec.eye_score_thr_q16.to_le_bytes());
-    buf[26..32].fill(0);
+    buf[26] = if spec.num_experts > 1 {
+        spec.num_experts
+    } else {
+        0
+    };
+    buf[27..32].fill(0);
     let crc = compute_afnn_crc32(buf);
     buf[12..16].copy_from_slice(&crc.to_le_bytes());
     Ok(crc)
@@ -417,7 +497,7 @@ impl<'a> MaskEmbedHead<'a> {
             return Err(TrackerError::UnsupportedMaskHeadVersion(ver));
         }
         let flags = rd_u16(raw, 6)?;
-        if flags & !MASK_HEAD_FLAG_RESIDUAL != 0 {
+        if flags & !(MASK_HEAD_FLAG_RESIDUAL | MASK_HEAD_FLAG_MOE) != 0 {
             return Err(TrackerError::InvalidMaskHead("unknown header flag bits"));
         }
         let channels = raw[8];
@@ -445,15 +525,33 @@ impl<'a> MaskEmbedHead<'a> {
                 "container byte length must be 8-byte aligned",
             ));
         }
-        if raw[26..32].iter().any(|&b| b != 0) {
-            return Err(TrackerError::InvalidMaskHead(
-                "reserved header bytes must be zero",
-            ));
-        }
+        let is_moe = (flags & MASK_HEAD_FLAG_MOE) != 0;
+        let num_experts = if is_moe {
+            let e = raw[26];
+            if e <= 1 {
+                return Err(TrackerError::InvalidMaskHead(
+                    "MASK_HEAD_FLAG_MOE requires num_experts >= 4",
+                ));
+            }
+            if raw[27..32].iter().any(|&b| b != 0) {
+                return Err(TrackerError::InvalidMaskHead(
+                    "reserved header bytes must be zero",
+                ));
+            }
+            e
+        } else {
+            if raw[26..32].iter().any(|&b| b != 0) {
+                return Err(TrackerError::InvalidMaskHead(
+                    "reserved header bytes must be zero",
+                ));
+            }
+            1
+        };
         let eye_score_thr_q16 = rd_u16(raw, 24)?;
         let spec = MaskEmbedSpec {
             channels,
             num_blocks,
+            num_experts,
             residual: (flags & MASK_HEAD_FLAG_RESIDUAL) != 0,
             eye_score_thr_q16,
         };
@@ -549,9 +647,51 @@ impl<'a> MaskEmbedHead<'a> {
             })
         };
 
+        let check_gemv = |cur: &mut usize,
+                          k_out: usize,
+                          fan_in: usize|
+         -> Result<(usize, usize), TrackerError> {
+            let w_off = *cur;
+            let w_len = k_out * fan_in;
+            let w_pad = align8(w_len).ok_or(TrackerError::InvalidMaskHead("align overflow"))?;
+            for &wb in &raw[w_off..w_off + w_len] {
+                let v = wb as i8;
+                if !(Q7_SYM_MIN..=Q7_SYM_MAX).contains(&v) {
+                    return Err(TrackerError::InvalidMaskHead(
+                        "embed weight -128 forbidden in symmetric s8 kernel",
+                    ));
+                }
+            }
+            if raw[w_off + w_len..w_off + w_pad].iter().any(|&x| x != 0) {
+                return Err(TrackerError::InvalidMaskHead("non-zero embed weight pad"));
+            }
+            let b_off = w_off + w_pad;
+            let b_len = k_out * 4;
+            let b_pad = align8(b_len).ok_or(TrackerError::InvalidMaskHead("align overflow"))?;
+            let worst = 128i64 * i64::from(Q7_SYM_MAX) * (fan_in as i64);
+            for k in 0..k_out {
+                let bias = rd_i32_fast(raw, b_off + k * 4);
+                if i64::from(bias).abs().saturating_add(worst) > i64::from(i32::MAX) {
+                    return Err(TrackerError::InvalidMaskHead("embed accumulator overflow"));
+                }
+            }
+            if raw[b_off + b_len..b_off + b_pad].iter().any(|&x| x != 0) {
+                return Err(TrackerError::InvalidMaskHead("non-zero embed bias pad"));
+            }
+            *cur = b_off + b_pad;
+            Ok((w_off, b_off))
+        };
+
         let c = spec.channels as usize;
         let b = spec.num_blocks as usize;
+        let e = spec.num_experts as usize;
         let stem = check_conv(&mut cursor, MASK_HEAD_STEM_CIN * c, c, MASK_HEAD_STEM_CIN)?;
+        let (router_w_off, router_b_off) = if e > 1 {
+            check_gemv(&mut cursor, e, c)?
+        } else {
+            (0, 0)
+        };
+        let exp0_start = cursor;
         let empty_ls = LayerSlice {
             w_off: 0,
             w_len: 0,
@@ -565,41 +705,20 @@ impl<'a> MaskEmbedHead<'a> {
             *slot = (dw, pw);
         }
         let mask_out = check_conv(&mut cursor, c * MASK_HEAD_OUT_CH, MASK_HEAD_OUT_CH, c)?;
-
-        let embed_w_off = cursor;
-        let ew_len = EMBED_DIM * c;
-        let ew_pad = align8(ew_len).ok_or(TrackerError::InvalidMaskHead("align overflow"))?;
-        for &wb in &raw[embed_w_off..embed_w_off + ew_len] {
-            let v = wb as i8;
-            if !(Q7_SYM_MIN..=Q7_SYM_MAX).contains(&v) {
-                return Err(TrackerError::InvalidMaskHead(
-                    "embed weight -128 forbidden in symmetric s8 kernel",
-                ));
+        let one_exp_stride = cursor - exp0_start;
+        // Fail-closed validate all remaining experts `1..E` at parse time.
+        for _ in 1..e {
+            let ei_start = cursor;
+            for _ in 0..b {
+                let _ = check_conv(&mut cursor, 9 * c, c, 9)?;
+                let _ = check_conv(&mut cursor, c * c, c, c)?;
             }
+            let _ = check_conv(&mut cursor, c * MASK_HEAD_OUT_CH, MASK_HEAD_OUT_CH, c)?;
+            debug_assert_eq!(cursor - ei_start, one_exp_stride);
         }
-        if raw[embed_w_off + ew_len..embed_w_off + ew_pad]
-            .iter()
-            .any(|&x| x != 0)
-        {
-            return Err(TrackerError::InvalidMaskHead("non-zero embed weight pad"));
-        }
-        let embed_b_off = embed_w_off + ew_pad;
-        let eb_len = EMBED_DIM * 4;
-        let eb_pad = align8(eb_len).ok_or(TrackerError::InvalidMaskHead("align overflow"))?;
-        let worst_emb = 128i64 * i64::from(Q7_SYM_MAX) * (c as i64);
-        for k in 0..EMBED_DIM {
-            let bias = rd_i32_fast(raw, embed_b_off + k * 4);
-            if i64::from(bias).abs().saturating_add(worst_emb) > i64::from(i32::MAX) {
-                return Err(TrackerError::InvalidMaskHead("embed accumulator overflow"));
-            }
-        }
-        if raw[embed_b_off + eb_len..embed_b_off + eb_pad]
-            .iter()
-            .any(|&x| x != 0)
-        {
-            return Err(TrackerError::InvalidMaskHead("non-zero embed bias pad"));
-        }
-        debug_assert_eq!(embed_b_off + eb_pad, raw.len());
+        let expert_stride = if e > 1 { one_exp_stride } else { 0 };
+        let (embed_w_off, embed_b_off) = check_gemv(&mut cursor, EMBED_DIM, c)?;
+        debug_assert_eq!(cursor, raw.len());
 
         Ok(Self {
             raw,
@@ -607,6 +726,80 @@ impl<'a> MaskEmbedHead<'a> {
             crc32: expected_crc,
             sram_bytes: effective_sram,
             stem,
+            router_w_off,
+            router_b_off,
+            expert_stride,
+            blocks,
+            mask_out,
+            embed_w_off,
+            embed_b_off,
+        })
+    }
+}
+
+/// Pre-validated, immutably owned `GRMK v1` container (`alloc` / `std`) that verifies magic,
+/// version, SRAM budget, CRC-32, `zp = 0`, `-128`-free weights, and bias overflow headroom once
+/// at load time and borrows [`MaskEmbedHead`] in `O(1)` without re-hashing on every frame.
+#[cfg(feature = "alloc")]
+#[derive(Debug, Clone)]
+pub struct OwnedMaskEmbedHead {
+    raw: alloc::sync::Arc<[u8]>,
+    spec: MaskEmbedSpec,
+    crc32: u32,
+    sram_bytes: usize,
+    stem: LayerSlice,
+    router_w_off: usize,
+    router_b_off: usize,
+    expert_stride: usize,
+    blocks: [(LayerSlice, LayerSlice); MASK_HEAD_MAX_BLOCKS],
+    mask_out: LayerSlice,
+    embed_w_off: usize,
+    embed_b_off: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl OwnedMaskEmbedHead {
+    /// Validates and takes shared immutable ownership of a `GRMK v1` container.
+    pub fn from_bytes(
+        raw: alloc::vec::Vec<u8>,
+        sram_budget_bytes: usize,
+    ) -> Result<Self, TrackerError> {
+        let arc: alloc::sync::Arc<[u8]> = alloc::sync::Arc::from(raw);
+        let h = MaskEmbedHead::from_bytes(&arc, sram_budget_bytes)?;
+        let (
+            spec,
+            crc32,
+            sram_bytes,
+            stem,
+            router_w_off,
+            router_b_off,
+            expert_stride,
+            blocks,
+            mask_out,
+            embed_w_off,
+            embed_b_off,
+        ) = (
+            h.spec,
+            h.crc32,
+            h.sram_bytes,
+            h.stem,
+            h.router_w_off,
+            h.router_b_off,
+            h.expert_stride,
+            h.blocks,
+            h.mask_out,
+            h.embed_w_off,
+            h.embed_b_off,
+        );
+        Ok(Self {
+            raw: arc,
+            spec,
+            crc32,
+            sram_bytes,
+            stem,
+            router_w_off,
+            router_b_off,
+            expert_stride,
             blocks,
             mask_out,
             embed_w_off,
@@ -614,6 +807,28 @@ impl<'a> MaskEmbedHead<'a> {
         })
     }
 
+    /// Borrows a zero-cost [`MaskEmbedHead`] view into the pre-validated immutable container.
+    #[inline]
+    #[must_use]
+    pub fn as_head(&self) -> MaskEmbedHead<'_> {
+        MaskEmbedHead {
+            raw: &self.raw,
+            spec: self.spec,
+            crc32: self.crc32,
+            sram_bytes: self.sram_bytes,
+            stem: self.stem,
+            router_w_off: self.router_w_off,
+            router_b_off: self.router_b_off,
+            expert_stride: self.expert_stride,
+            blocks: self.blocks,
+            mask_out: self.mask_out,
+            embed_w_off: self.embed_w_off,
+            embed_b_off: self.embed_b_off,
+        }
+    }
+}
+
+impl<'a> MaskEmbedHead<'a> {
     #[inline]
     pub const fn spec(&self) -> MaskEmbedSpec {
         self.spec
@@ -750,10 +965,57 @@ impl<'a> MaskEmbedHead<'a> {
             relu_sym_s8(buf_a);
         }
 
+        // 1b. Optional conditional top-1 expert routing via ARMv7 NEON `U5a` (`0` LSB exact).
+        let exp_delta = if self.spec.num_experts > 1 {
+            let e = self.spec.num_experts as usize;
+            let mut rtr_sum = [0i32; MASK_HEAD_MAX_CHANNELS];
+            for i in 0..MASK_CELLS {
+                let row = &buf_a[i * c..(i + 1) * c];
+                for ch in 0..c {
+                    // `buf_a` is post-ReLU in `0..=127` -> `sum <= 32,512`, exact `(sum + 128) >> 8`.
+                    rtr_sum[ch] += i32::from(row[ch]);
+                }
+            }
+            let mut rtr_feat = [0i8; MASK_HEAD_MAX_CHANNELS];
+            for ch in 0..c {
+                rtr_feat[ch] = ((rtr_sum[ch] + (MASK_CELLS as i32 / 2)) >> 8).clamp(0, 127) as i8;
+            }
+            let rw_len = e * c;
+            for (d, &s) in w_stage[..rw_len]
+                .iter_mut()
+                .zip(self.raw[self.router_w_off..self.router_w_off + rw_len].iter())
+            {
+                *d = s as i8;
+            }
+            let mut rtr_bias = [0i32; MASK_HEAD_MAX_EXPERTS];
+            for (k, slot) in rtr_bias.iter_mut().enumerate().take(e) {
+                *slot = rd_i32_fast(self.raw, self.router_b_off + k * 4);
+            }
+            let mut rtr_logits = [0i32; MASK_HEAD_MAX_EXPERTS];
+            let top2 = u5a_moe_router_s8(
+                &rtr_feat[..c],
+                &w_stage[..rw_len],
+                &rtr_bias[..e],
+                &mut rtr_logits[..e],
+                MoeRouterCfg {
+                    d: c,
+                    k_exp: e,
+                    prev_expert: 0,
+                    hyst_margin: 0,
+                },
+            )?;
+            let best_e = (top2[0] as usize).min(e - 1);
+            best_e * self.expert_stride
+        } else {
+            0
+        };
+
         // 2. `B` x (ZeroPad1 -> K2a DW3x3 + ReLU -> K1a PW1x1 + Residual + ReLU).
         let pw_pad_w = MASK_SIDE + 2;
         for blk_idx in 0..(self.spec.num_blocks as usize) {
-            let (dw_ls, pw_ls) = self.blocks[blk_idx];
+            let (dw_ls0, pw_ls0) = self.blocks[blk_idx];
+            let dw_ls = dw_ls0.shifted(exp_delta);
+            let pw_ls = pw_ls0.shifted(exp_delta);
             zero_pad_16x16(buf_a, pad_buf, c);
             let (dw_w, dw_rq) = self.load_layer(dw_ls, w_stage, &mut bias, &mut mult, &mut shift);
             k2a_dw3x3_s8(
@@ -801,8 +1063,13 @@ impl<'a> MaskEmbedHead<'a> {
         // 3. Spatial 16x16x4 dual-mask + bilateral eye-keypoint head via K1a.
         let mut head_logits = [0i8; MASK_CELLS * MASK_HEAD_OUT_CH];
         {
-            let (mw, mrq) =
-                self.load_layer(self.mask_out, w_stage, &mut bias, &mut mult, &mut shift);
+            let (mw, mrq) = self.load_layer(
+                self.mask_out.shifted(exp_delta),
+                w_stage,
+                &mut bias,
+                &mut mult,
+                &mut shift,
+            );
             k1a_pw_q7x8(
                 buf_a,
                 mw,
@@ -2390,15 +2657,21 @@ pub fn refine_roi_classical(
         cos - mean_sad * 180
     };
 
+    let center_score = score_cand(predicted_roi);
     let mut best_rect = predicted_roi;
-    let mut best_score = i32::MIN;
+    let mut best_score = center_score;
     for gy in -2i32..=2 {
         for gx in -2i32..=2 {
+            if gx == 0 && gy == 0 {
+                continue;
+            }
             let cx = i32::from(c0.x_q16) + gx * step_x;
             let cy = i32::from(c0.y_q16) + gy * step_y;
             let cand = RectQ16::from_center_size_clamped(cx, cy, w, h, 4);
-            // Mild center motion prior breaks ties cleanly on flat textures.
-            let motion_pen = (gx * gx + gy * gy) * 180;
+            // Require a genuine perceptual improvement (>~6 LSB SAD above photon/read noise) to
+            // displace `predicted_roi`, eliminating stationary random-walk drift on dim/flat/low-
+            // contrast scenes while still locking cleanly onto walking & reframed subjects.
+            let motion_pen = 1_080 + (gx * gx + gy * gy) * 320;
             let sc = score_cand(cand) - motion_pen;
             if sc > best_score {
                 best_score = sc;
@@ -2419,7 +2692,7 @@ pub fn refine_roi_classical(
             h,
             4,
         );
-        let sc = score_cand(cand) - 90;
+        let sc = score_cand(cand) - 620;
         if sc > best_score {
             best_score = sc;
             best_rect = cand;
@@ -2437,8 +2710,8 @@ pub fn refine_roi_classical(
                 sh,
                 4,
             );
-            // Require clear improvement to change scale (prevents breathing jitter).
-            let sc = score_cand(cand) - 420;
+            // Require clear improvement to change scale (prevents breathing & drift jitter).
+            let sc = score_cand(cand) - 1_280;
             if sc > best_score {
                 best_score = sc;
                 best_rect = cand;
@@ -2687,6 +2960,8 @@ fn detect_attached_torso(
 pub struct ClassicalMaskBackend<'a> {
     person_head: Option<(ValidatedWeights<'a>, &'a mut PersonHeadArena, DecodeConfig)>,
     mask_head: Option<(MaskEmbedHead<'a>, &'a mut [i8])>,
+    /// Optional native-resolution causal ISP AF-ROI crop `(crop_roi, crop_frame)`.
+    roi_crop: Option<(RectQ16, FrameView<'a>)>,
     enable_eye_refinement: bool,
     enable_classical_portrait_detect: bool,
 }
@@ -2703,9 +2978,21 @@ impl<'a> ClassicalMaskBackend<'a> {
         Self {
             person_head: None,
             mask_head: None,
+            roi_crop: None,
             enable_eye_refinement: true,
             enable_classical_portrait_detect: true,
         }
+    }
+
+    /// Attaches an optional higher-resolution causal ISP AF-ROI crop covering `crop_roi` (e.g. a
+    /// dedicated `32×32` hardware AF window readout alongside a `32×24` global live-view thumb).
+    /// When `extract_mask_and_embed` requests an ROI contained in or tightly aligned with
+    /// `crop_roi`, sampling runs directly on `crop_frame` and preserves full-frame `roi` bounds.
+    pub const fn with_roi_crop(mut self, crop_roi: RectQ16, crop_frame: FrameView<'a>) -> Self {
+        if crop_roi.is_valid() {
+            self.roi_crop = Some((crop_roi, crop_frame));
+        }
+        self
     }
 
     /// Attaches validated INT8 `PersonHead-Nano` weights and caller-owned arena (zero heap).
@@ -2844,14 +3131,45 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
         if !roi.is_valid() {
             return Err(TrackerError::InvalidRect("mask extraction ROI is empty"));
         }
+        // Resolve sub-ROI inside the dedicated causal ISP AF-ROI crop when aligned (`IoU >= 0.75`
+        // or fully enclosed inside `crop_roi`), mapping returned mask/box/eyes back to full-frame.
+        let (eff_frame, eff_roi): (&FrameView<'_>, RectQ16) =
+            if let Some((crop_roi, ref crop_view)) = self.roi_crop {
+                if let Some(sub) = map_roi_into_crop(roi, crop_roi) {
+                    (crop_view, sub)
+                } else {
+                    (frame, roi)
+                }
+            } else {
+                (frame, roi)
+            };
+        let used_sub_crop = !core::ptr::eq(eff_frame, frame);
         if let Some((head, scratch)) = self.mask_head.as_mut() {
-            return head.infer(frame, roi, prior, scratch, out);
+            let mut w = head.infer(eff_frame, eff_roi, prior, scratch, out)?;
+            if eff_roi != roi || used_sub_crop {
+                remap_mask_output_roi(out, roi);
+            }
+            if used_sub_crop && out.template.valid {
+                // Keep GRMK v1's learned neural `embed_q7` + high-res crop `mask`, while syncing
+                // coarse `4×4` spatial localization cells to `frame` so `refine_roi(frame, ...)`
+                // compares in the exact same spatial/radiometric domain (billing the full
+                // `32×32` frame extraction + cell/template pass).
+                sync_template_spatial_to_frame(frame, roi, &out.mask, &mut out.template, false);
+                w.cycles_est = w.cycles_est.saturating_add(CYC_ROI_32X32_EXTRACT);
+            }
+            return Ok(w);
         }
 
-        let patch = extract_roi_patch32(frame, roi);
+        let patch = extract_roi_patch32(eff_frame, eff_roi);
         let cs = summarize_cells16(&patch);
-        let (mask, occluded_frac_q8) = build_classical_dual_mask(roi, &cs, kind, prior);
-        let template = build_template_from_mask(&patch, &cs, &mask);
+        let (mut mask, occluded_frac_q8) = build_classical_dual_mask(roi, &cs, kind, prior);
+        mask.roi = roi;
+        let mut template = build_template_from_mask(&patch, &cs, &mask);
+        let mut extra_sync_cycles = 0u64;
+        if used_sub_crop && template.valid {
+            sync_template_spatial_to_frame(frame, roi, &mask, &mut template, true);
+            extra_sync_cycles = CYC_ROI_32X32_EXTRACT;
+        }
         let (left_eye, right_eye) =
             if self.enable_eye_refinement && matches!(kind, TargetKind::Face | TargetKind::Head) {
                 detect_eyes_in_face_patch(roi, &patch, &mask.obstacle_ignore)
@@ -2869,8 +3187,32 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
         };
         Ok(BackendWork {
             active_macs: 0,
-            cycles_est: CYC_ROI_32X32_EXTRACT + CYC_CLASSICAL_MASK_EMBED,
+            cycles_est: (CYC_ROI_32X32_EXTRACT + CYC_CLASSICAL_MASK_EMBED)
+                .saturating_add(extra_sync_cycles),
         })
+    }
+
+    fn refine_roi(
+        &mut self,
+        frame: &FrameView<'_>,
+        predicted_roi: RectQ16,
+        template: &AppearanceTemplate,
+    ) -> Result<(Option<(RectQ16, i16)>, BackendWork), TrackerError> {
+        // When `self.mask_head` is attached, `template.embed_q7` lives in the learned `GRMK v1`
+        // neural re-ID space rather than the hand-crafted classical space, so spatial refinement
+        // scores strictly on obstacle-excluded 4x4 YCbCr patch SAD; both paths enforce a
+        // noise-immune shift/scale hysteresis margin so coarse/noisy/defocused frames never drift
+        // off a stationary or gyro-stabilized target while genuine lateral motion tracks smoothly.
+        if self.mask_head.is_some() || self.roi_crop.is_some() {
+            Ok(refine_roi_spatial_anchored(
+                frame,
+                predicted_roi,
+                template,
+                self.mask_head.is_none(),
+            ))
+        } else {
+            Ok(refine_roi_classical(frame, predicted_roi, template))
+        }
     }
 
     fn sram_bytes(&self) -> u32 {
@@ -2918,4 +3260,245 @@ fn letterbox_frame_view_to_ycbcr_i8(
         }
     }
     Ok(lb)
+}
+
+/// Maps full-frame `roi` into local `Q16` coordinates of `crop_roi` when `roi` is contained in
+/// `crop_roi` (`>= 96.9%` overlap) or closely aligned (`IoU >= 0.75`), using exact 64-bit integer
+/// arithmetic (`0` FP, bit-exact across x86-64 and ARMv7).
+fn map_roi_into_crop(roi: RectQ16, crop_roi: RectQ16) -> Option<RectQ16> {
+    if !roi.is_valid() || !crop_roi.is_valid() {
+        return None;
+    }
+    if roi == crop_roi {
+        return Some(RectQ16::FULL);
+    }
+    let contained = roi.overlap_fraction_q16(crop_roi) >= 63_500;
+    let aligned = roi.iou_q16(crop_roi) >= 49_152;
+    if !contained && !aligned {
+        return None;
+    }
+    let inter = roi.intersect(crop_roi)?;
+    let cw = u64::from(crop_roi.width_q16().max(1));
+    let ch = u64::from(crop_roi.height_q16().max(1));
+    let q = u64::from(Q16_ONE);
+    let sx0 = ((u64::from(inter.x0_q16 - crop_roi.x0_q16) * q + cw / 2) / cw).min(q - 1) as u16;
+    let sy0 = ((u64::from(inter.y0_q16 - crop_roi.y0_q16) * q + ch / 2) / ch).min(q - 1) as u16;
+    let sx1 = ((u64::from(inter.x1_q16 - crop_roi.x0_q16) * q + cw / 2) / cw)
+        .max(u64::from(sx0) + 1)
+        .min(q) as u16;
+    let sy1 = ((u64::from(inter.y1_q16 - crop_roi.y0_q16) * q + ch / 2) / ch)
+        .max(u64::from(sy0) + 1)
+        .min(q) as u16;
+    RectQ16::new(sx0, sy0, sx1, sy1).ok()
+}
+
+/// Remaps local `crop_view`-relative coordinates in `MaskEmbedOutput` back onto full-frame `roi`
+/// using exact 64-bit integer arithmetic (`0` FP).
+fn remap_mask_output_roi(out: &mut MaskEmbedOutput, roi: RectQ16) {
+    let local = out.mask.roi;
+    out.mask.roi = roi;
+    out.tight_box = fit_tight_mask_box(&out.mask);
+    if !local.is_valid() {
+        return;
+    }
+    let lw = u64::from(local.width_q16().max(1));
+    let lh = u64::from(local.height_q16().max(1));
+    let rw = u64::from(roi.width_q16());
+    let rh = u64::from(roi.height_q16());
+    let map_x = |lx: u16| -> u16 {
+        let rel = u64::from(lx.saturating_sub(local.x0_q16)).min(lw);
+        (u64::from(roi.x0_q16) + (rel * rw + lw / 2) / lw).min(u64::from(Q16_ONE)) as u16
+    };
+    let map_y = |ly: u16| -> u16 {
+        let rel = u64::from(ly.saturating_sub(local.y0_q16)).min(lh);
+        (u64::from(roi.y0_q16) + (rel * rh + lh / 2) / lh).min(u64::from(Q16_ONE)) as u16
+    };
+    let map_eye = |ek: EyeKeypoint| -> EyeKeypoint {
+        let cx = map_x(ek.center.x_q16);
+        let cy = map_y(ek.center.y_q16);
+        let bx0 = map_x(ek.bbox.x0_q16).min(Q16_ONE as u16 - 1);
+        let by0 = map_y(ek.bbox.y0_q16).min(Q16_ONE as u16 - 1);
+        let bx1 = map_x(ek.bbox.x1_q16).max(bx0 + 1);
+        let by1 = map_y(ek.bbox.y1_q16).max(by0 + 1);
+        let bbox = RectQ16::new(bx0, by0, bx1, by1).unwrap_or(ek.bbox);
+        EyeKeypoint {
+            side: ek.side,
+            center: PointQ16::new(cx, cy),
+            bbox,
+            score_q16: ek.score_q16,
+        }
+    };
+    out.left_eye = out.left_eye.map(map_eye);
+    out.right_eye = out.right_eye.map(map_eye);
+}
+
+/// Aligns `tpl`'s coarse `4×4` spatial localization statistics (`cell_ycbcr`, `cell_weight_q8`,
+/// `mean_ycbcr`, and — when `sync_classical_embed` is `true` — classical `embed_q7`) to the
+/// full-frame `frame` domain using the high-resolution `mask` extracted from `roi_crop`.
+fn sync_template_spatial_to_frame(
+    frame: &FrameView<'_>,
+    roi: RectQ16,
+    mask: &SubjectMaskGrid,
+    tpl: &mut AppearanceTemplate,
+    sync_classical_embed: bool,
+) {
+    let fpatch = extract_roi_patch32(frame, roi);
+    let fcs = summarize_cells16(&fpatch);
+    let ftpl = build_template_from_mask(&fpatch, &fcs, mask);
+    if !ftpl.valid {
+        return;
+    }
+    tpl.mean_ycbcr = ftpl.mean_ycbcr;
+    tpl.cell_ycbcr = ftpl.cell_ycbcr;
+    tpl.cell_weight_q8 = ftpl.cell_weight_q8;
+    if sync_classical_embed {
+        tpl.orient_hist_q8 = ftpl.orient_hist_q8;
+        tpl.embed_q7 = ftpl.embed_q7;
+    }
+}
+
+/// Zero-FP obstacle-weighted 4x4 YCbCr spatial ROI refiner safe for both learned `GRMK v1`
+/// embeddings (`use_classical_cos == false`) and noisy/defocused viewfinder thumbnails.
+/// Evaluates the same `5×5` candidate search grid as [`refine_roi_classical`] and bills
+/// [`CYC_CLASSICAL_ROI_REFINE`] conservatively.
+fn refine_roi_spatial_anchored(
+    frame: &FrameView<'_>,
+    predicted_roi: RectQ16,
+    template: &AppearanceTemplate,
+    use_classical_cos: bool,
+) -> (Option<(RectQ16, i16)>, BackendWork) {
+    if !predicted_roi.is_valid() || !template.valid {
+        return (
+            None,
+            BackendWork {
+                active_macs: 0,
+                cycles_est: 256,
+            },
+        );
+    }
+
+    let c0 = predicted_roi.center();
+    let w = i32::from(predicted_roi.width_q16().max(4));
+    let h = i32::from(predicted_roi.height_q16().max(4));
+    let step_x = (w * 22 / 100).max(256);
+    let step_y = (h * 22 / 100).max(256);
+
+    let score_cand = |rect: RectQ16| -> (i32, i32) {
+        let rx0 = u32::from(rect.x0_q16);
+        let ry0 = u32::from(rect.y0_q16);
+        let rw = u32::from(rect.width_q16().max(1));
+        let rh = u32::from(rect.height_q16().max(1));
+        let mut sad = 0u64;
+        let mut wsum = 0u64;
+        let mut py = [0i32; 16];
+        let mut pcb = [0i32; 16];
+        let mut pcr = [0i32; 16];
+        let mut my = 0i32;
+        for pr in 0..4u32 {
+            for pc in 0..4u32 {
+                let x_a = (rx0 + (rw * (pc * 4 + 1)) / 16).min(Q16_ONE) as u16;
+                let y_a = (ry0 + (rh * (pr * 4 + 1)) / 16).min(Q16_ONE) as u16;
+                let x_b = (rx0 + (rw * (pc * 4 + 3)) / 16).min(Q16_ONE) as u16;
+                let y_b = (ry0 + (rh * (pr * 4 + 3)) / 16).min(Q16_ONE) as u16;
+                let a = frame.sample_ycbcr_q16(x_a, y_a);
+                let b = frame.sample_ycbcr_q16(x_b, y_b);
+                let avg = [
+                    ((i16::from(a[0]) + i16::from(b[0])) / 2) as i8,
+                    ((i16::from(a[1]) + i16::from(b[1])) / 2) as i8,
+                    ((i16::from(a[2]) + i16::from(b[2])) / 2) as i8,
+                ];
+                let idx = (pr * 4 + pc) as usize;
+                py[idx] = i32::from(avg[0]);
+                pcb[idx] = i32::from(avg[1]);
+                pcr[idx] = i32::from(avg[2]);
+                my += py[idx];
+                let pw = u64::from(template.cell_weight_q8[idx]);
+                if pw >= 24 {
+                    let d = ycbcr_dist(avg, template.cell_ycbcr[idx]).min(160);
+                    sad += pw * u64::from(d);
+                    wsum += pw;
+                } else {
+                    let d = ycbcr_dist(avg, template.mean_ycbcr).min(160);
+                    sad += 16 * u64::from(d);
+                    wsum += 16;
+                }
+            }
+        }
+        let mean_sad = sad.checked_div(wsum).map_or(160, |q| q as i32);
+        let mut sc = 32_767 - mean_sad * 256;
+        if use_classical_cos {
+            my /= 16;
+            let mut raw = [0i32; EMBED_DIM];
+            for i in 0..16 {
+                raw[i] = (py[i] - my) * 2 + py[i] / 2;
+            }
+            for qr in 0..2usize {
+                for qc in 0..2usize {
+                    let q = qr * 2 + qc;
+                    let mut scb = 0i32;
+                    let mut scr = 0i32;
+                    for dr in 0..2 {
+                        for dc in 0..2 {
+                            let p = (qr * 2 + dr) * 4 + (qc * 2 + dc);
+                            scb += pcb[p];
+                            scr += pcr[p];
+                        }
+                    }
+                    raw[16 + q] = (scb / 4) * 3;
+                    raw[20 + q] = (scr / 4) * 3;
+                }
+            }
+            for k in 0..4 {
+                raw[24 + k] = i32::from(template.orient_hist_q8[k]) - 64;
+            }
+            raw[28] = my * 2;
+            raw[29] = (pcb.iter().sum::<i32>() / 16) * 4;
+            raw[30] = (pcr.iter().sum::<i32>() / 16) * 4;
+            if raw.iter().all(|&v| v == 0) {
+                raw[31] = 32;
+            }
+            let emb = l2_normalize_to_q7(&raw);
+            let cos = i32::from(cosine_similarity_q7_q15(&template.embed_q7, &emb));
+            sc += cos / 4;
+        }
+        (sc, mean_sad)
+    };
+
+    let (center_sc, center_sad) = score_cand(predicted_roi);
+    // If `predicted_roi` already tightly matches the locked subject (`center_sad <= 28`), only allow
+    // movement if a shifted window improves strongly (eliminates jitter on stationary/dim scenes).
+    let shift_hyst: i32 = if center_sad <= 28 { 4_200 } else { 2_800 };
+    let mut best_rect = predicted_roi;
+    let mut best_sc = center_sc;
+    let mut best_sad = center_sad;
+
+    for gy in -2i32..=2 {
+        for gx in -2i32..=2 {
+            if gx == 0 && gy == 0 {
+                continue;
+            }
+            let cx = i32::from(c0.x_q16) + gx * step_x;
+            let cy = i32::from(c0.y_q16) + gy * step_y;
+            let cand = RectQ16::from_center_size_clamped(cx, cy, w, h, 4);
+            let dist_pen = shift_hyst + (gx * gx + gy * gy) * 640;
+            let (raw_sc, sad) = score_cand(cand);
+            let eff_sc = raw_sc - dist_pen;
+            // Also require the shifted patch itself to resemble the subject (`sad <= 56`) so a
+            // partial/total occluder never kicks the box onto an unrelated background region.
+            if eff_sc > best_sc && sad <= 56 {
+                best_sc = eff_sc;
+                best_rect = cand;
+                best_sad = sad;
+            }
+        }
+    }
+
+    let sim_q15 = (32_767 - best_sad * 256).clamp(-32_768, 32_767) as i16;
+    (
+        Some((best_rect, sim_q15)),
+        BackendWork {
+            active_macs: 0,
+            cycles_est: CYC_CLASSICAL_ROI_REFINE,
+        },
+    )
 }

@@ -41,6 +41,8 @@ pub const MAX_CROSS_ZONE_ANCHORS: usize = 4;
 pub const THUMB_W: usize = 32;
 /// Height of the causal defocused/noisy live-view RGB thumbnail (`px`).
 pub const THUMB_H: usize = 24;
+/// Side length of the causal defocused/noisy ISP AF-ROI RGB8 crop (`32×32 px`).
+pub const ROI_CROP_SIDE: usize = 32;
 /// Exact SI conversion from milliwatt-hours to millijoules (`1 mWh = 3.6 J = 3,600 mJ`).
 pub const MWH_TO_MJ: f64 = 3_600.0;
 /// Standard CIPA DC-002 inter-shot live-view cycle duration (`s`).

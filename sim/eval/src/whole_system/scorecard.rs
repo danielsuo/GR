@@ -1,12 +1,16 @@
 //! Plain-English per-100-photos Shooter & Battery Scorecard, gap decomposition,
 //! deterministic JSON report, and acronym-free Markdown renderer.
 
+use super::cooperative::{GrmkWeightReceipt, Stop18kReceipt};
 use super::runner::{ArmDescriptor, WholeSystemTrialOutcome};
 use super::scenes::LoadedSceneBank;
 use super::{
-    ScenarioFamily, ShootingMode, WholeSystemConfig, ARM_KINEMATIC_ORACLE, ARM_ORACLE_MASK_16X16,
-    ARM_ORACLE_MASK_4X4, ARM_ORACLE_MASK_8X8, ARM_STOCK_STYLE, ARM_UPGRADED_DA1BBD41,
-    WHOLE_SYSTEM_SCHEMA_VERSION,
+    ScenarioFamily, ShootingMode, WholeSystemConfig, ARM_COOP_GRMK_MED_16X16,
+    ARM_COOP_GRMK_MED_4X4, ARM_COOP_GRMK_MED_8X8, ARM_COOP_GRMK_NANO_16X16,
+    ARM_COOP_GRMK_SMALL_16X16, ARM_COOP_GRMK_SMALL_4X4, ARM_COOP_GRMK_SMALL_8X8,
+    ARM_COOP_GRMK_SMALL_STOP18K_16X16, ARM_COOP_ZERO_WEIGHT_16X16, ARM_COOP_ZERO_WEIGHT_4X4,
+    ARM_COOP_ZERO_WEIGHT_8X8, ARM_KINEMATIC_ORACLE, ARM_ORACLE_MASK_16X16, ARM_ORACLE_MASK_4X4,
+    ARM_ORACLE_MASK_8X8, ARM_STOCK_STYLE, ARM_UPGRADED_DA1BBD41, WHOLE_SYSTEM_SCHEMA_VERSION,
 };
 use gr_sim_camera::whole_system::{BatterySpec, MaskGranularity, PowerMode};
 use serde::{Deserialize, Serialize};
@@ -354,32 +358,43 @@ pub struct MaskGranularityRow {
     pub scorecard: ShooterScorecard,
 }
 
-/// Exact gap decomposition: Stock -> Upgraded `da1bbd41` -> Oracle Mask `16×16`
-/// -> Kinematic Motor-Only Oracle.
+/// Exact gap decomposition: Stock -> Upgraded `da1bbd41` -> Full 4-Stage
+/// Zero-Weight -> Best Causal 4-Stage -> Oracle Mask `16×16` -> Kinematic Motor Oracle.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GapDecompositionRow {
     pub slice_kind: String,
     pub slice_id: String,
     pub slice_label: String,
+    pub best_causal_arm_id: String,
     pub stock_sharp_per_100: f64,
     pub upgraded_sharp_per_100: f64,
+    pub coop_zero_sharp_per_100: f64,
+    pub best_causal_sharp_per_100: f64,
     pub oracle_mask_sharp_per_100: f64,
     pub kinematic_sharp_per_100: f64,
     pub gain_focus_loop_sharp: f64,
+    pub gain_whole_system_vs_stock_sharp: f64,
+    pub gain_trained_mask_over_zero_sharp: f64,
     pub headroom_mask_tracking_sharp: f64,
+    pub remaining_to_oracle_mask_sharp: f64,
     pub residual_to_motor_sharp: f64,
     pub stock_p50_lock_ms: f64,
     pub upgraded_p50_lock_ms: f64,
+    pub coop_zero_p50_lock_ms: f64,
+    pub best_causal_p50_lock_ms: f64,
     pub oracle_mask_p50_lock_ms: f64,
     pub kinematic_p50_lock_ms: f64,
     pub stock_false_beeps_per_100: f64,
     pub upgraded_false_beeps_per_100: f64,
+    pub best_causal_false_beeps_per_100: f64,
     pub oracle_mask_false_beeps_per_100: f64,
     pub stock_wrong_target_per_100: f64,
     pub upgraded_wrong_target_per_100: f64,
+    pub best_causal_wrong_target_per_100: f64,
     pub oracle_mask_wrong_target_per_100: f64,
     pub stock_tracking_drops_per_100: f64,
     pub upgraded_tracking_drops_per_100: f64,
+    pub best_causal_tracking_drops_per_100: f64,
     pub oracle_mask_tracking_drops_per_100: f64,
 }
 
@@ -401,6 +416,11 @@ pub struct WholeSystemReport {
     pub trials_per_scenario: usize,
     pub primary_power_mode: PowerMode,
     pub power_modes: Vec<PowerMode>,
+    pub best_causal_arm_id: String,
+    #[serde(default)]
+    pub grmk_weight_receipts: Vec<GrmkWeightReceipt>,
+    #[serde(default)]
+    pub stop18k_receipt: Option<Stop18kReceipt>,
     pub arms: Vec<ArmDescriptor>,
     pub cameras: Vec<CameraBatterySummary>,
     pub total_trials_executed: usize,
@@ -459,9 +479,27 @@ pub(crate) fn build_report(
         });
     }
 
+    let best_causal_arm_id = overall_by_arm
+        .iter()
+        .filter(|r| !r.is_oracle && r.granularity == MaskGranularity::Fine16x16)
+        .max_by(|a, b| {
+            a.scorecard
+                .sharp_per_100
+                .total_cmp(&b.scorecard.sharp_per_100)
+        })
+        .map_or_else(
+            || ARM_COOP_ZERO_WEIGHT_16X16.to_owned(),
+            |r| r.arm_id.clone(),
+        );
+
     let core_arm_ids = [
         ARM_STOCK_STYLE,
         ARM_UPGRADED_DA1BBD41,
+        ARM_COOP_ZERO_WEIGHT_16X16,
+        ARM_COOP_GRMK_NANO_16X16,
+        ARM_COOP_GRMK_SMALL_16X16,
+        ARM_COOP_GRMK_MED_16X16,
+        ARM_COOP_GRMK_SMALL_STOP18K_16X16,
         ARM_ORACLE_MASK_16X16,
         ARM_KINEMATIC_ORACLE,
     ];
@@ -553,6 +591,15 @@ pub(crate) fn build_report(
     }
 
     let mask_ids = [
+        ARM_COOP_ZERO_WEIGHT_16X16,
+        ARM_COOP_ZERO_WEIGHT_8X8,
+        ARM_COOP_ZERO_WEIGHT_4X4,
+        ARM_COOP_GRMK_SMALL_16X16,
+        ARM_COOP_GRMK_SMALL_8X8,
+        ARM_COOP_GRMK_SMALL_4X4,
+        ARM_COOP_GRMK_MED_16X16,
+        ARM_COOP_GRMK_MED_8X8,
+        ARM_COOP_GRMK_MED_4X4,
         ARM_ORACLE_MASK_16X16,
         ARM_ORACLE_MASK_8X8,
         ARM_ORACLE_MASK_4X4,
@@ -570,7 +617,7 @@ pub(crate) fn build_report(
                 camera_id: "all".to_owned(),
                 granularity: arm.granularity,
                 arm_id: arm.id.clone(),
-                is_oracle: true,
+                is_oracle: arm.is_oracle,
                 scorecard: sc,
             });
         }
@@ -589,7 +636,7 @@ pub(crate) fn build_report(
                         camera_id: cid.to_owned(),
                         granularity: arm.granularity,
                         arm_id: arm.id.clone(),
-                        is_oracle: true,
+                        is_oracle: arm.is_oracle,
                         scorecard: sc,
                     });
                 }
@@ -605,33 +652,60 @@ pub(crate) fn build_report(
         let st = filter_sum(&|o| o.power_mode == ppm && o.arm_id == ARM_STOCK_STYLE && pred(o));
         let up =
             filter_sum(&|o| o.power_mode == ppm && o.arm_id == ARM_UPGRADED_DA1BBD41 && pred(o));
+        let cz = filter_sum(&|o| {
+            o.power_mode == ppm && o.arm_id == ARM_COOP_ZERO_WEIGHT_16X16 && pred(o)
+        });
+        let bc = filter_sum(&|o| o.power_mode == ppm && o.arm_id == best_causal_arm_id && pred(o));
         let om =
             filter_sum(&|o| o.power_mode == ppm && o.arm_id == ARM_ORACLE_MASK_16X16 && pred(o));
         let km =
             filter_sum(&|o| o.power_mode == ppm && o.arm_id == ARM_KINEMATIC_ORACLE && pred(o));
+        let grmk_arm_ids: Vec<&str> = arms
+            .iter()
+            .filter(|a| !a.is_oracle && a.id.starts_with("coop_grmk_"))
+            .map(|a| a.id.as_str())
+            .collect();
+        let gain_trained_over_zero = grmk_arm_ids
+            .iter()
+            .map(|&gid| {
+                filter_sum(&|o| o.power_mode == ppm && o.arm_id == gid && pred(o)).sharp_per_100
+            })
+            .reduce(f64::max)
+            .map_or(0.0, |best_grmk| best_grmk - cz.sharp_per_100);
         GapDecompositionRow {
             slice_kind: kind.to_owned(),
             slice_id: id.to_owned(),
             slice_label: label.to_owned(),
+            best_causal_arm_id: best_causal_arm_id.clone(),
             stock_sharp_per_100: st.sharp_per_100,
             upgraded_sharp_per_100: up.sharp_per_100,
+            coop_zero_sharp_per_100: cz.sharp_per_100,
+            best_causal_sharp_per_100: bc.sharp_per_100,
             oracle_mask_sharp_per_100: om.sharp_per_100,
             kinematic_sharp_per_100: km.sharp_per_100,
             gain_focus_loop_sharp: up.sharp_per_100 - st.sharp_per_100,
+            gain_whole_system_vs_stock_sharp: bc.sharp_per_100 - st.sharp_per_100,
+            gain_trained_mask_over_zero_sharp: gain_trained_over_zero,
             headroom_mask_tracking_sharp: om.sharp_per_100 - up.sharp_per_100,
+            remaining_to_oracle_mask_sharp: om.sharp_per_100 - bc.sharp_per_100,
             residual_to_motor_sharp: km.sharp_per_100 - om.sharp_per_100,
             stock_p50_lock_ms: st.median_lock_ms,
             upgraded_p50_lock_ms: up.median_lock_ms,
+            coop_zero_p50_lock_ms: cz.median_lock_ms,
+            best_causal_p50_lock_ms: bc.median_lock_ms,
             oracle_mask_p50_lock_ms: om.median_lock_ms,
             kinematic_p50_lock_ms: km.median_lock_ms,
             stock_false_beeps_per_100: st.false_green_beeps_per_100,
             upgraded_false_beeps_per_100: up.false_green_beeps_per_100,
+            best_causal_false_beeps_per_100: bc.false_green_beeps_per_100,
             oracle_mask_false_beeps_per_100: om.false_green_beeps_per_100,
             stock_wrong_target_per_100: st.wrong_target_grabs_per_100,
             upgraded_wrong_target_per_100: up.wrong_target_grabs_per_100,
+            best_causal_wrong_target_per_100: bc.wrong_target_grabs_per_100,
             oracle_mask_wrong_target_per_100: om.wrong_target_grabs_per_100,
             stock_tracking_drops_per_100: st.tracking_drops_per_100,
             upgraded_tracking_drops_per_100: up.tracking_drops_per_100,
+            best_causal_tracking_drops_per_100: bc.tracking_drops_per_100,
             oracle_mask_tracking_drops_per_100: om.tracking_drops_per_100,
         }
     };
@@ -687,6 +761,15 @@ pub(crate) fn build_report(
         trials_per_scenario: cfg.trials_per_scenario,
         primary_power_mode: ppm,
         power_modes: cfg.power_modes.clone(),
+        best_causal_arm_id,
+        grmk_weight_receipts: {
+            let mut v: Vec<GrmkWeightReceipt> =
+                cfg.grmk_weights.iter().map(|w| w.receipt.clone()).collect();
+            v.sort_by_key(|r| r.tier);
+            v.dedup_by_key(|r| r.tier);
+            v
+        },
+        stop18k_receipt: cfg.stop18k_weights.as_ref().map(|w| w.receipt.clone()),
         arms: arms.to_vec(),
         cameras,
         total_trials_executed: outcomes.len(),
@@ -808,26 +891,28 @@ pub fn format_whole_system_markdown(r: &WholeSystemReport) -> String {
     );
     let _ = writeln!(
         s,
-        "| Slice | Stock sharp | Upgraded sharp | Focus-loop gain | Mask+track ceiling | Remaining mask/track headroom | Motor-only ceiling | Stock → Upgraded → Mask → Motor lock (ms) |"
+        "| Slice | Stock | Old focus-only | New 4-stage (0 KB) | Best causal (`{}`) | Gain vs stock | Mask+track ceiling | Remaining to mask ceiling | Motor-only ceiling | Stock → Best causal → Motor lock (ms) |",
+        r.best_causal_arm_id
     );
-    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for g in &r.gap_decomposition {
         if g.slice_kind == "camera" {
             continue;
         }
         let _ = writeln!(
             s,
-            "| {} | {:.1} | {:.1} | {:+.1} | {:.1} | {:+.1} | {:.1} | {:.0} → {:.0} → {:.0} → {:.0} |",
+            "| {} | {:.1} | {:.1} | {:.1} | {:.1} | {:+.1} | {:.1} | {:+.1} | {:.1} | {:.0} → {:.0} → {:.0} |",
             g.slice_label,
             g.stock_sharp_per_100,
             g.upgraded_sharp_per_100,
-            g.gain_focus_loop_sharp,
+            g.coop_zero_sharp_per_100,
+            g.best_causal_sharp_per_100,
+            g.gain_whole_system_vs_stock_sharp,
             g.oracle_mask_sharp_per_100,
-            g.headroom_mask_tracking_sharp,
+            g.remaining_to_oracle_mask_sharp,
             g.kinematic_sharp_per_100,
             g.stock_p50_lock_ms,
-            g.upgraded_p50_lock_ms,
-            g.oracle_mask_p50_lock_ms,
+            g.best_causal_p50_lock_ms,
             g.kinematic_p50_lock_ms
         );
     }
@@ -840,9 +925,9 @@ pub fn format_whole_system_markdown(r: &WholeSystemReport) -> String {
     );
     let _ = writeln!(
         s,
-        "| Camera | Phase area | Stock sharp | Upgraded sharp | Mask+track 16×16 ceiling | Motor-only ceiling | Focus-loop gain | Mask/track headroom | Wrong-target (Stock → Upg → Mask) |"
+        "| Camera | Phase area | Stock | Old focus-only | New 4-stage (0 KB) | Best causal | Gain vs stock | Mask 16×16 ceiling | Motor ceiling | Wrong-target (Stock → Best → Mask) |"
     );
-    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for g in r
         .gap_decomposition
         .iter()
@@ -855,31 +940,32 @@ pub fn format_whole_system_markdown(r: &WholeSystemReport) -> String {
             .map_or(0.0, |c| c.phase_coverage_pct);
         let _ = writeln!(
             s,
-            "| {} | {:.1}% | {:.1} | {:.1} | {:.1} | {:.1} | {:+.1} | {:+.1} | {:.1} → {:.1} → {:.1} |",
+            "| {} | {:.1}% | {:.1} | {:.1} | {:.1} | {:.1} | {:+.1} | {:.1} | {:.1} | {:.1} → {:.1} → {:.1} |",
             g.slice_label,
             cov,
             g.stock_sharp_per_100,
             g.upgraded_sharp_per_100,
+            g.coop_zero_sharp_per_100,
+            g.best_causal_sharp_per_100,
+            g.gain_whole_system_vs_stock_sharp,
             g.oracle_mask_sharp_per_100,
             g.kinematic_sharp_per_100,
-            g.gain_focus_loop_sharp,
-            g.headroom_mask_tracking_sharp,
             g.stock_wrong_target_per_100,
-            g.upgraded_wrong_target_per_100,
+            g.best_causal_wrong_target_per_100,
             g.oracle_mask_wrong_target_per_100
         );
     }
 
-    // 4. Mask granularity comparison (16×16 vs 8×8 vs 4×4)
+    // 4. Mask granularity comparison (16×16 vs 8×8 vs 4×4, causal & diagnostic ceiling)
     let _ = writeln!(
         s,
-        "\n## 4. Fine Pixel Mask vs. Coarse Hardware Tile Grid (Diagnostic Ceiling)\n"
+        "\n## 4. Fine 16×16 Mask vs. Coarse 8×8 & 4×4 Hardware Tile Grids\n"
     );
     let _ = writeln!(
         s,
-        "| Scope | Mask grid | Sharp / 100 | Pixel-sharp / 100 | False green beeps / 100 | Wrong-target grabs / 100 | Median lock (ms) |"
+        "| Scope | System | Oracle? | Mask grid | Sharp / 100 | Pixel-sharp / 100 | False green beeps / 100 | Wrong-target grabs / 100 | Median lock (ms) |"
     );
-    let _ = writeln!(s, "|---|---|---:|---:|---:|---:|---:|");
+    let _ = writeln!(s, "|---|---|:---:|---|---:|---:|---:|---:|---:|");
     for row in r
         .mask_granularity_comparison
         .iter()
@@ -893,8 +979,10 @@ pub fn format_whole_system_markdown(r: &WholeSystemReport) -> String {
         };
         let _ = writeln!(
             s,
-            "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |",
+            "| {} | `{}` | {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} |",
             scope_lbl,
+            row.arm_id,
+            if row.is_oracle { "yes" } else { "no" },
             row.granularity.plain_label(),
             sc.sharp_per_100,
             sc.pixel_sharp_per_100,
@@ -904,27 +992,37 @@ pub fn format_whole_system_markdown(r: &WholeSystemReport) -> String {
         );
     }
 
-    // 5. Battery & power modes (per camera, upgraded focus loop)
+    // 5. Battery & power modes (per camera, best causal 4-stage system)
+    let bat_arm = if r
+        .by_camera_and_power_mode
+        .iter()
+        .any(|b| b.arm_id == r.best_causal_arm_id)
+    {
+        r.best_causal_arm_id.as_str()
+    } else {
+        ARM_UPGRADED_DA1BBD41
+    };
     let _ = writeln!(
         s,
-        "\n## 5. Battery & Idle-Preview Power Modes (Upgraded Focus Loop, 30 s Shot Cycle)\n"
+        "\n## 5. Battery & Idle-Preview Power Modes (`{bat_arm}`, 30 s Shot Cycle)\n"
     );
     let _ = writeln!(
         s,
-        "| Camera | Power mode | Active CPU (mJ) | Active motor (mJ) | Idle preview (mJ) | Total AF (mJ) | 5 s walk/pan (mW) | Base shots | Est. shots / charge | Shots lost |"
+        "| Camera | Power mode | Sharp / 100 | Active CPU (mJ) | Active motor (mJ) | Idle preview (mJ) | Total AF (mJ) | 5 s walk/pan (mW) | Base shots | Est. shots / charge | Shots lost |"
     );
-    let _ = writeln!(s, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+    let _ = writeln!(s, "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|");
     for row in r
         .by_camera_and_power_mode
         .iter()
-        .filter(|b| b.arm_id == ARM_UPGRADED_DA1BBD41)
+        .filter(|b| b.arm_id == bat_arm)
     {
         let sc = &row.scorecard;
         let _ = writeln!(
             s,
-            "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {:.0} | {:.1} | {:.2} |",
+            "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {:.0} | {:.1} | {:.2} |",
             row.camera_name,
             row.power_mode.plain_label(),
+            sc.sharp_per_100,
             sc.active_cpu_mj_per_photo,
             sc.active_motor_mj_per_photo,
             sc.idle_preview_mj_per_photo,
@@ -934,6 +1032,50 @@ pub fn format_whole_system_markdown(r: &WholeSystemReport) -> String {
             sc.est_shots_per_charge,
             sc.shots_lost_vs_cipa
         );
+    }
+
+    if !r.grmk_weight_receipts.is_empty() || r.stop18k_receipt.is_some() {
+        let _ = writeln!(
+            s,
+            "\n## 5b. Compact On-Camera Model Memory, Speed & Energy Receipts (800 MHz Reference Core)\n"
+        );
+        let _ = writeln!(
+            s,
+            "| Model tier | Zero point | Weight size (KB) | Scratch RAM (KB) | Total RAM (KB) | Active ops (M) | Time / tick (ms) | Energy / tick on GR IV (mJ) | Checksum |"
+        );
+        let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---|");
+        for w in &r.grmk_weight_receipts {
+            let _ = writeln!(
+                s,
+                "| Mask & identity net `{}` (C={}, B={}, E={}) | {} | {:.1} | {:.1} | {:.1} | {:.3} | {:.2} | {:.3} | `{}` |",
+                w.tier.slug(),
+                w.channels,
+                w.num_blocks,
+                w.num_experts,
+                w.zero_point,
+                w.weight_bytes as f64 / 1024.0,
+                w.scratch_bytes as f64 / 1024.0,
+                w.sram_bytes as f64 / 1024.0,
+                w.active_macs as f64 / 1e6,
+                w.latency_ms_800mhz,
+                w.energy_mj_gr4_tick,
+                w.crc32_hex
+            );
+        }
+        if let Some(ref st) = r.stop18k_receipt {
+            let gr4_w = gr_af_core::profiles::RICOH_GR4.compute().active_power_mw * 1e-3;
+            let sha_prefix = st.sha256.get(..10).unwrap_or(st.sha256.as_str());
+            let _ = writeln!(
+                s,
+                "| Tiny stopping check (18 KB class) | 0 | {:.1} | 0.5 | {:.1} | {:.4} | {:.3} | {:.4} | `{}` |",
+                st.weight_bytes as f64 / 1024.0,
+                (st.weight_bytes as f64 / 1024.0) + 0.5,
+                st.active_macs as f64 / 1e6,
+                st.latency_ms_800mhz,
+                st.latency_ms_800mhz * gr4_w,
+                sha_prefix
+            );
+        }
     }
 
     // 6. Pitch-dark honest-abstain & brief-obstacle snap summary

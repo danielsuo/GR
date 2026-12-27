@@ -2756,3 +2756,219 @@ fn gyro_propagation_translates_reindexes_and_drops_exited_cross_zone_anchors() {
         last.cross_zone.as_slice()
     );
 }
+
+#[test]
+fn roi_crop_high_res_mask_syncs_spatial_template_without_drift() {
+    // Regression: when a high-resolution `32×32` ISP AF-ROI crop with rich local gradient contrast
+    // is paired via `ClassicalMaskBackend::with_roi_crop` with a smoother low-res full-frame
+    // viewfinder thumbnail (whose nearby background carries stronger coarse gradients), the
+    // tracker must keep the locked box pinned on the stationary subject (`IoU >= 0.90`, 0 drops)
+    // while still masking a foreground obstacle strip inside the `32×32` crop.
+    const W: usize = 64;
+    const H: usize = 48;
+    let mut thumb = vec![0u8; W * H * 3];
+    for y in 0..H {
+        for x in 0..W {
+            let o = (y * W + x) * 3;
+            let in_subj = (24..40).contains(&x) && (16..32).contains(&y);
+            if in_subj {
+                // Smooth low-pass subject appearance on coarse thumbnail.
+                thumb[o] = 148;
+                thumb[o + 1] = 122;
+                thumb[o + 2] = 104;
+            } else {
+                // Spatially varying neighboring background that used to lure crop-domain templates.
+                let gx = ((x * 5) % 90) as u8;
+                let gy = ((y * 7) % 70) as u8;
+                thumb[o] = 85u8.saturating_add(gx);
+                thumb[o + 1] = 80u8.saturating_add(gy);
+                thumb[o + 2] = 75u8.saturating_add(gx / 2);
+            }
+        }
+    }
+    let mut crop32 = vec![0u8; 32 * 32 * 3];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let o = (y * 32 + x) * 3;
+            // Strong local vertical gradient across the 32x32 crop + bright cyan obstacle bar.
+            if (14..17).contains(&x) {
+                crop32[o] = 30;
+                crop32[o + 1] = 240;
+                crop32[o + 2] = 245;
+            } else {
+                let d = if y < 16 { 42i16 } else { -42i16 };
+                crop32[o] = (148i16 + d) as u8;
+                crop32[o + 1] = (122i16 + d / 2) as u8;
+                crop32[o + 2] = (104i16 + d / 2) as u8;
+            }
+        }
+    }
+
+    let roi = RectQ16::from_norm(24.0 / 64.0, 16.0 / 48.0, 40.0 / 64.0, 32.0 / 48.0).unwrap();
+    let optics = TrackerOptics::from_camera_profile(&gr_af_core::profiles::RICOH_GR4).unwrap();
+    let mut tracker = SubjectTracker::new(TrackerConfig::DEFAULT).unwrap();
+    let thumb_view = FrameView::from_rgb(&thumb, W, H).unwrap();
+    let crop_view = FrameView::from_rgb(&crop32, 32, 32).unwrap();
+
+    let mut b0 = ClassicalMaskBackend::new().with_roi_crop(roi, crop_view);
+    let init = tracker
+        .select_tap(&thumb_view, TapRequest::from_box(roi), &optics, &mut b0)
+        .unwrap();
+    assert_eq!(init.state, TrackState::Locked);
+    // Verify high-res crop template sync is billed cleanly (> bare 410k classical-only cycles)
+    // and the bright cyan obstacle bar column (col 7 = pixels 14..16) is flagged strongly above
+    // surrounding clean subject columns.
+    assert!(
+        init.cost.cycles_est >= 585_000,
+        "with_roi_crop must bill full-frame template sync cycles, got {}",
+        init.cost.cycles_est
+    );
+    let assert_bar_masked = |m: &SubjectMaskGrid, label: &str| {
+        let bar_obs: u32 = (2..14)
+            .map(|r| u32::from(m.obstacle_ignore[r * 16 + 7]))
+            .sum();
+        let clean_obs: u32 = (2..14)
+            .map(|r| u32::from(m.obstacle_ignore[r * 16 + 3]))
+            .sum();
+        assert!(
+            bar_obs >= 12 * 120 && clean_obs == 0,
+            "{label}: expected cyan obstacle bar col 7 masked (bar_obs={bar_obs}, clean_obs={clean_obs})"
+        );
+    };
+    assert_bar_masked(&init.mask, "init");
+
+    let still = GyroSample::stationary(85_000);
+    let mut cur_roi = init.target_box;
+    for step in 0..12 {
+        let mut bi = ClassicalMaskBackend::new().with_roi_crop(cur_roi, crop_view);
+        let out = tracker.step(&thumb_view, &optics, still, &mut bi).unwrap();
+        assert_eq!(out.state, TrackState::Locked, "dropped at step {step}");
+        assert!(
+            out.target_box.iou_q16(roi) >= 58_982,
+            "stationary ROI drifted at step {step}: iou_q16={}",
+            out.target_box.iou_q16(roi)
+        );
+        assert_bar_masked(&out.mask, "step");
+        cur_roi = out.target_box;
+    }
+}
+
+#[test]
+fn mask_embed_head_moe_negative_parse_cases_and_owned_equivalence() {
+    use gr_af_vision::afnn::container::compute_afnn_crc32;
+    use gr_af_vision::tracker::{
+        write_grmk_header_and_crc, OwnedMaskEmbedHead, MASK_HEAD_FLAG_MOE, MASK_HEAD_FLAG_RESIDUAL,
+        MASK_HEAD_MAX_SRAM_BYTES, MASK_HEAD_STEM_CIN,
+    };
+
+    let resign = |buf: &mut [u8]| {
+        buf[12..16].fill(0);
+        let crc = compute_afnn_crc32(buf);
+        buf[12..16].copy_from_slice(&crc.to_le_bytes());
+    };
+
+    // 1. Spec rejects invalid `num_experts` in `{0, 2, 3, 5, 20}`.
+    for bad_e in [0u8, 2, 3, 5, 20] {
+        let bad = MaskEmbedSpec {
+            channels: 16,
+            num_blocks: 1,
+            num_experts: bad_e,
+            residual: true,
+            eye_score_thr_q16: 39_321,
+        };
+        assert!(bad.validate().is_err(), "expected E={bad_e} rejected");
+        assert!(bad.container_bytes().is_err());
+    }
+
+    // 2. Valid 4-expert container + `OwnedMaskEmbedHead` O(1) borrow equivalence.
+    let moe_spec = MaskEmbedSpec {
+        channels: 16,
+        num_blocks: 1,
+        num_experts: 4,
+        residual: true,
+        eye_score_thr_q16: 39_321,
+    };
+    let mut valid_moe = vec![0u8; moe_spec.container_bytes().unwrap()];
+    write_grmk_header_and_crc(&mut valid_moe, moe_spec).unwrap();
+    let parsed = MaskEmbedHead::from_bytes(&valid_moe, MASK_HEAD_MAX_SRAM_BYTES).unwrap();
+    let owned =
+        OwnedMaskEmbedHead::from_bytes(valid_moe.clone(), MASK_HEAD_MAX_SRAM_BYTES).unwrap();
+    assert_eq!(parsed.spec(), owned.as_head().spec());
+    assert_eq!(parsed.crc32(), owned.as_head().crc32());
+    assert_eq!(parsed.sram_bytes(), owned.as_head().sram_bytes());
+
+    // 3. Header `num_experts` in `{0, 1, 3, 5, 20}` with `MASK_HEAD_FLAG_MOE` set must fail closed.
+    for bad_e in [0u8, 1, 3, 5, 20] {
+        let mut raw = valid_moe.clone();
+        raw[26] = bad_e;
+        resign(&mut raw);
+        assert!(
+            MaskEmbedHead::from_bytes(&raw, MASK_HEAD_MAX_SRAM_BYTES).is_err(),
+            "expected MOE header raw[26]={bad_e} rejected"
+        );
+        assert!(OwnedMaskEmbedHead::from_bytes(raw, MASK_HEAD_MAX_SRAM_BYTES).is_err());
+    }
+
+    // 4. `MASK_HEAD_FLAG_MOE` off with `raw[26] != 0` must fail closed.
+    let dense_spec = MaskEmbedSpec {
+        channels: 16,
+        num_blocks: 1,
+        num_experts: 1,
+        residual: true,
+        eye_score_thr_q16: 39_321,
+    };
+    let mut dense = vec![0u8; dense_spec.container_bytes().unwrap()];
+    write_grmk_header_and_crc(&mut dense, dense_spec).unwrap();
+    assert_eq!(
+        u16::from_le_bytes([dense[6], dense[7]]),
+        MASK_HEAD_FLAG_RESIDUAL
+    );
+    let mut dense_nonzero_e = dense.clone();
+    dense_nonzero_e[26] = 4;
+    resign(&mut dense_nonzero_e);
+    assert!(MaskEmbedHead::from_bytes(&dense_nonzero_e, MASK_HEAD_MAX_SRAM_BYTES).is_err());
+
+    // 5. `MASK_HEAD_FLAG_MOE` on with non-zero reserved `raw[27]` must fail closed.
+    let mut moe_bad_rsv = valid_moe.clone();
+    assert_ne!(
+        u16::from_le_bytes([moe_bad_rsv[6], moe_bad_rsv[7]]) & MASK_HEAD_FLAG_MOE,
+        0
+    );
+    moe_bad_rsv[27] = 1;
+    resign(&mut moe_bad_rsv);
+    assert!(MaskEmbedHead::from_bytes(&moe_bad_rsv, MASK_HEAD_MAX_SRAM_BYTES).is_err());
+
+    // 6. Router bias `i32` overflow and forbidden `-128` weight inside expert `1` must fail closed.
+    let c = usize::from(moe_spec.channels); // 16
+    let e = usize::from(moe_spec.num_experts); // 4
+    let pad8 = |n: usize| (n + 7) & !7;
+    let conv_bytes = |w: usize, cout: usize| pad8(w) + pad8(cout * 12);
+    let stem_bytes = conv_bytes(MASK_HEAD_STEM_CIN * c, c);
+    let router_w_off = 32 + stem_bytes;
+    let router_b_off = router_w_off + pad8(e * c);
+    let mut bad_router_bias = valid_moe.clone();
+    // Exact boundary: `i32::MAX - 128 * 127 * c` passes; `+ 1` MUST fail closed with overflow.
+    let max_ok_bias = (i64::from(i32::MAX) - 128 * 127 * (c as i64)) as i32;
+    bad_router_bias[router_b_off..router_b_off + 4].copy_from_slice(&max_ok_bias.to_le_bytes());
+    resign(&mut bad_router_bias);
+    assert!(MaskEmbedHead::from_bytes(&bad_router_bias, MASK_HEAD_MAX_SRAM_BYTES).is_ok());
+    bad_router_bias[router_b_off..router_b_off + 4]
+        .copy_from_slice(&(max_ok_bias + 1).to_le_bytes());
+    resign(&mut bad_router_bias);
+    assert!(MaskEmbedHead::from_bytes(&bad_router_bias, MASK_HEAD_MAX_SRAM_BYTES).is_err());
+
+    let exp0_off = router_b_off + pad8(e * 4);
+    let dw_bytes = conv_bytes(9 * c, c);
+    let pw_bytes = conv_bytes(c * c, c);
+    let mout_bytes = conv_bytes(c * 4, 4);
+    let exp1_off = exp0_off + dw_bytes + pw_bytes + mout_bytes;
+    // Verify `exp1_off + 3` truly lands inside expert 1's weight slice (`+127` ok, `-128` rejected).
+    let mut bad_exp1_w = valid_moe.clone();
+    bad_exp1_w[exp1_off + 3] = 127u8;
+    resign(&mut bad_exp1_w);
+    assert!(MaskEmbedHead::from_bytes(&bad_exp1_w, MASK_HEAD_MAX_SRAM_BYTES).is_ok());
+    bad_exp1_w[exp1_off + 3] = (-128i8) as u8;
+    resign(&mut bad_exp1_w);
+    assert!(MaskEmbedHead::from_bytes(&bad_exp1_w, MASK_HEAD_MAX_SRAM_BYTES).is_err());
+    assert!(OwnedMaskEmbedHead::from_bytes(bad_exp1_w, MASK_HEAD_MAX_SRAM_BYTES).is_err());
+}

@@ -3,9 +3,12 @@
 //! suite orchestration ([`run_whole_system_benchmark`]).
 
 use super::controllers::{
-    ActionKind, ControllerAction, OracleMaskUpperBoundController, OracleWholeSystemController,
-    StockStyleAfController, UpgradedFocusLoopController, WholeSystemContext, WholeSystemController,
-    MIN_ACTIVE_CPU_MS,
+    ActionKind, ControllerAction, OracleWholeSystemController, StockStyleAfController,
+    UpgradedFocusLoopController, WholeSystemContext, WholeSystemController, MIN_ACTIVE_CPU_MS,
+};
+use super::cooperative::{
+    CooperativeVariant, CooperativeWholeSystemController, GrmkTier, OracleStage134Controller,
+    StockPlusStage2Controller,
 };
 use super::scenes::{
     build_whole_system_suite, load_whole_system_scenes, LoadedSceneBank, TrialSpec,
@@ -13,7 +16,9 @@ use super::scenes::{
 use super::scorecard::{build_report, WholeSystemReport};
 use super::{
     ScenarioFamily, ScenarioSubcase, ShootingMode, WholeSystemConfig, WholeSystemError,
-    ARM_KINEMATIC_ORACLE, ARM_ORACLE_MASK_16X16, ARM_ORACLE_MASK_4X4, ARM_ORACLE_MASK_8X8,
+    ARM_COOP_GRMK_SMALL_STOP18K_16X16, ARM_COOP_ZERO_WEIGHT_16X16, ARM_COOP_ZERO_WEIGHT_4X4,
+    ARM_COOP_ZERO_WEIGHT_8X8, ARM_KINEMATIC_ORACLE, ARM_ORACLE_MASK_16X16, ARM_ORACLE_MASK_4X4,
+    ARM_ORACLE_MASK_8X8, ARM_SERVO_134_ONLY, ARM_STOCK_PLUS_STAGE2, ARM_STOCK_PLUS_STAGE2_GRMK,
     ARM_STOCK_STYLE, ARM_UPGRADED_DA1BBD41,
 };
 use gr_af_core::{AfStatus, CameraProfile};
@@ -338,13 +343,34 @@ impl WholeSystemRunner {
                 if !action.next_anchor_points.is_empty() {
                     cur_anchors = action.next_anchor_points;
                 }
+                // Unconditionally bill full preview CPU whenever `wants_preview_frame(&gate)`
+                // woke the controller to inspect `obs` (even if it returns `ActionKind::Sleep`),
+                // closing any free-preview-tracking loophole and never dropping compute energy
+                // when a heavy tracker/mask head (`cpu_time_ms > frame_dt_ms`) overruns one
+                // live-view frame: `in_frame` overlaps the pipelined frame interval without double
+                // clock advance, while `spill` advances the preview clock up to `seg_end_ms` (so
+                // average power stays <= `active_power_mw` and `t_s1 = 0.0` remains exact) and
+                // bills any boundary remainder cleanly before `begin_active_af()`.
+                let raw_cpu = if action.cpu_time_ms.is_finite() {
+                    action.cpu_time_ms.max(MIN_ACTIVE_CPU_MS)
+                } else {
+                    MIN_ACTIVE_CPU_MS
+                };
+                let frame_dt = obs.frame_dt_ms.max(MIN_ACTIVE_CPU_MS);
+                let in_frame = raw_cpu.min(frame_dt);
+                plant.bill_cpu(phase.energy_phase(), in_frame, false);
+                let spill = (raw_cpu - in_frame).max(0.0);
+                if spill > 0.0 {
+                    let adv = (seg_end_ms - plant.time_ms()).max(0.0).min(spill);
+                    if adv > 0.0 {
+                        plant.bill_cpu(phase.energy_phase(), adv, true);
+                    }
+                    let rem = (spill - adv).max(0.0);
+                    if rem > 0.0 {
+                        plant.bill_cpu(phase.energy_phase(), rem, false);
+                    }
+                }
                 if action.kind != ActionKind::Sleep {
-                    // Preview CPU executes inside the pipelined live-view frame interval
-                    // (capped to frame_dt_ms so power stays <= active_power_mw, no double clock).
-                    let cpu_ms = action
-                        .cpu_time_ms
-                        .clamp(MIN_ACTIVE_CPU_MS, obs.frame_dt_ms.max(MIN_ACTIVE_CPU_MS));
-                    plant.bill_cpu(phase.energy_phase(), cpu_ms, false);
                     execute_move_only(&mut plant, phase, action.kind);
                 }
             }
@@ -1045,15 +1071,15 @@ fn oracle_mask_desc(gran: MaskGranularity) -> ArmDescriptor {
     let (id, name) = match gran {
         MaskGranularity::Fine16x16 => (
             ARM_ORACLE_MASK_16X16,
-            "Oracle mask + tracking (16×16) [ceiling]",
+            "Oracle mask + new Stages 1+3+4 (16×16) [ceiling]",
         ),
         MaskGranularity::Tile8x8 => (
             ARM_ORACLE_MASK_8X8,
-            "Oracle mask + tracking (8×8 tiles) [ceiling]",
+            "Oracle mask + new Stages 1+3+4 (8×8 tiles) [ceiling]",
         ),
         MaskGranularity::Tile4x4 => (
             ARM_ORACLE_MASK_4X4,
-            "Oracle mask + tracking (4×4 tiles) [ceiling]",
+            "Oracle mask + new Stages 1+3+4 (4×4 tiles) [ceiling]",
         ),
     };
     ArmDescriptor {
@@ -1074,12 +1100,28 @@ pub fn run_whole_system_benchmark(
 ) -> Result<WholeSystemReport, WholeSystemError> {
     // Line 1: validate (checks `LockedHoldout` BEFORE any filesystem access).
     cfg.validate()?;
+    if cfg.stop18k_weights.is_some()
+        && !cfg
+            .grmk_weights
+            .iter()
+            .any(|w| w.receipt.tier == GrmkTier::Small)
+    {
+        return Err(WholeSystemError::InvalidConfig(
+            "stop18k_weights (--afqw-stop18k) requires GrmkTier::Small (--grmk-small) to be loaded"
+                .to_owned(),
+        ));
+    }
     let bank = load_whole_system_scenes(&cfg.scene_source, cfg.split)?;
     let runner = WholeSystemRunner {
         domain_randomization: cfg.domain_randomization,
         ambient_temp_c: cfg.ambient_temp_c,
         noise_scale: 1.0,
     };
+
+    let mut grans = cfg.oracle_mask_granularities.clone();
+    if !grans.contains(&MaskGranularity::Fine16x16) {
+        grans.insert(0, MaskGranularity::Fine16x16);
+    }
 
     let mut arms = vec![
         ArmDescriptor {
@@ -1095,10 +1137,98 @@ pub fn run_whole_system_benchmark(
             granularity: MaskGranularity::Fine16x16,
         },
     ];
-    let mut grans = cfg.oracle_mask_granularities.clone();
-    if !grans.contains(&MaskGranularity::Fine16x16) {
-        grans.insert(0, MaskGranularity::Fine16x16);
+    if cfg.include_ablations {
+        arms.push(ArmDescriptor {
+            id: ARM_SERVO_134_ONLY.to_owned(),
+            display_name: "New focus loop only (Stages 1+3+4, loose box, no tracker)".to_owned(),
+            is_oracle: false,
+            granularity: MaskGranularity::Fine16x16,
+        });
+        arms.push(ArmDescriptor {
+            id: ARM_STOCK_PLUS_STAGE2.to_owned(),
+            display_name: "Stock focus + new Stage-2 tracker & mask only (zero extra weights)"
+                .to_owned(),
+            is_oracle: false,
+            granularity: MaskGranularity::Fine16x16,
+        });
+        if cfg
+            .grmk_weights
+            .iter()
+            .any(|w| w.receipt.tier == GrmkTier::Small)
+        {
+            arms.push(ArmDescriptor {
+                id: ARM_STOCK_PLUS_STAGE2_GRMK.to_owned(),
+                display_name: "Stock focus + new Stage-2 tracker & mask only (SMALL 250 KB)"
+                    .to_owned(),
+                is_oracle: false,
+                granularity: MaskGranularity::Fine16x16,
+            });
+        }
     }
+    // Always register the zero-extra-blob 4-stage end-to-end cooperative controller (`is_oracle: false`).
+    arms.push(ArmDescriptor {
+        id: ARM_COOP_ZERO_WEIGHT_16X16.to_owned(),
+        display_name: "Full 4-stage AF (zero extra weights, 16×16)".to_owned(),
+        is_oracle: false,
+        granularity: MaskGranularity::Fine16x16,
+    });
+    if cfg.include_ablations {
+        for &g in &grans {
+            match g {
+                MaskGranularity::Fine16x16 => {}
+                MaskGranularity::Tile8x8 => arms.push(ArmDescriptor {
+                    id: ARM_COOP_ZERO_WEIGHT_8X8.to_owned(),
+                    display_name: "Full 4-stage AF (zero extra weights, 8×8 tiles)".to_owned(),
+                    is_oracle: false,
+                    granularity: g,
+                }),
+                MaskGranularity::Tile4x4 => arms.push(ArmDescriptor {
+                    id: ARM_COOP_ZERO_WEIGHT_4X4.to_owned(),
+                    display_name: "Full 4-stage AF (zero extra weights, 4×4 tiles)".to_owned(),
+                    is_oracle: false,
+                    granularity: g,
+                }),
+            }
+        }
+    }
+    // Register any supplied fail-closed validated `GRMK v1` capacity tiers (`NANO`, `SMALL`, `MED`).
+    let mut sorted_grmk = cfg.grmk_weights.clone();
+    sorted_grmk.sort_by_key(|w| w.receipt.tier);
+    sorted_grmk.dedup_by_key(|w| w.receipt.tier);
+    for gw in &sorted_grmk {
+        let tier = gw.receipt.tier;
+        arms.push(ArmDescriptor {
+            id: tier.arm_id(MaskGranularity::Fine16x16).to_owned(),
+            display_name: tier.display_name(MaskGranularity::Fine16x16).to_owned(),
+            is_oracle: false,
+            granularity: MaskGranularity::Fine16x16,
+        });
+        if cfg.include_ablations && matches!(tier, GrmkTier::Small | GrmkTier::Med) {
+            for &g in &grans {
+                if g != MaskGranularity::Fine16x16 {
+                    arms.push(ArmDescriptor {
+                        id: tier.arm_id(g).to_owned(),
+                        display_name: tier.display_name(g).to_owned(),
+                        is_oracle: false,
+                        granularity: g,
+                    });
+                }
+            }
+        }
+    }
+    if cfg.stop18k_weights.is_some()
+        && sorted_grmk
+            .iter()
+            .any(|w| w.receipt.tier == GrmkTier::Small)
+    {
+        arms.push(ArmDescriptor {
+            id: ARM_COOP_GRMK_SMALL_STOP18K_16X16.to_owned(),
+            display_name: "Full 4-stage AF + mask net (SMALL 250 KB) + 18 KB stop check".to_owned(),
+            is_oracle: false,
+            granularity: MaskGranularity::Fine16x16,
+        });
+    }
+    // Diagnostic-only upper bounds (`is_oracle: true`), strictly separated from all causal arms.
     for &g in &grans {
         arms.push(oracle_mask_desc(g));
     }
@@ -1172,21 +1302,89 @@ fn run_camera_power_job(
     let profile = &cfg.cameras[camera_idx];
     let specs =
         build_whole_system_suite(profile, bank, power_mode, cfg.trials_per_scenario, cfg.seed)?;
-    let mut stock = StockStyleAfController::new();
-    let mut upgraded = UpgradedFocusLoopController::new();
-    let active_grans: Vec<MaskGranularity> = if power_mode == cfg.primary_power_mode {
+    let is_primary = power_mode == cfg.primary_power_mode;
+    let run_abl = is_primary && cfg.include_ablations;
+    let active_grans: Vec<MaskGranularity> = if is_primary {
         grans.to_vec()
     } else {
         vec![MaskGranularity::Fine16x16]
     };
-    let mut oracles: Vec<(MaskGranularity, OracleMaskUpperBoundController)> = active_grans
+
+    let mut sorted_grmk = cfg.grmk_weights.clone();
+    sorted_grmk.sort_by_key(|w| w.receipt.tier);
+    sorted_grmk.dedup_by_key(|w| w.receipt.tier);
+    let small_w = sorted_grmk
         .iter()
-        .map(|&g| (g, OracleMaskUpperBoundController::new(g)))
+        .find(|w| w.receipt.tier == GrmkTier::Small)
+        .cloned();
+
+    let mut stock = StockStyleAfController::new();
+    let mut upgraded = UpgradedFocusLoopController::new();
+    let mut servo_only =
+        run_abl.then(|| CooperativeWholeSystemController::new(CooperativeVariant::Servo134Only));
+    let mut stock_s2 = run_abl.then(StockPlusStage2Controller::new_zero_weight);
+    let mut stock_s2_grmk = if run_abl {
+        small_w
+            .clone()
+            .map(StockPlusStage2Controller::new_with_grmk)
+    } else {
+        None
+    };
+
+    let zero_grans: Vec<MaskGranularity> = if run_abl {
+        active_grans.clone()
+    } else {
+        vec![MaskGranularity::Fine16x16]
+    };
+    let mut coop_zero: Vec<(MaskGranularity, CooperativeWholeSystemController)> = zero_grans
+        .iter()
+        .map(|&g| {
+            (
+                g,
+                CooperativeWholeSystemController::new(
+                    CooperativeVariant::ZeroWeightClassicalPersonHead(g),
+                ),
+            )
+        })
         .collect();
 
-    let mut out = Vec::with_capacity(specs.len() * (3 + oracles.len()));
+    let mut coop_grmk: Vec<(MaskGranularity, CooperativeWholeSystemController)> = Vec::new();
+    for gw in &sorted_grmk {
+        let tier = gw.receipt.tier;
+        let t_grans: Vec<MaskGranularity> =
+            if run_abl && matches!(tier, GrmkTier::Small | GrmkTier::Med) {
+                active_grans.clone()
+            } else {
+                vec![MaskGranularity::Fine16x16]
+            };
+        for g in t_grans {
+            coop_grmk.push((
+                g,
+                CooperativeWholeSystemController::new(CooperativeVariant::TrainedGrmk {
+                    weights: gw.clone(),
+                    granularity: g,
+                }),
+            ));
+        }
+    }
+
+    let mut coop_stop18k = match (small_w, cfg.stop18k_weights.clone()) {
+        (Some(weights), Some(stop18k)) => Some(CooperativeWholeSystemController::new(
+            CooperativeVariant::TrainedGrmkWithStop18k { weights, stop18k },
+        )),
+        _ => None,
+    };
+
+    let mut oracles: Vec<(MaskGranularity, OracleStage134Controller)> = active_grans
+        .iter()
+        .map(|&g| (g, OracleStage134Controller::new(g)))
+        .collect();
+
+    let per_spec = 4 + coop_zero.len() + coop_grmk.len() + oracles.len();
+    let mut out = Vec::with_capacity(specs.len() * per_spec);
     for spec in &specs {
-        // Keep `Fine16x16` for exact paired-frame parity with `oracle_mask_16x16`.
+        // Every causal arm runs strictly via `run_causal_trial` (`is_oracle: false`, zero access
+        // to `OracleSideInfo`).
         out.push(runner.run_causal_trial(profile, spec, MaskGranularity::Fine16x16, &mut stock)?);
         out.push(runner.run_causal_trial(
             profile,
@@ -1194,6 +1392,25 @@ fn run_camera_power_job(
             MaskGranularity::Fine16x16,
             &mut upgraded,
         )?);
+        if let Some(ref mut c) = servo_only {
+            out.push(runner.run_causal_trial(profile, spec, MaskGranularity::Fine16x16, c)?);
+        }
+        if let Some(ref mut c) = stock_s2 {
+            out.push(runner.run_causal_trial(profile, spec, MaskGranularity::Fine16x16, c)?);
+        }
+        if let Some(ref mut c) = stock_s2_grmk {
+            out.push(runner.run_causal_trial(profile, spec, MaskGranularity::Fine16x16, c)?);
+        }
+        for (g, c) in &mut coop_zero {
+            out.push(runner.run_causal_trial(profile, spec, *g, c)?);
+        }
+        for (g, c) in &mut coop_grmk {
+            out.push(runner.run_causal_trial(profile, spec, *g, c)?);
+        }
+        if let Some(ref mut c) = coop_stop18k {
+            out.push(runner.run_causal_trial(profile, spec, MaskGranularity::Fine16x16, c)?);
+        }
+        // Strictly separate `is_oracle: true` diagnostic upper bounds.
         for (g, oc) in &mut oracles {
             out.push(runner.run_oracle_trial(profile, spec, *g, oc)?);
         }

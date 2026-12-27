@@ -243,7 +243,7 @@ pub trait OracleWholeSystemController {
 // =============================================================================
 
 #[inline]
-fn nominal_opt_pulse(profile: &CameraProfile, cmd_pulse: i32, dir: MotorDir) -> i32 {
+pub(super) fn nominal_opt_pulse(profile: &CameraProfile, cmd_pulse: i32, dir: MotorDir) -> i32 {
     let lash = profile.actuator().nominal_backlash_steps_i32().max(0);
     match dir {
         MotorDir::Near => cmd_pulse,
@@ -252,7 +252,12 @@ fn nominal_opt_pulse(profile: &CameraProfile, cmd_pulse: i32, dir: MotorDir) -> 
 }
 
 #[inline]
-fn one_leg_target(profile: &CameraProfile, cmd_pulse: i32, dir: MotorDir, desired_opt: i32) -> i32 {
+pub(super) fn one_leg_target(
+    profile: &CameraProfile,
+    cmd_pulse: i32,
+    dir: MotorDir,
+    desired_opt: i32,
+) -> i32 {
     let act = profile.actuator();
     let lash = act.nominal_backlash_steps_i32().max(0);
     let cur_opt = nominal_opt_pulse(profile, cmd_pulse, dir);
@@ -266,7 +271,7 @@ fn one_leg_target(profile: &CameraProfile, cmd_pulse: i32, dir: MotorDir, desire
     act.clamp_pos(raw)
 }
 
-fn seated_move_kind(
+pub(super) fn seated_move_kind(
     profile: &CameraProfile,
     cmd_pulse: i32,
     dir: MotorDir,
@@ -304,19 +309,19 @@ fn seated_move_kind(
 /// Causal Stage-1 preview gate shared by baseline/oracle adapters (mirrors the
 /// 3 battery modes + naive always-on control strictly from IMU & shot timer).
 #[derive(Debug, Clone, Copy, Default)]
-struct PreviewGateState {
+pub(super) struct PreviewGateState {
     returned_home: bool,
     return_cancelled: bool,
     saw_carried_down: bool,
     level_steady_ms: f64,
-    raise_fired: bool,
+    pub(super) raise_fired: bool,
     last_cont_t_ms: f64,
     cont_initialized: bool,
     naive_tick: u32,
 }
 
 impl PreviewGateState {
-    fn wants_frame(
+    pub(super) fn wants_frame(
         &mut self,
         ctx: &WholeSystemContext,
         gate: &IdleGateTick,
@@ -381,7 +386,7 @@ impl PreviewGateState {
 
     /// Un-gated naive always-on preview step: burns full-rate `active_latency_budget_us`
     /// CPU every live-view frame and chases focus without pan veto or deadband.
-    fn naive_preview_action(
+    pub(super) fn naive_preview_action(
         &mut self,
         ctx: &WholeSystemContext,
         obs: &CausalFrameObs,
@@ -779,7 +784,7 @@ impl WholeSystemController for StockStyleAfController {
 // (b) Landed `da1bbd41` Upgraded Focus Loop (loose box, no mask/ID tracker)
 // =============================================================================
 
-fn make_da1bbd41_bayes(ctx: &WholeSystemContext) -> BayesAfController {
+pub(super) fn make_da1bbd41_bayes(ctx: &WholeSystemContext) -> BayesAfController {
     let cfg = BayesAfConfig::s1_only(0.55);
     let mut ctrl =
         BayesAfController::new(&ctx.profile, cfg).with_ambient_temp_c(ctx.ambient_temp_c);

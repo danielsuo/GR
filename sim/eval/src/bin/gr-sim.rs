@@ -428,6 +428,26 @@ enum Command {
         #[arg(long)]
         primary_power_only: bool,
 
+        /// Skip single-factor and coarse-tile ablation arms (run core 16×16 arms only).
+        #[arg(long)]
+        no_ablations: bool,
+
+        /// Optional trained `GRMK v1` NANO (`~38 KB` SRAM) Stage-2 mask + re-ID weights.
+        #[arg(long)]
+        grmk_nano: Option<PathBuf>,
+
+        /// Optional trained `GRMK v1` SMALL (`~250 KB` SRAM) Stage-2 mask + re-ID weights.
+        #[arg(long)]
+        grmk_small: Option<PathBuf>,
+
+        /// Optional trained `GRMK v1` MED (`~1.5 MB` SRAM) Stage-2 mask + re-ID weights.
+        #[arg(long)]
+        grmk_med: Option<PathBuf>,
+
+        /// Optional trained `~18 KB` signed-`s8` `AFQW v1` stopping-confidence head.
+        #[arg(long)]
+        afqw_stop18k: Option<PathBuf>,
+
         /// Parallel worker thread count (`1..=64`).
         #[arg(long, default_value_t = gr_sim_eval::whole_system::DEFAULT_WHOLE_SYSTEM_THREADS)]
         threads: usize,
@@ -1099,8 +1119,8 @@ fn run_profile_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
 fn run_whole_system_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     use gr_sim_camera::whole_system::PowerMode;
     use gr_sim_eval::whole_system::{
-        format_whole_system_markdown, run_whole_system_benchmark, SceneSource, WholeSystemConfig,
-        WholeSystemError,
+        format_whole_system_markdown, run_whole_system_benchmark, GrmkTier, LoadedGrmkWeights,
+        LoadedStop18kWeights, SceneSource, WholeSystemConfig, WholeSystemError,
     };
     use gr_sim_world::DatasetSplit;
 
@@ -1114,6 +1134,11 @@ fn run_whole_system_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> 
         no_dr,
         ambient_temp_c,
         primary_power_only,
+        no_ablations,
+        grmk_nano,
+        grmk_small,
+        grmk_med,
+        afqw_stop18k,
         threads,
         out_json,
         out_md,
@@ -1122,11 +1147,26 @@ fn run_whole_system_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> 
         unreachable!("run_whole_system_cli called with non-WholeSystem command");
     };
 
-    // Fail closed on `--split holdout` BEFORE any filesystem read (including camera TOML or manifest).
+    // Fail closed on `--split holdout` BEFORE any filesystem read (including weights, camera TOML, or manifest).
     let ds_split = match split {
         CliParetoSplit::Train => DatasetSplit::Train,
         CliParetoSplit::Val => DatasetSplit::Val,
         CliParetoSplit::Holdout => return Err(Box::new(WholeSystemError::HoldoutForbidden)),
+    };
+
+    let mut grmk_weights = Vec::new();
+    if let Some(ref p) = grmk_nano {
+        grmk_weights.push(LoadedGrmkWeights::load_file(GrmkTier::Nano, p)?);
+    }
+    if let Some(ref p) = grmk_small {
+        grmk_weights.push(LoadedGrmkWeights::load_file(GrmkTier::Small, p)?);
+    }
+    if let Some(ref p) = grmk_med {
+        grmk_weights.push(LoadedGrmkWeights::load_file(GrmkTier::Med, p)?);
+    }
+    let stop18k_weights = match afqw_stop18k {
+        Some(ref p) => Some(LoadedStop18kWeights::load_file(p)?),
+        None => None,
     };
 
     let cameras = if camera.trim().eq_ignore_ascii_case("all") {
@@ -1159,6 +1199,9 @@ fn run_whole_system_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> 
         ambient_temp_c,
         primary_power_mode: PowerMode::ZeroIdleReturnHome,
         power_modes,
+        include_ablations: !no_ablations,
+        grmk_weights,
+        stop18k_weights,
         threads,
         ..WholeSystemConfig::default()
     };

@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 mod controllers;
+mod cooperative;
 mod runner;
 mod scenes;
 mod scorecard;
@@ -38,6 +39,20 @@ pub const DEFAULT_WHOLE_SYSTEM_THREADS: usize = 8;
 /// Canonical arm identifiers.
 pub const ARM_STOCK_STYLE: &str = "stock_style";
 pub const ARM_UPGRADED_DA1BBD41: &str = "upgraded_da1bbd41";
+pub const ARM_SERVO_134_ONLY: &str = "servo_134_only";
+pub const ARM_STOCK_PLUS_STAGE2: &str = "stock_plus_stage2";
+pub const ARM_STOCK_PLUS_STAGE2_GRMK: &str = "stock_plus_stage2_grmk";
+pub const ARM_COOP_ZERO_WEIGHT_16X16: &str = "coop_zero_weight_16x16";
+pub const ARM_COOP_ZERO_WEIGHT_8X8: &str = "coop_zero_weight_8x8";
+pub const ARM_COOP_ZERO_WEIGHT_4X4: &str = "coop_zero_weight_4x4";
+pub const ARM_COOP_GRMK_NANO_16X16: &str = "coop_grmk_nano_16x16";
+pub const ARM_COOP_GRMK_SMALL_16X16: &str = "coop_grmk_small_16x16";
+pub const ARM_COOP_GRMK_SMALL_8X8: &str = "coop_grmk_small_8x8";
+pub const ARM_COOP_GRMK_SMALL_4X4: &str = "coop_grmk_small_4x4";
+pub const ARM_COOP_GRMK_MED_16X16: &str = "coop_grmk_med_16x16";
+pub const ARM_COOP_GRMK_MED_8X8: &str = "coop_grmk_med_8x8";
+pub const ARM_COOP_GRMK_MED_4X4: &str = "coop_grmk_med_4x4";
+pub const ARM_COOP_GRMK_SMALL_STOP18K_16X16: &str = "coop_grmk_small_stop18k_16x16";
 pub const ARM_ORACLE_MASK_16X16: &str = "oracle_mask_16x16";
 pub const ARM_ORACLE_MASK_8X8: &str = "oracle_mask_8x8";
 pub const ARM_ORACLE_MASK_4X4: &str = "oracle_mask_4x4";
@@ -230,6 +245,16 @@ pub struct WholeSystemConfig {
     /// Mask granularities evaluated for the oracle-mask diagnostic ceiling on
     /// `primary_power_mode` (default: `16×16`, `8×8`, `4×4`).
     pub oracle_mask_granularities: Vec<MaskGranularity>,
+    /// Optional factorized ablation + `8×8`/`4×4` causal sub-tile sweep toggle
+    /// (default: `true`; evaluates `servo_134_only`, `stock_plus_stage2`, and
+    /// `coop_*_{8x8,4x4}` on `primary_power_mode`).
+    pub include_ablations: bool,
+    /// Optional fail-closed validated `GRMK v1` (`NANO`, `SMALL`, `MED`) Stage-2
+    /// mask + re-ID weight containers (empty by default for zero-extra-blob runs).
+    pub grmk_weights: Vec<LoadedGrmkWeights>,
+    /// Optional fail-closed validated `~18 KB` signed-`s8` `AFQW v1` stopping
+    /// confidence head (`None` by default).
+    pub stop18k_weights: Option<LoadedStop18kWeights>,
     pub threads: usize,
 }
 
@@ -248,6 +273,9 @@ impl Default for WholeSystemConfig {
             primary_power_mode: PowerMode::ZeroIdleReturnHome,
             power_modes: PowerMode::ALL.to_vec(),
             oracle_mask_granularities: MaskGranularity::ALL.to_vec(),
+            include_ablations: true,
+            grmk_weights: Vec::new(),
+            stop18k_weights: None,
             threads: DEFAULT_WHOLE_SYSTEM_THREADS,
         }
     }
@@ -303,6 +331,11 @@ impl WholeSystemConfig {
 pub use controllers::{
     ActionKind, ControllerAction, OracleMaskUpperBoundController, OracleWholeSystemController,
     StockStyleAfController, UpgradedFocusLoopController, WholeSystemContext, WholeSystemController,
+};
+pub use cooperative::{
+    CooperativeVariant, CooperativeWholeSystemController, GrmkTier, GrmkWeightReceipt,
+    LoadedGrmkWeights, LoadedStop18kWeights, OracleStage134Controller, StockPlusStage2Controller,
+    Stop18kReceipt,
 };
 pub use runner::{
     run_whole_system_benchmark, ArmDescriptor, WholeSystemRunner, WholeSystemTrialOutcome,
