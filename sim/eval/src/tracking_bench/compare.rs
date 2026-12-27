@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 
 use super::report::{TrackingBenchReport, TrackingScorecard};
 use super::world::MAX_THERMAL_DUTY_PCT;
-use super::{ARM_STOCK_BASELINE, TRACKING_BENCH_SCHEMA_VERSION};
+use super::{ARM_STOCK_BASELINE, ARM_STOCK_REPRO, TRACKING_BENCH_SCHEMA_VERSION};
 
 /// Normalization scales converting physical metrics into `[0, 100]` utilities.
 pub const SETTLE_P50_CAP_MS: f64 = 400.0;
@@ -314,6 +314,8 @@ pub struct SliceDeltaRow {
     pub delta_relock_ms_p50: Option<f64>,
     pub delta_swaps_per_100: f64,
     pub candidate_vs_stock_composite: Option<f64>,
+    #[serde(default)]
+    pub candidate_vs_stock_repro_composite: Option<f64>,
     pub candidate_safety_violations: u32,
     pub regressed_beyond_floor: bool,
 }
@@ -327,6 +329,8 @@ pub struct ArmComparisonRow {
     pub candidate_composite: f64,
     pub delta_composite: Option<f64>,
     pub delta_vs_stock: f64,
+    #[serde(default)]
+    pub delta_vs_stock_repro: Option<f64>,
     pub sharp_pct: f64,
     pub held_pct: f64,
     pub settle_ms_p50: Option<f64>,
@@ -353,6 +357,13 @@ pub struct ComparisonReport {
     pub delta_energy_mj_per_sec: f64,
     pub delta_shots_per_charge: f64,
     pub candidate_vs_stock_composite: Option<f64>,
+    #[serde(default)]
+    pub candidate_vs_stock_repro_composite: Option<f64>,
+    /// Diagnostic check: `Some(true)` when `primary_arm` beats aggregate `stock_repro`
+    /// composite score (kept non-blocking so hillclimbing can still `KEEP` genuine
+    /// gains on slices where faithful stock currently leads).
+    #[serde(default)]
+    pub beats_faithful_stock: Option<bool>,
     pub headroom_to_oracle_composite: Option<f64>,
     pub arm_rows: Vec<ArmComparisonRow>,
     pub per_camera: Vec<SliceDeltaRow>,
@@ -370,7 +381,7 @@ fn opt_delta(base: Option<f64>, cand: Option<f64>) -> Option<f64> {
 }
 
 /// Compares a candidate [`TrackingBenchReport`] against a saved `baseline` on
-/// `primary_arm` (default [`ARM_WHOLE_SYSTEM`]) and returns `KEEP` iff the
+/// `primary_arm` (default [`super::ARM_WHOLE_SYSTEM`]) and returns `KEEP` iff the
 /// composite improves by at least `policy.min_composite_gain` with zero hard
 /// guardrail or per-scenario/per-camera floor violations.
 pub fn compare_reports(
@@ -431,6 +442,12 @@ pub fn compare_reports(
     if baseline.axial_shift != candidate.axial_shift {
         mismatch.push("axial_shift");
     }
+    if baseline.verified_profiles != candidate.verified_profiles {
+        mismatch.push("verified_profiles");
+    }
+    if baseline.fuji_afc_set != candidate.fuji_afc_set {
+        mismatch.push("fuji_afc_set");
+    }
     if baseline.split_lock_sha256 != candidate.split_lock_sha256 {
         mismatch.push("split_lock_sha256");
     }
@@ -446,7 +463,7 @@ pub fn compare_reports(
         compat,
         if compat {
             format!(
-                "split={}, source={}, seed={}, trials={}, dr={}, temp={:.1}C, axial={:?}, cams={}, scens={}",
+                "split={}, source={}, seed={}, trials={}, dr={}, temp={:.1}C, axial={:?}, verified={}, fuji={:?}, cams={}, scens={}",
                 candidate.split.manifest_token(),
                 candidate.scene_source,
                 candidate.seed,
@@ -454,6 +471,8 @@ pub fn compare_reports(
                 candidate.domain_randomization,
                 candidate.ambient_temp_c,
                 candidate.axial_shift,
+                candidate.verified_profiles,
+                candidate.fuji_afc_set,
                 candidate.camera_ids.len(),
                 candidate.scenario_slugs.len()
             )
@@ -501,6 +520,8 @@ pub fn compare_reports(
             delta_energy_mj_per_sec: 0.0,
             delta_shots_per_charge: 0.0,
             candidate_vs_stock_composite: None,
+            candidate_vs_stock_repro_composite: None,
+            beats_faithful_stock: None,
             headroom_to_oracle_composite: None,
             arm_rows: Vec::new(),
             per_camera: Vec::new(),
@@ -632,6 +653,10 @@ pub fn compare_reports(
         }
     }
 
+    let stock_repro_sc = candidate.arm_scorecard(ARM_STOCK_REPRO);
+    let cand_vs_stock_repro = stock_repro_sc.map(|s| cand_sc.composite_score - s.composite_score);
+    let beats_faithful_stock = cand_vs_stock_repro.map(|d| d > 0.0);
+
     // 5. Per-camera and per-scenario regression floors.
     let base_cam: BTreeMap<&str, &TrackingScorecard> = baseline
         .per_camera
@@ -643,6 +668,12 @@ pub fn compare_reports(
         .per_camera
         .iter()
         .filter(|r| r.arm_id == ARM_STOCK_BASELINE)
+        .map(|r| (r.camera_id.as_str(), r.scorecard.composite_score))
+        .collect();
+    let repro_cam: BTreeMap<&str, f64> = candidate
+        .per_camera
+        .iter()
+        .filter(|r| r.arm_id == ARM_STOCK_REPRO)
         .map(|r| (r.camera_id.as_str(), r.scorecard.composite_score))
         .collect();
     let mut per_camera = Vec::new();
@@ -671,6 +702,9 @@ pub fn compare_reports(
                 delta_relock_ms_p50: opt_delta(bsc.relock_ms_p50, csc.relock_ms_p50),
                 delta_swaps_per_100: csc.swaps_per_100 - bsc.swaps_per_100,
                 candidate_vs_stock_composite: stock_cam
+                    .get(row.camera_id.as_str())
+                    .map(|s| csc.composite_score - s),
+                candidate_vs_stock_repro_composite: repro_cam
                     .get(row.camera_id.as_str())
                     .map(|s| csc.composite_score - s),
                 candidate_safety_violations: csc.safety_violations,
@@ -723,6 +757,12 @@ pub fn compare_reports(
         .filter(|r| r.arm_id == ARM_STOCK_BASELINE)
         .map(|r| (r.scenario.slug(), r.scorecard.composite_score))
         .collect();
+    let repro_scen: BTreeMap<&str, f64> = candidate
+        .per_scenario
+        .iter()
+        .filter(|r| r.arm_id == ARM_STOCK_REPRO)
+        .map(|r| (r.scenario.slug(), r.scorecard.composite_score))
+        .collect();
     let mut per_scenario = Vec::new();
     let mut worst_scen: Option<(String, String)> = None;
     for row in candidate
@@ -759,6 +799,9 @@ pub fn compare_reports(
                 delta_relock_ms_p50: opt_delta(bsc.relock_ms_p50, csc.relock_ms_p50),
                 delta_swaps_per_100: csc.swaps_per_100 - bsc.swaps_per_100,
                 candidate_vs_stock_composite: stock_scen.get(slug).map(|s| csc.composite_score - s),
+                candidate_vs_stock_repro_composite: repro_scen
+                    .get(slug)
+                    .map(|s| csc.composite_score - s),
                 candidate_safety_violations: csc.safety_violations,
                 regressed_beyond_floor: bad,
             });
@@ -819,6 +862,8 @@ pub fn compare_reports(
                 candidate_composite: a.overall.composite_score,
                 delta_composite: b.map(|bv| a.overall.composite_score - bv),
                 delta_vs_stock: a.overall.composite_score - stock_comp,
+                delta_vs_stock_repro: stock_repro_sc
+                    .map(|s| a.overall.composite_score - s.composite_score),
                 sharp_pct: a.overall.sharp_pct,
                 held_pct: a.overall.held_pct,
                 settle_ms_p50: a.overall.settle_ms_p50,
@@ -855,6 +900,8 @@ pub fn compare_reports(
         delta_energy_mj_per_sec: cand_sc.energy_mj_per_sec - base_sc.energy_mj_per_sec,
         delta_shots_per_charge: cand_sc.shots_per_charge - base_sc.shots_per_charge,
         candidate_vs_stock_composite: cand_vs_stock,
+        candidate_vs_stock_repro_composite: cand_vs_stock_repro,
+        beats_faithful_stock,
         headroom_to_oracle_composite: headroom,
         arm_rows,
         per_camera,
@@ -902,18 +949,19 @@ pub fn format_comparison_table(cmp: &ComparisonReport) -> String {
         let _ = writeln!(s, "\nArms (stock vs modular/whole-system vs oracle):");
         let _ = writeln!(
             s,
-            "  {:<26} {:>7} {:>7} {:>8} {:>7} {:>7} {:>5}",
-            "Arm", "Comp", "dBase", "vsStock", "Sharp%", "Held%", "Viol"
+            "  {:<26} {:>7} {:>7} {:>8} {:>8} {:>7} {:>7} {:>5}",
+            "Arm", "Comp", "dBase", "vsStock", "vsRepro", "Sharp%", "Held%", "Viol"
         );
         for a in &cmp.arm_rows {
             let tag = if a.is_oracle { " [oracle]" } else { "" };
             let _ = writeln!(
                 s,
-                "  {:<26} {:>7.2} {:>7} {:>+8.2} {:>6.1}% {:>6.1}% {:>5}",
+                "  {:<26} {:>7.2} {:>7} {:>+8.2} {:>8} {:>6.1}% {:>6.1}% {:>5}",
                 format!("{}{tag}", a.arm_id),
                 a.candidate_composite,
                 fmt_opt_d(a.delta_composite),
                 a.delta_vs_stock,
+                fmt_opt_d(a.delta_vs_stock_repro),
                 a.sharp_pct,
                 a.held_pct,
                 a.safety_violations
@@ -924,13 +972,22 @@ pub fn format_comparison_table(cmp: &ComparisonReport) -> String {
         let _ = writeln!(s, "\nPer-Camera Deltas ({}):", cmp.primary_arm);
         let _ = writeln!(
             s,
-            "  {:<26} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>4}",
-            "Camera", "Base", "Cand", "dComp", "dSharp", "dHeld", "dSet50", "vsStock", "Gate"
+            "  {:<26} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>4}",
+            "Camera",
+            "Base",
+            "Cand",
+            "dComp",
+            "dSharp",
+            "dHeld",
+            "dSet50",
+            "vsStock",
+            "vsRepro",
+            "Gate"
         );
         for r in &cmp.per_camera {
             let _ = writeln!(
                 s,
-                "  {:<26} {:>7.2} {:>7.2} {:>+7.2} {:>+7.2} {:>+7.2} {:>7} {:>8} {:>4}",
+                "  {:<26} {:>7.2} {:>7.2} {:>+7.2} {:>+7.2} {:>+7.2} {:>7} {:>8} {:>8} {:>4}",
                 r.key,
                 r.baseline_composite,
                 r.candidate_composite,
@@ -939,6 +996,7 @@ pub fn format_comparison_table(cmp: &ComparisonReport) -> String {
                 r.delta_held_pct,
                 fmt_opt_d(r.delta_settle_ms_p50),
                 fmt_opt_d(r.candidate_vs_stock_composite),
+                fmt_opt_d(r.candidate_vs_stock_repro_composite),
                 if r.regressed_beyond_floor {
                     "FAIL"
                 } else {
@@ -951,13 +1009,22 @@ pub fn format_comparison_table(cmp: &ComparisonReport) -> String {
         let _ = writeln!(s, "\nPer-Scenario Deltas ({}):", cmp.primary_arm);
         let _ = writeln!(
             s,
-            "  {:<36} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>4}",
-            "Scenario", "Base", "Cand", "dComp", "dSharp", "dHeld", "dSet50", "vsStock", "Gate"
+            "  {:<36} {:>7} {:>7} {:>7} {:>7} {:>7} {:>7} {:>8} {:>8} {:>4}",
+            "Scenario",
+            "Base",
+            "Cand",
+            "dComp",
+            "dSharp",
+            "dHeld",
+            "dSet50",
+            "vsStock",
+            "vsRepro",
+            "Gate"
         );
         for r in &cmp.per_scenario {
             let _ = writeln!(
                 s,
-                "  {:<36} {:>7.2} {:>7.2} {:>+7.2} {:>+7.2} {:>+7.2} {:>7} {:>8} {:>4}",
+                "  {:<36} {:>7.2} {:>7.2} {:>+7.2} {:>+7.2} {:>+7.2} {:>7} {:>8} {:>8} {:>4}",
                 r.key,
                 r.baseline_composite,
                 r.candidate_composite,
@@ -966,6 +1033,7 @@ pub fn format_comparison_table(cmp: &ComparisonReport) -> String {
                 r.delta_held_pct,
                 fmt_opt_d(r.delta_settle_ms_p50),
                 fmt_opt_d(r.candidate_vs_stock_composite),
+                fmt_opt_d(r.candidate_vs_stock_repro_composite),
                 if r.regressed_beyond_floor {
                     "FAIL"
                 } else {
@@ -973,6 +1041,26 @@ pub fn format_comparison_table(cmp: &ComparisonReport) -> String {
                 }
             );
         }
+    }
+    if let Some(vs_repro) = cmp.candidate_vs_stock_repro_composite {
+        let cam_total = cmp
+            .per_camera
+            .iter()
+            .filter(|r| r.candidate_vs_stock_repro_composite.is_some())
+            .count();
+        let cam_wins = cmp
+            .per_camera
+            .iter()
+            .filter(|r| {
+                r.candidate_vs_stock_repro_composite
+                    .is_some_and(|d| d > 0.0)
+            })
+            .count();
+        let _ = writeln!(
+            s,
+            "\nFaithful stock check (diagnostic): beats_faithful_stock={} | candidate - stock_repro = {vs_repro:+.2} pts ({cam_wins}/{cam_total} cameras)",
+            if vs_repro > 0.0 { "PASS" } else { "TRAIL" }
+        );
     }
     let _ = writeln!(s, "\nGuardrails:");
     for g in &cmp.guardrails {

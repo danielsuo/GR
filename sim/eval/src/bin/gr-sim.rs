@@ -511,6 +511,14 @@ enum Command {
         #[arg(long)]
         axial_shift: bool,
 
+        /// Run built-in cameras on clean-room `gr_af_core::profiles::verified` physical plants.
+        #[arg(long)]
+        verified_profiles: bool,
+
+        /// Fujifilm AF-C Custom Setting (`1..=5`, default `1`) for `stock_repro` on X-Processor 5 bodies.
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u8).range(1..=5))]
+        fuji_afc_set: u8,
+
         /// Include factorized `modular_tracker_only` and `modular_servo_only` ablation arms.
         #[arg(long)]
         include_modular: bool,
@@ -1338,10 +1346,11 @@ fn run_whole_system_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> 
 fn run_tracking_bench_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>> {
     use gr_sim_eval::tracking_bench::{
         compare_reports, format_comparison_table, format_tracking_markdown,
-        format_tracking_summary_table, load_report_json, resolve_tracking_cameras,
-        run_tracking_benchmark, save_report_json, AxialShiftPolicy, HillclimbGatePolicy,
-        TrackingBenchConfig, TrackingBenchError, TrackingScenario, TrackingSceneSource,
-        DEFAULT_TRACKING_TRIALS_PER_SCENARIO, QUICK_TRACKING_TRIALS_PER_SCENARIO,
+        format_tracking_summary_table, fuji_afc_set_from_index, load_report_json,
+        resolve_tracking_cameras_with_profiles, run_tracking_benchmark, save_report_json,
+        AxialShiftPolicy, HillclimbGatePolicy, TrackingBenchConfig, TrackingBenchError,
+        TrackingScenario, TrackingSceneSource, DEFAULT_TRACKING_TRIALS_PER_SCENARIO,
+        QUICK_TRACKING_TRIALS_PER_SCENARIO,
     };
     use gr_sim_eval::whole_system::{GrmkTier, LoadedGrmkWeights};
     use gr_sim_world::DatasetSplit;
@@ -1359,6 +1368,8 @@ fn run_tracking_bench_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>
         no_dr,
         ambient_temp_c,
         axial_shift,
+        verified_profiles,
+        fuji_afc_set,
         include_modular,
         no_oracle,
         grmk_nano,
@@ -1392,7 +1403,8 @@ fn run_tracking_bench_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>
     } else {
         camera.as_str()
     };
-    let cameras = resolve_tracking_cameras(cam_sel)?;
+    let cameras = resolve_tracking_cameras_with_profiles(cam_sel, verified_profiles)?;
+    let fuji_set = fuji_afc_set_from_index(fuji_afc_set)?;
 
     let scen_trim = scenario.trim();
     let scenarios = if scen_trim.eq_ignore_ascii_case("all") {
@@ -1468,6 +1480,8 @@ fn run_tracking_bench_cli(cmd: Command) -> Result<(), Box<dyn std::error::Error>
         } else {
             AxialShiftPolicy::Off
         },
+        verified_profiles,
+        fuji_afc_set: fuji_set,
         include_modular,
         include_oracle: !no_oracle,
         grmk_weights,

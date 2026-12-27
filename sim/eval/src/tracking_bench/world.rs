@@ -1916,6 +1916,10 @@ pub(super) struct RoiOpticalReadout {
     pub unmasked_peak_width_px: f64,
     pub unmasked_saturated: bool,
     pub unmasked_cdaf: CdafSample,
+    /// Unmasked physical mid-band Lorentzian contrast (`w_mid = sqrt(w_hi * w_lo)`)
+    /// for 3-band CDAF, sampled with an independent RNG stream so existing arms stay
+    /// bit-identical.
+    pub unmasked_fv_mid: f64,
     pub unmasked_pdaf_zones: [PdafZoneSample; 5],
     pub unmasked_pdaf_count: usize,
     pub in_pdaf_fraction: f64,
@@ -2013,6 +2017,7 @@ pub(super) fn observe_roi_optics(
     let f_scale = (aperture_f / 2.8).clamp(0.45, 3.0);
     let w_hi = NOMINAL_CDAF_SIGMA_HI_UM * f_scale * shake;
     let w_lo = NOMINAL_CDAF_SIGMA_LO_UM * f_scale * shake;
+    let w_mid = (w_hi * w_lo).sqrt();
     let cdaf_noise =
         (0.0035 * rn * 2.0_f64.powf(((6.0 - wf.ev) * 0.24).clamp(-1.0, 3.0))).clamp(0.0012, 0.085);
 
@@ -2040,6 +2045,7 @@ pub(super) fn observe_roi_optics(
     let mut tot_hi_v = 0.0_f64;
     let mut tot_lo_h = 0.0_f64;
     let mut tot_lo_v = 0.0_f64;
+    let mut tot_mid_sig = 0.0_f64;
 
     // 2×2 quadrant phase accumulators + full ROI.
     let mut quad_w = [0.0_f64; 4];
@@ -2065,6 +2071,7 @@ pub(super) fn observe_roi_optics(
             // Multi-band H/V Lorentzian contrast with realistic shot/read noise.
             let lor_hi = 1.0 / (1.0 + (true_def_um / w_hi).powi(2));
             let lor_lo = 1.0 / (1.0 + (true_def_um / w_lo).powi(2));
+            let lor_mid = 1.0 / (1.0 + (true_def_um / w_mid).powi(2));
             let luma = ((0.299 * f64::from(hit.rgb[0])
                 + 0.587 * f64::from(hit.rgb[1])
                 + 0.114 * f64::from(hit.rgb[2]))
@@ -2102,6 +2109,7 @@ pub(super) fn observe_roi_optics(
             tot_hi_v += fv_hi_v;
             tot_lo_h += fv_lo_h;
             tot_lo_v += fv_lo_v;
+            tot_mid_sig += hit.contrast * lor_mid;
 
             // Per-cell phase-detect observation (strictly gated by hardware PDAF coverage,
             // directional H-gradient visibility, contrast threshold, and photon SNR).
@@ -2239,6 +2247,11 @@ pub(super) fn observe_roi_optics(
     let inv_n = 1.0 / (ROI_CELLS as f64);
     let fv_hi = (tot_hi_h + tot_hi_v) * inv_n;
     let fv_lo = (tot_lo_h + tot_lo_v) * inv_n;
+    let mut mid_rng = SimRng::from_seed(params.frame_seed ^ 0x517C_C1B7_2722_0A95);
+    let mid_noise =
+        (cdaf_noise * 0.85 * (1.0 + (0.32 / (ROI_SIDE as f64)) * mid_rng.normal(0.0, 1.0)))
+            .max(0.00045);
+    let unmasked_fv_mid = (tot_mid_sig * inv_n + mid_noise).max(0.0);
     let mean_luma = (luma_sum * inv_n).clamp(0.0, 1.0);
     let mean_clip = (clip_sum * inv_n).clamp(0.0, 1.0);
     let unmasked_cdaf = CdafSample {
@@ -2335,6 +2348,7 @@ pub(super) fn observe_roi_optics(
         unmasked_peak_width_px,
         unmasked_saturated: any_sat,
         unmasked_cdaf,
+        unmasked_fv_mid,
         unmasked_pdaf_zones,
         unmasked_pdaf_count,
         in_pdaf_fraction: (pdaf_in as f64) * inv_n,

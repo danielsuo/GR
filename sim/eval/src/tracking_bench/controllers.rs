@@ -149,6 +149,8 @@ pub struct CausalTrackingObs<'a> {
     pub unmasked_peak_width_px: f64,
     pub unmasked_saturated: bool,
     pub unmasked_cdaf: CdafSample,
+    /// Unmasked causal mid-band contrast focus value (`w_mid = sqrt(w_hi * w_lo)`) for 3-band CDAF.
+    pub unmasked_fv_mid: f64,
     pub unmasked_pdaf_zones: &'a [PdafZoneSample],
     pub in_pdaf_fraction: f64,
     /// Up to `K = 4` causal inner-PDAF reads `(defocus_um, sigma_um)` requested on this frame.
@@ -227,6 +229,12 @@ pub trait TrackingController {
             cross_zone_xy: [None; MAX_CROSS_ZONE_ANCHORS],
         }
     }
+    /// Optional faster contrast-AF readout cadence (`Hz`) requested during an active
+    /// fly-by scan (capped by `profile.sensor().max_contrast_rate_hz` in the runner).
+    /// Returning `None` keeps the standard single tick per live-view frame.
+    fn requested_substep_hz(&self) -> Option<f64> {
+        None
+    }
     fn step(&mut self, obs: &CausalTrackingObs<'_>) -> TrackingAction;
 }
 
@@ -242,7 +250,7 @@ pub trait OracleTrackingController {
 }
 
 #[inline]
-fn clamp_box(b: [f64; 4]) -> [f64; 4] {
+pub(super) fn clamp_box(b: [f64; 4]) -> [f64; 4] {
     let w = (b[2] - b[0]).clamp(0.04, 0.90);
     let h = (b[3] - b[1]).clamp(0.04, 0.90);
     let cx = (0.5 * (b[0] + b[2])).clamp(0.5 * w, 1.0 - 0.5 * w);
@@ -251,16 +259,16 @@ fn clamp_box(b: [f64; 4]) -> [f64; 4] {
 }
 
 #[inline]
-fn tap_box_around(pt: [f64; 2]) -> [f64; 4] {
+pub(super) fn tap_box_around(pt: [f64; 2]) -> [f64; 4] {
     clamp_box([pt[0] - 0.06, pt[1] - 0.065, pt[0] + 0.06, pt[1] + 0.065])
 }
 
 #[inline]
-fn center_default_box() -> [f64; 4] {
+pub(super) fn center_default_box() -> [f64; 4] {
     [0.42, 0.36, 0.58, 0.54]
 }
 
-fn cached_person_head() -> Option<&'static OwnedPersonHeadWeights> {
+pub(super) fn cached_person_head() -> Option<&'static OwnedPersonHeadWeights> {
     static WEIGHTS: OnceLock<Option<Box<OwnedPersonHeadWeights>>> = OnceLock::new();
     WEIGHTS
         .get_or_init(|| {
@@ -2005,7 +2013,7 @@ impl OracleTrackingController for CausalOracleCeilingController {
     }
 }
 
-fn idle_action(roi: [f64; 4]) -> TrackingAction {
+pub(super) fn idle_action(roi: [f64; 4]) -> TrackingAction {
     TrackingAction {
         command: AfCommand::Capture { frames: 1 },
         axial_shift_target_um: 0.0,

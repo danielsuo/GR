@@ -11,30 +11,39 @@
 //!   `whole_system > stock_baseline`, honest headroom to `oracle_ceiling`),
 //!   live `GRMK v1` Stage-2 execution, and `--compare` `KEEP`/`DISCARD` gating.
 
-use gr_af_core::{profiles, AfCommand, AfStatus};
+use gr_af_core::stock_repro::{
+    FujiAfcCustomSet, StockProvenance, PANASONIC_NOTCH_HI_PPS, PANASONIC_NOTCH_LO_PPS,
+};
+use gr_af_core::{
+    profiles, AfCommand, AfStatus, CdafSample, ContrastCellObs, MotorDir, PdafZoneSample,
+    PhaseCellObs, MAX_CROSS_ZONE_ANCHORS,
+};
 use gr_af_vision::tracker::{write_grmk_header_and_crc, MaskEmbedSpec, TapRegime};
 use gr_sim_camera::whole_system::VideoSceneSpec;
 use gr_sim_eval::tracking_bench::{
     build_episode_specs, compare_reports, compute_composite, compute_z_buffered_visible_frac,
     derive_trial_seed, dynamic_frame_count, ext_um_to_dist_m, format_comparison_table,
-    format_tracking_markdown, format_tracking_summary_table, load_report_json,
-    load_tracking_scene_bank, native_af_readout_hz, quantile_imputed_capped,
-    resolve_tracking_cameras, run_tracking_benchmark, run_tracking_benchmark_with_custom,
-    save_report_json, score_episode_trace, AxialShiftPolicy, CausalTrackingObs, CompositeWeights,
-    CrossoverSelectMode, CustomArmFactory, DistractorKind, EpisodeMeta, FlatTrapKind,
-    FrameTraceRecord, GateVerdict, GtDistractor, GtFrame, GtStopEvent, HillclimbGatePolicy,
-    ObsFrame, TrackingAction, TrackingArmInfo, TrackingBenchConfig, TrackingBenchError,
+    format_tracking_markdown, format_tracking_summary_table, fuji_afc_set_from_index,
+    load_report_json, load_tracking_scene_bank, native_af_readout_hz, quantile_imputed_capped,
+    resolve_tracking_cameras, resolve_tracking_cameras_with_profiles, run_tracking_benchmark,
+    run_tracking_benchmark_with_custom, save_report_json, score_episode_trace,
+    stock_descriptor_for_profile, AxialShiftPolicy, CausalRoiRequest, CausalTrackingObs,
+    CausalVisionObs, CompositeWeights, CrossoverSelectMode, CustomArmFactory, DistractorKind,
+    EpisodeMeta, FlatTrapKind, FrameTraceRecord, GateVerdict, GtDistractor, GtFrame, GtStopEvent,
+    HillclimbGatePolicy, ObsFrame, StockAfFamily, StockObsAudit, StockReproTrackingController,
+    TrackingAction, TrackingArmInfo, TrackingBenchConfig, TrackingBenchError, TrackingBenchReport,
     TrackingController, TrackingEpisodeCtx, TrackingScenario, TrackingSceneSource, TrackingSuite,
     ARM_MODULAR_SERVO_ONLY, ARM_MODULAR_TRACKER_ONLY, ARM_ORACLE_CEILING, ARM_STOCK_BASELINE,
-    ARM_WHOLE_SYSTEM, ARM_WHOLE_SYSTEM_GRMK_NANO, EVAL_REF_WIDTH_PX, ID_P50_CAP_MS,
-    MAX_THERMAL_DUTY_PCT, RELOCK_P50_CAP_MS, SETTLE_P50_CAP_MS, SETTLE_P95_CAP_MS,
-    TAP_SHOOTING_MODES, VIS_OCCLUDED_THRESH,
+    ARM_STOCK_REPRO, ARM_WHOLE_SYSTEM, ARM_WHOLE_SYSTEM_GRMK_NANO, EVAL_REF_WIDTH_PX,
+    ID_P50_CAP_MS, LV_RGB_BYTES, MAX_THERMAL_DUTY_PCT, RELOCK_P50_CAP_MS, SETTLE_P50_CAP_MS,
+    SETTLE_P95_CAP_MS, TAP_SHOOTING_MODES, VIS_OCCLUDED_THRESH,
 };
 use gr_sim_eval::whole_system::{GrmkTier, LoadedGrmkWeights, ShootingMode};
 use gr_sim_world::DatasetSplit;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -777,12 +786,13 @@ fn camera_and_scenario_registry_and_bit_exact_determinism() {
             .safety_violations,
         0
     );
-    assert_eq!(r1.arms.len(), 5);
+    assert_eq!(r1.arms.len(), 6);
     assert_eq!(r1.arms[0].arm.id, ARM_STOCK_BASELINE);
-    assert_eq!(r1.arms[1].arm.id, ARM_MODULAR_TRACKER_ONLY);
-    assert_eq!(r1.arms[2].arm.id, ARM_MODULAR_SERVO_ONLY);
-    assert_eq!(r1.arms[3].arm.id, ARM_WHOLE_SYSTEM);
-    assert_eq!(r1.arms[4].arm.id, ARM_ORACLE_CEILING);
+    assert_eq!(r1.arms[1].arm.id, ARM_STOCK_REPRO);
+    assert_eq!(r1.arms[2].arm.id, ARM_MODULAR_TRACKER_ONLY);
+    assert_eq!(r1.arms[3].arm.id, ARM_MODULAR_SERVO_ONLY);
+    assert_eq!(r1.arms[4].arm.id, ARM_WHOLE_SYSTEM);
+    assert_eq!(r1.arms[5].arm.id, ARM_ORACLE_CEILING);
 
     let j1 = serde_json::to_string_pretty(&r1).expect("json 1");
     let j4 = serde_json::to_string_pretty(&r4).expect("json 4");
@@ -850,7 +860,7 @@ fn all_11_cameras_x_12_scenarios_zero_violations_beats_stock_and_honest_headroom
         assert_eq!(sc.slew_violations, 0, "slew violation on {}", a.arm.id);
         assert_eq!(sc.duty_violations, 0, "duty violation on {}", a.arm.id);
         assert!(sc.max_preview_duty_pct <= 2.5 + 1e-9);
-        if a.arm.id != ARM_STOCK_BASELINE {
+        if a.arm.id != ARM_STOCK_BASELINE && a.arm.id != ARM_STOCK_REPRO {
             assert_eq!(sc.safety_violations, 0, "safety violation on {}", a.arm.id);
             assert_eq!(
                 sc.thermal_violations, 0,
@@ -859,9 +869,13 @@ fn all_11_cameras_x_12_scenarios_zero_violations_beats_stock_and_honest_headroom
             );
             assert!(sc.max_thermal_duty_pct <= MAX_THERMAL_DUTY_PCT + 1e-9);
         } else {
-            // `stock_baseline`'s un-gated CDAF wobble hunt legitimately hits sustained thermal duty;
-            // all 22C violations on `stock_baseline` must be thermal (zero OOB/slew/preview-duty).
-            assert_eq!(sc.safety_violations, sc.thermal_violations);
+            // Stock arms' un-gated CDAF wobble / fly-by CAF scans legitimately hit sustained
+            // thermal duty; all violations must be thermal (zero OOB/slew/preview-duty).
+            assert_eq!(
+                sc.safety_violations, sc.thermal_violations,
+                "non-thermal safety violation on {}",
+                a.arm.id
+            );
         }
         assert!(sc.sharp_pct >= 0.0 && sc.sharp_pct <= sc.held_pct + 1e-9);
         assert!(sc.held_pct <= 100.0 + 1e-9);
@@ -1145,10 +1159,15 @@ fn compare_gate_keep_vs_discard_and_live_grmk_nano_execution() {
     grmk_cfg.grmk_weights = vec![grmk];
     grmk_cfg.include_oracle = false;
     let grmk_rep = run_tracking_benchmark(&grmk_cfg).expect("grmk run");
-    assert!(grmk_rep
-        .arms
-        .iter()
-        .all(|a| a.overall.safety_violations == 0));
+    assert!(grmk_rep.arms.iter().all(|a| {
+        if a.arm.id == ARM_STOCK_REPRO {
+            a.overall.safety_violations == a.overall.thermal_violations
+                && a.overall.slew_violations == 0
+                && a.overall.duty_violations == 0
+        } else {
+            a.overall.safety_violations == 0
+        }
+    }));
     assert!(
         grmk_rep
             .arms
@@ -1451,9 +1470,21 @@ fn zero_leakage_monotone_imputation_unmasked_safety_thermal_dof_and_strict_compa
         0
     );
     assert_eq!(
+        multi_cold
+            .arm_scorecard(ARM_STOCK_REPRO)
+            .expect("sr")
+            .slew_violations,
+        0
+    );
+    assert_eq!(
         multi_cold.camera_scorecard(ARM_WHOLE_SYSTEM, "ricoh_gr4"),
         single_cold.camera_scorecard(ARM_WHOLE_SYSTEM, "ricoh_gr4"),
         "single-camera run must match that camera's slice in multi-camera run bit-for-bit"
+    );
+    assert_eq!(
+        multi_cold.camera_scorecard(ARM_STOCK_REPRO, "ricoh_gr4"),
+        single_cold.camera_scorecard(ARM_STOCK_REPRO, "ricoh_gr4"),
+        "stock_repro single-camera run must match multi-camera slice bit-for-bit"
     );
 
     // 4. Strict `--compare` config/provenance compatibility and slice-completeness DISCARD checks.
@@ -1483,6 +1514,12 @@ fn zero_leakage_monotone_imputation_unmasked_safety_thermal_dof_and_strict_compa
         ("axial_shift", |r| {
             r.axial_shift = AxialShiftPolicy::AutoIbisVernier;
         }),
+        ("verified_profiles", |r| {
+            r.verified_profiles = !r.verified_profiles;
+        }),
+        ("fuji_afc_set", |r| {
+            r.fuji_afc_set = FujiAfcCustomSet::Set3;
+        }),
         ("split_lock_sha256", |r| {
             r.split_lock_sha256 = Some("deadbeef".into());
         }),
@@ -1506,4 +1543,937 @@ fn zero_leakage_monotone_imputation_unmasked_safety_thermal_dof_and_strict_compa
             format_comparison_table(&cmp)
         );
     }
+}
+
+#[derive(Default)]
+struct CameraAuditAccum {
+    audit: StockObsAudit,
+    oob_commands: u32,
+    slew_over: u32,
+    notch_hits: u32,
+    bad_roi: u32,
+    nonzero_axial_action: u32,
+}
+
+impl CameraAuditAccum {
+    fn merge_audit(&mut self, a: StockObsAudit) {
+        self.audit.steps += a.steps;
+        self.audit.face_detections_fed += a.face_detections_fed;
+        self.audit.eye_detections_fed += a.eye_detections_fed;
+        self.audit.body_detections_fed += a.body_detections_fed;
+        self.audit.pdaf_zones_fed += a.pdaf_zones_fed;
+        self.audit.pdaf_active_steps += a.pdaf_active_steps;
+        self.audit.luma_grids_fed += a.luma_grids_fed;
+        self.audit.fv_mid_fed += a.fv_mid_fed;
+        self.audit.patch_tracks_fed += a.patch_tracks_fed;
+        self.audit.area_23_fed += a.area_23_fed;
+        self.audit.nonzero_axial_steps += a.nonzero_axial_steps;
+        self.audit.obstacle_mask_steps += a.obstacle_mask_steps;
+    }
+}
+
+struct AuditingStockRepro {
+    inner: StockReproTrackingController,
+    ctx: Option<TrackingEpisodeCtx>,
+    sink: Arc<Mutex<BTreeMap<String, CameraAuditAccum>>>,
+}
+
+impl AuditingStockRepro {
+    fn flush(&mut self) {
+        if let Some(ctx) = self.ctx {
+            let mut map = self.sink.lock().expect("audit lock");
+            let entry = map.entry(ctx.profile.id.as_str().to_owned()).or_default();
+            entry.merge_audit(self.inner.obs_audit());
+        }
+    }
+}
+
+impl Drop for AuditingStockRepro {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+impl TrackingController for AuditingStockRepro {
+    fn info(&self) -> TrackingArmInfo {
+        TrackingArmInfo {
+            id: "stock_repro_audit".to_owned(),
+            display_name: "Audited stock_repro probe".to_owned(),
+            is_oracle: false,
+            backend_tag: "audit".to_owned(),
+        }
+    }
+
+    fn reset(&mut self, ctx: &TrackingEpisodeCtx) {
+        self.flush();
+        self.ctx = Some(*ctx);
+        self.inner.reset(ctx);
+    }
+
+    fn run_preview(&mut self, ctx: &TrackingEpisodeCtx, ev: f64) -> (f64, f64) {
+        self.inner.run_preview(ctx, ev)
+    }
+
+    fn prepare_roi(&mut self, vobs: &CausalVisionObs<'_>) -> CausalRoiRequest {
+        self.inner.prepare_roi(vobs)
+    }
+
+    fn requested_substep_hz(&self) -> Option<f64> {
+        self.inner.requested_substep_hz()
+    }
+
+    fn step(&mut self, obs: &CausalTrackingObs<'_>) -> TrackingAction {
+        let act_out = self.inner.step(obs);
+        if let Some(ctx) = self.ctx {
+            let a = ctx.profile.actuator();
+            let mut oob = 0u32;
+            let mut slew = 0u32;
+            let mut notch = 0u32;
+            let check_pos = |p: i32| u32::from(p < a.pos_min_steps || p > a.pos_max_steps);
+            let check_pps = |pps: u16| -> (u32, u32) {
+                let s = u32::from(pps > ctx.max_legal_pps);
+                let n = u32::from(
+                    self.inner.family() == StockAfFamily::PanasonicVenus
+                        && (PANASONIC_NOTCH_LO_PPS..=PANASONIC_NOTCH_HI_PPS).contains(&pps),
+                );
+                (s, n)
+            };
+            match act_out.command {
+                AfCommand::MoveTo {
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => {
+                    oob += check_pos(target_pulse);
+                    let (s, n) = check_pps(max_pps);
+                    slew += s;
+                    notch += n;
+                }
+                AfCommand::MoveVia {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                } => {
+                    oob += check_pos(via_pulse) + check_pos(target_pulse);
+                    let (s, n) = check_pps(max_pps);
+                    slew += s;
+                    notch += n;
+                }
+                AfCommand::MoveAndFinish {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => {
+                    oob += check_pos(target_pulse) + via_pulse.map_or(0, check_pos);
+                    let (s, n) = check_pps(max_pps);
+                    slew += s;
+                    notch += n;
+                }
+                AfCommand::Capture { .. } | AfCommand::Finish(_) => {}
+            }
+            let r = act_out.reported_roi;
+            let bad_roi = u32::from(
+                r.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                    || r[0] >= r[2]
+                    || r[1] >= r[3],
+            );
+            let nz_ax = u32::from(act_out.axial_shift_target_um != 0.0);
+            if oob + slew + notch + bad_roi + nz_ax > 0 {
+                let mut map = self.sink.lock().expect("audit lock");
+                let entry = map.entry(ctx.profile.id.as_str().to_owned()).or_default();
+                entry.oob_commands += oob;
+                entry.slew_over += slew;
+                entry.notch_hits += notch;
+                entry.bad_roi += bad_roi;
+                entry.nonzero_axial_action += nz_ax;
+            }
+        }
+        act_out
+    }
+}
+
+fn assert_scorecard_finite(sc: &gr_sim_eval::tracking_bench::TrackingScorecard, label: &str) {
+    for (k, v) in [
+        ("composite_score", sc.composite_score),
+        ("sharp_pct", sc.sharp_pct),
+        ("held_pct", sc.held_pct),
+        ("unidentified_pct", sc.unidentified_pct),
+        ("unsettled_pct", sc.unsettled_pct),
+        ("drops_per_100", sc.drops_per_100),
+        ("swaps_per_100", sc.swaps_per_100),
+        ("unresolved_loss_rate", sc.unresolved_loss_rate),
+        ("visible_hunt_pct", sc.visible_hunt_pct),
+        ("energy_mj_per_sec", sc.energy_mj_per_sec),
+        ("shots_per_charge", sc.shots_per_charge),
+        ("max_preview_duty_pct", sc.max_preview_duty_pct),
+        ("max_thermal_duty_pct", sc.max_thermal_duty_pct),
+    ] {
+        assert!(v.is_finite(), "{label}: non-finite {k}={v}");
+    }
+    for (k, opt) in [
+        ("id_ms_p50", sc.id_ms_p50),
+        ("settle_ms_p50", sc.settle_ms_p50),
+        ("settle_ms_p95", sc.settle_ms_p95),
+        ("relock_ms_p50", sc.relock_ms_p50),
+        ("rms_depth_err_cm", sc.rms_depth_err_cm),
+        ("stop_overshoot_um_p95", sc.stop_overshoot_um_p95),
+        ("tap_drift_px_p95", sc.tap_drift_px_p95),
+        ("flat_false_lock_pct", sc.flat_false_lock_pct),
+    ] {
+        if let Some(v) = opt {
+            assert!(v.is_finite(), "{label}: non-finite {k}={v}");
+        }
+    }
+}
+
+#[test]
+fn stock_repro_all_11_families_provenance_verified_profiles_and_capability_gating() {
+    // 1. Exact family, provenance, and descriptor mapping for all 11 benchmark cameras + 12th alias.
+    let expected = [
+        (
+            "ricoh_gr4",
+            StockAfFamily::RicohGr,
+            StockProvenance::FirmwareVerified,
+            true,
+            false,
+        ),
+        (
+            "ricoh_gr3",
+            StockAfFamily::RicohGr,
+            StockProvenance::FirmwareVerified,
+            true,
+            false,
+        ),
+        (
+            "ricoh_gr3x",
+            StockAfFamily::RicohGr,
+            StockProvenance::FirmwareVerified,
+            true,
+            false,
+        ),
+        (
+            "fuji_x100vi",
+            StockAfFamily::FujiXProc5,
+            StockProvenance::FirmwarePlusSpec,
+            true,
+            true,
+        ),
+        (
+            "fuji_xt30iii",
+            StockAfFamily::FujiXProc5,
+            StockProvenance::FirmwarePlusSpec,
+            true,
+            true,
+        ),
+        (
+            "fuji_xt30iii_xc15_45",
+            StockAfFamily::FujiXProc5,
+            StockProvenance::FirmwarePlusSpec,
+            true,
+            true,
+        ),
+        (
+            "ref_ff_dualpixel",
+            StockAfFamily::RefDualPixel,
+            StockProvenance::ReferenceLiterature,
+            true,
+            true,
+        ),
+        (
+            "ref_compact_cdaf",
+            StockAfFamily::RefCompactCdaf,
+            StockProvenance::ReferenceLiterature,
+            false,
+            false,
+        ),
+        (
+            "panasonic_gm1_12_32",
+            StockAfFamily::PanasonicVenus,
+            StockProvenance::FirmwareVerified,
+            false,
+            false,
+        ),
+        (
+            "panasonic_gm1_12_32_tele",
+            StockAfFamily::PanasonicVenus,
+            StockProvenance::FirmwareVerified,
+            false,
+            false,
+        ),
+        (
+            "panasonic_gm5_12_32",
+            StockAfFamily::PanasonicVenus,
+            StockProvenance::FirmwareVerified,
+            true,
+            false,
+        ),
+        (
+            "panasonic_gm5_12_32_tele",
+            StockAfFamily::PanasonicVenus,
+            StockProvenance::FirmwareVerified,
+            true,
+            false,
+        ),
+    ];
+
+    for verified in [false, true] {
+        for &(id, fam, prov, eye, dnn) in &expected {
+            let cams = resolve_tracking_cameras_with_profiles(id, verified).expect(id);
+            let cam = cams[0];
+            if verified {
+                assert_eq!(
+                    &cam,
+                    profiles::verified::verified_profile_by_id(id).expect("verified preset")
+                );
+            }
+            let (dfam, desc) = stock_descriptor_for_profile(&cam, verified);
+            assert_eq!(dfam, fam, "{id} family");
+            assert_eq!(desc.profile_id, id);
+            assert_eq!(desc.provenance, prov, "{id} provenance");
+            assert_eq!(desc.has_eye_af, eye, "{id} eye");
+            assert_eq!(desc.has_subject_dnn, dnn, "{id} dnn");
+            assert!(!desc.uses_obstacle_mask);
+            assert!(!desc.uses_axial_ibis);
+
+            let mut ctrl = StockReproTrackingController::new(verified, FujiAfcCustomSet::Set1);
+            assert!(!ctrl.info().is_oracle);
+            ctrl.reset(&TrackingEpisodeCtx {
+                profile: cam,
+                aperture_f: cam.lens.min_f_number,
+                um_per_pulse: cam.lens.image_plane_um_per_step,
+                ambient_temp_c: 22.0,
+                max_legal_pps: cam.actuator().max_velocity_sps,
+                shooting_mode: ShootingMode::AfContinuous,
+                native_hz: native_af_readout_hz(&cam),
+                initial_tap_xy: None,
+                preview_lead_ms: 100.0,
+                axial_enabled: true,
+            });
+            let af = ctrl.stock_camera_af().expect("instantiated StockCameraAf");
+            match fam {
+                StockAfFamily::RicohGr => assert!(af.as_ricoh().is_some()),
+                StockAfFamily::PanasonicVenus => assert!(af.as_panasonic().is_some()),
+                StockAfFamily::FujiXProc5 => assert!(af.as_fuji().is_some()),
+                StockAfFamily::RefDualPixel => assert!(af.as_ref_dual_pixel().is_some()),
+                StockAfFamily::RefCompactCdaf => assert!(af.as_ref_compact_cdaf().is_some()),
+            }
+            assert_eq!(af.descriptor().provenance, prov);
+            assert_eq!(
+                serde_json::to_value(fam).expect("serialize family"),
+                serde_json::Value::String(fam.slug().to_owned()),
+                "{id}: StockAfFamily serde name must match slug()"
+            );
+        }
+    }
+
+    // 2. Exact verified physical constants & Fuji AF-C Custom Set boundary parser.
+    let ver_all = resolve_tracking_cameras_with_profiles("all", true).expect("verified all");
+    assert_eq!(ver_all.len(), 11);
+    let by_id = |id: &str| {
+        ver_all
+            .iter()
+            .find(|c| c.id.as_str() == id)
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    assert_eq!(by_id("ricoh_gr3").actuator().max_velocity_sps, 1_500);
+    assert_eq!(by_id("ricoh_gr3x").actuator().max_velocity_sps, 2_000);
+    assert_eq!(by_id("ricoh_gr4").actuator().max_velocity_sps, 2_500);
+    assert_eq!(by_id("ricoh_gr3").actuator().backlash_steps, 5.0);
+    assert_eq!(by_id("ricoh_gr3x").actuator().backlash_steps, 5.0);
+    assert_eq!(by_id("ricoh_gr4").actuator().backlash_steps, 5.0);
+    assert_eq!(
+        by_id("panasonic_gm1_12_32").actuator().max_velocity_sps,
+        28_800
+    );
+    assert!((by_id("panasonic_gm1_12_32").lens.image_plane_um_per_step - 1.261).abs() < 1e-6);
+    assert!(
+        (by_id("panasonic_gm1_12_32_tele")
+            .lens
+            .image_plane_um_per_step
+            - 1.408)
+            .abs()
+            < 1e-6
+    );
+    let x100_mm_s = f64::from(by_id("fuji_x100vi").actuator().max_velocity_sps)
+        * by_id("fuji_x100vi").lens.image_plane_um_per_step
+        * 1e-3;
+    let xt30_mm_s = f64::from(by_id("fuji_xt30iii").actuator().max_velocity_sps)
+        * by_id("fuji_xt30iii").lens.image_plane_um_per_step
+        * 1e-3;
+    assert!((x100_mm_s - 16.884).abs() < 0.05);
+    assert!((xt30_mm_s - 43.4).abs() < 0.05);
+
+    assert_eq!(
+        fuji_afc_set_from_index(1).expect("1"),
+        FujiAfcCustomSet::Set1
+    );
+    assert_eq!(
+        fuji_afc_set_from_index(5).expect("5"),
+        FujiAfcCustomSet::Set5
+    );
+    assert!(fuji_afc_set_from_index(0).is_err());
+    assert!(fuji_afc_set_from_index(6).is_err());
+
+    // 3. Zero-leakage & strict 0%-PDAF rejection: bogus PDAF injected into GM1 is dropped and
+    //    produces the exact same command/ROI as empty PDAF.
+    let gm1 = profiles::verified::PANASONIC_GM1_12_32;
+    let rgb = [128u8; LV_RGB_BYTES];
+    let pcells = [PhaseCellObs::INVALID; 256];
+    let ccells = [ContrastCellObs::isotropic(0.1, 0.1, 0.5, 0.005); 256];
+    let cdaf = CdafSample {
+        fv_hi: 0.1,
+        fv_lo: 0.12,
+        luma: 0.5,
+        noise_floor_est: 0.005,
+        detail: None,
+    };
+    let bogus_pd = [PdafZoneSample {
+        zone_id: 0,
+        in_pdaf_region: true,
+        phase_defocus_um: 900.0,
+        confidence: 0.99,
+        contrast_l: 40.0,
+        contrast_r: 40.0,
+        sigma_um: 3.0,
+        pkr: 5.0,
+        hv_ratio: 0.9,
+        clipped_fraction: 0.0,
+        roi_weight: 1.0,
+    }];
+    let step_gm1 = |zones: &[PdafZoneSample]| -> (TrackingAction, StockObsAudit) {
+        let mut c = StockReproTrackingController::new(true, FujiAfcCustomSet::Set1);
+        c.reset(&TrackingEpisodeCtx {
+            profile: gm1,
+            aperture_f: gm1.lens.min_f_number,
+            um_per_pulse: gm1.lens.image_plane_um_per_step,
+            ambient_temp_c: 22.0,
+            max_legal_pps: gm1.actuator().max_velocity_sps,
+            shooting_mode: ShootingMode::AfContinuous,
+            native_hz: 240.0,
+            initial_tap_xy: None,
+            preview_lead_ms: 0.0,
+            axial_enabled: true,
+        });
+        let roi = [0.42, 0.36, 0.58, 0.54];
+        let _ = c.prepare_roi(&CausalVisionObs {
+            frame_index: 0,
+            t_delivery_ms: 5.0,
+            frame_dt_ms: 4.167,
+            gyro_rad_s: [0.0, 0.0],
+            tap_request_xy: None,
+            prev_roi_xyxy: roi,
+            rgb_128x96: &rgb,
+        });
+        let act = c.step(&CausalTrackingObs {
+            frame_index: 0,
+            t_delivery_ms: 5.0,
+            frame_dt_ms: 4.167,
+            commanded_pulse: 100,
+            motor_dir: MotorDir::Near,
+            lens_moving: false,
+            z_axial_shift_um: 0.0,
+            ev: 8.0,
+            aperture_f: gm1.lens.min_f_number,
+            gyro_rad_s: [0.0, 0.0],
+            tap_request_xy: None,
+            roi_xyxy: roi,
+            rgb_128x96: &rgb,
+            phase_cells: &pcells,
+            contrast_cells: &ccells,
+            unmasked_peaks: &[],
+            unmasked_peak_width_px: 1.5,
+            unmasked_saturated: false,
+            unmasked_cdaf: cdaf,
+            unmasked_fv_mid: 0.11,
+            unmasked_pdaf_zones: zones,
+            in_pdaf_fraction: 0.0,
+            cross_zone_reads: [None; MAX_CROSS_ZONE_ANCHORS],
+        });
+        (act, c.obs_audit())
+    };
+    let (a_empty, aud_empty) = step_gm1(&[]);
+    let (a_bogus, aud_bogus) = step_gm1(&bogus_pd);
+    assert_eq!(a_empty.command, a_bogus.command);
+    assert_eq!(a_empty.reported_roi, a_bogus.reported_roi);
+    assert_eq!(aud_empty, aud_bogus);
+    assert_eq!(aud_bogus.pdaf_zones_fed, 0);
+
+    // 3b. Instantaneous readout alignment: verified GM1 240 Hz AF-S fly-by over a symmetric
+    //     contrast peak (100-pulse stride, matching 24,000 pps / 240 Hz) must lock on `p_star`
+    //     with zero half-stride (`50`-pulse) mid-exposure lag bias.
+    {
+        let mut c = StockReproTrackingController::new(true, FujiAfcCustomSet::Set1);
+        c.reset(&TrackingEpisodeCtx {
+            profile: gm1,
+            aperture_f: gm1.lens.min_f_number,
+            um_per_pulse: gm1.lens.image_plane_um_per_step,
+            ambient_temp_c: 22.0,
+            max_legal_pps: gm1.actuator().max_velocity_sps,
+            shooting_mode: ShootingMode::AfSingle,
+            native_hz: 240.0,
+            initial_tap_xy: Some([0.5, 0.5]),
+            preview_lead_ms: 0.0,
+            axial_enabled: false,
+        });
+        let dt_ms = 1000.0 / 240.0;
+        let roi = [0.42, 0.36, 0.58, 0.54];
+        let lash = gm1.actuator().backlash_steps.round() as i32;
+        let p_star = 500_i32;
+        let mut p_mot = 100_i32;
+        let mut p_opt = 100_i32;
+        let mut dir = MotorDir::Near;
+        let mut locked_opt = None;
+        for fi in 0..40_usize {
+            let t_ms = ((fi + 1) as f64) * dt_ms;
+            let tap = if fi == 0 { Some([0.5, 0.5]) } else { None };
+            let _ = c.prepare_roi(&CausalVisionObs {
+                frame_index: fi,
+                t_delivery_ms: t_ms,
+                frame_dt_ms: dt_ms,
+                gyro_rad_s: [0.0, 0.0],
+                tap_request_xy: tap,
+                prev_roi_xyxy: roi,
+                rgb_128x96: &rgb,
+            });
+            let d = f64::from(p_opt - p_star);
+            let fv = 0.02 + 0.80 / (1.0 + (d / 140.0).powi(2));
+            let fv_cells = [ContrastCellObs::isotropic(fv, fv, 0.5, 0.005); 256];
+            let act = c.step(&CausalTrackingObs {
+                frame_index: fi,
+                t_delivery_ms: t_ms,
+                frame_dt_ms: dt_ms,
+                commanded_pulse: p_mot,
+                motor_dir: dir,
+                lens_moving: false,
+                z_axial_shift_um: 0.0,
+                ev: 10.0,
+                aperture_f: gm1.lens.min_f_number,
+                gyro_rad_s: [0.0, 0.0],
+                tap_request_xy: tap,
+                roi_xyxy: roi,
+                rgb_128x96: &rgb,
+                phase_cells: &pcells,
+                contrast_cells: &fv_cells,
+                unmasked_peaks: &[],
+                unmasked_peak_width_px: 1.5,
+                unmasked_saturated: false,
+                unmasked_cdaf: CdafSample {
+                    fv_hi: fv,
+                    fv_lo: fv,
+                    luma: 0.5,
+                    noise_floor_est: 0.005,
+                    detail: None,
+                },
+                unmasked_fv_mid: fv,
+                unmasked_pdaf_zones: &[],
+                in_pdaf_fraction: 0.0,
+                cross_zone_reads: [None; MAX_CROSS_ZONE_ANCHORS],
+            });
+            match act.command {
+                AfCommand::MoveTo { target_pulse, .. } => {
+                    let step = (target_pulse - p_mot).signum() * 100;
+                    let next = (p_mot + step)
+                        .clamp(gm1.actuator().pos_min_steps, gm1.actuator().pos_max_steps);
+                    if next > p_mot {
+                        p_opt = p_opt.max(next);
+                        dir = MotorDir::Near;
+                    } else if next < p_mot {
+                        p_opt = p_opt.min(next + lash);
+                        dir = MotorDir::Far;
+                    }
+                    p_mot = next;
+                }
+                AfCommand::MoveAndFinish {
+                    target_pulse,
+                    status: AfStatus::Locked,
+                    ..
+                } => {
+                    let final_opt = if target_pulse > p_mot {
+                        p_opt.max(target_pulse)
+                    } else if target_pulse < p_mot {
+                        p_opt.min(target_pulse + lash)
+                    } else {
+                        p_opt
+                    };
+                    locked_opt = Some(final_opt);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let got = locked_opt.expect("verified GM1 AF-S should lock on symmetric 240 Hz peak");
+        assert!(
+            (got - p_star).abs() <= 2,
+            "verified GM1 240 Hz fly-by peak biased: got {got}, expected {p_star} (100-pulse stride)"
+        );
+    }
+
+    // 4. Live capability-gating, resonance-notch, bounds, and zero-axial/zero-mask audit
+    //    across all 5 families (including GM1 vs GM5) with `AutoIbisVernier` enabled.
+    let sink: Arc<Mutex<BTreeMap<String, CameraAuditAccum>>> =
+        Arc::new(Mutex::new(BTreeMap::new()));
+    let sink_f = Arc::clone(&sink);
+    let factory = move || -> Box<dyn TrackingController> {
+        Box::new(AuditingStockRepro {
+            inner: StockReproTrackingController::new(true, FujiAfcCustomSet::Set1),
+            ctx: None,
+            sink: Arc::clone(&sink_f),
+        })
+    };
+    let probe_cams = resolve_tracking_cameras_with_profiles(
+        "ricoh_gr4,panasonic_gm1_12_32,panasonic_gm5_12_32,fuji_xt30iii,ref_ff_dualpixel,ref_compact_cdaf",
+        true,
+    )
+    .expect("probe cams");
+    let rep = run_tracking_benchmark_with_custom(
+        &TrackingBenchConfig {
+            cameras: probe_cams,
+            scene_source: manifest_offline_source(),
+            scenarios: vec![
+                TrackingScenario::ErraticSprintAndStop,
+                TrackingScenario::TapMidground,
+            ],
+            trials_per_scenario: 1,
+            verified_profiles: true,
+            axial_shift: AxialShiftPolicy::AutoIbisVernier,
+            include_oracle: false,
+            threads: 4,
+            ..TrackingBenchConfig::default()
+        },
+        &[&factory as &CustomArmFactory],
+    )
+    .expect("audit run");
+    assert_eq!(rep.holdout_files_touched, 0);
+    // Audited wrapper must match the built-in `stock_repro` arm bit-for-bit.
+    assert_eq!(
+        rep.arm_scorecard(ARM_STOCK_REPRO),
+        rep.arm_scorecard("stock_repro_audit")
+    );
+
+    let map = sink.lock().expect("audit lock");
+    for (cid, acc) in map.iter() {
+        assert_eq!(acc.oob_commands, 0, "{cid} OOB command");
+        assert_eq!(acc.slew_over, 0, "{cid} slew over cap");
+        assert_eq!(acc.notch_hits, 0, "{cid} Panasonic resonance notch hit");
+        assert_eq!(acc.bad_roi, 0, "{cid} invalid ROI");
+        assert_eq!(acc.nonzero_axial_action, 0, "{cid} axial IBIS commanded");
+        assert_eq!(acc.audit.nonzero_axial_steps, 0, "{cid} axial step");
+        assert_eq!(acc.audit.obstacle_mask_steps, 0, "{cid} obstacle mask");
+        assert!(acc.audit.fv_mid_fed > 0, "{cid} missing 3-band fv_mid");
+        assert!(acc.audit.face_detections_fed > 0, "{cid} missing faces");
+    }
+    for cid in [
+        "panasonic_gm1_12_32",
+        "panasonic_gm5_12_32",
+        "ref_compact_cdaf",
+    ] {
+        assert_eq!(map[cid].audit.pdaf_zones_fed, 0, "{cid} got PDAF");
+        assert_eq!(map[cid].audit.pdaf_active_steps, 0, "{cid} PDAF active");
+    }
+    for cid in ["ricoh_gr4", "fuji_xt30iii", "ref_ff_dualpixel"] {
+        assert!(map[cid].audit.pdaf_zones_fed > 0, "{cid} missing PDAF");
+        assert!(
+            map[cid].audit.pdaf_active_steps > 0,
+            "{cid} never activated PDAF"
+        );
+    }
+    for cid in ["panasonic_gm1_12_32", "ref_compact_cdaf"] {
+        assert_eq!(map[cid].audit.eye_detections_fed, 0, "{cid} got eye boxes");
+    }
+    for cid in [
+        "ricoh_gr4",
+        "panasonic_gm5_12_32",
+        "fuji_xt30iii",
+        "ref_ff_dualpixel",
+    ] {
+        assert!(
+            map[cid].audit.eye_detections_fed > 0,
+            "{cid} missing eye boxes"
+        );
+    }
+    for cid in [
+        "ricoh_gr4",
+        "panasonic_gm1_12_32",
+        "panasonic_gm5_12_32",
+        "ref_compact_cdaf",
+    ] {
+        assert_eq!(map[cid].audit.body_detections_fed, 0, "{cid} got body DNN");
+    }
+    assert!(map["ricoh_gr4"].audit.luma_grids_fed > 0);
+    assert_eq!(map["ricoh_gr4"].audit.patch_tracks_fed, 0);
+    assert_eq!(map["fuji_xt30iii"].audit.luma_grids_fed, 0);
+    assert!(map["panasonic_gm1_12_32"].audit.patch_tracks_fed > 0);
+    assert!(map["fuji_xt30iii"].audit.patch_tracks_fed > 0);
+    assert!(map["ref_compact_cdaf"].audit.patch_tracks_fed > 0);
+}
+
+#[test]
+fn stock_repro_verified_22c_and_cold_bounds_ordering_schema_and_determinism() {
+    // 1. All 11 cameras x 12 scenarios under `verified_profiles: true` at 22 C and -5 C:
+    //    zero OOB/slew/duty/NaN, honest thermal accounting, provenance in JSON/text/MD.
+    let run_ver = |temp_c: f64| {
+        run_tracking_benchmark(&TrackingBenchConfig {
+            // Pass standard roster with `verified_profiles: true` to confirm runner auto-resolves.
+            cameras: resolve_tracking_cameras("all").expect("all 11"),
+            scene_source: manifest_offline_source(),
+            scenarios: TrackingScenario::ALL.to_vec(),
+            trials_per_scenario: 1,
+            ambient_temp_c: temp_c,
+            verified_profiles: true,
+            include_oracle: true,
+            threads: 8,
+            ..TrackingBenchConfig::default()
+        })
+        .expect("verified 11x12")
+    };
+    let ver_22 = run_ver(22.0);
+    let ver_cold = run_ver(-5.0);
+    for (tag, rep) in [("22C", &ver_22), ("-5C", &ver_cold)] {
+        assert_eq!(rep.holdout_files_touched, 0);
+        assert!(rep.verified_profiles);
+        assert_eq!(rep.fuji_afc_set, FujiAfcCustomSet::Set1);
+        assert_eq!(rep.stock_repro_descriptors.len(), 11);
+        assert_eq!(rep.stock_repro_deltas.len(), 11);
+        assert_eq!(rep.per_camera_scenario.len(), rep.arms.len() * 11 * 12);
+        for row in rep
+            .per_camera
+            .iter()
+            .filter(|r| r.arm_id == ARM_STOCK_REPRO)
+        {
+            assert!(row.stock_family.is_some());
+            assert!(row.stock_provenance.is_some());
+            assert!(row.stock_short_label.is_some());
+            let sc = &row.scorecard;
+            assert_eq!(sc.slew_violations, 0, "{tag} {} slew", row.camera_id);
+            assert_eq!(sc.duty_violations, 0, "{tag} {} duty", row.camera_id);
+            assert_eq!(
+                sc.safety_violations, sc.thermal_violations,
+                "{tag} {} non-thermal safety violation",
+                row.camera_id
+            );
+            assert_scorecard_finite(sc, &format!("{tag}/{}", row.camera_id));
+        }
+    }
+    let summary = format_tracking_summary_table(&ver_22);
+    let md = format_tracking_markdown(&ver_22);
+    for needle in [
+        "stock_repro",
+        "firmware_verified",
+        "firmware_plus_spec",
+        "reference_literature",
+    ] {
+        assert!(summary.contains(needle), "summary missing {needle}");
+        assert!(md.contains(needle), "markdown missing {needle}");
+    }
+    assert!(summary.contains("profiles=verified"));
+
+    // 2. Single-camera `--camera fuji_xt30iii` matches `--camera all` slice bit-for-bit,
+    //    and repeat run (`threads=1` vs `threads=4`) is byte-identical JSON.
+    let single_all = run_tracking_benchmark(&TrackingBenchConfig {
+        cameras: resolve_tracking_cameras_with_profiles("fuji_xt30iii", true).expect("xt30"),
+        scene_source: manifest_offline_source(),
+        scenarios: TrackingScenario::ALL.to_vec(),
+        trials_per_scenario: 1,
+        verified_profiles: true,
+        include_oracle: true,
+        threads: 4,
+        ..TrackingBenchConfig::default()
+    })
+    .expect("single all");
+    assert_eq!(
+        ver_22.camera_scorecard(ARM_STOCK_REPRO, "fuji_xt30iii"),
+        single_all.camera_scorecard(ARM_STOCK_REPRO, "fuji_xt30iii")
+    );
+    for scen in TrackingScenario::ALL {
+        assert_eq!(
+            ver_22.camera_scenario_row(ARM_STOCK_REPRO, "fuji_xt30iii", scen),
+            single_all.camera_scenario_row(ARM_STOCK_REPRO, "fuji_xt30iii", scen)
+        );
+    }
+    let det_cfg = TrackingBenchConfig {
+        cameras: resolve_tracking_cameras_with_profiles("fuji_xt30iii", true).expect("xt30"),
+        scene_source: manifest_offline_source(),
+        scenarios: vec![
+            TrackingScenario::ErraticSprintAndStop,
+            TrackingScenario::TapMidground,
+        ],
+        trials_per_scenario: 1,
+        verified_profiles: true,
+        include_oracle: true,
+        threads: 1,
+        ..TrackingBenchConfig::default()
+    };
+    let mut det_par = det_cfg.clone();
+    det_par.threads = 4;
+    let s1 = run_tracking_benchmark(&det_cfg).expect("single t1");
+    let s4 = run_tracking_benchmark(&det_par).expect("single t4");
+    assert_eq!(
+        serde_json::to_string_pretty(&s1).expect("j1"),
+        serde_json::to_string_pretty(&s4).expect("j4")
+    );
+
+    // 3. Backward-compatible 1.0.0 JSON load (new fields omitted) & fail-closed `--compare`
+    //    against `verified_profiles: true`.
+    let std_xt30 = run_tracking_benchmark(&TrackingBenchConfig {
+        cameras: resolve_tracking_cameras("fuji_xt30iii").expect("xt30 std"),
+        scene_source: manifest_offline_source(),
+        scenarios: vec![TrackingScenario::TapMidground],
+        trials_per_scenario: 1,
+        verified_profiles: false,
+        threads: 1,
+        ..TrackingBenchConfig::default()
+    })
+    .expect("std xt30");
+    let mut raw_val = serde_json::to_value(&std_xt30).expect("to_value");
+    let obj = raw_val.as_object_mut().expect("object");
+    for key in [
+        "verified_profiles",
+        "fuji_afc_set",
+        "stock_repro_descriptors",
+        "per_camera_scenario",
+        "stock_repro_deltas",
+    ] {
+        obj.remove(key);
+    }
+    if let Some(arms) = obj.get_mut("arms").and_then(|v| v.as_array_mut()) {
+        arms.retain(|row| row["arm"]["id"].as_str() != Some(ARM_STOCK_REPRO));
+    }
+    for key in ["per_camera", "per_scenario"] {
+        if let Some(rows) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
+            rows.retain(|row| row["arm_id"].as_str() != Some(ARM_STOCK_REPRO));
+        }
+    }
+    let legacy: TrackingBenchReport = serde_json::from_value(raw_val).expect("legacy 1.0.0 load");
+    assert!(!legacy.verified_profiles);
+    assert_eq!(legacy.fuji_afc_set, FujiAfcCustomSet::Set1);
+    assert!(legacy.arm_scorecard(ARM_STOCK_REPRO).is_none());
+    let mut std_boost = std_xt30.clone();
+    for a in &mut std_boost.arms {
+        if a.arm.id == ARM_WHOLE_SYSTEM {
+            a.overall.composite_score += 2.0;
+        }
+    }
+    let pol = HillclimbGatePolicy::default();
+    let cmp_ok = compare_reports(&legacy, &std_boost, ARM_WHOLE_SYSTEM, &pol);
+    assert_eq!(cmp_ok.verdict, GateVerdict::Keep);
+    let repro_row = cmp_ok
+        .arm_rows
+        .iter()
+        .find(|r| r.arm_id == ARM_STOCK_REPRO)
+        .expect("candidate stock_repro arm row");
+    assert!(repro_row.baseline_composite.is_none());
+    assert!(repro_row.delta_composite.is_none());
+    assert!(cmp_ok.beats_faithful_stock.is_some());
+    assert!(format_comparison_table(&cmp_ok).contains("beats_faithful_stock="));
+
+    let ver_xt30 = run_tracking_benchmark(&TrackingBenchConfig {
+        cameras: resolve_tracking_cameras_with_profiles("fuji_xt30iii", true).expect("xt30 ver"),
+        scene_source: manifest_offline_source(),
+        scenarios: vec![TrackingScenario::TapMidground],
+        trials_per_scenario: 1,
+        verified_profiles: true,
+        threads: 1,
+        ..TrackingBenchConfig::default()
+    })
+    .expect("ver xt30");
+    let cmp_mis = compare_reports(&std_xt30, &ver_xt30, ARM_WHOLE_SYSTEM, &pol);
+    assert_eq!(cmp_mis.verdict, GateVerdict::Discard);
+    assert!(cmp_mis
+        .failure_reasons
+        .iter()
+        .any(|r| r.contains("verified_profiles")));
+
+    // 4. Distinctive cross-camera behavioral ordering:
+    //    (a) GR4 > GR3 on corner/hybrid `whip_pan_and_corner_reframe`.
+    let gr_corner = run_tracking_benchmark(&TrackingBenchConfig {
+        cameras: resolve_tracking_cameras("ricoh_gr4,ricoh_gr3").expect("gr pair"),
+        scene_source: manifest_offline_source(),
+        scenarios: vec![TrackingScenario::WhipPanAndCornerReframe],
+        trials_per_scenario: 2,
+        include_oracle: false,
+        threads: 4,
+        ..TrackingBenchConfig::default()
+    })
+    .expect("gr corner");
+    let gr4_sc = gr_corner
+        .camera_scorecard(ARM_STOCK_REPRO, "ricoh_gr4")
+        .expect("gr4");
+    let gr3_sc = gr_corner
+        .camera_scorecard(ARM_STOCK_REPRO, "ricoh_gr3")
+        .expect("gr3");
+    assert!(
+        gr4_sc.sharp_pct > gr3_sc.sharp_pct && gr4_sc.composite_score > gr3_sc.composite_score,
+        "expected GR4 > GR3 on corner/hybrid: gr4=({:.2}, {:.1}%) gr3=({:.2}, {:.1}%)",
+        gr4_sc.composite_score,
+        gr4_sc.sharp_pct,
+        gr3_sc.composite_score,
+        gr3_sc.sharp_pct
+    );
+
+    //    (b) Ref Dual-Pixel fast settle vs Ref Compact CDAF.
+    let dp_set = ver_22
+        .camera_scorecard(ARM_STOCK_REPRO, "ref_ff_dualpixel")
+        .and_then(|s| s.settle_ms_p50)
+        .expect("dp settle");
+    let cdaf_set = ver_22
+        .camera_scorecard(ARM_STOCK_REPRO, "ref_compact_cdaf")
+        .and_then(|s| s.settle_ms_p50)
+        .expect("cdaf settle");
+    assert!(
+        dp_set < 80.0 && dp_set < cdaf_set,
+        "expected fast Ref DP settle < Ref Compact CDAF: dp={dp_set:.1} cdaf={cdaf_set:.1}"
+    );
+
+    //    (c) Fuji X-T30 III (43.4 mm/s) faster settle than X100VI (16.88 mm/s) under verified profiles.
+    let xt30_set = ver_22
+        .camera_scorecard(ARM_STOCK_REPRO, "fuji_xt30iii")
+        .and_then(|s| s.settle_ms_p50)
+        .expect("xt30 settle");
+    let x100_set = ver_22
+        .camera_scorecard(ARM_STOCK_REPRO, "fuji_x100vi")
+        .and_then(|s| s.settle_ms_p50)
+        .expect("x100 settle");
+    assert!(
+        xt30_set < x100_set,
+        "expected X-T30 III faster settle than X100VI: xt30={xt30_set:.1} x100={x100_set:.1}"
+    );
+
+    //    (d) Fuji AF-C Set 2 (TS=3, STS=0) vs Set 3 (TS=2, STS=2) distinct behavior.
+    let run_fuji_set = |set: FujiAfcCustomSet| {
+        run_tracking_benchmark(&TrackingBenchConfig {
+            cameras: resolve_tracking_cameras_with_profiles("fuji_xt30iii", true).expect("xt30"),
+            scene_source: manifest_offline_source(),
+            scenarios: vec![
+                TrackingScenario::ErraticSprintAndStop,
+                TrackingScenario::PillarAndCrowdCrossover,
+            ],
+            trials_per_scenario: 2,
+            verified_profiles: true,
+            fuji_afc_set: set,
+            include_oracle: false,
+            threads: 4,
+            ..TrackingBenchConfig::default()
+        })
+        .expect("fuji set")
+    };
+    let f_s2 = run_fuji_set(FujiAfcCustomSet::Set2);
+    let f_s3 = run_fuji_set(FujiAfcCustomSet::Set3);
+    let sc_s2 = f_s2.arm_scorecard(ARM_STOCK_REPRO).expect("s2");
+    let sc_s3 = f_s3.arm_scorecard(ARM_STOCK_REPRO).expect("s3");
+    assert_ne!(sc_s2, sc_s3, "Fuji AF-C Set 2 and Set 3 must differ");
+    assert_eq!(
+        compare_reports(&f_s2, &f_s3, ARM_WHOLE_SYSTEM, &pol).verdict,
+        GateVerdict::Discard
+    );
+
+    //    (e) GM5 (face+eye, 1 ms clamped AFC) vs GM1 (face-only, 10 ms unclamped AFC) distinct.
+    let gm1_sc = ver_22
+        .camera_scorecard(ARM_STOCK_REPRO, "panasonic_gm1_12_32")
+        .expect("gm1");
+    let gm5_sc = ver_22
+        .camera_scorecard(ARM_STOCK_REPRO, "panasonic_gm5_12_32")
+        .expect("gm5");
+    assert_ne!(gm1_sc.sharp_pct, gm5_sc.sharp_pct, "GM1 vs GM5 must differ");
+    assert_ne!(gm1_sc.composite_score, gm5_sc.composite_score);
 }

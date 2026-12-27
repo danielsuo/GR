@@ -19,9 +19,11 @@ mod controllers;
 mod report;
 mod runner;
 mod scorer;
+mod stock_repro_arm;
 mod world;
 
 use crate::whole_system::{LoadedGrmkWeights, ShootingMode, WholeSystemError};
+use gr_af_core::stock_repro::FujiAfcCustomSet;
 use gr_af_core::{profiles, CameraProfile};
 use gr_sim_camera::load_camera_profile;
 use gr_sim_camera::whole_system::{BatteryProvenance, BatterySpec};
@@ -51,6 +53,7 @@ pub fn default_tracking_bench_threads() -> usize {
 
 /// Canonical arm identifiers.
 pub const ARM_STOCK_BASELINE: &str = "stock_baseline";
+pub const ARM_STOCK_REPRO: &str = "stock_repro";
 pub const ARM_MODULAR_TRACKER_ONLY: &str = "modular_tracker_only";
 pub const ARM_MODULAR_SERVO_ONLY: &str = "modular_servo_only";
 pub const ARM_WHOLE_SYSTEM: &str = "whole_system";
@@ -131,9 +134,67 @@ pub enum TrackingBenchError {
     EmptySplit(&'static str),
 }
 
+/// Maps a factory Fujifilm AF-C Custom Set index (`1..=5`) to [`FujiAfcCustomSet`].
+pub fn fuji_afc_set_from_index(set: u8) -> Result<FujiAfcCustomSet, TrackingBenchError> {
+    match set {
+        1 => Ok(FujiAfcCustomSet::Set1),
+        2 => Ok(FujiAfcCustomSet::Set2),
+        3 => Ok(FujiAfcCustomSet::Set3),
+        4 => Ok(FujiAfcCustomSet::Set4),
+        5 => Ok(FujiAfcCustomSet::Set5),
+        other => Err(TrackingBenchError::InvalidConfig(format!(
+            "fuji_afc_set must be in 1..=5, got {other}"
+        ))),
+    }
+}
+
+/// Replaces any built-in standard [`CameraProfile`] with its exact clean-room
+/// physical counterpart from [`profiles::verified::verified_profile_by_id`],
+/// leaving custom/modified `.toml` profiles untouched.
+pub fn apply_verified_profiles(cameras: &[CameraProfile]) -> Vec<CameraProfile> {
+    cameras
+        .iter()
+        .map(|cam| {
+            let id = cam.id.as_str();
+            let is_std_builtin = profiles::profile_by_id(id).is_some_and(|std_p| std_p == cam);
+            if is_std_builtin {
+                profiles::verified::verified_profile_by_id(id)
+                    .copied()
+                    .unwrap_or(*cam)
+            } else {
+                *cam
+            }
+        })
+        .collect()
+}
+
 /// Resolves a camera selector (`"all"`, `"quick"`, canonical/alias name, comma
-/// list, or `.toml` file path) into validated [`CameraProfile`]s.
+/// list, or `.toml` file path) into validated standard [`CameraProfile`]s.
 pub fn resolve_tracking_cameras(spec: &str) -> Result<Vec<CameraProfile>, TrackingBenchError> {
+    resolve_tracking_cameras_with_profiles(spec, false)
+}
+
+/// Resolves a camera selector (`"all"`, `"quick"`, canonical/alias name, comma
+/// list, or `.toml` file path) into validated [`CameraProfile`]s, selecting
+/// [`profiles::verified::verified_profile_by_id`] for built-in presets when
+/// `verified` is `true`.
+pub fn resolve_tracking_cameras_with_profiles(
+    spec: &str,
+    verified: bool,
+) -> Result<Vec<CameraProfile>, TrackingBenchError> {
+    let pick_builtin = |preset: &CameraProfile| -> Result<CameraProfile, TrackingBenchError> {
+        if !verified {
+            return Ok(*preset);
+        }
+        let id = preset.id.as_str();
+        profiles::verified::verified_profile_by_id(id)
+            .copied()
+            .ok_or_else(|| {
+                TrackingBenchError::InvalidConfig(format!(
+                    "missing verified profile for built-in camera '{id}'"
+                ))
+            })
+    };
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err(TrackingBenchError::InvalidConfig(
@@ -141,10 +202,16 @@ pub fn resolve_tracking_cameras(spec: &str) -> Result<Vec<CameraProfile>, Tracki
         ));
     }
     if trimmed.eq_ignore_ascii_case("all") {
-        return Ok(TRACKING_BENCH_CAMERAS.iter().map(|p| **p).collect());
+        return TRACKING_BENCH_CAMERAS
+            .iter()
+            .map(|p| pick_builtin(p))
+            .collect();
     }
     if trimmed.eq_ignore_ascii_case("quick") {
-        return Ok(QUICK_TRACKING_CAMERAS.iter().map(|p| **p).collect());
+        return QUICK_TRACKING_CAMERAS
+            .iter()
+            .map(|p| pick_builtin(p))
+            .collect();
     }
     let mut out = Vec::new();
     for part in trimmed.split(',') {
@@ -153,7 +220,7 @@ pub fn resolve_tracking_cameras(spec: &str) -> Result<Vec<CameraProfile>, Tracki
             continue;
         }
         let cam = if let Some(preset) = profiles::by_id_or_alias(token) {
-            *preset
+            pick_builtin(preset)?
         } else {
             load_camera_profile(token).map_err(|e| {
                 TrackingBenchError::InvalidConfig(format!("unknown camera '{token}': {e}"))
@@ -480,6 +547,13 @@ pub struct TrackingBenchConfig {
     pub domain_randomization: bool,
     pub ambient_temp_c: f64,
     pub axial_shift: AxialShiftPolicy,
+    /// Run built-in cameras on [`profiles::verified::verified_profile_by_id`]
+    /// physical plants (recorded in report provenance; `--compare` fails closed
+    /// on mismatch).
+    pub verified_profiles: bool,
+    /// Fujifilm AF-C Custom Setting (`Set1..=Set5`, default `Set1`) passed to
+    /// `stock_repro` on Fujifilm X-Processor 5 bodies.
+    pub fuji_afc_set: FujiAfcCustomSet,
     /// Also evaluate `modular_tracker_only` and `modular_servo_only` factorized arms.
     pub include_modular: bool,
     /// Also evaluate causal physical `oracle_ceiling` arm for headroom analysis.
@@ -506,6 +580,8 @@ impl Default for TrackingBenchConfig {
             domain_randomization: true,
             ambient_temp_c: 22.0,
             axial_shift: AxialShiftPolicy::Off,
+            verified_profiles: false,
+            fuji_afc_set: FujiAfcCustomSet::Set1,
             include_modular: false,
             include_oracle: true,
             grmk_weights: Vec::new(),
@@ -640,7 +716,8 @@ pub use controllers::{
 pub use report::{
     format_tracking_markdown, format_tracking_summary_table, load_report_json,
     quantile_imputed_capped, save_report_json, summarize_episodes, ArmReportRow, CameraReportRow,
-    CrossoverModeRow, HeadroomOpportunity, ScenarioReportRow, TapModeRow, TrackingBenchReport,
+    CameraScenarioRow, CrossoverModeRow, HeadroomOpportunity, ScenarioReportRow,
+    StockReproDeltaRow, StockReproDescriptorRow, TapModeRow, TrackingBenchReport,
     TrackingScorecard,
 };
 pub use runner::{run_tracking_benchmark, run_tracking_benchmark_with_custom, CustomArmFactory};
@@ -648,6 +725,10 @@ pub use scorer::{
     box_iou, compute_z_buffered_visible_frac, score_episode_trace, DistractorKind, EpisodeMeta,
     EpisodeScore, FrameTraceRecord, GtDistractor, GtFrame, GtStopEvent, ObsFrame, RelockEvent,
     EVAL_REF_HEIGHT_PX, EVAL_REF_WIDTH_PX, LOSS_DEBOUNCE_FRAMES, VIS_OCCLUDED_THRESH,
+};
+pub use stock_repro_arm::{
+    build_stock_camera_af, static_stock_profile_for, stock_descriptor_for_profile,
+    stock_provenance_slug, StockAfFamily, StockObsAudit, StockReproTrackingController,
 };
 pub use world::{
     build_episode_specs, derive_trial_seed, ext_um_to_dist_m, load_tracking_scene_bank,

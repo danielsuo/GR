@@ -2,6 +2,7 @@
 //! dispatch, fail-closed holdout enforcement, and invariant verification.
 
 use crate::whole_system::ShootingMode;
+use gr_af_core::stock_repro::FujiAfcCustomSet;
 use gr_af_core::{AfCommand, CameraProfile, MAX_CROSS_ZONE_ANCHORS};
 use gr_sim_world::DatasetSplit;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,12 +16,13 @@ use super::controllers::{
 };
 use super::report::{build_tracking_report, TrackingBenchReport};
 use super::scorer::{score_episode_trace, EpisodeMeta, EpisodeScore, FrameTraceRecord, ObsFrame};
+use super::stock_repro_arm::StockReproTrackingController;
 use super::world::{
     build_episode_specs, build_gt_frame, ext_um_to_dist_m, load_tracking_scene_bank,
     observe_cross_zone_point, observe_roi_optics, render_live_view_rgb8, sample_world_frame,
     EpisodeSpec, RoiReadParams, TrackingPlant, TrackingSceneEntry, LV_RGB_BYTES,
 };
-use super::{AxialShiftPolicy, TrackingBenchConfig, TrackingBenchError};
+use super::{apply_verified_profiles, AxialShiftPolicy, TrackingBenchConfig, TrackingBenchError};
 
 /// Thread-safe factory constructing a fresh causal [`TrackingController`] per worker.
 pub type CustomArmFactory = dyn Fn() -> Box<dyn TrackingController> + Send + Sync;
@@ -28,6 +30,10 @@ pub type CustomArmFactory = dyn Fn() -> Box<dyn TrackingController> + Send + Syn
 #[derive(Clone, Copy)]
 enum ArmSpec<'a> {
     Stock,
+    StockRepro {
+        verified_profiles: bool,
+        fuji_afc_set: FujiAfcCustomSet,
+    },
     Cooperative(&'a CooperativeMode),
     Custom(&'a CustomArmFactory),
     OracleCeiling,
@@ -37,6 +43,13 @@ impl ArmSpec<'_> {
     fn instantiate(&self) -> ArmInstance {
         match self {
             Self::Stock => ArmInstance::Causal(Box::new(StockTrackingController::new())),
+            Self::StockRepro {
+                verified_profiles,
+                fuji_afc_set,
+            } => ArmInstance::Causal(Box::new(StockReproTrackingController::new(
+                *verified_profiles,
+                *fuji_afc_set,
+            ))),
             Self::Cooperative(m) => {
                 ArmInstance::Causal(Box::new(CooperativeTrackingController::new((*m).clone())))
             }
@@ -90,6 +103,13 @@ impl ArmInstance {
         }
     }
 
+    fn requested_substep_hz(&self) -> Option<f64> {
+        match self {
+            Self::Causal(c) => c.requested_substep_hz(),
+            Self::Oracle(_) => None,
+        }
+    }
+
     fn step(
         &mut self,
         obs: &CausalTrackingObs<'_>,
@@ -137,6 +157,14 @@ pub fn run_tracking_benchmark_with_custom(
     custom_arms: &[&CustomArmFactory],
 ) -> Result<TrackingBenchReport, TrackingBenchError> {
     // 1. Validate boundary & enforce `--unlock-holdout` BEFORE touching disk.
+    let mut resolved_cfg;
+    let config = if config.verified_profiles {
+        resolved_cfg = config.clone();
+        resolved_cfg.cameras = apply_verified_profiles(&config.cameras);
+        &resolved_cfg
+    } else {
+        config
+    };
     config.validate()?;
     if config.split == DatasetSplit::LockedHoldout && !config.unlock_holdout {
         return Err(TrackingBenchError::HoldoutSealed);
@@ -157,8 +185,12 @@ pub fn run_tracking_benchmark_with_custom(
     let episodes = build_episode_specs(config, &bank);
     let coop_modes = build_coop_modes(config);
     let mut arm_specs: Vec<ArmSpec<'_>> =
-        Vec::with_capacity(2 + coop_modes.len() + custom_arms.len());
+        Vec::with_capacity(3 + coop_modes.len() + custom_arms.len());
     arm_specs.push(ArmSpec::Stock);
+    arm_specs.push(ArmSpec::StockRepro {
+        verified_profiles: config.verified_profiles,
+        fuji_afc_set: config.fuji_afc_set,
+    });
     for m in &coop_modes {
         arm_specs.push(ArmSpec::Cooperative(m));
     }
@@ -415,106 +447,160 @@ fn run_episode_all_arms(
             cz_reqs[ai] = roi_req.cross_zone_xy;
 
             let plant = &mut plants[ai];
-            let rparams = RoiReadParams {
-                profile,
-                aperture_f: plant.aperture_f,
-                z_actual_um: plant.z_actual_um(),
-                frame_dt_ms,
-                phase_gain: plant.phase_gain,
-                phase_bias_um: plant.phase_bias_um,
-                roi: rois[ai],
-                frame_seed,
+            let n_sub = match ctrls[ai].requested_substep_hz() {
+                Some(req_hz) if req_hz.is_finite() && req_hz > spec.active_hz * 1.25 => {
+                    let max_hz = profile.sensor().max_contrast_rate_hz.max(spec.active_hz);
+                    let eff_hz = req_hz.min(max_hz);
+                    ((frame_dt_ms * eff_hz * 1e-3).round() as usize).clamp(1, 8)
+                }
+                _ => 1,
             };
-            let opt = observe_roi_optics(&rparams, &wf, scene);
-            let mut cz_reads = [None; MAX_CROSS_ZONE_ANCHORS];
-            for (ci, req) in cz_reqs[ai].iter().enumerate() {
-                if let Some(xy) = *req {
-                    cz_reads[ci] =
-                        observe_cross_zone_point(&rparams, xy, &wf, scene, (ci as u64) + 1);
+            let sub_dt_ms = if n_sub == 1 {
+                frame_dt_ms
+            } else {
+                frame_dt_ms / (n_sub as f64)
+            };
+
+            let mut frame_cpu_ms = 0.0_f64;
+            let mut frame_vid_ms = 0.0_f64;
+            let mut move_elapsed_ms = 0.0_f64;
+            let mut last_action = None;
+
+            for si in 0..n_sub {
+                let sub_seed = if si == 0 {
+                    frame_seed
+                } else {
+                    frame_seed ^ (si as u64).wrapping_mul(0xD1B5_4A32_D192_ED03)
+                };
+                let sub_delivery_ms = if si == 0 {
+                    t_delivery_ms
+                } else {
+                    t_delivery_ms + (si as f64) * sub_dt_ms
+                };
+                let sub_tap = if si == 0 { tap_req } else { None };
+                let rparams = RoiReadParams {
+                    profile,
+                    aperture_f: plant.aperture_f,
+                    z_actual_um: plant.z_actual_um(),
+                    frame_dt_ms: sub_dt_ms,
+                    phase_gain: plant.phase_gain,
+                    phase_bias_um: plant.phase_bias_um,
+                    roi: rois[ai],
+                    frame_seed: sub_seed,
+                };
+                let opt = observe_roi_optics(&rparams, &wf, scene);
+                let mut cz_reads = [None; MAX_CROSS_ZONE_ANCHORS];
+                for (ci, req) in cz_reqs[ai].iter().enumerate() {
+                    if let Some(xy) = *req {
+                        cz_reads[ci] =
+                            observe_cross_zone_point(&rparams, xy, &wf, scene, (ci as u64) + 1);
+                    }
+                }
+
+                let cobs = CausalTrackingObs {
+                    frame_index: fi,
+                    t_delivery_ms: sub_delivery_ms,
+                    frame_dt_ms: sub_dt_ms,
+                    commanded_pulse: plant.commanded_pulse(),
+                    motor_dir: plant.motor_dir(),
+                    lens_moving: plant.is_moving(),
+                    z_axial_shift_um: plant.z_axial_shift_um,
+                    ev: wf.ev,
+                    aperture_f: plant.aperture_f,
+                    gyro_rad_s: causal_gyro,
+                    tap_request_xy: sub_tap,
+                    roi_xyxy: rois[ai],
+                    rgb_128x96: rgb_buf,
+                    phase_cells: &opt.phase_cells,
+                    contrast_cells: &opt.contrast_cells,
+                    unmasked_peaks: &opt.unmasked_peaks,
+                    unmasked_peak_width_px: opt.unmasked_peak_width_px,
+                    unmasked_saturated: opt.unmasked_saturated,
+                    unmasked_cdaf: opt.unmasked_cdaf,
+                    unmasked_fv_mid: opt.unmasked_fv_mid,
+                    unmasked_pdaf_zones: &opt.unmasked_pdaf_zones[..opt.unmasked_pdaf_count],
+                    in_pdaf_fraction: opt.in_pdaf_fraction,
+                    cross_zone_reads: cz_reads,
+                };
+                let ohint = OracleTrackingHint {
+                    in_frame: gt.in_frame,
+                    focusable: gt.focusable,
+                    target_box: gt.target_box,
+                    z_gt_ext_um: gt.z_gt_ext_um,
+                    occluded: gt.visible_frac < super::scorer::VIS_OCCLUDED_THRESH,
+                    optical_pulse: plant.optical_pulse(),
+                    true_backlash_pulses: plant.true_backlash_pulses,
+                    oracle_subject_q8: &opt.oracle_subject_q8,
+                    oracle_obstacle_q8: &opt.oracle_obstacle_q8,
+                };
+
+                let action = ctrls[ai].step(&cobs, &ohint);
+                let cpu_ms = action.total_cpu_ms.max(0.0);
+                let vid_ms = action.vision_id_cpu_ms.clamp(0.0, cpu_ms.max(0.01));
+                plant.bill_cpu_ms(cpu_ms);
+                plant.command_axial_shift(action.axial_shift_target_um);
+                if si == 0 {
+                    frame_cpu_ms = cpu_ms;
+                    frame_vid_ms = vid_ms;
+                } else {
+                    frame_cpu_ms += cpu_ms;
+                }
+
+                let mut is_terminal = false;
+                match action.command {
+                    AfCommand::Capture { .. } => {}
+                    AfCommand::MoveTo {
+                        target_pulse,
+                        max_pps,
+                        flyby,
+                    } => {
+                        plant.schedule_move(None, target_pulse, max_pps, flyby);
+                    }
+                    AfCommand::MoveVia {
+                        via_pulse,
+                        target_pulse,
+                        max_pps,
+                    } => {
+                        plant.schedule_move(Some(via_pulse), target_pulse, max_pps, false);
+                    }
+                    AfCommand::Finish(_) => {
+                        is_terminal = !matches!(spec.shooting_mode, ShootingMode::AfContinuous);
+                    }
+                    AfCommand::MoveAndFinish {
+                        via_pulse,
+                        target_pulse,
+                        max_pps,
+                        ..
+                    } => {
+                        plant.schedule_move(via_pulse, target_pulse, max_pps, false);
+                        is_terminal = !matches!(spec.shooting_mode, ShootingMode::AfContinuous);
+                    }
+                }
+
+                // Advance physical actuator + backlash + axial shift across this (sub-)frame
+                // (and drain to full mechanical + axial settle on terminal AF-S / Snap completion).
+                let mut sub_elapsed = plant.advance_physics(sub_dt_ms);
+                if is_terminal {
+                    sub_elapsed += plant.drain_to_settle();
+                    finished[ai] = true;
+                }
+                if n_sub == 1 {
+                    move_elapsed_ms = sub_elapsed;
+                } else if sub_elapsed > 0.0 || is_terminal {
+                    move_elapsed_ms = (si as f64) * sub_dt_ms + sub_elapsed;
+                }
+                rois[ai] = action.reported_roi;
+                last_action = Some(action);
+                if is_terminal {
+                    break;
                 }
             }
 
-            let cobs = CausalTrackingObs {
-                frame_index: fi,
-                t_delivery_ms,
-                frame_dt_ms,
-                commanded_pulse: plant.commanded_pulse(),
-                motor_dir: plant.motor_dir(),
-                lens_moving: plant.is_moving(),
-                z_axial_shift_um: plant.z_axial_shift_um,
-                ev: wf.ev,
-                aperture_f: plant.aperture_f,
-                gyro_rad_s: causal_gyro,
-                tap_request_xy: tap_req,
-                roi_xyxy: rois[ai],
-                rgb_128x96: rgb_buf,
-                phase_cells: &opt.phase_cells,
-                contrast_cells: &opt.contrast_cells,
-                unmasked_peaks: &opt.unmasked_peaks,
-                unmasked_peak_width_px: opt.unmasked_peak_width_px,
-                unmasked_saturated: opt.unmasked_saturated,
-                unmasked_cdaf: opt.unmasked_cdaf,
-                unmasked_pdaf_zones: &opt.unmasked_pdaf_zones[..opt.unmasked_pdaf_count],
-                in_pdaf_fraction: opt.in_pdaf_fraction,
-                cross_zone_reads: cz_reads,
+            let Some(action) = last_action else {
+                continue;
             };
-            let ohint = OracleTrackingHint {
-                in_frame: gt.in_frame,
-                focusable: gt.focusable,
-                target_box: gt.target_box,
-                z_gt_ext_um: gt.z_gt_ext_um,
-                occluded: gt.visible_frac < super::scorer::VIS_OCCLUDED_THRESH,
-                optical_pulse: plant.optical_pulse(),
-                true_backlash_pulses: plant.true_backlash_pulses,
-                oracle_subject_q8: &opt.oracle_subject_q8,
-                oracle_obstacle_q8: &opt.oracle_obstacle_q8,
-            };
-
-            let action = ctrls[ai].step(&cobs, &ohint);
-            let cpu_ms = action.total_cpu_ms.max(0.0);
-            let vid_ms = action.vision_id_cpu_ms.clamp(0.0, cpu_ms.max(0.01));
-            plant.bill_cpu_ms(cpu_ms);
-            plant.command_axial_shift(action.axial_shift_target_um);
-
-            let mut is_terminal = false;
-            match action.command {
-                AfCommand::Capture { .. } => {}
-                AfCommand::MoveTo {
-                    target_pulse,
-                    max_pps,
-                    flyby,
-                } => {
-                    plant.schedule_move(None, target_pulse, max_pps, flyby);
-                }
-                AfCommand::MoveVia {
-                    via_pulse,
-                    target_pulse,
-                    max_pps,
-                } => {
-                    plant.schedule_move(Some(via_pulse), target_pulse, max_pps, false);
-                }
-                AfCommand::Finish(_) => {
-                    is_terminal = !matches!(spec.shooting_mode, ShootingMode::AfContinuous);
-                }
-                AfCommand::MoveAndFinish {
-                    via_pulse,
-                    target_pulse,
-                    max_pps,
-                    ..
-                } => {
-                    plant.schedule_move(via_pulse, target_pulse, max_pps, false);
-                    is_terminal = !matches!(spec.shooting_mode, ShootingMode::AfContinuous);
-                }
-            }
-
-            // Advance physical actuator + backlash + axial shift across this frame (and drain to
-            // full mechanical + axial settle on terminal AF-S / Full-Press Snap completion).
-            let mut move_elapsed_ms = plant.advance_physics(frame_dt_ms);
-            if is_terminal {
-                move_elapsed_ms += plant.drain_to_settle();
-                finished[ai] = true;
-            }
-            let t_decision_ms = t_delivery_ms + cpu_ms.max(vid_ms);
+            let vid_ms = frame_vid_ms;
+            let t_decision_ms = t_delivery_ms + frame_cpu_ms.max(vid_ms);
             let t_phys_arrival_ms = t_decision_ms + move_elapsed_ms;
             let z_lens_opt_um = plant.z_lens_opt_um();
             let z_axial_shift_um = plant.z_axial_shift_um;
@@ -524,8 +610,6 @@ fn run_episode_all_arms(
             // counts as physically arrived; a multi-frame slew still in flight (`!is_settled`) waits
             // until the motor + backlash + axial stage genuinely reaches the target!
             let physically_settled = plant.is_settled();
-
-            rois[ai] = action.reported_roi;
 
             traces[ai].push(FrameTraceRecord {
                 gt,

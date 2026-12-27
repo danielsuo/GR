@@ -3,6 +3,7 @@
 //! terminal / Markdown scoreboards.
 
 use crate::whole_system::{GrmkWeightReceipt, ShootingMode};
+use gr_af_core::stock_repro::{FujiAfcCustomSet, StockProvenance};
 use gr_sim_camera::whole_system::BatterySpec;
 use gr_sim_world::DatasetSplit;
 use serde::{Deserialize, Serialize};
@@ -17,11 +18,13 @@ use super::compare::{
 };
 use super::controllers::TrackingArmInfo;
 use super::scorer::EpisodeScore;
+use super::stock_repro_arm::{stock_descriptor_for_profile, stock_provenance_slug, StockAfFamily};
 use super::world::TrackingSceneBank;
 use super::{
     battery_spec_for_camera, native_af_readout_hz, AxialShiftPolicy, CrossoverSelectMode,
     TrackingBenchConfig, TrackingBenchError, TrackingScenario, TrackingSuite, ARM_ORACLE_CEILING,
-    ARM_STOCK_BASELINE, ARM_WHOLE_SYSTEM, TAP_SHOOTING_MODES, TRACKING_BENCH_SCHEMA_VERSION,
+    ARM_STOCK_BASELINE, ARM_STOCK_REPRO, ARM_WHOLE_SYSTEM, TAP_SHOOTING_MODES,
+    TRACKING_BENCH_SCHEMA_VERSION,
 };
 
 /// Exact aggregated ground-truth scorecard over any slice of [`EpisodeScore`]s.
@@ -402,7 +405,79 @@ pub struct CameraReportRow {
     pub native_readout_hz: f64,
     pub phase_detect_present: bool,
     pub battery_pack: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_family: Option<StockAfFamily>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_provenance: Option<StockProvenance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock_short_label: Option<String>,
     pub scorecard: TrackingScorecard,
+}
+
+/// Owned, serializable metadata snapshot of [`gr_af_core::stock_repro::StockAfDescriptor`]
+/// for one evaluated camera.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StockReproDescriptorRow {
+    pub camera_id: String,
+    pub descriptor_profile_id: String,
+    pub family: StockAfFamily,
+    pub label: String,
+    pub short_label: String,
+    pub provenance: StockProvenance,
+    pub has_eye_af: bool,
+    pub has_subject_dnn: bool,
+    pub uses_obstacle_mask: bool,
+    pub uses_axial_ibis: bool,
+}
+
+/// Per-camera head-to-head delta row comparing `whole_system` against faithful
+/// `stock_repro` (and `oracle_ceiling` when present).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StockReproDeltaRow {
+    pub camera_id: String,
+    pub family: StockAfFamily,
+    pub short_label: String,
+    pub provenance: StockProvenance,
+    pub stock_repro_composite: f64,
+    pub whole_system_composite: f64,
+    pub delta_composite: f64,
+    pub oracle_composite: Option<f64>,
+    pub stock_repro_sharp_pct: f64,
+    pub whole_system_sharp_pct: f64,
+    pub delta_sharp_pct: f64,
+    pub stock_repro_settle_ms_p50: Option<f64>,
+    pub whole_system_settle_ms_p50: Option<f64>,
+    pub stock_repro_thermal_duty_pct: f64,
+    pub stock_repro_safety_violations: u32,
+    pub stock_repro_thermal_violations: u32,
+    pub whole_beats_stock_repro: bool,
+}
+
+/// Compact `(arm, camera, scenario)` slice row powering the full 11x12
+/// `stock_repro` vs `whole_system` vs `oracle_ceiling` head-to-head matrix.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraScenarioRow {
+    pub arm_id: String,
+    pub camera_id: String,
+    pub scenario: TrackingScenario,
+    pub composite_score: f64,
+    pub sharp_pct: f64,
+    pub held_pct: f64,
+    pub occluded_held_pct: Option<f64>,
+    pub id_ms_p50: Option<f64>,
+    pub settle_ms_p50: Option<f64>,
+    pub settle_ms_p95: Option<f64>,
+    pub imputed_settle_ms_p50: Option<f64>,
+    pub relock_ms_p50: Option<f64>,
+    pub drops_per_100: f64,
+    pub swaps_per_100: f64,
+    pub rms_depth_err_cm: Option<f64>,
+    pub tap_drift_px_p95: Option<f64>,
+    pub flat_false_lock_pct: Option<f64>,
+    pub max_thermal_duty_pct: f64,
+    pub safety_violations: u32,
+    pub slew_violations: u32,
+    pub thermal_violations: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -454,6 +529,10 @@ pub struct TrackingBenchReport {
     pub domain_randomization: bool,
     pub ambient_temp_c: f64,
     pub axial_shift: AxialShiftPolicy,
+    #[serde(default)]
+    pub verified_profiles: bool,
+    #[serde(default)]
+    pub fuji_afc_set: FujiAfcCustomSet,
     pub trials_per_scenario: usize,
     pub scene_source: String,
     pub split_lock_sha256: Option<String>,
@@ -465,9 +544,15 @@ pub struct TrackingBenchReport {
     pub scenario_slugs: Vec<String>,
     pub composite_weights: CompositeWeights,
     pub grmk_receipts: Vec<GrmkWeightReceipt>,
+    #[serde(default)]
+    pub stock_repro_descriptors: Vec<StockReproDescriptorRow>,
     pub arms: Vec<ArmReportRow>,
     pub per_camera: Vec<CameraReportRow>,
     pub per_scenario: Vec<ScenarioReportRow>,
+    #[serde(default)]
+    pub per_camera_scenario: Vec<CameraScenarioRow>,
+    #[serde(default)]
+    pub stock_repro_deltas: Vec<StockReproDeltaRow>,
     pub crossover_modes: Vec<CrossoverModeRow>,
     pub tap_modes: Vec<TapModeRow>,
     pub headroom_ranking: Vec<HeadroomOpportunity>,
@@ -501,6 +586,18 @@ impl TrackingBenchReport {
             .find(|r| r.arm_id == arm_id && r.scenario == scenario)
             .map(|r| &r.scorecard)
     }
+
+    /// Looks up the compact `(arm_id, camera_id, scenario)` matrix row.
+    pub fn camera_scenario_row(
+        &self,
+        arm_id: &str,
+        camera_id: &str,
+        scenario: TrackingScenario,
+    ) -> Option<&CameraScenarioRow> {
+        self.per_camera_scenario
+            .iter()
+            .find(|r| r.arm_id == arm_id && r.camera_id == camera_id && r.scenario == scenario)
+    }
 }
 
 pub(super) fn build_tracking_report(
@@ -518,8 +615,29 @@ pub(super) fn build_tracking_report(
     let mut arms = Vec::with_capacity(arm_infos.len());
     let mut per_camera = Vec::new();
     let mut per_scenario = Vec::new();
+    let mut per_camera_scenario =
+        Vec::with_capacity(arm_infos.len() * config.cameras.len() * config.scenarios.len());
     let mut crossover_modes = Vec::new();
     let mut tap_modes = Vec::new();
+    let stock_repro_descriptors: Vec<StockReproDescriptorRow> = config
+        .cameras
+        .iter()
+        .map(|cam| {
+            let (family, desc) = stock_descriptor_for_profile(cam, config.verified_profiles);
+            StockReproDescriptorRow {
+                camera_id: cam.id.as_str().to_owned(),
+                descriptor_profile_id: desc.profile_id.to_owned(),
+                family,
+                label: desc.label.to_owned(),
+                short_label: desc.short_label.to_owned(),
+                provenance: desc.provenance,
+                has_eye_af: desc.has_eye_af,
+                has_subject_dnn: desc.has_subject_dnn,
+                uses_obstacle_mask: desc.uses_obstacle_mask,
+                uses_axial_ibis: desc.uses_axial_ibis,
+            }
+        })
+        .collect();
 
     for info in arm_infos {
         let arm_eps: Vec<&EpisodeScore> = all_scores
@@ -548,6 +666,17 @@ pub(super) fn build_tracking_report(
                 .filter(|e| e.meta.camera_id == cid)
                 .collect();
             let bat = batteries.get(cid);
+            let (stock_family, stock_provenance, stock_short_label) = if info.id == ARM_STOCK_REPRO
+            {
+                let (fam, desc) = stock_descriptor_for_profile(cam, config.verified_profiles);
+                (
+                    Some(fam),
+                    Some(desc.provenance),
+                    Some(desc.short_label.to_owned()),
+                )
+            } else {
+                (None, None, None)
+            };
             per_camera.push(CameraReportRow {
                 arm_id: info.id.clone(),
                 is_oracle: info.is_oracle,
@@ -556,8 +685,42 @@ pub(super) fn build_tracking_report(
                 native_readout_hz: native_af_readout_hz(cam),
                 phase_detect_present: cam.phase_detect().is_present(),
                 battery_pack: bat.map_or_else(String::new, |b| b.pack_name.clone()),
+                stock_family,
+                stock_provenance,
+                stock_short_label,
                 scorecard: summarize_episodes(&slice, &batteries, &weights),
             });
+            for &scen in &config.scenarios {
+                let cs_slice: Vec<&EpisodeScore> = slice
+                    .iter()
+                    .copied()
+                    .filter(|e| e.meta.scenario == scen)
+                    .collect();
+                let cs = summarize_episodes(&cs_slice, &batteries, &weights);
+                per_camera_scenario.push(CameraScenarioRow {
+                    arm_id: info.id.clone(),
+                    camera_id: cid.to_owned(),
+                    scenario: scen,
+                    composite_score: cs.composite_score,
+                    sharp_pct: cs.sharp_pct,
+                    held_pct: cs.held_pct,
+                    occluded_held_pct: cs.occluded_held_pct,
+                    id_ms_p50: cs.id_ms_p50,
+                    settle_ms_p50: cs.settle_ms_p50,
+                    settle_ms_p95: cs.settle_ms_p95,
+                    imputed_settle_ms_p50: cs.imputed_settle_ms_p50,
+                    relock_ms_p50: cs.relock_ms_p50,
+                    drops_per_100: cs.drops_per_100,
+                    swaps_per_100: cs.swaps_per_100,
+                    rms_depth_err_cm: cs.rms_depth_err_cm,
+                    tap_drift_px_p95: cs.tap_drift_px_p95,
+                    flat_false_lock_pct: cs.flat_false_lock_pct,
+                    max_thermal_duty_pct: cs.max_thermal_duty_pct,
+                    safety_violations: cs.safety_violations,
+                    slew_violations: cs.slew_violations,
+                    thermal_violations: cs.thermal_violations,
+                });
+            }
         }
 
         for &scen in &config.scenarios {
@@ -672,6 +835,41 @@ pub(super) fn build_tracking_report(
         .collect();
     grmk_receipts.sort_by_key(|r| r.tier);
 
+    let mut stock_repro_deltas = Vec::with_capacity(stock_repro_descriptors.len());
+    for drow in &stock_repro_descriptors {
+        let sr = per_camera
+            .iter()
+            .find(|r| r.arm_id == ARM_STOCK_REPRO && r.camera_id == drow.camera_id);
+        let ws = per_camera
+            .iter()
+            .find(|r| r.arm_id == ARM_WHOLE_SYSTEM && r.camera_id == drow.camera_id);
+        let orc = per_camera
+            .iter()
+            .find(|r| r.arm_id == ARM_ORACLE_CEILING && r.camera_id == drow.camera_id);
+        if let (Some(sr), Some(ws)) = (sr, ws) {
+            let delta_composite = ws.scorecard.composite_score - sr.scorecard.composite_score;
+            stock_repro_deltas.push(StockReproDeltaRow {
+                camera_id: drow.camera_id.clone(),
+                family: drow.family,
+                short_label: drow.short_label.clone(),
+                provenance: drow.provenance,
+                stock_repro_composite: sr.scorecard.composite_score,
+                whole_system_composite: ws.scorecard.composite_score,
+                delta_composite,
+                oracle_composite: orc.map(|o| o.scorecard.composite_score),
+                stock_repro_sharp_pct: sr.scorecard.sharp_pct,
+                whole_system_sharp_pct: ws.scorecard.sharp_pct,
+                delta_sharp_pct: ws.scorecard.sharp_pct - sr.scorecard.sharp_pct,
+                stock_repro_settle_ms_p50: sr.scorecard.settle_ms_p50,
+                whole_system_settle_ms_p50: ws.scorecard.settle_ms_p50,
+                stock_repro_thermal_duty_pct: sr.scorecard.max_thermal_duty_pct,
+                stock_repro_safety_violations: sr.scorecard.safety_violations,
+                stock_repro_thermal_violations: sr.scorecard.thermal_violations,
+                whole_beats_stock_repro: delta_composite > 0.0,
+            });
+        }
+    }
+
     TrackingBenchReport {
         schema_version: TRACKING_BENCH_SCHEMA_VERSION.to_owned(),
         split: config.split,
@@ -680,6 +878,8 @@ pub(super) fn build_tracking_report(
         domain_randomization: config.domain_randomization,
         ambient_temp_c: config.ambient_temp_c,
         axial_shift: config.axial_shift,
+        verified_profiles: config.verified_profiles,
+        fuji_afc_set: config.fuji_afc_set,
         trials_per_scenario: config.trials_per_scenario,
         scene_source: bank.source_mode.clone(),
         split_lock_sha256: bank.split_lock_sha256.clone(),
@@ -699,9 +899,12 @@ pub(super) fn build_tracking_report(
             .collect(),
         composite_weights: weights,
         grmk_receipts,
+        stock_repro_descriptors,
         arms,
         per_camera,
         per_scenario,
+        per_camera_scenario,
+        stock_repro_deltas,
         crossover_modes,
         tap_modes,
         headroom_ranking,
@@ -781,10 +984,12 @@ pub fn format_tracking_summary_table(rep: &TrackingBenchReport) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "=== gr-sim tracking-bench | split={}{} | source={} | cams={} | scens={} | holdout_touched={} ===",
+        "=== gr-sim tracking-bench | split={}{} | source={} | profiles={} | fuji={:?} | cams={} | scens={} | holdout_touched={} ===",
         rep.split.manifest_token(),
         if rep.quick { " (quick)" } else { "" },
         rep.scene_source,
+        if rep.verified_profiles { "verified" } else { "standard" },
+        rep.fuji_afc_set,
         rep.camera_ids.len(),
         rep.scenario_slugs.len(),
         rep.holdout_files_touched
@@ -880,15 +1085,63 @@ pub fn format_tracking_summary_table(rep: &TrackingBenchReport) -> String {
         }
     }
 
+    if !rep.stock_repro_deltas.is_empty() {
+        let wins = rep
+            .stock_repro_deltas
+            .iter()
+            .filter(|d| d.whole_beats_stock_repro)
+            .count();
+        let _ = writeln!(
+            s,
+            "\nPer-Camera Faithful Stock (stock_repro vs whole_system vs oracle_ceiling | whole wins {wins}/{}):",
+            rep.stock_repro_deltas.len()
+        );
+        let _ = writeln!(
+            s,
+            "  {:<26} {:<20} {:>7} {:>7} {:>7} {:>7} {:>6} {:>6} {:>7} {:>7} {:>6} {:>4}",
+            "Camera",
+            "Provenance",
+            "Repro",
+            "Whole",
+            "Delta",
+            "Oracle",
+            "RShp%",
+            "WShp%",
+            "RSet50",
+            "WSet50",
+            "RThm%",
+            "RVio"
+        );
+        for d in &rep.stock_repro_deltas {
+            let _ = writeln!(
+                s,
+                "  {:<26} {:<20} {:>7.2} {:>7.2} {:>+7.2} {:>7} {:>6.1} {:>6.1} {:>7} {:>7} {:>6.1} {:>4}",
+                d.camera_id,
+                stock_provenance_slug(d.provenance),
+                d.stock_repro_composite,
+                d.whole_system_composite,
+                d.delta_composite,
+                fmt_opt(d.oracle_composite, 7, 2),
+                d.stock_repro_sharp_pct,
+                d.whole_system_sharp_pct,
+                fmt_opt(d.stock_repro_settle_ms_p50, 7, 1),
+                fmt_opt(d.whole_system_settle_ms_p50, 7, 1),
+                d.stock_repro_thermal_duty_pct,
+                d.stock_repro_safety_violations
+            );
+        }
+    }
+
     let _ = writeln!(
         s,
-        "\nPer-Scenario (stock_baseline -> whole_system -> oracle_ceiling):"
+        "\nPer-Scenario (stock_baseline / stock_repro -> whole_system -> oracle_ceiling):"
     );
     let _ = writeln!(
         s,
-        "  {:<36} {:>7} {:>7} {:>7} {:>6} {:>6} {:>6} {:>7} {:>7} {:>6} {:>6}",
+        "  {:<36} {:>7} {:>7} {:>7} {:>7} {:>6} {:>6} {:>6} {:>7} {:>7} {:>6} {:>6}",
         "Scenario",
         "Stock",
+        "Repro",
         "Whole",
         "Oracle",
         "Sharp%",
@@ -906,12 +1159,14 @@ pub fn format_tracking_summary_table(rep: &TrackingBenchReport) -> String {
     {
         let sc = &row.scorecard;
         let stk = rep.scenario_scorecard(ARM_STOCK_BASELINE, row.scenario);
+        let sr = rep.scenario_scorecard(ARM_STOCK_REPRO, row.scenario);
         let orc = rep.scenario_scorecard(ARM_ORACLE_CEILING, row.scenario);
         let _ = writeln!(
             s,
-            "  {:<36} {:>7} {:>7.2} {:>7} {:>6.1} {:>6.1} {:>6} {:>7} {:>7} {:>6.1} {:>6.1}",
+            "  {:<36} {:>7} {:>7} {:>7.2} {:>7} {:>6.1} {:>6.1} {:>6} {:>7} {:>7} {:>6.1} {:>6.1}",
             row.scenario.slug(),
             fmt_opt(stk.map(|x| x.composite_score), 7, 2),
+            fmt_opt(sr.map(|x| x.composite_score), 7, 2),
             sc.composite_score,
             fmt_opt(orc.map(|x| x.composite_score), 7, 2),
             sc.sharp_pct,
@@ -978,11 +1233,13 @@ pub fn format_tracking_markdown(rep: &TrackingBenchReport) -> String {
         );
     let _ = writeln!(
         md,
-        "- **Cameras:** `{}` | **Scenarios:** `{}` ({} dynamic tracking + {} arbitrary tap-anywhere) | **Domain randomization:** `{}` | **Axial shift:** `{:?}`\n",
+        "- **Cameras:** `{}` | **Scenarios:** `{}` ({} dynamic tracking + {} arbitrary tap-anywhere) | **Profiles:** `{}` | **Fuji AF-C set:** `{:?}` | **Domain randomization:** `{}` | **Axial shift:** `{:?}`\n",
         rep.camera_ids.len(),
         rep.scenario_slugs.len(),
         n_dyn,
         n_tap,
+        if rep.verified_profiles { "verified" } else { "standard" },
+        rep.fuji_afc_set,
         rep.domain_randomization,
         rep.axial_shift
     );
@@ -1076,6 +1333,41 @@ pub fn format_tracking_markdown(rep: &TrackingBenchReport) -> String {
                 sc.energy_mj_per_sec,
                 sc.shots_per_charge,
                 sc.safety_violations
+            );
+        }
+    }
+
+    if !rep.stock_repro_deltas.is_empty() {
+        let _ = writeln!(
+            md,
+            "\n## Per-Camera Faithful Stock (`stock_repro` vs `whole_system` & `oracle_ceiling`)\n"
+        );
+        let _ = writeln!(
+            md,
+            "| Camera | Stock Model | Provenance | `stock_repro` | `whole_system` | Delta | Oracle | Repro Sharp % | Whole Sharp % | Repro Settle p50 | Whole Settle p50 | Repro Therm % | Repro Viol (Therm) |"
+        );
+        let _ = writeln!(
+            md,
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        );
+        for d in &rep.stock_repro_deltas {
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | `{}` | {:.2} | {:.2} | {:+.2} | {} | {:.1} | {:.1} | {} | {} | {:.1} | {} ({}) |",
+                d.camera_id,
+                d.short_label,
+                stock_provenance_slug(d.provenance),
+                d.stock_repro_composite,
+                d.whole_system_composite,
+                d.delta_composite,
+                fmt_opt(d.oracle_composite, 1, 2),
+                d.stock_repro_sharp_pct,
+                d.whole_system_sharp_pct,
+                fmt_opt(d.stock_repro_settle_ms_p50, 1, 1),
+                fmt_opt(d.whole_system_settle_ms_p50, 1, 1),
+                d.stock_repro_thermal_duty_pct,
+                d.stock_repro_safety_violations,
+                d.stock_repro_thermal_violations
             );
         }
     }
