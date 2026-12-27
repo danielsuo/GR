@@ -802,8 +802,12 @@ def train_sem_run(
 
     mu_s, b_s, fu_s = _decode_mu_b(raw_s, va_sel, same_temp=same_temp)
     mu_e, b_e, fu_e = _decode_mu_b(raw_e, va_ev, same_temp=same_temp)
+    # Fit exported calibration on native-metric (depth_kind == 1) val_sel rows when present.
+    cal_m = dk_sel == int(ac.DepthKind.METRIC_NATIVE)
+    if not np.any(cal_m):
+        cal_m = np.ones(dk_sel.shape, dtype=bool)
     cal_all, cal_temp, b_e_cal = _fit_and_apply_cal(
-        np, mu_s, b_s, y_sel_um, b_e, cal_mode=cal_mode, lk=lk, df=df,
+        np, mu_s[cal_m], b_s[cal_m], y_sel_um[cal_m], b_e, cal_mode=cal_mode, lk=lk, df=df,
     )
     m_raw = mt._compute_laplace_metrics(  # noqa: SLF001
         np, mu_e, b_e, y_ev_um, defocus_scale_um=sc, fl_def_um=fl_def_um,

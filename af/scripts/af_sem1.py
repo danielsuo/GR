@@ -759,7 +759,11 @@ def write_inner_phase_requests(
     path: str | Path,
     rows: Sequence[tuple[int, float, float, float, float, float, float]],
 ) -> Path:
-    """Atomically write an ``AFDCZR01`` request table for ``gr-af-data inner-phase``."""
+    """Atomically write an ``AFDCZR01`` request table for ``gr-af-data inner-phase``.
+
+    Each row tuple must match ``af/data/src/cross_zone.rs`` (``<Q6f``):
+    ``(sample_hash, ev, af_f, fl_mm, opt_rel_pulse, outer_nx, outer_ny)``.
+    """
     import af_common as ac
 
     p = Path(path)
@@ -2641,12 +2645,12 @@ def compute_db120_battery_accounting(
     ev_mw = (ev_ml + ev_guard) / max(compose_s_per_shot, 1e-6)
     c1_ml = compose_s_per_shot * ml_energy_mj_per_call
     c1_mw = ml_energy_mj_per_call  # 1 call/s -> mJ/s == mW
-    # 60 Hz continuous is capped at 100% of 1 core (active_power_mw) when lat > 16.67 ms.
+    # 60 Hz continuous bills the larger of single-head duty cycle and per-call
+    # energy rate (e.g. multi-head combos), capped at 100% of 1 core.
     duty_60 = min(1.0, max(0.0, latency_ms) * 60.0 / 1000.0) if latency_ms > 0.0 else 0.0
-    c60_mw = (
-        duty_60 * active_power_mw
-        if latency_ms > 0.0
-        else min(active_power_mw, 60.0 * ml_energy_mj_per_call)
+    c60_mw = min(
+        active_power_mw,
+        max(duty_60 * active_power_mw, 60.0 * ml_energy_mj_per_call),
     )
     c60_ml = c60_mw * compose_s_per_shot
     return {

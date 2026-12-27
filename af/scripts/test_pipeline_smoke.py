@@ -2669,13 +2669,20 @@ class TestMotivateTraining(unittest.TestCase):
         self.assertNotEqual(t1, t2)
         self.assertEqual((o1, o2), (42.0, 1.0))
 
-        # AFDCZR01 request writer round-trip & holdout path refusal.
+        # AFDCZR01 request writer round-trip (exact cross_zone.rs <Q6f order) & holdout refusal.
         with tempfile.TemporaryDirectory() as td:
             rp = Path(td) / "req.bin"
-            as1.write_inner_phase_requests(rp, [(12345, 0.02, 0.5, 0.0, 2.8, 10.0, 18.3)])
+            # (sample_hash, ev, af_f, fl_mm, opt_rel_pulse, outer_nx, outer_ny)
+            req_row = (12345, 10.0, 2.8, 18.3, 0.0, 0.02, 0.5)
+            as1.write_inner_phase_requests(rp, [req_row])
             raw = rp.read_bytes()
             self.assertEqual(raw[:8], as1.CZ_REQ_MAGIC)
+            self.assertEqual(struct.unpack_from("<Q", raw, 8)[0], 1)
             self.assertEqual(len(raw), 16 + as1.CZ_REQ_ROW_BYTES)
+            got = struct.unpack_from("<Q6f", raw, 16)
+            self.assertEqual(got[0], req_row[0])
+            for gv, ev in zip(got[1:], req_row[1:]):
+                self.assertAlmostEqual(gv, ev, places=5)
             with self.assertRaises(Exception):
                 as1.write_inner_phase_requests(Path(td) / "holdout_req.bin", [])
 
@@ -2725,6 +2732,12 @@ class TestMotivateTraining(unittest.TestCase):
             b_save["continuous_60hz_ref"]["net_shots_per_charge"],
             b_save["event_gated_preview"]["net_shots_per_charge"],
         )
+        # Multi-head 60 Hz ref respects ml_energy_mj_per_call when > latency_ms * active_power, capped at 1 core.
+        b_combo = as1.compute_db120_battery_accounting(
+            ml_energy_mj_per_call=3.72, motor_mj_per_shot_s1=60.0, base_af_mj_per_shot=60.0,
+            latency_ms=7.24, active_power_mw=380.0,
+        )
+        self.assertAlmostEqual(b_combo["continuous_60hz_ref"]["avg_preview_mw"], 60.0 * 3.72, places=6)
         r0 = as1.build_shooter_scorecard_row(
             tier_label="0MB", model_bytes=0, peak_sram_bytes=0, latency_int8_ms=0.0,
             p50_ms=180.0, p95_ms=420.0, sharp_rate=0.72, false_lock_rate=0.03,
@@ -2860,8 +2873,8 @@ class TestMotivateTraining(unittest.TestCase):
         self.assertAlmostEqual(float(fn["sig_um"][0]), float(tr_cz["park_sig_um"][0]), places=4)
         # Zero-ML tuning refuses val_eval and holdout.
         for bad_sp in ("val_eval", "holdout"):
-            with self.assertRaises(Exception):
-                as1.fit_zero_ml_cross_zone_np(np, va_cz, va_cz["y_um"], fit_split=bad_sp)
+            with self.assertRaises(ac.OracleLeakageError):
+                as1.fit_zero_ml_cross_zone_np(np, va_cz, va_cz["y_um"], use_plane=True, fit_split=bad_sp)
 
         # 3. PreadImageArray parity + end-to-end tiny JAX training + AFQW v1 export.
         with tempfile.TemporaryDirectory() as td:
