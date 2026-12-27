@@ -15,8 +15,8 @@ use gr_fw::{
     SectionRegime, StageAConfig, StageARequest, SupportTier, TargetCapability, TargetKind,
     VendorId, VendorInspectionDetail, CAMERA_TARGETS, CONTAINER_FOOTER_LEN, CONTAINER_FW_TYPE,
     CONTAINER_HEADER_LEN, CONTAINER_MARKER, FUJIFILM_FLASH_SAFETY_POLICY, MAX_PACKED_LEN,
-    MAX_UNPACKED_LEN, MIN_INSPECT_BYTES, MODEL_ID_GR4_MONOCHROME, PANASONIC_FLASH_SAFETY_POLICY,
-    RICOH_FLASH_SAFETY_POLICY,
+    MAX_RICOH_UNPACKED_LEN, MAX_UNPACKED_LEN, MIN_INSPECT_BYTES, MODEL_ID_GR4_MONOCHROME,
+    PANASONIC_FLASH_SAFETY_POLICY, RICOH_FLASH_SAFETY_POLICY,
 };
 
 fn build_mixed_regime_payload(ascii_banner: &[u8]) -> Vec<u8> {
@@ -136,7 +136,7 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
     assert_eq!(CAMERA_TARGETS.len(), 10);
     assert_eq!(VendorId::ALL.len(), 3);
     assert_eq!(TargetKind::ALL.len(), 3);
-    assert_eq!(CpuArch::ALL.len(), 5);
+    assert_eq!(CpuArch::ALL.len(), 7);
     assert_eq!(OsKind::ALL.len(), 3);
     assert_eq!(SupportTier::ALL.len(), 3);
     assert_eq!(TargetCapability::ALL.len(), 8);
@@ -295,6 +295,35 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
     assert!(!lens_t.capabilities.stock_tether_hil);
     assert!(lens_t.capabilities.af_simulation);
     assert_eq!(lens_t.af_profile_id, Some("panasonic_gm1_12_32"));
+
+    // Verify Fujifilm X CPU architectures, OS topology, and container/signature metadata.
+    let x100vi_t = resolve_camera_target("fujifilm-x100vi").expect("fujifilm-x100vi");
+    assert_eq!(x100vi_t.cpu_arch, CpuArch::Armv8aCortexA53);
+    assert_eq!(x100vi_t.os_kind, OsKind::HybridRtosLinux);
+    assert_eq!(x100vi_t.support_tier, SupportTier::TetherAndSimOnly);
+    assert!(x100vi_t.hardware_summary.contains("type=8"));
+    assert!(x100vi_t.hardware_summary.contains("v1.31"));
+    assert!(x100vi_t.hardware_summary.contains("unencrypted"));
+    assert!(x100vi_t.hardware_summary.contains("ASN.1 DER"));
+
+    let xt30iii_t = resolve_camera_target("fujifilm-xt30iii").expect("fujifilm-xt30iii");
+    assert_eq!(xt30iii_t.cpu_arch, CpuArch::Armv8aCortexA53);
+    assert_eq!(xt30iii_t.os_kind, OsKind::HybridRtosLinux);
+    assert!(xt30iii_t.hardware_summary.contains("FWUP0037.DAT"));
+    assert!(xt30iii_t.hardware_summary.contains("v1.10"));
+    assert!(xt30iii_t.hardware_summary.contains("unencrypted"));
+
+    let xf23_t = resolve_camera_target("fujifilm-xf23f2").expect("fujifilm-xf23f2");
+    assert_eq!(xf23_t.cpu_arch, CpuArch::UnverifiedLensMcu);
+    assert_eq!(xf23_t.os_kind, OsKind::BareMetalMcu);
+    assert!(xf23_t.hardware_summary.contains("no public .DAT"));
+
+    let xc15_t = resolve_camera_target("fujifilm-xc15-45").expect("fujifilm-xc15-45");
+    assert_eq!(xc15_t.cpu_arch, CpuArch::ArmCortexM);
+    assert_eq!(xc15_t.os_kind, OsKind::BareMetalMcu);
+    assert!(xc15_t.hardware_summary.contains("LX226A"));
+    assert!(xc15_t.hardware_summary.contains("v1.12"));
+    assert!(xc15_t.hardware_summary.contains("XFUP0029"));
 
     for target in CAMERA_TARGETS {
         assert_eq!(
@@ -770,7 +799,7 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
         DiagnosticErrorCode::EFwTruncated
     );
 
-    // Oversized non-Ricoh (> 64 MiB) and global (> 96 MiB) inputs.
+    // Oversized Panasonic (> 64 MiB), Ricoh (> 96 MiB), and global/Fujifilm (> 128 MiB) inputs.
     let over_packed = vec![0u8; MAX_PACKED_LEN + 1];
     assert_eq!(
         inspect_firmware_bytes(Some("panasonic-gm1"), Some("GM1.bin"), &over_packed)
@@ -779,9 +808,23 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
         DiagnosticErrorCode::EFwSizeMismatch
     );
     drop(over_packed);
+    let over_ricoh = vec![0u8; MAX_RICOH_UNPACKED_LEN + 1];
+    assert_eq!(
+        inspect_firmware_bytes(Some("ricoh-gr4"), Some("gr4_full.bin"), &over_ricoh)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::EFwSizeMismatch
+    );
+    drop(over_ricoh);
     let over_global = vec![0u8; MAX_UNPACKED_LEN + 1];
     assert_eq!(
-        inspect_firmware_bytes(Some("ricoh-gr4"), Some("gr4_full.bin"), &over_global)
+        inspect_firmware_bytes(Some("fujifilm-x100vi"), Some("FPUPDATE.DAT"), &over_global)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::EFwSizeMismatch
+    );
+    assert_eq!(
+        gr_fw::targets::fujifilm_x::parse_fujifilm_dat_container(&over_global)
             .unwrap_err()
             .diagnostic_code(),
         DiagnosticErrorCode::EFwSizeMismatch

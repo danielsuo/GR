@@ -123,6 +123,10 @@ impl fmt::Display for TargetKind {
 pub enum CpuArch {
     /// Clean-room verified ARMv7-A Cortex-A7 + VFPv4/NEON (e.g. Milbeaut SC2000A).
     Armv7aCortexA7,
+    /// Clean-room verified ARMv8-A / AArch64 Cortex-A53 (e.g. Fujifilm X-Processor 5 / Socionext MARBLE).
+    Armv8aCortexA53,
+    /// Clean-room verified ARM Cortex-M microcontroller family (exact sub-core not yet pinned, e.g. Fujifilm `type=5` X-mount lens MCU).
+    ArmCortexM,
     /// Clean-room verified ARM Cortex-M3 (ARMv7-M Thumb-2, e.g. Panasonic MFT lens MCU).
     ArmCortexM3,
     /// Clean-room verified Panasonic MN103S / AM34 UniPhier body SoC (+ ARMv7-A Wi-Fi/UI core).
@@ -134,8 +138,10 @@ pub enum CpuArch {
 }
 
 impl CpuArch {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Armv7aCortexA7,
+        Self::Armv8aCortexA53,
+        Self::ArmCortexM,
         Self::ArmCortexM3,
         Self::PanasonicAm34,
         Self::UnverifiedBodySoc,
@@ -145,6 +151,8 @@ impl CpuArch {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Armv7aCortexA7 => "armv7a_cortex_a7",
+            Self::Armv8aCortexA53 => "armv8a_cortex_a53",
+            Self::ArmCortexM => "arm_cortex_m",
             Self::ArmCortexM3 => "arm_cortex_m3",
             Self::PanasonicAm34 => "panasonic_am34",
             Self::UnverifiedBodySoc => "unverified_body_soc",
@@ -163,7 +171,7 @@ impl fmt::Display for CpuArch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OsKind {
-    /// Real-time OS cores paired with an auxiliary embedded Linux core (Ricoh GR III/IIIx/IV).
+    /// Real-time OS cores paired with an auxiliary embedded Linux subsystem (e.g. Ricoh GR III/IIIx/IV, Fujifilm X-Processor 5).
     HybridRtosLinux,
     /// Proprietary vendor body firmware / RTOS.
     ProprietaryRtos,
@@ -560,7 +568,7 @@ pub const FUJIFILM_FLASH_SAFETY_POLICY: FlashSafetyPolicy = FlashSafetyPolicy {
     fenced_partitions: &["ALL_BODY_FLASH", "ALL_LENS_MCU_FLASH", "ALL_EEPROM_CAL"],
     fence_all_partitions: true,
     power_cycle_invariant:
-        "Tether, simulation, and read-only host .DAT inspection only; never copy FPUPDATE.DAT or XF*/GF*/XC*.DAT to an SD root, and power-cycling always boots 100% unmodified stock firmware.",
+        "Tether, simulation, and read-only host .DAT inspection only; never copy FPUPDATE.DAT, FWUP*.DAT, or XF*/GF*/XC*.DAT to an SD root, and power-cycling always boots 100% unmodified stock firmware.",
 };
 
 /// Canonical vendor-prefixed identifier for every target in [`CAMERA_TARGETS`].
@@ -849,9 +857,9 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         display_name: "Fujifilm X100VI",
         kind: TargetKind::FixedLensBody,
         mount: "Fixed",
-        hardware_summary: "40.2 MP APS-C X-Trans CMOS 5 HR, 23 mm f/2 II leaf shutter, 4-stop ND, 5-axis IBIS, X-Processor 5",
-        cpu_arch: CpuArch::UnverifiedBodySoc,
-        os_kind: OsKind::ProprietaryRtos,
+        hardware_summary: "40.2 MP APS-C X-Trans CMOS 5 HR, 23 mm f/2 II leaf shutter, 4-stop ND, 5-axis IBIS, X-Processor 5 (Socionext MARBLE 4x Cortex-A53 AArch64 RTOS + Linux 4.9.92; FPUPDATE.DAT type=8, v1.31 verified: b^0xFF + Method-4 LZ77, unencrypted, 72 B ASN.1 DER ECDSA/SHA-256 signature trailer)",
+        cpu_arch: CpuArch::Armv8aCortexA53,
+        os_kind: OsKind::HybridRtosLinux,
         support_tier: SupportTier::TetherAndSimOnly,
         capabilities: FUJIFILM_SIM_CAPS,
         firmware_extensions: &[".dat", ".zip"],
@@ -875,9 +883,9 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         display_name: "Fujifilm X-T30 III",
         kind: TargetKind::InterchangeableBody,
         mount: "Fujifilm X",
-        hardware_summary: "26.1 MP APS-C X-Trans CMOS 4 BSI, focal-plane shutter, no IBIS, X-Processor 5",
-        cpu_arch: CpuArch::UnverifiedBodySoc,
-        os_kind: OsKind::ProprietaryRtos,
+        hardware_summary: "26.1 MP APS-C X-Trans CMOS 4 BSI, focal-plane shutter, no IBIS, X-Processor 5 (Socionext MARBLE 4x Cortex-A53 AArch64 RTOS + Linux 4.9.92; FWUP0037.DAT type=8, v1.10 verified: b^0xFF + Method-4 LZ77, unencrypted, 72 B ASN.1 DER ECDSA/SHA-256 signature trailer)",
+        cpu_arch: CpuArch::Armv8aCortexA53,
+        os_kind: OsKind::HybridRtosLinux,
         support_tier: SupportTier::TetherAndSimOnly,
         capabilities: FUJIFILM_SIM_CAPS,
         firmware_extensions: &[".dat", ".zip"],
@@ -900,7 +908,7 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         display_name: "Fujifilm XF 23mm f/2 R WR",
         kind: TargetKind::InterchangeableLens,
         mount: "Fujifilm X",
-        hardware_summary: "23 mm f/2-f/16 weather-resistant X-mount prime, internal-focus stepping drive, no lens OIS",
+        hardware_summary: "23 mm f/2-f/16 weather-resistant X-mount prime, internal-focus stepping drive, no lens OIS (no public .DAT firmware update yet; factory v1.00, MCU ISA unverified)",
         cpu_arch: CpuArch::UnverifiedLensMcu,
         os_kind: OsKind::BareMetalMcu,
         support_tier: SupportTier::TetherAndSimOnly,
@@ -926,8 +934,8 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         display_name: "Fujifilm XC 15-45mm f/3.5-5.6 OIS PZ",
         kind: TargetKind::InterchangeableLens,
         mount: "Fujifilm X",
-        hardware_summary: "15-45 mm f/3.5-5.6 X-mount power zoom, internal-focus stepping drive, optical image stabilization (OIS)",
-        cpu_arch: CpuArch::UnverifiedLensMcu,
+        hardware_summary: "15-45 mm f/3.5-5.6 X-mount power zoom, internal-focus stepping drive, optical image stabilization (OIS), ARM Cortex-M MCU (LX226A; v1.12 verified: 3-rev .zip XFUP0029/XFUP0036/XFUP0066.DAT, type=5 unsigned raw plaintext)",
+        cpu_arch: CpuArch::ArmCortexM,
         os_kind: OsKind::BareMetalMcu,
         support_tier: SupportTier::TetherAndSimOnly,
         capabilities: FUJIFILM_SIM_CAPS,

@@ -15,8 +15,13 @@
 //!   (trial staging and flash writes always fail closed).
 //! - [`fujifilm_x`] — Fujifilm X100VI (`fujifilm-x100vi`), X-T30 III
 //!   (`fujifilm-xt30iii`), XF 23mm f/2 (`fujifilm-xf23f2`), and XC 15-45mm OIS
-//!   PZ (`fujifilm-xc15-45`): tether/simulation + read-only `.DAT` inspection
-//!   (zero unverified offset guessing; trial staging fails closed).
+//!   PZ (`fujifilm-xc15-45`): tether/simulation + read-only byte-verified
+//!   inspection of `type=4/6/8` body `.DAT` containers (`b ^ 0xFF` transform,
+//!   one's-complement checksums, Method-4 LZ77 framing, `type=8` strict ASN.1
+//!   DER ECDSA P-256 signature trailer status, and `>= 7.90 b/B` high-entropy
+//!   accounting; zero keys embedded, zero unpacking) and `type=4/5` raw
+//!   plaintext XF/XC lens `.DAT` containers, plus structural/SHA-256/entropy
+//!   fallback for unrecognized-header payloads (trial staging fails closed).
 
 #[cfg(feature = "std")]
 pub mod fujifilm_x;
@@ -66,9 +71,10 @@ mod dispatch {
         /// variant is not pinned for verification or SD trial staging.
         UnverifiedContainerRecognized,
         /// Byte-verified container header/trailer and non-cryptographic integrity
-        /// check (e.g. Panasonic `UPD\0` IEEE CRC-32 or `PL` `.lin`
-        /// `sum_all_u32_le == 0`) passed strictly in read-only mode. No
-        /// decryption keys are embedded, no digital signature is verified, and
+        /// check (e.g. Panasonic `UPD\0` IEEE CRC-32, `PL` `.lin`
+        /// `sum_all_u32_le == 0`, or Fujifilm `.DAT` one's-complement segment
+        /// checksums) passed strictly in read-only mode. No decryption keys are
+        /// embedded, no digital signature is cryptographically verified, and
         /// trial staging / flash writes remain blocked.
         ReadOnlyContainerChecksumVerified,
         /// Safe, format-agnostic read-only byte/SHA-256/entropy/safety report
@@ -390,8 +396,8 @@ mod dispatch {
             return Ok(None);
         }
         if !ricoh_gr::looks_like_ricoh_payload(clean_name, bytes) {
-            if let Some(id) = clean_name
-                .and_then(infer_non_ricoh_gate_target)
+            if let Some(id) = fujifilm_x::infer_fujifilm_gate_target_from_bytes(bytes)
+                .or_else(|| clean_name.and_then(infer_non_ricoh_gate_target))
                 .or_else(|| panasonic_lumix::infer_panasonic_gate_target_from_bytes(bytes))
             {
                 ensure_target_capability(id.descriptor(), capability)?;
@@ -416,8 +422,13 @@ mod dispatch {
             Some(fujifilm_x::FujifilmPackageKind::BodyFpUpdateDat) => {
                 Some(CameraTargetId::FujifilmX100vi)
             }
-            Some(fujifilm_x::FujifilmPackageKind::GfLensDat) => {
-                Some(CameraTargetId::FujifilmXf23f2)
+            Some(
+                fujifilm_x::FujifilmPackageKind::XfLensDat
+                | fujifilm_x::FujifilmPackageKind::XMountLensDat
+                | fujifilm_x::FujifilmPackageKind::GfLensDat,
+            ) => Some(CameraTargetId::FujifilmXf23f2),
+            Some(fujifilm_x::FujifilmPackageKind::XcLensDat) => {
+                Some(CameraTargetId::FujifilmXc1545)
             }
             _ => None,
         }
@@ -469,13 +480,6 @@ mod dispatch {
 
         // Auto-detect vendor when no target hint is provided.
         if looks_like_zip(bytes) {
-            if bytes.len() > ricoh_gr::MAX_PACKED_LEN {
-                return Err(InstallerError::SizeMismatch {
-                    component: "firmware ZIP archive",
-                    expected: ricoh_gr::MAX_PACKED_LEN,
-                    actual: bytes.len(),
-                });
-            }
             let Some((entry_name, entry_bytes)) =
                 extract_single_zip_payload(bytes, &[".bin", ".lin", ".dat"])?
             else {
@@ -512,15 +516,15 @@ mod dispatch {
             return ricoh_gr::inspect_for_catalog(None, clean_name, bytes);
         }
 
-        if bytes.len() > ricoh_gr::MAX_PACKED_LEN {
+        let vendor = detect_non_ricoh_vendor(clean_name, bytes)?;
+        let max_len = max_container_len_for_vendor(vendor);
+        if bytes.len() > max_len {
             return Err(InstallerError::SizeMismatch {
                 component: "firmware container",
-                expected: ricoh_gr::MAX_PACKED_LEN,
+                expected: max_len,
                 actual: bytes.len(),
             });
         }
-
-        let vendor = detect_non_ricoh_vendor(clean_name, bytes)?;
         let payload = InspectionPayload {
             outer_file_name: clean_name,
             archive_sha256: None,
@@ -534,15 +538,26 @@ mod dispatch {
         }
     }
 
+    const _: () = assert!(fujifilm_x::MAX_FUJIFILM_DAT_LEN <= ricoh_gr::MAX_UNPACKED_LEN);
+    const _: () = assert!(ricoh_gr::MAX_RICOH_UNPACKED_LEN <= ricoh_gr::MAX_UNPACKED_LEN);
+
+    const fn max_container_len_for_vendor(vendor: VendorId) -> usize {
+        match vendor {
+            VendorId::Fujifilm => fujifilm_x::MAX_FUJIFILM_DAT_LEN,
+            VendorId::Panasonic | VendorId::Ricoh => ricoh_gr::MAX_PACKED_LEN,
+        }
+    }
+
     fn inspect_non_ricoh_with_target(
         target: &'static CameraTargetDescriptor,
         clean_name: Option<&str>,
         bytes: &[u8],
     ) -> Result<MultiCameraInspection, InstallerError> {
-        if bytes.len() > ricoh_gr::MAX_PACKED_LEN {
+        let max_len = max_container_len_for_vendor(target.vendor);
+        if bytes.len() > max_len {
             return Err(InstallerError::SizeMismatch {
                 component: "firmware container",
-                expected: ricoh_gr::MAX_PACKED_LEN,
+                expected: max_len,
                 actual: bytes.len(),
             });
         }
@@ -634,6 +649,9 @@ mod dispatch {
             if panasonic_lumix::detect_package_kind_from_bytes(bytes).is_some() {
                 return Ok(VendorId::Panasonic);
             }
+            if fujifilm_x::detect_package_kind_from_bytes(bytes).is_some() {
+                return Ok(VendorId::Fujifilm);
+            }
             return Err(InstallerError::UnknownTarget(
                 "cannot auto-detect firmware vendor without a filename hint or `--target <slug>`"
                     .to_owned(),
@@ -691,7 +709,19 @@ mod dispatch {
         match matching.as_slice() {
             [] => Ok(None),
             [single] => {
-                let data = extract_zip_entry(zip_bytes, single, ricoh_gr::MAX_PACKED_LEN)?;
+                let max_len = if single.name.to_ascii_lowercase().ends_with(".dat") {
+                    fujifilm_x::MAX_FUJIFILM_DAT_LEN
+                } else {
+                    ricoh_gr::MAX_PACKED_LEN
+                };
+                if zip_bytes.len() > max_len {
+                    return Err(InstallerError::SizeMismatch {
+                        component: "firmware ZIP archive",
+                        expected: max_len,
+                        actual: zip_bytes.len(),
+                    });
+                }
+                let data = extract_zip_entry(zip_bytes, single, max_len)?;
                 Ok(Some((single.name.clone(), data)))
             }
             many => Err(InstallerError::ZipInvalid(format!(
@@ -862,7 +892,7 @@ mod dispatch {
         }
     }
 
-    fn shannon_entropy(hist: &[usize; 256], total: usize) -> f64 {
+    pub(crate) fn shannon_entropy(hist: &[usize; 256], total: usize) -> f64 {
         if total == 0 {
             return 0.0;
         }
@@ -935,4 +965,4 @@ pub use dispatch::{
     MAX_LAYOUT_SECTIONS, MIN_INSPECT_BYTES,
 };
 #[cfg(feature = "std")]
-pub(crate) use dispatch::{extract_single_zip_payload, InspectionPayload};
+pub(crate) use dispatch::{extract_single_zip_payload, shannon_entropy, InspectionPayload};

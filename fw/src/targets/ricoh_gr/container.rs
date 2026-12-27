@@ -36,8 +36,16 @@ pub const STREAM_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 /// Hard upper bound for a packed `fwdc*.bin` or ZIP archive entry (64 MiB).
 pub const MAX_PACKED_LEN: usize = 64 * 1024 * 1024;
 
-/// Hard upper bound for an unpacked partition stream (96 MiB).
-pub const MAX_UNPACKED_LEN: usize = 96 * 1024 * 1024;
+/// Hard upper bound for a Ricoh GR unpacked partition stream / LZSS output (96 MiB).
+pub const MAX_RICOH_UNPACKED_LEN: usize = 96 * 1024 * 1024;
+
+/// Hard upper bound for a crate-wide firmware input buffer (128 MiB).
+///
+/// Covers official Fujifilm X-Processor 5 `type=8` `.DAT` containers
+/// (~104–106 MiB) while Ricoh unpacked/LZSS streams remain strictly capped at
+/// [`MAX_RICOH_UNPACKED_LEN`] (96 MiB) and Ricoh/Panasonic packed containers at
+/// [`MAX_PACKED_LEN`] (64 MiB).
+pub const MAX_UNPACKED_LEN: usize = 128 * 1024 * 1024;
 
 pub const CONTAINER_HEADER_LEN: usize = 0x80;
 pub const CONTAINER_FOOTER_LEN: usize = 0x18;
@@ -743,15 +751,15 @@ fn parse_variant_table(
 
 /// Clean-room decoder for Ricoh's framed Type-2 LZSS stream (8 KiB sliding window).
 ///
-/// Strictly enforces `expected_uncomp_len <= MAX_UNPACKED_LEN`, exact `0x0000`
+/// Strictly enforces `expected_uncomp_len <= MAX_RICOH_UNPACKED_LEN`, exact `0x0000`
 /// stream terminator, exact block framing, and exact decoded output length.
 pub fn unpack_lzss_type2(
     stream: &[u8],
     expected_uncomp_len: usize,
 ) -> Result<(Vec<u8>, usize), InstallerError> {
-    if expected_uncomp_len > MAX_UNPACKED_LEN {
+    if expected_uncomp_len > MAX_RICOH_UNPACKED_LEN {
         return Err(InstallerError::LzssInvalid(format!(
-            "declared uncompressed length {expected_uncomp_len} exceeds limit {MAX_UNPACKED_LEN}"
+            "declared uncompressed length {expected_uncomp_len} exceeds limit {MAX_RICOH_UNPACKED_LEN}"
         )));
     }
     let mut out = Vec::with_capacity(expected_uncomp_len);
@@ -1370,10 +1378,10 @@ fn verify_unpacked_input(
     data: &[u8],
     expected_model: Option<CameraModel>,
 ) -> Result<VerifiedFirmware, InstallerError> {
-    if data.len() > MAX_UNPACKED_LEN {
+    if data.len() > MAX_RICOH_UNPACKED_LEN {
         return Err(InstallerError::SizeMismatch {
             component: "unpacked partition stream",
-            expected: MAX_UNPACKED_LEN,
+            expected: MAX_RICOH_UNPACKED_LEN,
             actual: data.len(),
         });
     }

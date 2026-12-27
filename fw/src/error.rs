@@ -151,7 +151,7 @@ pub enum InstallerError {
         actual: usize,
     },
 
-    #[error("invalid Ricoh firmware container header/footer: {0}")]
+    #[error("invalid firmware container header/footer: {0}")]
     HeaderInvalid(String),
 
     #[error(

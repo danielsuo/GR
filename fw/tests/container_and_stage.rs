@@ -18,9 +18,9 @@ use gr_fw::{
     IssueCategory, PartitionKind, PartitionSummary, PatchManifest, PatchRecord, PreflightInput,
     SafetyFenceSummary, SdRootEntry, StageAConfig, StageAManifest, StageARequest,
     BACKUP_MANIFEST_FILENAME, CONTAINER_FOOTER_LEN, CONTAINER_FW_TYPE, CONTAINER_HEADER_LEN,
-    CONTAINER_MARKER, FLASH_INSTALL_ENABLED, MAX_GITHUB_ISSUE_URL_BYTES, MAX_UNPACKED_LEN,
-    MODEL_ID_GR4_HDF, MODEL_ID_GR4_MONOCHROME, PATCH_MANIFEST_SCHEMA, STAGE_A_MANIFEST_SCHEMA,
-    SUPPORTED_RELEASES,
+    CONTAINER_MARKER, FLASH_INSTALL_ENABLED, MAX_GITHUB_ISSUE_URL_BYTES, MAX_RICOH_UNPACKED_LEN,
+    MAX_UNPACKED_LEN, MODEL_ID_GR4_HDF, MODEL_ID_GR4_MONOCHROME, PATCH_MANIFEST_SCHEMA,
+    STAGE_A_MANIFEST_SCHEMA, SUPPORTED_RELEASES,
 };
 use std::fs;
 use std::io::Write;
@@ -269,7 +269,9 @@ fn synthetic_container_unpack_and_sum32_tamper() {
         DiagnosticErrorCode::EPartSum32Mismatch
     );
 
-    // Decompression cap enforced.
+    // Decompression cap enforced (Ricoh stays strictly capped at 96 MiB).
+    let err = unpack_lzss_type2(&[0, 0], MAX_RICOH_UNPACKED_LEN + 1).unwrap_err();
+    assert_eq!(err.diagnostic_code(), DiagnosticErrorCode::EFwLzssInvalid);
     let err = unpack_lzss_type2(&[0, 0], MAX_UNPACKED_LEN + 1).unwrap_err();
     assert_eq!(err.diagnostic_code(), DiagnosticErrorCode::EFwLzssInvalid);
 

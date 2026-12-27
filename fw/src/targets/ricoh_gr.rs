@@ -30,9 +30,9 @@ pub use container::{
     FirmwareInspection, FirmwareRelease, FirmwareVerificationReport, PartitionSummary,
     SafetyFenceSummary, VariantEntry, VerifiedFirmware, APP_VERSION, CONTAINER_FOOTER_LEN,
     CONTAINER_FW_TYPE, CONTAINER_HEADER_LEN, CONTAINER_MARKER, FLASH_INSTALL_ENABLED,
-    MAX_PACKED_LEN, MAX_UNPACKED_LEN, MIN_INSTALL_BATTERY_PERCENT, MIN_SD_FREE_BYTES,
-    MODEL_ID_GR4_HDF, MODEL_ID_GR4_MONOCHROME, STREAM_CHUNK_SIZE, SUPPORTED_RELEASES,
-    VARIANT_ENTRY_LEN,
+    MAX_PACKED_LEN, MAX_RICOH_UNPACKED_LEN, MAX_UNPACKED_LEN, MIN_INSTALL_BATTERY_PERCENT,
+    MIN_SD_FREE_BYTES, MODEL_ID_GR4_HDF, MODEL_ID_GR4_MONOCHROME, STREAM_CHUNK_SIZE,
+    SUPPORTED_RELEASES, VARIANT_ENTRY_LEN,
 };
 #[cfg(feature = "std")]
 pub use extract::{
@@ -115,6 +115,14 @@ pub(crate) fn inspect_for_catalog(
     use crate::catalog::{target_for_ricoh_model, VendorId, RICOH_FLASH_SAFETY_POLICY};
     use crate::error::InstallerError;
     use crate::zip::looks_like_zip;
+
+    if raw_bytes.len() > MAX_RICOH_UNPACKED_LEN {
+        return Err(InstallerError::SizeMismatch {
+            component: "firmware input",
+            expected: MAX_RICOH_UNPACKED_LEN,
+            actual: raw_bytes.len(),
+        });
+    }
 
     let expected_model = target_hint.and_then(|t| t.ricoh_model);
     let (inspection, packed_opt) = inspect_firmware_input(raw_bytes, file_name, expected_model);
