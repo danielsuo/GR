@@ -57,6 +57,7 @@ const CYC_CLASSICAL_MASK_EMBED: u64 = 235_000;
 const CYC_CLASSICAL_DETECT_32X24: u64 = 52_000;
 const CYC_CLASSICAL_EYE_REFINE: u64 = 32_000;
 const CYC_CLASSICAL_ROI_REFINE: u64 = 115_000;
+const CYC_TAP_TRACKABILITY_GATE: u64 = 48_000;
 const CYC_PERSON_HEAD_DECODE: u64 = 95_000;
 
 /// Per-call MAC and conservative Cortex-A7 cycle accounting returned by [`MaskTrackBackend`].
@@ -119,6 +120,21 @@ pub trait MaskTrackBackend {
         search_hint: Option<RectQ16>,
         out: &mut [SubjectCandidate; MAX_CANDIDATES],
     ) -> Result<(usize, BackendWork), TrackerError>;
+
+    /// Populates up to [`MAX_CANDIDATES`] verified semantic subject detections for binding a
+    /// user [`super::TapRequest`] into [`super::TapRegime::SemanticTap`].
+    ///
+    /// Defaults to [`Self::detect_candidates`]; [`ClassicalMaskBackend`] additionally rejects
+    /// unverified skin-chroma-only patches lacking both eye keypoints and an attached torso so
+    /// warm-toned walls/tables/objects are never misclassified as human faces on tap.
+    fn detect_candidates_for_tap(
+        &mut self,
+        frame: &FrameView<'_>,
+        search_hint: Option<RectQ16>,
+        out: &mut [SubjectCandidate; MAX_CANDIDATES],
+    ) -> Result<(usize, BackendWork), TrackerError> {
+        self.detect_candidates(frame, search_hint, out)
+    }
 
     /// Extracts dual `16×16` subject/obstacle masks, L2-normalized Q7 appearance embedding,
     /// core occlusion fraction, and optional eye keypoints inside `roi`.
@@ -2557,7 +2573,8 @@ fn detect_eyes_in_face_patch(
 }
 
 /// Fast local obstacle-aware appearance correlation search around `predicted_roi`
-/// (25 translation offsets + 2 scale probes on lightweight `4×4` sub-sampled descriptors).
+/// with 2D response-surface Peak-to-Sidelobe Ratio (`PSR`) & second-peak uniqueness gating,
+/// quadratic displacement prior, and fixed box dimensions (zero `±6%` scale random-walk).
 pub fn refine_roi_classical(
     frame: &FrameView<'_>,
     predicted_roi: RectQ16,
@@ -2576,11 +2593,26 @@ pub fn refine_roi_classical(
     let c0 = predicted_roi.center();
     let w = i32::from(predicted_roi.width_q16().max(4));
     let h = i32::from(predicted_roi.height_q16().max(4));
-    // Search +/- 0.65 box widths in 5 steps (covers frame-to-frame walk + residual hand shake).
-    let step_x = (w * 32 / 100).max(256);
-    let step_y = (h * 32 / 100).max(256);
 
-    let score_cand = |rect: RectQ16| -> i32 {
+    // Reject translation search on featureless / low-spatial-structure templates (prevents noise
+    // skating when `refine_roi_classical` is called directly on uniform walls or mild gradients).
+    if !template_has_2d_cell_variation(template) {
+        let sim_q15 = template.cosine_sim_q15(&template.embed_q7);
+        return (
+            Some((predicted_roi, sim_q15)),
+            BackendWork {
+                active_macs: 0,
+                cycles_est: 1_024,
+            },
+        );
+    }
+
+    // Search +/- 0.48 box widths on a 5x5 coarse grid (covers walking & residual hand shake
+    // without leaping onto distant background or adjacent repeating windows).
+    let step_x = (w * 24 / 100).max(256);
+    let step_y = (h * 24 / 100).max(256);
+
+    let score_cand = |rect: RectQ16| -> (i32, i32) {
         let rx0 = u32::from(rect.x0_q16);
         let ry0 = u32::from(rect.y0_q16);
         let rw = u32::from(rect.width_q16().max(1));
@@ -2591,36 +2623,99 @@ pub fn refine_roi_classical(
         let mut pcb = [0i32; 16];
         let mut pcr = [0i32; 16];
         let mut my = 0i32;
+        let mut mcb = 0i32;
+        let mut mcr = 0i32;
+        let mut mw_tot = 0i32;
         for pr in 0..4u32 {
             for pc in 0..4u32 {
-                // Average 2 diagonal taps per patch for anti-aliasing at tiny cycle cost.
+                // Aligned 2x2 quad average per patch (64 anti-aliased taps total), matching the
+                // spatial support of `build_template_from_mask` without diagonal aliasing.
                 let x_a = (rx0 + (rw * (pc * 4 + 1)) / 16).min(Q16_ONE) as u16;
                 let y_a = (ry0 + (rh * (pr * 4 + 1)) / 16).min(Q16_ONE) as u16;
                 let x_b = (rx0 + (rw * (pc * 4 + 3)) / 16).min(Q16_ONE) as u16;
                 let y_b = (ry0 + (rh * (pr * 4 + 3)) / 16).min(Q16_ONE) as u16;
-                let a = frame.sample_ycbcr_q16(x_a, y_a);
-                let b = frame.sample_ycbcr_q16(x_b, y_b);
+                let p00 = frame.sample_ycbcr_q16(x_a, y_a);
+                let p10 = frame.sample_ycbcr_q16(x_b, y_a);
+                let p01 = frame.sample_ycbcr_q16(x_a, y_b);
+                let p11 = frame.sample_ycbcr_q16(x_b, y_b);
                 let avg = [
-                    ((i16::from(a[0]) + i16::from(b[0])) / 2) as i8,
-                    ((i16::from(a[1]) + i16::from(b[1])) / 2) as i8,
-                    ((i16::from(a[2]) + i16::from(b[2])) / 2) as i8,
+                    ((i16::from(p00[0])
+                        + i16::from(p10[0])
+                        + i16::from(p01[0])
+                        + i16::from(p11[0]))
+                        / 4) as i8,
+                    ((i16::from(p00[1])
+                        + i16::from(p10[1])
+                        + i16::from(p01[1])
+                        + i16::from(p11[1]))
+                        / 4) as i8,
+                    ((i16::from(p00[2])
+                        + i16::from(p10[2])
+                        + i16::from(p01[2])
+                        + i16::from(p11[2]))
+                        / 4) as i8,
                 ];
                 let idx = (pr * 4 + pc) as usize;
                 py[idx] = i32::from(avg[0]);
                 pcb[idx] = i32::from(avg[1]);
                 pcr[idx] = i32::from(avg[2]);
-                my += py[idx];
-                let pw = u64::from(template.cell_weight_q8[idx]);
+                let pw = i32::from(template.cell_weight_q8[idx]);
                 if pw >= 16 {
-                    // Truncated robust L1 (caps contribution of a single fence bar!).
+                    my += pw * py[idx];
+                    mcb += pw * pcb[idx];
+                    mcr += pw * pcr[idx];
+                    mw_tot += pw;
+                    // Truncated robust L1 (caps contribution of a single fence bar).
                     let d = ycbcr_dist(avg, template.cell_ycbcr[idx]).min(140);
-                    sad += pw * u64::from(d);
-                    wsum += pw;
+                    sad += (pw as u64) * u64::from(d);
+                    wsum += pw as u64;
                 }
             }
         }
-        my /= 16;
-        // Also verify exterior ring contrast so the box does not slide inside a larger uniform area.
+        if mw_tot > 0 {
+            my /= mw_tot;
+            mcb /= mw_tot;
+            mcr /= mw_tot;
+        } else {
+            my = py.iter().sum::<i32>() / 16;
+            mcb = pcb.iter().sum::<i32>() / 16;
+            mcr = pcr.iter().sum::<i32>() / 16;
+        }
+
+        // Compute candidate's own 4-bin orientation + texture density on the 4x4 grid (never
+        // copying `template.orient_hist_q8` verbatim or zeroing `raw[31]`).
+        let mut ohist = [0u32; 4];
+        for r in 0..4usize {
+            let ru = r.saturating_sub(1);
+            let rd = (r + 1).min(3);
+            for c in 0..4usize {
+                let cl = c.saturating_sub(1);
+                let cr = (c + 1).min(3);
+                let ax = (py[r * 4 + cr] - py[r * 4 + cl]).abs();
+                let ay = (py[rd * 4 + c] - py[ru * 4 + c]).abs();
+                let mag = ax + ay;
+                if mag >= 8 {
+                    let ad1 = ((py[rd * 4 + cr] - py[ru * 4 + cl]).abs() * 181) >> 8;
+                    let ad2 = ((py[rd * 4 + cl] - py[ru * 4 + cr]).abs() * 181) >> 8;
+                    let (mut bv, mut bk) = (ax, 0usize);
+                    if ay > bv {
+                        bv = ay;
+                        bk = 1;
+                    }
+                    if ad1 > bv {
+                        bv = ad1;
+                        bk = 2;
+                    }
+                    if ad2 > bv {
+                        bk = 3;
+                    }
+                    let ew = u32::from(template.cell_weight_q8[r * 4 + c].max(16));
+                    ohist[bk] += ew * (mag.min(255) as u32);
+                }
+            }
+        }
+        let osum: u32 = ohist.iter().sum();
+
         let mut raw = [0i32; EMBED_DIM];
         for i in 0..16 {
             raw[i] = (py[i] - my) * 2 + py[i] / 2;
@@ -2630,36 +2725,67 @@ pub fn refine_roi_classical(
                 let q = qr * 2 + qc;
                 let mut scb = 0i32;
                 let mut scr = 0i32;
+                let mut cnt = 0i32;
                 for dr in 0..2 {
                     for dc in 0..2 {
                         let p = (qr * 2 + dr) * 4 + (qc * 2 + dc);
-                        scb += pcb[p];
-                        scr += pcr[p];
+                        if template.cell_weight_q8[p] >= 16 {
+                            scb += pcb[p];
+                            scr += pcr[p];
+                            cnt += 1;
+                        }
                     }
                 }
-                raw[16 + q] = (scb / 4) * 3;
-                raw[20 + q] = (scr / 4) * 3;
+                let (qcb, qcr) = if cnt > 0 {
+                    (scb / cnt, scr / cnt)
+                } else {
+                    (0, 0)
+                };
+                raw[16 + q] = qcb * 3;
+                raw[20 + q] = qcr * 3;
             }
         }
         for k in 0..4 {
-            raw[24 + k] = i32::from(template.orient_hist_q8[k]) - 64;
+            let q = if osum > 0 {
+                ((u64::from(ohist[k]) * 255 + u64::from(osum) / 2) / u64::from(osum)).min(255)
+                    as i32
+            } else {
+                0
+            };
+            raw[24 + k] = q - 64;
         }
         raw[28] = my * 2;
-        raw[29] = ((pcb.iter().sum::<i32>()) / 16) * 4;
-        raw[30] = ((pcr.iter().sum::<i32>()) / 16) * 4;
+        raw[29] = mcb * 4;
+        raw[30] = mcr * 4;
+        let tex = if mw_tot > 0 {
+            (((osum / (mw_tot as u32).max(1)).min(127)) as i32) - 32
+        } else {
+            0
+        };
+        raw[31] = tex * 2;
         if raw.iter().all(|&v| v == 0) {
             raw[31] = 32;
         }
         let emb = l2_normalize_to_q7(&raw);
         let cos = i32::from(cosine_similarity_q7_q15(&template.embed_q7, &emb));
         let mean_sad = sad.checked_div(wsum).map_or(140, |q| q as i32);
-        // Combine cosine similarity with robust spatial patch agreement (max ~32767).
-        cos - mean_sad * 180
+        (cos - mean_sad * 220, mean_sad)
     };
 
-    let center_score = score_cand(predicted_roi);
+    let mut raw_grid = [i32::MIN; 25];
+    let mut valid_grid = [false; 25];
+    let (center_raw, center_sad) = score_cand(predicted_roi);
+    raw_grid[12] = center_raw;
+    valid_grid[12] = true;
+
+    let mut best_gx = 0i32;
+    let mut best_gy = 0i32;
     let mut best_rect = predicted_roi;
-    let mut best_score = center_score;
+    let mut best_pen_score = center_raw;
+    let mut best_raw_score = center_raw;
+    let mut best_sad = center_sad;
+    let shift_margin = if center_sad <= 18 { 1_760 } else { 1_320 };
+
     for gy in -2i32..=2 {
         for gx in -2i32..=2 {
             if gx == 0 && gy == 0 {
@@ -2668,60 +2794,1191 @@ pub fn refine_roi_classical(
             let cx = i32::from(c0.x_q16) + gx * step_x;
             let cy = i32::from(c0.y_q16) + gy * step_y;
             let cand = RectQ16::from_center_size_clamped(cx, cy, w, h, 4);
-            // Require a genuine perceptual improvement (>~6 LSB SAD above photon/read noise) to
-            // displace `predicted_roi`, eliminating stationary random-walk drift on dim/flat/low-
-            // contrast scenes while still locking cleanly onto walking & reframed subjects.
-            let motion_pen = 1_080 + (gx * gx + gy * gy) * 320;
-            let sc = score_cand(cand) - motion_pen;
-            if sc > best_score {
-                best_score = sc;
+            if cand == predicted_roi {
+                continue;
+            }
+            let (raw_sc, sad) = score_cand(cand);
+            let gidx = ((gy + 2) * 5 + (gx + 2)) as usize;
+            raw_grid[gidx] = raw_sc;
+            valid_grid[gidx] = true;
+            let motion_pen = shift_margin + (gx * gx + gy * gy) * 440;
+            let pen_sc = raw_sc - motion_pen;
+            if pen_sc > best_pen_score && sad <= 52 {
+                best_pen_score = pen_sc;
+                best_raw_score = raw_sc;
+                best_sad = sad;
+                best_gx = gx;
+                best_gy = gy;
                 best_rect = cand;
             }
         }
     }
 
-    // Fine half-step + mild +/-6% scale probe around best translation.
-    let bc = best_rect.center();
-    let fine_x = (step_x / 2).max(64);
-    let fine_y = (step_y / 2).max(64);
-    for (dx, dy) in [(-fine_x, 0), (fine_x, 0), (0, -fine_y), (0, fine_y)] {
-        let cand = RectQ16::from_center_size_clamped(
-            i32::from(bc.x_q16) + dx,
-            i32::from(bc.y_q16) + dy,
-            w,
-            h,
-            4,
-        );
-        let sc = score_cand(cand) - 620;
-        if sc > best_score {
-            best_score = sc;
-            best_rect = cand;
-        }
+    // Peak-to-Sidelobe Ratio (`PSR`) & 2D second-peak uniqueness gate: reject non-zero coarse
+    // shifts whenever a non-adjacent grid offset or orthogonal 1D-edge neighbor ties the peak.
+    if (best_gx != 0 || best_gy != 0)
+        && !grid5_peak_is_unique(&raw_grid, &valid_grid, best_gx, best_gy, 2_400, 176)
+    {
+        best_gx = 0;
+        best_gy = 0;
+        best_rect = predicted_roi;
+        best_pen_score = center_raw;
+        best_raw_score = center_raw;
+        best_sad = center_sad;
     }
-    let fc = best_rect.center();
-    for scale_pct in [94i32, 106i32] {
-        let sw = (w * scale_pct + 50) / 100;
-        let sh = (h * scale_pct + 50) / 100;
-        if sw >= 4 && sh >= 4 {
+
+    // Fine half-step translation refinement (only after a verified unique coarse shift, or when
+    // all 4 cardinal neighbors show a strict 2D peak significantly above noise; zero scale walk).
+    if best_gx != 0 || best_gy != 0 {
+        let bc = best_rect.center();
+        let fine_x = (step_x / 2).max(64);
+        let fine_y = (step_y / 2).max(64);
+        let mut fine_best_rect = best_rect;
+        let mut fine_best_pen = best_pen_score;
+        let mut fine_best_raw = best_raw_score;
+        let mut fine_best_sad = best_sad;
+        for (dx, dy) in [(-fine_x, 0), (fine_x, 0), (0, -fine_y), (0, fine_y)] {
             let cand = RectQ16::from_center_size_clamped(
-                i32::from(fc.x_q16),
-                i32::from(fc.y_q16),
-                sw,
-                sh,
+                i32::from(bc.x_q16) + dx,
+                i32::from(bc.y_q16) + dy,
+                w,
+                h,
                 4,
             );
-            // Require clear improvement to change scale (prevents breathing & drift jitter).
-            let sc = score_cand(cand) - 1_280;
-            if sc > best_score {
-                best_score = sc;
+            let (raw_sc, sad) = score_cand(cand);
+            let tot_dx = i64::from(cand.center().x_q16) - i64::from(c0.x_q16);
+            let tot_dy = i64::from(cand.center().y_q16) - i64::from(c0.y_q16);
+            let qx = (tot_dx * tot_dx * 440) / i64::from(step_x).pow(2).max(1);
+            let qy = (tot_dy * tot_dy * 440) / i64::from(step_y).pow(2).max(1);
+            let pen_sc = raw_sc - shift_margin - ((qx + qy).min(20_000) as i32);
+            if pen_sc > fine_best_pen + 220 && sad <= 52 {
+                fine_best_pen = pen_sc;
+                fine_best_raw = raw_sc;
+                fine_best_sad = sad;
+                fine_best_rect = cand;
+            }
+        }
+        best_rect = fine_best_rect;
+        best_raw_score = fine_best_raw;
+        let _ = fine_best_sad;
+    }
+
+    let sim_q15 = best_raw_score.clamp(-32_767, 32_767) as i16;
+    (
+        Some((best_rect, sim_q15)),
+        BackendWork {
+            active_macs: 0,
+            cycles_est: CYC_CLASSICAL_ROI_REFINE,
+        },
+    )
+}
+
+/// Checks that `template`'s obstacle-rejected `4×4` spatial cells exhibit meaningful gradient
+/// variation along BOTH horizontal and vertical axes (rejects uniform patches and 1D stripes/edges).
+fn template_has_2d_cell_variation(tpl: &AppearanceTemplate) -> bool {
+    let mut hx = 0u32;
+    let mut hy = 0u32;
+    let mut nx = 0u32;
+    let mut ny = 0u32;
+    for r in 0..4usize {
+        for c in 0..3usize {
+            let a = r * 4 + c;
+            let b = a + 1;
+            if tpl.cell_weight_q8[a] >= 24 && tpl.cell_weight_q8[b] >= 24 {
+                let d = ycbcr_dist(tpl.cell_ycbcr[a], tpl.cell_ycbcr[b]).saturating_sub(8);
+                hx += d * d;
+                nx += 1;
+            }
+        }
+    }
+    for r in 0..3usize {
+        for c in 0..4usize {
+            let a = r * 4 + c;
+            let b = a + 4;
+            if tpl.cell_weight_q8[a] >= 24 && tpl.cell_weight_q8[b] >= 24 {
+                let d = ycbcr_dist(tpl.cell_ycbcr[a], tpl.cell_ycbcr[b]).saturating_sub(8);
+                hy += d * d;
+                ny += 1;
+            }
+        }
+    }
+    // Note: bounded single-color objects filling a tight `TapRequest::Box` rely on their exterior
+    // boundary contrast (`depth_continuity_q8 >= 120` or frame-level contrast during scoring).
+    if nx == 0 || ny == 0 {
+        return false;
+    }
+    let vx = hx / nx;
+    let vy = hy / ny;
+    (vx >= 18 && vy >= 18) || tpl.depth_continuity_q8 >= 136
+}
+
+/// Verifies that `(best_gx, best_gy)` on a `5×5` response surface (`gx, gy in -2..=2`) is an
+/// unambiguous 2D peak: exceeds every non-adjacent sidelobe (`max(|dx|,|dy|) >= 2`) by at least
+/// `min_gap` and `min_psr_gap_q8 / 256` sidelobe standard deviations, and drops along both axes
+/// (rejecting flat surfaces, 1D edges, and repeating periodic lattices).
+fn grid5_peak_is_unique(
+    raw: &[i32; 25],
+    valid: &[bool; 25],
+    best_gx: i32,
+    best_gy: i32,
+    min_gap: i32,
+    min_psr_gap_q8: i64,
+) -> bool {
+    let bidx = ((best_gy + 2) * 5 + (best_gx + 2)) as usize;
+    if !valid[bidx] {
+        return false;
+    }
+    let s_best = i64::from(raw[bidx]);
+    let mut second = i64::MIN;
+    let mut sum = 0i64;
+    let mut sum_sq = 0i128;
+    let mut cnt = 0i64;
+    for gy in -2i32..=2 {
+        for gx in -2i32..=2 {
+            let idx = ((gy + 2) * 5 + (gx + 2)) as usize;
+            if !valid[idx] {
+                continue;
+            }
+            if (gx - best_gx).abs().max((gy - best_gy).abs()) >= 2 {
+                let s = i64::from(raw[idx]);
+                if s > second {
+                    second = s;
+                }
+                sum += s;
+                sum_sq += i128::from(s) * i128::from(s);
+                cnt += 1;
+            }
+        }
+    }
+    if cnt < 4 {
+        return false;
+    }
+    let gap = s_best - second;
+    if gap < i64::from(min_gap) {
+        return false;
+    }
+    let mean = sum / cnt;
+    let var = (sum_sq / i128::from(cnt) - i128::from(mean) * i128::from(mean)).max(0) as u128;
+    let std_s = (var.isqrt() as i64).max(512);
+    if gap * 256 < min_psr_gap_q8 * std_s {
+        return false;
+    }
+
+    // Orthogonal 1D aperture-edge concavity guard: along BOTH X and Y, the response surface must
+    // drop off sharply by at least `min_gap / 2` across immediate neighbors (using `min` so a true
+    // 2D peak straddling halfway between two grid samples passes cleanly, while a 1D vertical or
+    // horizontal edge — which stays flat across BOTH neighbors on its tangent axis — is rejected).
+    let min_ortho_drop = i64::from(min_gap) / 2;
+    let mut min_x_nb = i64::MAX;
+    for d in [-1i32, 1] {
+        let nx = best_gx + d;
+        if (-2..=2).contains(&nx) {
+            let idx = ((best_gy + 2) * 5 + (nx + 2)) as usize;
+            if valid[idx] {
+                min_x_nb = min_x_nb.min(i64::from(raw[idx]));
+            }
+        }
+    }
+    let mut min_y_nb = i64::MAX;
+    for d in [-1i32, 1] {
+        let ny = best_gy + d;
+        if (-2..=2).contains(&ny) {
+            let idx = ((ny + 2) * 5 + (best_gx + 2)) as usize;
+            if valid[idx] {
+                min_y_nb = min_y_nb.min(i64::from(raw[idx]));
+            }
+        }
+    }
+    if min_x_nb < i64::MAX && s_best - min_x_nb < min_ortho_drop {
+        return false;
+    }
+    if min_y_nb < i64::MAX && s_best - min_y_nb < min_ortho_drop {
+        return false;
+    }
+    true
+}
+
+/// Compact immutable `8×8` luma + `4×4` chroma obstacle-rejected anchor descriptor (`165` B,
+/// zero heap, zero FP) captured at [`super::SubjectTracker::select_tap`] for `LandmarkTap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LandmarkPatch8 {
+    pub y: [i8; 64],
+    pub cb: [i8; 16],
+    pub cr: [i8; 16],
+    pub weight_q8: [u8; 64],
+    pub mean_y: i8,
+    pub mean_cb: i8,
+    pub mean_cr: i8,
+    /// Optional context collar (`0` for point taps; `32` = `12.5%` for tight box taps).
+    pub collar_pad_q8: u8,
+    pub valid: bool,
+}
+
+impl LandmarkPatch8 {
+    pub const EMPTY: Self = Self {
+        y: [0; 64],
+        cb: [0; 16],
+        cr: [0; 16],
+        weight_q8: [0; 64],
+        mean_y: 0,
+        mean_cb: 0,
+        mean_cr: 0,
+        collar_pad_q8: 0,
+        valid: false,
+    };
+}
+
+/// Result of one anchored `LandmarkTap` correlation refinement step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LandmarkRefineResult {
+    pub bbox: RectQ16,
+    /// Joint ZNCC (`Q15`) against the immutable `tap_anchor_patch`.
+    pub anchor_zncc_q15: i16,
+    /// Weighted truncated YCbCr SAD (`Q4`, `16 == 1.0 LSB`) against `tap_anchor_patch`.
+    pub anchor_sad_q4: u16,
+    /// Peak-uniqueness quality (`Q8 0..=255`) scaling Kalman velocity gain.
+    pub uniqueness_q8: u8,
+    /// `true` when the candidate shifted beyond the predicted center.
+    pub moved: bool,
+}
+
+#[inline]
+const fn soft_grad_deadzone(diff: i32, thr: i32) -> i32 {
+    if diff > thr {
+        diff - thr
+    } else if diff < -thr {
+        diff + thr
+    } else {
+        0
+    }
+}
+
+/// Computes `(lambda_min, two_lambda_min, two_lambda_max, valid_samples)` of the 2D gradient
+/// structure tensor over `[lo..hi)^2` of `patch` (pure 64/128-bit integer, rotationally invariant:
+/// rejects flat patches, smooth gradients, and 1D vertical, horizontal, AND diagonal edges).
+fn shi_tomasi_eigen_2d(
+    patch: &RoiPatch32,
+    obstacle: Option<&[u8; MASK_CELLS]>,
+    lo: usize,
+    hi: usize,
+) -> (u64, u64, u64, u64) {
+    const N: usize = MASK_HEAD_ROI_SIDE;
+    let lo_c = lo.max(2);
+    let hi_c = hi.min(N - 2);
+    let mut s_xx = 0u64;
+    let mut s_yy = 0u64;
+    let mut s_xy = 0i64;
+    let mut n = 0u64;
+
+    for v in lo_c..hi_c {
+        let mr = v >> 1;
+        for u in lo_c..hi_c {
+            if let Some(obs) = obstacle {
+                if obs[mr * MASK_SIDE + (u >> 1)] >= 136 {
+                    continue;
+                }
+            }
+            let rm = (v - 1) * N;
+            let r = v * N;
+            let rp = (v + 1) * N;
+            // Perpendicular [1, 2, 1]/4 Sobel smoothing suppresses high-ISO pixel shot noise on
+            // dim EV -3 scenes without attenuating coherent 2D corners or object boundaries.
+            let sobel_x = |ch: &[i8; N * N]| -> i32 {
+                let pos = i32::from(ch[rm + u + 2])
+                    + 2 * i32::from(ch[r + u + 2])
+                    + i32::from(ch[rp + u + 2]);
+                let neg = i32::from(ch[rm + u - 2])
+                    + 2 * i32::from(ch[r + u - 2])
+                    + i32::from(ch[rp + u - 2]);
+                (pos - neg) / 4
+            };
+            let sobel_y = |ch: &[i8; N * N]| -> i32 {
+                let r2p = (v + 2) * N;
+                let r2m = (v - 2) * N;
+                let pos = i32::from(ch[r2p + u - 1])
+                    + 2 * i32::from(ch[r2p + u])
+                    + i32::from(ch[r2p + u + 1]);
+                let neg = i32::from(ch[r2m + u - 1])
+                    + 2 * i32::from(ch[r2m + u])
+                    + i32::from(ch[r2m + u + 1]);
+                (pos - neg) / 4
+            };
+            let gx_y = soft_grad_deadzone(sobel_x(&patch.y), 12);
+            let gy_y = soft_grad_deadzone(sobel_y(&patch.y), 12);
+            let gx_cb = soft_grad_deadzone(sobel_x(&patch.cb), 10);
+            let gy_cb = soft_grad_deadzone(sobel_y(&patch.cb), 10);
+            let gx_cr = soft_grad_deadzone(sobel_x(&patch.cr), 10);
+            let gy_cr = soft_grad_deadzone(sobel_y(&patch.cr), 10);
+
+            let xx = gx_y * gx_y + ((gx_cb * gx_cb + gx_cr * gx_cr) >> 1);
+            let yy = gy_y * gy_y + ((gy_cb * gy_cb + gy_cr * gy_cr) >> 1);
+            let xy = gx_y * gy_y + ((gx_cb * gy_cb + gx_cr * gy_cr) >> 1);
+            s_xx += xx as u64;
+            s_yy += yy as u64;
+            s_xy += i64::from(xy);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return (0, 0, 0, 0);
+    }
+    let trace = s_xx + s_yy;
+    let diff = s_xx.abs_diff(s_yy);
+    let abs_xy = s_xy.unsigned_abs();
+    let disc = (u128::from(diff) * u128::from(diff)
+        + 4u128 * u128::from(abs_xy) * u128::from(abs_xy))
+    .isqrt() as u64;
+    let two_lmin = trace.saturating_sub(disc);
+    let two_lmax = trace.saturating_add(disc);
+    let lmin = two_lmin / (2 * n);
+    (lmin, two_lmin, two_lmax, n)
+}
+
+/// Samples an aligned `8×8` luma + `4×4` chroma patch using identical anti-aliased sub-cell taps
+/// for both anchor capture and candidate correlation (`4×4` foveated taps in the central `4×4`
+/// cells for sub-2-px corner pinning, `2×2` symmetric taps on the outer ring; zero heap, zero FP).
+fn sample_patch8_raw(frame: &FrameView<'_>, roi: RectQ16) -> ([i8; 64], [i8; 16], [i8; 16]) {
+    let mut y = [0i8; 64];
+    let mut cb_acc = [0i32; 16];
+    let mut cr_acc = [0i32; 16];
+    let mut q_n = [0i32; 16];
+
+    let rx0 = u64::from(roi.x0_q16);
+    let ry0 = u64::from(roi.y0_q16);
+    let rw = u64::from(roi.width_q16().max(1));
+    let rh = u64::from(roi.height_q16().max(1));
+    let q_max = u64::from(u16::MAX);
+
+    let mut x4 = [[0u16; 4]; 8];
+    for (c, xs) in x4.iter_mut().enumerate() {
+        let base = (c as u64) * 8;
+        xs[0] = (rx0 + ((rw * (base + 1)) >> 6)).min(q_max) as u16;
+        xs[1] = (rx0 + ((rw * (base + 3)) >> 6)).min(q_max) as u16;
+        xs[2] = (rx0 + ((rw * (base + 5)) >> 6)).min(q_max) as u16;
+        xs[3] = (rx0 + ((rw * (base + 7)) >> 6)).min(q_max) as u16;
+    }
+
+    for r in 0..8usize {
+        let rbase = (r as u64) * 8;
+        let ys = [
+            (ry0 + ((rh * (rbase + 1)) >> 6)).min(q_max) as u16,
+            (ry0 + ((rh * (rbase + 3)) >> 6)).min(q_max) as u16,
+            (ry0 + ((rh * (rbase + 5)) >> 6)).min(q_max) as u16,
+            (ry0 + ((rh * (rbase + 7)) >> 6)).min(q_max) as u16,
+        ];
+        for (c, xs) in x4.iter().enumerate() {
+            let q = (r >> 1) * 4 + (c >> 1);
+            if (2..6).contains(&r) && (2..6).contains(&c) {
+                let mut y_acc = 0i32;
+                for &yy in &ys {
+                    for &xx in xs {
+                        let p = frame.sample_ycbcr_q16(xx, yy);
+                        y_acc += i32::from(p[0]);
+                        cb_acc[q] += i32::from(p[1]);
+                        cr_acc[q] += i32::from(p[2]);
+                    }
+                }
+                y[r * 8 + c] = (y_acc / 16).clamp(-128, 127) as i8;
+                q_n[q] += 16;
+            } else {
+                let a = frame.sample_ycbcr_q16(xs[1], ys[1]);
+                let b = frame.sample_ycbcr_q16(xs[2], ys[1]);
+                let d = frame.sample_ycbcr_q16(xs[1], ys[2]);
+                let e = frame.sample_ycbcr_q16(xs[2], ys[2]);
+                let y_acc = i32::from(a[0]) + i32::from(b[0]) + i32::from(d[0]) + i32::from(e[0]);
+                y[r * 8 + c] = (y_acc / 4).clamp(-128, 127) as i8;
+                cb_acc[q] += i32::from(a[1]) + i32::from(b[1]) + i32::from(d[1]) + i32::from(e[1]);
+                cr_acc[q] += i32::from(a[2]) + i32::from(b[2]) + i32::from(d[2]) + i32::from(e[2]);
+                q_n[q] += 4;
+            }
+        }
+    }
+    let mut cb = [0i8; 16];
+    let mut cr = [0i8; 16];
+    for q in 0..16 {
+        let den = q_n[q].max(1);
+        cb[q] = (cb_acc[q] / den).clamp(-128, 127) as i8;
+        cr[q] = (cr_acc[q] / den).clamp(-128, 127) as i8;
+    }
+    (y, cb, cr)
+}
+
+fn build_landmark_patch8(
+    frame: &FrameView<'_>,
+    roi: RectQ16,
+    mask: &SubjectMaskGrid,
+    collar_pad_q8: u8,
+) -> LandmarkPatch8 {
+    if !roi.is_valid() {
+        return LandmarkPatch8::EMPTY;
+    }
+    let sample_roi = if collar_pad_q8 > 0 {
+        roi.expanded_q8(u16::from(collar_pad_q8))
+    } else {
+        roi
+    };
+    let (y, cb, cr) = sample_patch8_raw(frame, sample_roi);
+    let mut weight_q8 = [0u8; 64];
+    let mut wy = 0i32;
+    let mut wtot = 0i32;
+
+    for r in 0..8usize {
+        for c in 0..8usize {
+            let idx = r * 8 + c;
+            let w = if collar_pad_q8 > 0 && (r == 0 || r == 7 || c == 0 || c == 7) {
+                // Exterior silhouette ring on box taps anchors all 4 edges while keeping
+                // interior object cells dominant if background tone shifts along the path.
+                128u8
+            } else {
+                // Preserve full weight on BOTH sides of a 2D corner edge while suppressing thin
+                // foreground obstacle wires/fence bars (`obstacle_ignore`).
+                let mut clean_sum = 0u32;
+                for dr in 0..2usize {
+                    for dc in 0..2usize {
+                        let mr = (r * 2 + dr).min(MASK_SIDE - 1);
+                        let mc = (c * 2 + dc).min(MASK_SIDE - 1);
+                        let obs = mask.obstacle_ignore[mr * MASK_SIDE + mc];
+                        // Ignore border-bleed flags on step-edge corner flanks (`obs` only
+                        // suppresses interior wire/bar/occluder cells with `obs >= 140`).
+                        let on_outer = !(2..14).contains(&mr) || !(2..14).contains(&mc);
+                        let pass = if !on_outer && obs >= 140 {
+                            255u32.saturating_sub(u32::from(obs))
+                        } else {
+                            255u32
+                        };
+                        clean_sum += pass;
+                    }
+                }
+                (clean_sum >> 2).min(255) as u8
+            };
+            weight_q8[idx] = w;
+            wy += i32::from(w) * i32::from(y[idx]);
+            wtot += i32::from(w);
+        }
+    }
+    if wtot < 256 * 12 {
+        return LandmarkPatch8::EMPTY;
+    }
+
+    let mut wcb = 0i32;
+    let mut wcr = 0i32;
+    let mut wq_tot = 0i32;
+    for q in 0..16usize {
+        let qr = (q / 4) * 2;
+        let qc = (q % 4) * 2;
+        let qw = (i32::from(weight_q8[qr * 8 + qc])
+            + i32::from(weight_q8[qr * 8 + qc + 1])
+            + i32::from(weight_q8[(qr + 1) * 8 + qc])
+            + i32::from(weight_q8[(qr + 1) * 8 + qc + 1]))
+            >> 2;
+        wcb += qw * i32::from(cb[q]);
+        wcr += qw * i32::from(cr[q]);
+        wq_tot += qw;
+    }
+    let wq_den = wq_tot.max(1);
+    LandmarkPatch8 {
+        y,
+        cb,
+        cr,
+        weight_q8,
+        mean_y: (wy / wtot).clamp(-128, 127) as i8,
+        mean_cb: (wcb / wq_den).clamp(-128, 127) as i8,
+        mean_cr: (wcr / wq_den).clamp(-128, 127) as i8,
+        collar_pad_q8,
+        valid: true,
+    }
+}
+
+/// Evaluates `(composite_score, zncc_q15, sad_q4)` between immutable `anchor` and a candidate
+/// `8×8` patch using joint zero-mean normalized cross-correlation (with 4-LSB noise-variance
+/// regularization) plus obstacle-weighted truncated YCbCr SAD in `Q4` (`16 == 1.0 LSB`).
+fn score_patch8_against_anchor(
+    anchor: &LandmarkPatch8,
+    cy: &[i8; 64],
+    ccb: &[i8; 16],
+    ccr: &[i8; 16],
+) -> (i32, i32, i32) {
+    let mut wy = 0i32;
+    let mut wtot = 0i32;
+    for (&wq8, &yv) in anchor.weight_q8.iter().zip(cy.iter()) {
+        let w = i32::from(wq8);
+        wy += w * i32::from(yv);
+        wtot += w;
+    }
+    if wtot <= 0 {
+        return (-32_767, 0, 2_240);
+    }
+    let c_mean_y = wy / wtot;
+
+    let mut q_w = [0i32; 16];
+    let mut wcb = 0i32;
+    let mut wcr = 0i32;
+    let mut wq_tot = 0i32;
+    for q in 0..16usize {
+        let qr = (q / 4) * 2;
+        let qc = (q % 4) * 2;
+        let qw = (i32::from(anchor.weight_q8[qr * 8 + qc])
+            + i32::from(anchor.weight_q8[qr * 8 + qc + 1])
+            + i32::from(anchor.weight_q8[(qr + 1) * 8 + qc])
+            + i32::from(anchor.weight_q8[(qr + 1) * 8 + qc + 1]))
+            >> 2;
+        q_w[q] = qw;
+        wcb += qw * i32::from(ccb[q]);
+        wcr += qw * i32::from(ccr[q]);
+        wq_tot += qw;
+    }
+    let wq_den = wq_tot.max(1);
+    let c_mean_cb = wcb / wq_den;
+    let c_mean_cr = wcr / wq_den;
+
+    let a_my = i32::from(anchor.mean_y);
+    let a_mcb = i32::from(anchor.mean_cb);
+    let a_mcr = i32::from(anchor.mean_cr);
+
+    let mut cov = 0i64;
+    let mut var_a = 0u64;
+    let mut var_b = 0u64;
+    let mut sad_num = 0u64;
+
+    for r in 0..8usize {
+        for c in 0..8usize {
+            let i = r * 8 + c;
+            let w = i64::from(anchor.weight_q8[i]);
+            if w == 0 {
+                continue;
+            }
+            let ay = i32::from(anchor.y[i]);
+            let by = i32::from(cy[i]);
+            let da = i64::from(ay - a_my);
+            let db = i64::from(by - c_mean_y);
+            cov += w * da * db;
+            var_a += (w * da * da) as u64;
+            var_b += (w * db * db) as u64;
+
+            let q = (r >> 1) * 4 + (c >> 1);
+            let dy = (ay - by).unsigned_abs();
+            let dcb = (i32::from(anchor.cb[q]) - i32::from(ccb[q])).unsigned_abs();
+            let dcr = (i32::from(anchor.cr[q]) - i32::from(ccr[q])).unsigned_abs();
+            let d = (dy + ((dcb + dcr) * 3) / 4).min(140);
+            sad_num += (w as u64) * u64::from(d);
+        }
+    }
+    for q in 0..16 {
+        let w4 = i64::from(q_w[q]) * 4;
+        if w4 == 0 {
+            continue;
+        }
+        let dcb_a = i64::from(i32::from(anchor.cb[q]) - a_mcb);
+        let dcb_b = i64::from(i32::from(ccb[q]) - c_mean_cb);
+        let dcr_a = i64::from(i32::from(anchor.cr[q]) - a_mcr);
+        let dcr_b = i64::from(i32::from(ccr[q]) - c_mean_cr);
+        cov += w4 * (dcb_a * dcb_b + dcr_a * dcr_b);
+        var_a += (w4 * (dcb_a * dcb_a + dcr_a * dcr_a)) as u64;
+        var_b += (w4 * (dcb_b * dcb_b + dcr_b * dcr_b)) as u64;
+    }
+
+    // 4-LSB noise-variance regularization suppresses spurious noise correlation on uniform patches.
+    let noise_var = (wtot as u64) * 16;
+    let denom = (u128::from(var_a + noise_var) * u128::from(var_b + noise_var)).isqrt() as i64;
+    let zncc_q15 = if denom > 0 {
+        ((i128::from(cov) * 32_767) / i128::from(denom)).clamp(-32_767, 32_767) as i32
+    } else {
+        0
+    };
+    let sad_q4 = (((sad_num << 4) + (wtot as u64) / 2) / (wtot as u64)).min(2_240) as i32;
+    let composite = (zncc_q15 >> 1) + 16_384 - sad_q4 * 16;
+    (composite, zncc_q15, sad_q4)
+}
+
+/// Constructs an unclipped in-bounds candidate rectangle centered at `(cx, cy)` with exact size
+/// `(w, h)`, returning `None` if it would clip against `[0, Q16_ONE]` (so border clamping never
+/// creates a false duplicate peak during self-autocorrelation PSR assessment).
+#[inline]
+fn rect_in_bounds_exact(cx: i32, cy: i32, w: i32, h: i32) -> Option<RectQ16> {
+    let x0 = cx - w / 2;
+    let y0 = cy - h / 2;
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    if x0 < 0 || y0 < 0 || x1 > Q16_ONE as i32 || y1 > Q16_ONE as i32 || x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    RectQ16::new(x0 as u16, y0 as u16, x1 as u16, y1 as u16).ok()
+}
+
+/// Returns `true` when `roi` is centered on a compact, solid 2D foreground object bounded on ALL
+/// four cardinal sides (left, right, top, bottom) by contrasting ambient background across both
+/// near (`0.25×` box) and outer (`0.45×` box) exterior rings (rejecting flat walls, gradients,
+/// 1D edges, and thin wire/fence apertures where the same background resumes beyond the wire).
+fn is_four_sided_bounded_object(frame: &FrameView<'_>, roi: RectQ16) -> bool {
+    let c = roi.center();
+    let cx = i32::from(c.x_q16);
+    let cy = i32::from(c.y_q16);
+    let hw = i32::from(roi.width_q16()) / 2;
+    let hh = i32::from(roi.height_q16()) / 2;
+    if hw < 256 || hh < 256 {
+        return false;
+    }
+    // Average 5 interior samples for a noise-immune object color reference.
+    let mut acc = [0i32; 3];
+    for (ox, oy) in [(0, 0), (-hw / 3, 0), (hw / 3, 0), (0, -hh / 3), (0, hh / 3)] {
+        let s = frame.sample_ycbcr_q16(
+            (cx + ox).clamp(0, Q16_ONE as i32) as u16,
+            (cy + oy).clamp(0, Q16_ONE as i32) as u16,
+        );
+        acc[0] += i32::from(s[0]);
+        acc[1] += i32::from(s[1]);
+        acc[2] += i32::from(s[2]);
+    }
+    let obj_col = [(acc[0] / 5) as i8, (acc[1] / 5) as i8, (acc[2] / 5) as i8];
+
+    let dirs: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+    for (dx, dy) in dirs {
+        // Near ring (`1.50 * half_side = 0.25 * box` outside border) AND outer ring (`1.90 * half_side =
+        // 0.45 * box` outside border) must BOTH stay in-bounds and strongly distinct from `obj_col`.
+        for num in [150i32, 190i32] {
+            let px = cx + (dx * hw * num) / 100;
+            let py = cy + (dy * hh * num) / 100;
+            if !(0..=Q16_ONE as i32).contains(&px) || !(0..=Q16_ONE as i32).contains(&py) {
+                return false;
+            }
+            let ext = frame.sample_ycbcr_q16(px as u16, py as u16);
+            if ycbcr_dist(ext, obj_col) < 38 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Classifies a non-semantic user tap into `LandmarkTap` (`Some(anchor_patch)`) vs. `SpotTap`
+/// (`None`) using BOTH:
+/// 1. A rotationally invariant 2D Shi-Tomasi minimum-eigenvalue corner check (`λ_min >= 42` and
+///    `λ_min / λ_max >= 0.10`), rejecting flat walls, photon noise, smooth sky gradients, narrow
+///    fence gaps, and 1D vertical/horizontal/diagonal aperture edges; AND
+/// 2. A 2D spatial self-autocorrelation Peak-to-Sidelobe Ratio (`PSR`) + second-best peak margin
+///    gate across `0.36..=2.16×` box shifts, rejecting periodic windows, stripes, blinds, bricks,
+///    and repeating fence meshes.
+pub(super) fn assess_tap_landmark(
+    frame: &FrameView<'_>,
+    roi: RectQ16,
+    mask: &SubjectMaskGrid,
+    is_point_tap: bool,
+) -> (Option<LandmarkPatch8>, u8, u64) {
+    if !roi.is_valid() || frame.width() < 8 || frame.height() < 8 {
+        return (None, 0, 1_024);
+    }
+
+    // For point taps, reject ROIs laced with multiple thin foreground fence/branch wire cells
+    // so tapping a gap through a fence pins on the gap (`SpotTap`) rather than wire crossings.
+    if is_point_tap {
+        let mut wire_cells = 0u32;
+        for r in 2..14usize {
+            for c in 2..14usize {
+                if mask.obstacle_ignore[r * MASK_SIDE + c] >= 140 {
+                    wire_cells += 1;
+                }
+            }
+        }
+        if wire_cells >= 22 {
+            return (None, 0, 2_048);
+        }
+    }
+
+    // Gate 1: Rotationally invariant 2D Shi-Tomasi minimum eigenvalue `λ_min` & isotropy ratio.
+    // For point taps, first require 2D corner structure inside `roi` (including its central core);
+    // if the tapped point lands dead-center on a compact object filling `roi` (bounded on all 4
+    // sides by contrasting background across both near & outer rings), include its 4-edge collar
+    // and still subject it to the full Gate-2 self-autocorrelation PSR uniqueness check (which
+    // rejects repeating windows, tiles, and fence grids).
+    let mut collar_pad_q8: u8 = if is_point_tap { 0 } else { 32 };
+    let st_roi = if collar_pad_q8 > 0 {
+        roi.expanded_q8(u16::from(collar_pad_q8))
+    } else {
+        roi
+    };
+    let patch = extract_roi_patch32(frame, st_roi);
+    let obs_filter = if is_point_tap {
+        Some(&mask.obstacle_ignore)
+    } else {
+        None
+    };
+    let (lmin, two_lmin, two_lmax, n_valid) = shi_tomasi_eigen_2d(&patch, obs_filter, 2, 30);
+    let mut gate1_ok = n_valid >= 128 && lmin >= 42 && two_lmin * 100 >= two_lmax * 10;
+    if gate1_ok && is_point_tap {
+        // Require the tapped inner core (`~44%` of ROI width/height centered directly on the touch
+        // point) to carry genuine 2D corner energy so tapping a clean background/sky gap framed by
+        // flanking foreground branches or fence bars stays `SpotTap` rather than latching onto the
+        // flanking wires.
+        let (core_lmin, core_2min, core_2max, core_n) =
+            shi_tomasi_eigen_2d(&patch, obs_filter, 9, 23);
+        gate1_ok = core_n >= 48 && core_lmin >= 38 && core_2min * 100 >= core_2max * 10;
+    }
+    if !gate1_ok && is_point_tap && is_four_sided_bounded_object(frame, roi) {
+        let col_patch = extract_roi_patch32(frame, roi.expanded_q8(56));
+        let (clmin, c2min, c2max, cn) = shi_tomasi_eigen_2d(&col_patch, None, 2, 30);
+        if cn >= 128 && clmin >= 64 && c2min * 100 >= c2max * 12 {
+            collar_pad_q8 = 56;
+            gate1_ok = true;
+        }
+    }
+    if !gate1_ok {
+        return (None, 0, CYC_TAP_TRACKABILITY_GATE / 2);
+    }
+
+    // Gate 2: 2D spatial self-autocorrelation PSR & second-best uniqueness margin.
+    let anchor = build_landmark_patch8(frame, roi, mask, collar_pad_q8);
+    if !anchor.valid {
+        return (None, 0, CYC_TAP_TRACKABILITY_GATE / 2);
+    }
+    let (s0, zncc0, _) = score_patch8_against_anchor(&anchor, &anchor.y, &anchor.cb, &anchor.cr);
+    // Require strong self-normalized variance (rules out low-contrast noise patches).
+    if zncc0 < 27_500 || s0 < 29_500 {
+        return (None, 0, CYC_TAP_TRACKABILITY_GATE / 2);
+    }
+
+    let c0 = roi.center();
+    let w = i32::from(roi.width_q16().max(4));
+    let h = i32::from(roi.height_q16().max(4));
+    // Ensure a grid step advances by at least ~1.5 source pixels.
+    let min_px_x = ((Q16_ONE as i32) / (frame.width() as i32).max(1)).max(64);
+    let min_px_y = ((Q16_ONE as i32) / (frame.height() as i32).max(1)).max(64);
+    let step_x = (w * 18 / 100).max(min_px_x * 3 / 2);
+    let step_y = (h * 18 / 100).max(min_px_y * 3 / 2);
+
+    let eval_offset = |gx: i32, gy: i32| -> Option<(i32, i32, i32)> {
+        let cx = i32::from(c0.x_q16) + gx * step_x;
+        let cy = i32::from(c0.y_q16) + gy * step_y;
+        let cand = rect_in_bounds_exact(cx, cy, w, h)?;
+        let s_roi = if collar_pad_q8 > 0 {
+            cand.expanded_q8(u16::from(collar_pad_q8))
+        } else {
+            cand
+        };
+        let (py, pcb, pcr) = sample_patch8_raw(frame, s_roi);
+        Some(score_patch8_against_anchor(&anchor, &py, &pcb, &pcr))
+    };
+
+    // (2a) Short-period aliasing & white high-ISO grain guard (`0.18x` vs `0.36x` box): catches
+    // dense stripes, blinds, fine grids, tight diamond/chain-link fences, and uncorrelated dim
+    // shot-noise patches (whose `0.18x`-shift ZNCC collapses while a real 2D landmark stays coherent).
+    let mut max_adj_zncc = i32::MIN;
+    let mut n_adj = 0u8;
+    for (dx, dy) in [
+        (1i32, 0i32),
+        (-1, 0),
+        (0, 1),
+        (0, -1),
+        (1, 1),
+        (-1, -1),
+        (1, -1),
+        (-1, 1),
+    ] {
+        let o1 = eval_offset(dx, dy);
+        if let Some((_, z1, _)) = o1 {
+            if dx == 0 || dy == 0 {
+                max_adj_zncc = max_adj_zncc.max(z1);
+                n_adj += 1;
+            }
+        }
+        if let (Some((_, _, sad1)), Some((_, z2, sad2))) = (o1, eval_offset(dx * 2, dy * 2)) {
+            if (sad2 + 28 < sad1 && sad2 < 240) || (sad2 < 112 && z2 > 28_500) {
+                return (None, 0, CYC_TAP_TRACKABILITY_GATE);
+            }
+        }
+    }
+    if n_adj > 0 && max_adj_zncc < 12_500 {
+        return (None, 0, CYC_TAP_TRACKABILITY_GATE);
+    }
+
+    // (2b) Full 2D non-adjacent sidelobe surface (`0.54..=0.90x` box grid) plus 8-ray medium/wide
+    // periodicity sweep (`1.08..=2.16x` box) catching repeating windows, bricks, and fence posts.
+    let mut s_second = i64::MIN;
+    let mut max_zncc = i32::MIN;
+    let mut min_sad_q4 = i32::MAX;
+    let mut sum_s = 0i64;
+    let mut sum_s2 = 0i128;
+    let mut n_side = 0i64;
+
+    let mut observe = |gx: i32, gy: i32| {
+        if let Some((sc, z, sad)) = eval_offset(gx, gy) {
+            let s = i64::from(sc);
+            if s > s_second {
+                s_second = s;
+            }
+            if z > max_zncc {
+                max_zncc = z;
+            }
+            if sad < min_sad_q4 {
+                min_sad_q4 = sad;
+            }
+            sum_s += s;
+            sum_s2 += i128::from(s) * i128::from(s);
+            n_side += 1;
+        }
+    };
+
+    for gy in -5i32..=5 {
+        for gx in -5i32..=5 {
+            if gx.abs().max(gy.abs()) < 3 {
+                continue;
+            }
+            observe(gx, gy);
+        }
+    }
+    for k in 6i32..=12 {
+        for (dx, dy) in [
+            (k, 0),
+            (-k, 0),
+            (0, k),
+            (0, -k),
+            (k, k),
+            (-k, -k),
+            (k, -k),
+            (-k, k),
+        ] {
+            observe(dx, dy);
+        }
+    }
+
+    if n_side < 8 {
+        return (None, 0, CYC_TAP_TRACKABILITY_GATE);
+    }
+
+    let s0_i64 = i64::from(s0);
+    let peak_gap = s0_i64 - s_second;
+    let mean_s = sum_s / n_side;
+    let mean_gap = s0_i64 - mean_s;
+    let var_s =
+        (sum_s2 / i128::from(n_side) - i128::from(mean_s) * i128::from(mean_s)).max(0) as u128;
+    let std_s = (var_s.isqrt() as i64).max(512);
+
+    let psr_mean_q8 = (mean_gap * 256) / std_s;
+    let psr_gap_q8 = (peak_gap * 256) / std_s;
+
+    // Require strict peak separation, non-trivial SAD in every direction, bounded non-adjacent
+    // ZNCC, and high PSR (both above mean and above second-best non-adjacent peak).
+    if peak_gap < 5_600
+        || min_sad_q4 < 168
+        || max_zncc > 24_800
+        || psr_mean_q8 < 540
+        || psr_gap_q8 < 270
+    {
+        return (None, 0, CYC_TAP_TRACKABILITY_GATE);
+    }
+
+    let uniq_from_gap = ((peak_gap * 200) / 14_000).clamp(96, 255);
+    let uniq_from_psr = (psr_gap_q8 / 3).clamp(96, 255);
+    let uniq_q8 = ((uniq_from_gap + uniq_from_psr) / 2).clamp(96, 255) as u8;
+    (Some(anchor), uniq_q8, CYC_TAP_TRACKABILITY_GATE)
+}
+
+/// Anchored coarse-to-fine local correlation tracker for [`super::TapRegime::LandmarkTap`].
+///
+/// Blends the immutable `tap_anchor_patch` (`65%`, preventing cumulative template walk) with the
+/// drift-clamped working `work_template` (`35%`), enforces fixed `[w, h]` dimensions (`0` scale
+/// breathing), quadratic displacement prior, 5×5 PSR peak uniqueness, and immutable anchor floor.
+pub(super) fn refine_landmark_anchored(
+    frame: &FrameView<'_>,
+    predicted_roi: RectQ16,
+    fixed_size_q16: [u16; 2],
+    anchor: &LandmarkPatch8,
+    work_template: &AppearanceTemplate,
+) -> (LandmarkRefineResult, BackendWork) {
+    let w = i32::from(fixed_size_q16[0].max(4));
+    let h = i32::from(fixed_size_q16[1].max(4));
+    let c0 = predicted_roi.center();
+    let base_roi =
+        RectQ16::from_center_size_clamped(i32::from(c0.x_q16), i32::from(c0.y_q16), w, h, 4);
+
+    if !predicted_roi.is_valid() || !anchor.valid {
+        return (
+            LandmarkRefineResult {
+                bbox: base_roi,
+                anchor_zncc_q15: 0,
+                anchor_sad_q4: 2_240,
+                uniqueness_q8: 0,
+                moved: false,
+            },
+            BackendWork {
+                active_macs: 0,
+                cycles_est: 256,
+            },
+        );
+    }
+
+    let pad = u16::from(anchor.collar_pad_q8);
+    let score_rect = |rect: RectQ16| -> (i32, i32, i32) {
+        let s_roi = if pad > 0 { rect.expanded_q8(pad) } else { rect };
+        let (py, pcb, pcr) = sample_patch8_raw(frame, s_roi);
+        let (anc_sc, anc_zncc, anc_sad_q4) = score_patch8_against_anchor(anchor, &py, &pcb, &pcr);
+        // Use 100% immutable `anchor` on high-fidelity matches (`anc_zncc >= 22_000`) for
+        // sub-pixel zero-drift corner pinning; blend in 30% drift-clamped `work_template` only
+        // when moderate rotation/illumination change reduces `anc_zncc` below `22_000`.
+        if !work_template.valid || pad > 0 || anc_zncc >= 22_000 {
+            return (anc_sc, anc_zncc, anc_sad_q4);
+        }
+        // Pool 8x8 -> 4x4 luma + existing 4x4 chroma for the 35% working-template blend.
+        let mut wsad = 0u64;
+        let mut wsum = 0u64;
+        for q in 0..16usize {
+            let pw = u64::from(work_template.cell_weight_q8[q]);
+            if pw >= 24 {
+                let qr = (q / 4) * 2;
+                let qc = (q % 4) * 2;
+                let qy = ((i32::from(py[qr * 8 + qc])
+                    + i32::from(py[qr * 8 + qc + 1])
+                    + i32::from(py[(qr + 1) * 8 + qc])
+                    + i32::from(py[(qr + 1) * 8 + qc + 1]))
+                    / 4) as i8;
+                let d = ycbcr_dist([qy, pcb[q], pcr[q]], work_template.cell_ycbcr[q]).min(140);
+                wsad += pw * u64::from(d);
+                wsum += pw;
+            }
+        }
+        let work_sc = ((wsad << 4) + wsum / 2)
+            .checked_div(wsum)
+            .map_or(anc_sc, |wsad_q4| 32_767 - (wsad_q4 as i32) * 16);
+        let blended = ((anc_sc * 13) + (work_sc * 7)) / 20;
+        (blended, anc_zncc, anc_sad_q4)
+    };
+
+    let min_px_x = ((Q16_ONE as i32) / (frame.width() as i32).max(1)).max(64);
+    let min_px_y = ((Q16_ONE as i32) / (frame.height() as i32).max(1)).max(64);
+    let step_x = (w * 22 / 100).max(min_px_x * 2);
+    let step_y = (h * 22 / 100).max(min_px_y * 2);
+    let sx2 = i64::from(step_x).saturating_mul(i64::from(step_x)).max(1);
+    let sy2 = i64::from(step_y).saturating_mul(i64::from(step_y)).max(1);
+    let quad_prior = |rect: RectQ16| -> i32 {
+        let rc = rect.center();
+        let dx = i64::from(rc.x_q16) - i64::from(c0.x_q16);
+        let dy = i64::from(rc.y_q16) - i64::from(c0.y_q16);
+        (((dx * dx * 380) / sx2) + ((dy * dy * 380) / sy2)).min(24_000) as i32
+    };
+
+    // Immutable anchor drift clamp: never accept a shifted candidate that wandered off the
+    // original tapped 2D landmark onto an unrelated surface.
+    const ANCHOR_MIN_ZNCC_Q15: i32 = 13_500;
+    const ANCHOR_MAX_SAD_Q4: i32 = 608; // 38.0 LSB
+    const COARSE_CENTER_MARGIN: i32 = 1_120; // ~4.4 LSB net improvement above noise
+    const FINE_FROM_REST_MARGIN: i32 = 280; // ~6σ over 384-tap foveated patch8, sub-2-px pan lock
+
+    let (center_sc, center_zncc, center_sad_q4) = score_rect(base_roi);
+    let mut raw_grid = [i32::MIN; 25];
+    let mut valid_grid = [false; 25];
+    raw_grid[12] = center_sc;
+    valid_grid[12] = true;
+
+    let mut best_gx = 0i32;
+    let mut best_gy = 0i32;
+    let mut best_rect = base_roi;
+    let mut best_raw = center_sc;
+    let mut best_pen = center_sc;
+    let mut best_zncc = center_zncc;
+    let mut best_sad_q4 = center_sad_q4;
+
+    for gy in -2i32..=2 {
+        for gx in -2i32..=2 {
+            if gx == 0 && gy == 0 {
+                continue;
+            }
+            let cx = i32::from(c0.x_q16) + gx * step_x;
+            let cy = i32::from(c0.y_q16) + gy * step_y;
+            let cand = RectQ16::from_center_size_clamped(cx, cy, w, h, 4);
+            if cand == base_roi {
+                continue;
+            }
+            let (raw_sc, zncc, sad_q4) = score_rect(cand);
+            let idx = ((gy + 2) * 5 + (gx + 2)) as usize;
+            raw_grid[idx] = raw_sc;
+            valid_grid[idx] = true;
+            if zncc < ANCHOR_MIN_ZNCC_Q15 || sad_q4 > ANCHOR_MAX_SAD_Q4 {
+                continue;
+            }
+            let pen_sc = raw_sc - COARSE_CENTER_MARGIN - quad_prior(cand);
+            if pen_sc > best_pen {
+                best_pen = pen_sc;
+                best_raw = raw_sc;
+                best_zncc = zncc;
+                best_sad_q4 = sad_q4;
+                best_gx = gx;
+                best_gy = gy;
                 best_rect = cand;
             }
         }
     }
 
-    let sim_q15 = best_score.clamp(-32_767, 32_767) as i16;
+    // Enforce 5x5 peak uniqueness + PSR before accepting a coarse shift.
+    let mut coarse_moved = best_gx != 0 || best_gy != 0;
+    if coarse_moved && !grid5_peak_is_unique(&raw_grid, &valid_grid, best_gx, best_gy, 2_200, 168) {
+        coarse_moved = false;
+        best_gx = 0;
+        best_gy = 0;
+        best_rect = base_roi;
+        best_raw = center_sc;
+        best_zncc = center_zncc;
+        best_sad_q4 = center_sad_q4;
+    }
+
+    // Compute uniqueness_q8 from the 5x5 response gap around `(best_gx, best_gy)`.
+    let mut second_raw = i32::MIN;
+    for gy in -2i32..=2 {
+        for gx in -2i32..=2 {
+            let idx = ((gy + 2) * 5 + (gx + 2)) as usize;
+            if valid_grid[idx] && (gx - best_gx).abs().max((gy - best_gy).abs()) >= 2 {
+                second_raw = second_raw.max(raw_grid[idx]);
+            }
+        }
+    }
+    let gap = if second_raw > i32::MIN {
+        (best_raw - second_raw).max(0)
+    } else {
+        0
+    };
+    let uniqueness_q8 = if gap < 2_000 {
+        0
+    } else {
+        (((gap - 2_000) * 255) / 9_000).clamp(32, 255) as u8
+    };
+
+    // Hierarchical 3-level 3x3 fine refinement (`step/2 -> step/4 -> ~1 px`) for sub-2-px
+    // landmark tracking accuracy under smooth motion/pan while holding 0.0 px on static corners.
+    if uniqueness_q8 >= 48 {
+        let mut moved = coarse_moved;
+        let mut fx = (step_x / 2).max(min_px_x);
+        let mut fy = (step_y / 2).max(min_px_y);
+        for level in 0..4u8 {
+            let bc = best_rect.center();
+            let mut lvl_rect = best_rect;
+            let mut lvl_raw = best_raw;
+            let mut lvl_pen = if moved {
+                best_raw - quad_prior(best_rect)
+            } else {
+                center_sc
+            };
+            let mut lvl_zncc = best_zncc;
+            let mut lvl_sad = best_sad_q4;
+            let mut lvl_moved = moved;
+
+            for dy_s in -1i32..=1 {
+                for dx_s in -1i32..=1 {
+                    if dx_s == 0 && dy_s == 0 {
+                        continue;
+                    }
+                    let cand = RectQ16::from_center_size_clamped(
+                        i32::from(bc.x_q16) + dx_s * fx,
+                        i32::from(bc.y_q16) + dy_s * fy,
+                        w,
+                        h,
+                        4,
+                    );
+                    if cand == best_rect {
+                        continue;
+                    }
+                    let (raw_sc, zncc, sad_q4) = score_rect(cand);
+                    if zncc < ANCHOR_MIN_ZNCC_Q15 || sad_q4 > ANCHOR_MAX_SAD_Q4 {
+                        continue;
+                    }
+                    let qp = quad_prior(cand);
+                    if moved {
+                        let cand_pen = raw_sc - qp;
+                        if cand_pen > lvl_pen + 110 {
+                            lvl_pen = cand_pen;
+                            lvl_raw = raw_sc;
+                            lvl_zncc = zncc;
+                            lvl_sad = sad_q4;
+                            lvl_rect = cand;
+                        }
+                    } else if zncc >= 16_000 && sad_q4 <= 544 {
+                        let cand_pen = raw_sc - qp - FINE_FROM_REST_MARGIN;
+                        if cand_pen > lvl_pen {
+                            lvl_pen = cand_pen;
+                            lvl_raw = raw_sc;
+                            lvl_zncc = zncc;
+                            lvl_sad = sad_q4;
+                            lvl_rect = cand;
+                            lvl_moved = true;
+                        }
+                    }
+                }
+            }
+
+            // When breaking out of rest on a fine step, verify 2D axial localization along both
+            // X and Y (using at least a 2-source-pixel probe so sub-pixel steps are not starved
+            // by integer pixel rounding, while a 1D edge remains flat on its tangent axis).
+            if !moved && lvl_moved {
+                let lc = lvl_rect.center();
+                let ax = fx.max(min_px_x * 2);
+                let ay = fy.max(min_px_y * 2);
+                let x_l = score_rect(RectQ16::from_center_size_clamped(
+                    i32::from(lc.x_q16) - ax,
+                    i32::from(lc.y_q16),
+                    w,
+                    h,
+                    4,
+                ))
+                .0;
+                let x_r = score_rect(RectQ16::from_center_size_clamped(
+                    i32::from(lc.x_q16) + ax,
+                    i32::from(lc.y_q16),
+                    w,
+                    h,
+                    4,
+                ))
+                .0;
+                let y_u = score_rect(RectQ16::from_center_size_clamped(
+                    i32::from(lc.x_q16),
+                    i32::from(lc.y_q16) - ay,
+                    w,
+                    h,
+                    4,
+                ))
+                .0;
+                let y_d = score_rect(RectQ16::from_center_size_clamped(
+                    i32::from(lc.x_q16),
+                    i32::from(lc.y_q16) + ay,
+                    w,
+                    h,
+                    4,
+                ))
+                .0;
+                let drop_x = lvl_raw - x_l.min(x_r);
+                let drop_y = lvl_raw - y_u.min(y_d);
+                if drop_x < 340 || drop_y < 340 {
+                    lvl_moved = false;
+                    lvl_rect = best_rect;
+                    lvl_raw = best_raw;
+                    lvl_zncc = best_zncc;
+                    lvl_sad = best_sad_q4;
+                }
+            }
+
+            best_rect = lvl_rect;
+            best_raw = lvl_raw;
+            best_zncc = lvl_zncc;
+            best_sad_q4 = lvl_sad;
+            moved = lvl_moved;
+
+            if level < 3 {
+                let nfx = (fx / 2).max(min_px_x.min(128));
+                let nfy = (fy / 2).max(min_px_y.min(128));
+                if nfx == fx && nfy == fy {
+                    break;
+                }
+                fx = nfx;
+                fy = nfy;
+            }
+        }
+    }
+
+    let moved = best_rect != base_roi;
     (
-        Some((best_rect, sim_q15)),
+        LandmarkRefineResult {
+            bbox: best_rect,
+            anchor_zncc_q15: best_zncc.clamp(-32_767, 32_767) as i16,
+            anchor_sad_q4: best_sad_q4.clamp(0, 2_240) as u16,
+            uniqueness_q8,
+            moved,
+        },
         BackendWork {
             active_macs: 0,
             cycles_est: CYC_CLASSICAL_ROI_REFINE,
@@ -3120,6 +4377,75 @@ impl MaskTrackBackend for ClassicalMaskBackend<'_> {
         Ok((count, work))
     }
 
+    fn detect_candidates_for_tap(
+        &mut self,
+        frame: &FrameView<'_>,
+        _search_hint: Option<RectQ16>,
+        out: &mut [SubjectCandidate; MAX_CANDIDATES],
+    ) -> Result<(usize, BackendWork), TrackerError> {
+        let mut work = BackendWork::default();
+        let mut count = 0usize;
+        let mut from_neural = false;
+
+        if let Some((weights, arena, decode_cfg)) = self.person_head.as_mut() {
+            let mut input = [0i8; INPUT_BYTES];
+            let lb = if let Some(rgb) = frame.as_tight_rgb() {
+                letterbox_rgb_to_ycbcr_i8(rgb, frame.width(), frame.height(), &mut input)?
+            } else {
+                letterbox_frame_view_to_ycbcr_i8(frame, &mut input)?
+            };
+            let mut heads = HeadOutputs::new();
+            person_head::forward(*weights, &input, arena, &mut heads);
+            let decoded = decode(&heads, lb, *decode_cfg);
+            count = candidates_from_decode(&decoded, out);
+            from_neural = count > 0;
+            let ph_macs = person_head::total_macs();
+            let ph_cyc = ceil_mcyc(ph_macs, 620) + CYC_PERSON_HEAD_DECODE + 180_000;
+            work = work.add(BackendWork {
+                active_macs: ph_macs,
+                cycles_est: ph_cyc,
+            });
+        }
+
+        if count == 0 && self.enable_classical_portrait_detect {
+            count = detect_skin_portraits_classical(frame, out);
+            work = work.add(BackendWork {
+                active_macs: 0,
+                cycles_est: CYC_CLASSICAL_DETECT_32X24,
+            });
+        }
+
+        // Refine candidate eyes (on all fallback skin blobs so multi-portrait scenes remain
+        // verified; top-2 on neural `PersonHead-Nano` to preserve bounded detect latency).
+        let eye_cap = if from_neural { 2 } else { count };
+        for cand in out.iter_mut().take(eye_cap) {
+            if matches!(cand.kind, TargetKind::Face | TargetKind::Head) {
+                let ew = self.populate_candidate_eyes(frame, cand)?;
+                work = work.add(ew);
+            }
+        }
+
+        // For classical skin-chroma-only hits, require structural portrait confirmation (at least
+        // one ocular landmark OR an attached contrasting torso) so warm-toned walls, wood tables,
+        // and beige boxes never hallucinate `SemanticTap(Face)` on tap.
+        if !from_neural {
+            let mut kept = 0usize;
+            for i in 0..count {
+                let c = out[i];
+                if c.left_eye.is_some() || c.right_eye.is_some() || c.person_box.is_some() {
+                    out[kept] = c;
+                    kept += 1;
+                }
+            }
+            for slot in out.iter_mut().take(count).skip(kept) {
+                *slot = SubjectCandidate::EMPTY;
+            }
+            count = kept;
+        }
+
+        Ok((count, work))
+    }
+
     fn extract_mask_and_embed(
         &mut self,
         frame: &FrameView<'_>,
@@ -3465,9 +4791,15 @@ fn refine_roi_spatial_anchored(
     };
 
     let (center_sc, center_sad) = score_cand(predicted_roi);
+    let mut raw_grid = [i32::MIN; 25];
+    let mut valid_grid = [false; 25];
+    raw_grid[12] = center_sc;
+    valid_grid[12] = true;
     // If `predicted_roi` already tightly matches the locked subject (`center_sad <= 28`), only allow
     // movement if a shifted window improves strongly (eliminates jitter on stationary/dim scenes).
     let shift_hyst: i32 = if center_sad <= 28 { 4_200 } else { 2_800 };
+    let mut best_gx = 0i32;
+    let mut best_gy = 0i32;
     let mut best_rect = predicted_roi;
     let mut best_sc = center_sc;
     let mut best_sad = center_sad;
@@ -3480,17 +4812,32 @@ fn refine_roi_spatial_anchored(
             let cx = i32::from(c0.x_q16) + gx * step_x;
             let cy = i32::from(c0.y_q16) + gy * step_y;
             let cand = RectQ16::from_center_size_clamped(cx, cy, w, h, 4);
+            if cand == predicted_roi {
+                continue;
+            }
             let dist_pen = shift_hyst + (gx * gx + gy * gy) * 640;
             let (raw_sc, sad) = score_cand(cand);
+            let idx = ((gy + 2) * 5 + (gx + 2)) as usize;
+            raw_grid[idx] = raw_sc;
+            valid_grid[idx] = true;
             let eff_sc = raw_sc - dist_pen;
             // Also require the shifted patch itself to resemble the subject (`sad <= 56`) so a
             // partial/total occluder never kicks the box onto an unrelated background region.
             if eff_sc > best_sc && sad <= 56 {
                 best_sc = eff_sc;
+                best_gx = gx;
+                best_gy = gy;
                 best_rect = cand;
                 best_sad = sad;
             }
         }
+    }
+
+    if (best_gx != 0 || best_gy != 0)
+        && !grid5_peak_is_unique(&raw_grid, &valid_grid, best_gx, best_gy, 2_400, 176)
+    {
+        best_rect = predicted_roi;
+        best_sad = center_sad;
     }
 
     let sim_q15 = (32_767 - best_sad * 256).clamp(-32_768, 32_767) as i16;

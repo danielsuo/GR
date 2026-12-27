@@ -67,7 +67,7 @@ pub use types::{
     l2_normalize_to_q7, link_candidate_hierarchy, norm_f64_to_q16, q16_to_f32, q16_to_norm_f64,
     AppearanceTemplate, CrossZoneAnchor, CrossZoneKind, CrossZoneLink, EyeKeypoint, EyeSide,
     FrameView, GyroSample, MaskSample, PixelFormat, PointQ16, RectQ16, SizeAnchorSource,
-    SizeDistancePrior, SubjectCandidate, SubjectMaskGrid, TapRequest, TargetKind,
+    SizeDistancePrior, SubjectCandidate, SubjectMaskGrid, TapRegime, TapRequest, TargetKind,
     TileMaskProjection, TrackState, TrackerConfig, TrackerCost, TrackerError, TrackerOptics,
     TrackerOutput, EMBED_DIM, MASK_CELLS, MASK_HEAD_COMPACT_SRAM_BYTES, MASK_HEAD_MAX_SRAM_BYTES,
     MASK_SIDE, MAX_CANDIDATES, MAX_CROSS_ZONE_ANCHORS, MAX_TILE_CELLS, MAX_TILE_SIDE, Q15_MAX,

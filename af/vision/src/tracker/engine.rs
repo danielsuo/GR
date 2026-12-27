@@ -8,14 +8,17 @@
 
 use super::distance::{estimate_size_distance_prior, PhaseScaleAnchor, SizePriorInput};
 use super::kalman::{compute_ray_pair, predict_gyro_shift_q16, KalmanBox2D, WhipPanDetector};
-use super::mask_head::{ycbcr_dist, BackendWork, MaskEmbedOutput, MaskTrackBackend};
+use super::mask_head::{
+    assess_tap_landmark, refine_landmark_anchored, ycbcr_dist, BackendWork, LandmarkPatch8,
+    MaskEmbedOutput, MaskTrackBackend,
+};
 use super::types::{
     combine_subject_obstacle_q8, cosine_similarity_q7_q15, ema_blend_embed_q7,
     link_candidate_hierarchy, AppearanceTemplate, CrossZoneAnchor, CrossZoneKind, CrossZoneLink,
     EyeKeypoint, EyeSide, FrameView, GyroSample, PointQ16, RectQ16, SizeDistancePrior,
-    SubjectCandidate, SubjectMaskGrid, TapRequest, TargetKind, TrackState, TrackerConfig,
-    TrackerCost, TrackerError, TrackerOptics, TrackerOutput, EMBED_DIM, MAX_CANDIDATES,
-    MAX_CROSS_ZONE_ANCHORS, Q15_MAX, Q15_UNIT, Q16_HALF, Q16_ONE,
+    SubjectCandidate, SubjectMaskGrid, TapRegime, TapRequest, TargetKind, TrackState,
+    TrackerConfig, TrackerCost, TrackerError, TrackerOptics, TrackerOutput, EMBED_DIM,
+    MAX_CANDIDATES, MAX_CROSS_ZONE_ANCHORS, Q15_MAX, Q15_UNIT, Q16_HALF, Q16_ONE,
 };
 
 /// Maximum expanded hierarchy targets per detection tick (`candidates + L/R eyes`).
@@ -35,12 +38,26 @@ const CYC_WHIP_PAN_FLUSH: u64 = 2_000;
 const CYC_ASSOC_AND_FILTER: u64 = 18_000;
 const CYC_CROSS_ZONE_BUILD: u64 = 24_000;
 
+struct TapInitCtx<'a> {
+    tap: TapRequest,
+    init_box: RectQ16,
+    candidates: &'a [SubjectCandidate],
+    work: BackendWork,
+}
+
 #[derive(Clone, Copy)]
 struct MatchPredCtx {
     pred_box: RectQ16,
     pred_head: Option<RectQ16>,
     pred_person: Option<RectQ16>,
     was_coasting: bool,
+}
+
+struct SpotStepCtx {
+    pred_box: RectQ16,
+    shift: (i32, i32),
+    dt_us: u64,
+    work: BackendWork,
 }
 
 struct CoastStep<'a> {
@@ -108,7 +125,21 @@ pub struct SubjectTracker {
     track_id: u32,
     next_track_id: u32,
     target_kind: Option<TargetKind>,
-    tap_active: bool,
+    /// Three-regime user touch-AF ownership (`None` in auto mode; never cleared by whip-pan or
+    /// temporary occlusion — only explicit `clear_tap()`, `reset()`, or a new `select_tap*()`).
+    tap_regime: TapRegime,
+    /// Immutable `[width_q16, height_q16]` locked at tap selection for `LandmarkTap` & `SpotTap`.
+    tap_fixed_size_q16: [u16; 2],
+    /// Immutable reference template captured at tap selection (`A3` drift clamp; never EMA-mutated).
+    tap_anchor_template: AppearanceTemplate,
+    /// Immutable aligned `8×8` luma + `4×4` chroma landmark anchor for `LandmarkTap`.
+    tap_anchor_patch: LandmarkPatch8,
+    /// Immutable caller-basis `Q7` re-ID anchor for `SemanticTap` (when provided).
+    tap_anchor_ext_embed_q7: Option<[i8; EMBED_DIM]>,
+    /// Immutable upper-torso YCbCr cue distinguishing same-skin-tone people in `SemanticTap`.
+    tap_anchor_torso_ycbcr: Option<[i8; 3]>,
+    /// Latest correlation peak uniqueness (`Q8 0..=255`) modulating non-semantic Kalman damping.
+    last_uniqueness_q8: u8,
     kalman: KalmanBox2D,
     whip_pan: WhipPanDetector,
     target_box: RectQ16,
@@ -161,7 +192,13 @@ impl SubjectTracker {
             track_id: 0,
             next_track_id: 1,
             target_kind: None,
-            tap_active: false,
+            tap_regime: TapRegime::None,
+            tap_fixed_size_q16: [0, 0],
+            tap_anchor_template: AppearanceTemplate::EMPTY,
+            tap_anchor_patch: LandmarkPatch8::EMPTY,
+            tap_anchor_ext_embed_q7: None,
+            tap_anchor_torso_ycbcr: None,
+            last_uniqueness_q8: 0,
             kalman: KalmanBox2D::new(),
             whip_pan: WhipPanDetector::new(),
             target_box: RectQ16::EMPTY,
@@ -212,13 +249,37 @@ impl SubjectTracker {
         self.target_kind
     }
 
+    /// Active touch/box-AF tracking regime ([`TapRegime::None`] in automatic acquisition mode).
+    #[inline]
+    pub const fn tap_regime(&self) -> TapRegime {
+        self.tap_regime
+    }
+
+    /// `true` while user tap ownership holds (preserved across occlusion & whip-pan until [`Self::clear_tap`]).
+    #[inline]
+    pub const fn is_tap_active(&self) -> bool {
+        self.tap_regime.is_active()
+    }
+
+    /// Immutable reference appearance template captured at [`Self::select_tap`] (never mutated by
+    /// online EMA; `None` when not holding an active tap track).
+    #[inline]
+    pub const fn tap_anchor_template(&self) -> Option<&AppearanceTemplate> {
+        if self.tap_regime.is_active() && self.tap_anchor_template.valid {
+            Some(&self.tap_anchor_template)
+        } else {
+            None
+        }
+    }
+
     /// Read-only view of the active subject appearance template (invariant during occlusion).
     #[inline]
     pub const fn appearance_template(&self) -> &AppearanceTemplate {
         &self.template
     }
 
-    /// Resident SRAM of the `SubjectTracker` state struct itself (excluding backend).
+    /// Resident SRAM of the `SubjectTracker` state struct itself (`1,520` B, zero heap,
+    /// architecture-invariant across `x86_64`, `armv7`, `thumbv7em`, and `wasm32`; excludes backend).
     #[inline]
     pub const fn state_sram_bytes() -> u32 {
         core::mem::size_of::<Self>() as u32
@@ -227,16 +288,16 @@ impl SubjectTracker {
     /// Resets active track state back to [`TrackState::Searching`] while preserving the
     /// monotonic `track_id` counter so new tracks never reuse a retired ID.
     pub fn reset(&mut self) {
+        self.tap_regime = TapRegime::None;
         self.drop_active_track(TrackState::Searching);
-        self.tap_active = false;
         self.whip_pan.reset();
     }
 
-    /// Cancels an active user tap/box generic-object lock and returns to automatic
-    /// `Eye -> Face -> Head -> Person` acquisition.
+    /// Cancels active user touch/box-AF ownership (`SemanticTap`, `LandmarkTap`, or `SpotTap`) and
+    /// returns cleanly to automatic `Eye -> Face -> Head -> Person` acquisition.
     pub fn clear_tap(&mut self) {
-        if self.tap_active {
-            self.tap_active = false;
+        if self.tap_regime.is_active() {
+            self.tap_regime = TapRegime::None;
             self.drop_active_track(TrackState::Searching);
         }
     }
@@ -278,9 +339,16 @@ impl SubjectTracker {
         true
     }
 
-    /// Initializes sticky generic-object tracking on a user touch-AF point or half-press AF box,
-    /// building a zero-heap multi-channel color + oriented-gradient + depth-continuity template
-    /// and dual subject/obstacle mask immediately.
+    /// Initializes three-regime touch/box-AF tracking on a user tap point or half-press AF box:
+    /// - [`TapRegime::SemanticTap`] when `tap` hits or tightly overlaps a verified
+    ///   `Eye`/`Face`/`Head`/`Person` detection (retaining full semantic class, re-ID, and
+    ///   [`SizeDistancePrior`] under strict user-tap ownership);
+    /// - [`TapRegime::LandmarkTap`] when the tapped patch passes both the 2D Shi-Tomasi `λ_min`
+    ///   corner gate and the spatial self-autocorrelation `PSR` uniqueness gate (tracking with
+    ///   fixed box size and immutable `tap_anchor_template` drift clamp);
+    /// - [`TapRegime::SpotTap`] when the tapped patch is flat, smooth sky, a 1D edge, a narrow
+    ///   fence gap, or a periodic repeating pattern (pinning at the tapped world ray with pure
+    ///   [`GyroSample`] rotational compensation and zero drift/scale breathing).
     pub fn select_tap<B: MaskTrackBackend>(
         &mut self,
         frame: &FrameView<'_>,
@@ -289,58 +357,197 @@ impl SubjectTracker {
         backend: &mut B,
     ) -> Result<TrackerOutput, TrackerError> {
         optics.validate()?;
-        let init_box = match tap {
-            TapRequest::Point {
-                point,
-                initial_side_q16,
-            } => {
-                let side = i32::from(initial_side_q16.max(512));
-                RectQ16::from_center_size_clamped(
-                    i32::from(point.x_q16),
-                    i32::from(point.y_q16),
-                    side,
-                    side,
-                    4,
-                )
-            }
-            TapRequest::Box(rect) => {
-                if !rect.is_valid() {
-                    return Err(TrackerError::InvalidRect(
-                        "tap box requires x0 < x1, y0 < y1",
-                    ));
-                }
-                rect
-            }
-        };
+        let init_box = resolve_tap_init_box(tap)?;
+        let mut cands = [SubjectCandidate::EMPTY; MAX_CANDIDATES];
+        let (n_raw, det_work) =
+            backend.detect_candidates_for_tap(frame, Some(init_box), &mut cands)?;
+        let n = n_raw.min(MAX_CANDIDATES);
+        link_candidate_hierarchy(&mut cands[..n]);
+        self.init_tap_track(
+            frame,
+            TapInitCtx {
+                tap,
+                init_box,
+                candidates: &cands[..n],
+                work: det_work,
+            },
+            optics,
+            backend,
+        )
+    }
 
+    /// Initializes three-regime touch/box-AF tracking using caller-supplied detections (e.g.
+    /// async `PersonHead-Nano` or external multi-class detector outputs) without re-invoking
+    /// [`MaskTrackBackend::detect_candidates_for_tap`].
+    pub fn select_tap_with_candidates<B: MaskTrackBackend>(
+        &mut self,
+        frame: &FrameView<'_>,
+        tap: TapRequest,
+        candidates: &[SubjectCandidate],
+        optics: &TrackerOptics,
+        backend: &mut B,
+    ) -> Result<TrackerOutput, TrackerError> {
+        optics.validate()?;
+        let init_box = resolve_tap_init_box(tap)?;
+        let mut buf = [SubjectCandidate::EMPTY; MAX_CANDIDATES];
+        let mut n = 0usize;
+        for &c in candidates {
+            if n >= MAX_CANDIDATES {
+                break;
+            }
+            if c.bbox.is_valid() && c.score_q16 > 0 {
+                buf[n] = c;
+                n += 1;
+            }
+        }
+        link_candidate_hierarchy(&mut buf[..n]);
+        self.init_tap_track(
+            frame,
+            TapInitCtx {
+                tap,
+                init_box,
+                candidates: &buf[..n],
+                work: BackendWork::default(),
+            },
+            optics,
+            backend,
+        )
+    }
+
+    fn init_tap_track<B: MaskTrackBackend>(
+        &mut self,
+        frame: &FrameView<'_>,
+        ctx: TapInitCtx<'_>,
+        optics: &TrackerOptics,
+        backend: &mut B,
+    ) -> Result<TrackerOutput, TrackerError> {
+        let TapInitCtx {
+            tap,
+            init_box,
+            candidates,
+            mut work,
+        } = ctx;
         self.whip_pan.reset();
+
+        // Regime 1 (`SemanticTap`): tap hits or tightly overlaps a verified human subject part.
+        let mut expanded = [ExpandedTarget::EMPTY; MAX_EXPANDED];
+        let n_exp = expand_candidates_for_tap(candidates, &mut expanded);
+        if let Some(sem_hit) = select_semantic_tap_target(tap, &expanded[..n_exp]) {
+            let mut mask_out = MaskEmbedOutput::EMPTY;
+            let mw = backend.extract_mask_and_embed(
+                frame,
+                sem_hit.mask_roi(),
+                sem_hit.kind,
+                None,
+                &mut mask_out,
+            )?;
+            work = work.add(mw);
+
+            let tap_pt = match tap {
+                TapRequest::Point { point, .. } => Some(point),
+                TapRequest::Box(_) => None,
+            };
+            let promoted = maybe_promote_tap_to_eye(sem_hit, &mask_out, tap_pt);
+            let parent_tpl = if matches!(promoted.kind, TargetKind::Eye(_)) {
+                if let Some(hb) = promoted.head_or_face_box {
+                    if promoted.kind != sem_hit.kind {
+                        let parent = mask_out.template;
+                        let ew = backend.extract_mask_and_embed(
+                            frame,
+                            promoted.mask_roi(),
+                            promoted.kind,
+                            None,
+                            &mut mask_out,
+                        )?;
+                        work = work.add(ew);
+                        Some(parent)
+                    } else {
+                        let mut p_out = MaskEmbedOutput::EMPTY;
+                        let pw = backend.extract_mask_and_embed(
+                            frame,
+                            hb,
+                            TargetKind::Face,
+                            None,
+                            &mut p_out,
+                        )?;
+                        work = work.add(pw);
+                        Some(p_out.template)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            self.tap_regime = TapRegime::SemanticTap;
+            self.start_new_track(&promoted, &mask_out, parent_tpl, optics);
+            self.tap_fixed_size_q16 = [0, 0];
+            self.tap_anchor_template = parent_tpl.filter(|t| t.valid).unwrap_or(mask_out.template);
+            self.tap_anchor_patch = LandmarkPatch8::EMPTY;
+            self.tap_anchor_ext_embed_q7 = self.external_embed_q7;
+            self.tap_anchor_torso_ycbcr = promoted
+                .person_box
+                .and_then(|pb| sample_torso_signature(frame, promoted.identity_box(), pb));
+            self.last_uniqueness_q8 = 255;
+
+            let cz_cyc = self.refresh_cross_zone(frame, optics);
+            work.cycles_est = work
+                .cycles_est
+                .saturating_add(CYC_ASSOC_AND_FILTER + cz_cyc);
+            return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
+        }
+
+        // Non-semantic tap: extract initial mask/template and classify `LandmarkTap` vs `SpotTap`.
         let mut mask_out = MaskEmbedOutput::EMPTY;
-        let mut work = backend.extract_mask_and_embed(
+        let mw = backend.extract_mask_and_embed(
             frame,
             init_box,
             TargetKind::GenericTap,
             None,
             &mut mask_out,
         )?;
+        work = work.add(mw);
 
-        // For point taps, tighten the box onto the segmented object when cleanly bounded.
+        let is_point_tap = matches!(tap, TapRequest::Point { .. });
+        let (mut landmark_opt, mut uniq_q8, gate_cyc) =
+            assess_tap_landmark(frame, init_box, &mask_out.mask, is_point_tap);
+        work.cycles_est = work.cycles_est.saturating_add(gate_cyc);
+
+        // Only tighten point taps in `LandmarkTap` when a cleanly bounded interior object stands
+        // out strongly from background and remains uniquely 2D-trackable (`SpotTap` preserves the
+        // exact requested tap box with zero frame-0 shrinkage).
         let mut locked_box = init_box;
-        if let TapRequest::Point { point, .. } = tap {
-            if let Some(tb) = mask_out.tight_box {
-                if tb.contains_point(point)
-                    && tb.width_q16() >= 256
-                    && tb.height_q16() >= 256
-                    && tb.area_u64() * 10 < init_box.area_u64() * 9
-                {
-                    locked_box = tb;
-                    let w2 = backend.extract_mask_and_embed(
-                        frame,
-                        locked_box,
-                        TargetKind::GenericTap,
-                        None,
-                        &mut mask_out,
-                    )?;
-                    work = work.add(w2);
+        if let (TapRequest::Point { point, .. }, true) = (tap, landmark_opt.is_some()) {
+            if mask_out.template.depth_continuity_q8 >= 164 {
+                if let Some(tb) = mask_out.tight_box {
+                    let tb_area = tb.area_u64();
+                    let init_area = init_box.area_u64();
+                    if tb.contains_point(point)
+                        && tb.width_q16() >= 512
+                        && tb.height_q16() >= 512
+                        && tb_area * 4 >= init_area
+                        && tb_area * 20 < init_area * 17
+                    {
+                        let mut tight_mask = MaskEmbedOutput::EMPTY;
+                        let w2 = backend.extract_mask_and_embed(
+                            frame,
+                            tb,
+                            TargetKind::GenericTap,
+                            None,
+                            &mut tight_mask,
+                        )?;
+                        work = work.add(w2);
+                        let (tight_lm, tight_u, gc2) =
+                            assess_tap_landmark(frame, tb, &tight_mask.mask, false);
+                        work.cycles_est = work.cycles_est.saturating_add(gc2);
+                        if tight_lm.is_some() {
+                            locked_box = tb;
+                            mask_out = tight_mask;
+                            landmark_opt = tight_lm;
+                            uniq_q8 = tight_u;
+                        }
+                    }
                 }
             }
         }
@@ -362,8 +569,30 @@ impl SubjectTracker {
             right_eye: None,
             embed_q7: None,
         };
-        self.tap_active = true;
-        self.start_new_track(&target, &mask_out, None, optics);
+
+        let fixed = [
+            locked_box.width_q16().max(2),
+            locked_box.height_q16().max(2),
+        ];
+        if let Some(anchor_patch) = landmark_opt {
+            self.tap_regime = TapRegime::LandmarkTap;
+            self.start_new_track(&target, &mask_out, None, optics);
+            self.tap_fixed_size_q16 = fixed;
+            self.tap_anchor_template = mask_out.template;
+            self.tap_anchor_patch = anchor_patch;
+            self.tap_anchor_ext_embed_q7 = None;
+            self.tap_anchor_torso_ycbcr = None;
+            self.last_uniqueness_q8 = uniq_q8;
+        } else {
+            self.tap_regime = TapRegime::SpotTap;
+            self.start_new_track(&target, &mask_out, None, optics);
+            self.tap_fixed_size_q16 = fixed;
+            self.tap_anchor_template = mask_out.template;
+            self.tap_anchor_patch = LandmarkPatch8::EMPTY;
+            self.tap_anchor_ext_embed_q7 = None;
+            self.tap_anchor_torso_ycbcr = None;
+            self.last_uniqueness_q8 = 0;
+        }
 
         let cz_cyc = self.refresh_cross_zone(frame, optics);
         work.cycles_est = work
@@ -395,9 +624,14 @@ impl SubjectTracker {
 
         let mut work = BackendWork::default();
         let mut cands = [SubjectCandidate::EMPTY; MAX_CANDIDATES];
-        let n_cands = if self.tap_active {
-            0
-        } else {
+        let run_detector = match self.tap_regime {
+            TapRegime::None => true,
+            // Active `SemanticTap` runs detector purely to re-ID the user-selected subject; once
+            // `Lost` (e.g. post-whip-pan), never runs detector until `clear_tap()`/`select_tap()`.
+            TapRegime::SemanticTap => self.state.has_active_track(),
+            TapRegime::LandmarkTap | TapRegime::SpotTap => false,
+        };
+        let n_cands = if run_detector {
             let hint = if self.state.has_active_track() {
                 Some(self.target_box)
             } else {
@@ -406,6 +640,8 @@ impl SubjectTracker {
             let (n, w) = backend.detect_candidates(frame, hint, &mut cands)?;
             work = work.add(w);
             n.min(MAX_CANDIDATES)
+        } else {
+            0
         };
 
         self.run_full_update(frame, &cands[..n_cands], optics, gyro, backend, work)
@@ -475,9 +711,17 @@ impl SubjectTracker {
     }
 
     fn drop_active_track(&mut self, new_state: TrackState) {
+        // NOTE: Intentionally preserves `self.tap_regime` so whip-pans and coast timeouts NEVER
+        // release user tap ownership or permit auto-detect to hijack onto an un-tapped face/person.
         self.state = new_state;
         self.track_id = 0;
         self.target_kind = None;
+        self.tap_fixed_size_q16 = [0, 0];
+        self.tap_anchor_template = AppearanceTemplate::EMPTY;
+        self.tap_anchor_patch = LandmarkPatch8::EMPTY;
+        self.tap_anchor_ext_embed_q7 = None;
+        self.tap_anchor_torso_ycbcr = None;
+        self.last_uniqueness_q8 = 0;
         self.kalman.reset();
         self.target_box = RectQ16::EMPTY;
         self.anchor = PointQ16::CENTER;
@@ -506,12 +750,16 @@ impl SubjectTracker {
     }
 
     fn handle_whip_pan(&mut self, optics: &TrackerOptics, backend_sram: u32) -> TrackerOutput {
-        let next = if self.state.has_active_track() || self.state == TrackState::Lost {
+        let next = if self.state.has_active_track()
+            || self.state == TrackState::Lost
+            || self.tap_regime.is_active()
+        {
             TrackState::Lost
         } else {
             TrackState::Searching
         };
-        self.tap_active = false;
+        // Strict user-tap ownership (`A4`): keep `self.tap_regime` active across whip-pans so
+        // only an explicit `clear_tap()`, `reset()`, or new `select_tap*()` returns to auto-AF.
         self.drop_active_track(next);
         self.build_output(
             optics,
@@ -525,12 +773,46 @@ impl SubjectTracker {
         )
     }
 
+    #[inline]
+    fn predict_track_step(
+        &mut self,
+        optics: &TrackerOptics,
+        gyro: GyroSample,
+        coasting: bool,
+    ) -> super::kalman::KalmanPrediction {
+        match self.tap_regime {
+            TapRegime::SpotTap => {
+                self.kalman
+                    .predict_spot_pinned(optics, gyro, self.tap_fixed_size_q16)
+            }
+            TapRegime::LandmarkTap => {
+                self.kalman
+                    .predict_landmark(optics, gyro, coasting, self.tap_fixed_size_q16)
+            }
+            TapRegime::None | TapRegime::SemanticTap => self.kalman.predict(optics, gyro, coasting),
+        }
+    }
+
     fn should_run_detection(&self, gyro: GyroSample) -> bool {
         if !self.cfg.event_gated_skip || self.cfg.detect_interval_us == 0 {
             return true;
         }
-        self.since_detect_us.saturating_add(u64::from(gyro.dt_us))
-            >= u64::from(self.cfg.detect_interval_us)
+        // `LandmarkTap` bypasses the full-frame detector and runs only a tiny local `8x8` anchored
+        // patch correlation: skip alternating interframes at rest / pure-gyro pan, and wake to
+        // frame-rate updates during active uncompensated visual motion for sub-3-px tracking lag.
+        let interval_us = if self.tap_regime == TapRegime::LandmarkTap {
+            let [vx, vy] = self.kalman.velocity_q16_per_s();
+            if self.kalman.has_pending_motion()
+                || vx.unsigned_abs().saturating_add(vy.unsigned_abs()) >= 1_024
+            {
+                0
+            } else {
+                self.cfg.detect_interval_us.min(33_000)
+            }
+        } else {
+            self.cfg.detect_interval_us
+        };
+        self.since_detect_us.saturating_add(u64::from(gyro.dt_us)) >= u64::from(interval_us)
     }
 
     fn propagate_gyro_step(
@@ -558,7 +840,7 @@ impl SubjectTracker {
 
         let coasting = self.state == TrackState::CoastingOccluded;
         let prev_center = self.target_box.center();
-        let pred = self.kalman.predict(optics, gyro, coasting);
+        let pred = self.predict_track_step(optics, gyro, coasting);
 
         if coasting {
             self.occluded_us = self.occluded_us.saturating_add(dt);
@@ -676,16 +958,19 @@ impl SubjectTracker {
         work.cycles_est = work.cycles_est.saturating_add(CYC_ASSOC_AND_FILTER);
 
         let mut expanded = [ExpandedTarget::EMPTY; MAX_EXPANDED];
-        let n_exp = if self.tap_active {
+        let n_exp = if self.tap_regime.is_non_semantic()
+            || (self.tap_regime == TapRegime::SemanticTap && !self.state.has_active_track())
+        {
             0
         } else {
             expand_candidates(candidates, &mut expanded)
         };
 
-        // Branch 1: No currently held track -> attempt hierarchical acquisition.
+        // Branch 1: No currently held track -> attempt hierarchical acquisition (auto mode ONLY).
         if !self.state.has_active_track() {
-            if self.tap_active {
-                // Lost tap target waits for caller `select_tap` or `clear_tap` (never snaps elsewhere).
+            if self.tap_regime.is_active() {
+                // Lost/whip-panned user tap NEVER snaps to another target; waits strictly for
+                // explicit `clear_tap()`, `reset()`, or a new `select_tap*()`.
                 return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
             }
             if let Some(best) = select_initial_target(&expanded[..n_exp]) {
@@ -743,15 +1028,16 @@ impl SubjectTracker {
         // Branch 2: Active track (`Locked`, `Reframed`, or `CoastingOccluded`).
         let was_coasting = self.state == TrackState::CoastingOccluded;
         let prev_center = self.target_box.center();
-        let pred = self.kalman.predict(optics, gyro, was_coasting);
+        let pred = self.predict_track_step(optics, gyro, was_coasting);
         let pred_box = pred.bbox;
         let pdx = i32::from(pred_box.center().x_q16) - i32::from(prev_center.x_q16);
         let pdy = i32::from(pred_box.center().y_q16) - i32::from(prev_center.y_q16);
         let pred_head = self.head_or_face_box.map(|b| translate_rect(b, pdx, pdy));
         let pred_person = self.person_box.map(|b| translate_rect(b, pdx, pdy));
 
-        // 2a. Try matching against expanded detector candidates (when not in `GenericTap` mode).
-        if !self.tap_active && n_exp > 0 {
+        // 2a. Match against detector candidates in auto mode AND `SemanticTap` (re-ID restricted
+        //     strictly to the user-tapped person — distractors never hijack!).
+        if !self.tap_regime.is_non_semantic() && n_exp > 0 {
             let mctx = MatchPredCtx {
                 pred_box,
                 pred_head,
@@ -762,6 +1048,7 @@ impl SubjectTracker {
                 self.match_active_candidate(frame, &expanded[..n_exp], &mctx, backend, &mut work)?;
 
             if let Some(m) = match_res {
+                self.last_uniqueness_q8 = 255;
                 self.apply_verified_match(
                     &m.target,
                     &m.mask_out,
@@ -801,7 +1088,7 @@ impl SubjectTracker {
             return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
         }
 
-        // 2b. Template-driven tracking (`GenericTap` or brief detector dropout with visible pixels).
+        // 2b. Exit-frame handling for `SpotTap`, `LandmarkTap`, and zero-candidate fallback.
         if pred.exited_frame {
             self.enter_or_continue_coast(
                 &CoastStep {
@@ -816,10 +1103,53 @@ impl SubjectTracker {
             return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
         }
 
+        // 2c. Regime 3 (`SpotTap`): pinned dead-still on the tapped world ray with pure
+        //     `GyroSample` rotational compensation, zero visual translation/velocity, fixed box
+        //     size, immutable `tap_anchor_template`, and refreshed dual subject/obstacle mask.
+        if self.tap_regime == TapRegime::SpotTap {
+            return self.update_spot_tap(
+                frame,
+                SpotStepCtx {
+                    pred_box,
+                    shift: (pdx, pdy),
+                    dt_us,
+                    work,
+                },
+                optics,
+                backend,
+            );
+        }
+
+        // 2d. Regime 2 (`LandmarkTap`) or brief detector dropout with visible pixels.
         let active_kind = self.target_kind.unwrap_or(TargetKind::GenericTap);
-        let (refined, rw) = backend.refine_roi(frame, pred_box, &self.template)?;
-        work = work.add(rw);
-        let probe_box = refined.map_or(pred_box, |(r, _)| r);
+        let is_landmark_tap = self.tap_regime == TapRegime::LandmarkTap;
+        let is_semantic_tap = self.tap_regime == TapRegime::SemanticTap;
+        let (probe_box, refine_uniq_q8, anchor_patch_ok) =
+            if is_landmark_tap && self.tap_anchor_patch.valid {
+                let (lr, rw) = refine_landmark_anchored(
+                    frame,
+                    pred_box,
+                    self.tap_fixed_size_q16,
+                    &self.tap_anchor_patch,
+                    &self.template,
+                );
+                work = work.add(rw);
+                // Enforce full ZNCC + SAD anchor floor on every translation (`lr.moved`), and
+                // SAD anchor floor (plus template cosine/color/occlusion gates below) when
+                // stationary so lens defocus-to-sharp transitions and dim high-ISO shot noise
+                // never trigger spurious `CoastingOccluded`.
+                let ok = lr.anchor_sad_q4 <= 672 && (!lr.moved || lr.anchor_zncc_q15 >= 11_500);
+                (lr.bbox, lr.uniqueness_q8, ok)
+            } else if is_semantic_tap {
+                // During a 1-frame detector miss on `SemanticTap`, check unshifted `pred_box`
+                // directly without free-running classical patch walk (never slides off person).
+                (pred_box, 0, true)
+            } else {
+                let (refined, rw) = backend.refine_roi(frame, pred_box, &self.template)?;
+                work = work.add(rw);
+                let rb = refined.map_or(pred_box, |(r, _)| r);
+                (rb, 96, true)
+            };
 
         let mut mask_out = MaskEmbedOutput::EMPTY;
         let mw = backend.extract_mask_and_embed(
@@ -832,7 +1162,6 @@ impl SubjectTracker {
         work = work.add(mw);
 
         let mut sim_q15 = self.template.cosine_sim_q15(&mask_out.template.embed_q7);
-        // Also evaluate at the exact unshifted `pred_box` when a partial occluder pulled `refine_roi`.
         let mut chosen_box = probe_box;
         let sim_thr = if was_coasting {
             self.cfg.reacquire_sim_thr_q15
@@ -845,13 +1174,15 @@ impl SubjectTracker {
             self.cfg.occlusion_cell_frac_q8
         };
 
-        // Check if foreground occluder actually covers `pred_box` (prevent `refine_roi` from
-        // side-stepping off an occluded stationary target onto background, while still following
-        // genuine target motion where `probe_box` matches `self.template` cleanly!).
-        let valid_match = mask_out.template.valid
+        // Check both working `self.template` AND immutable `self.tap_anchor_template` (`A3`) so
+        // online EMA can never let a tapped landmark migrate across surfaces or depth edges.
+        let valid_match = anchor_patch_ok
+            && mask_out.template.valid
             && sim_q15 >= sim_thr
             && mask_out.occluded_frac_q8 < occ_limit
-            && self.patch_color_consistent(&mask_out.template, was_coasting);
+            && self.patch_color_consistent(&mask_out.template, was_coasting)
+            && (!is_landmark_tap
+                || self.matches_tap_anchor(&mask_out.template, sim_thr, was_coasting));
 
         if !valid_match && probe_box != pred_box {
             let mut pred_mask = MaskEmbedOutput::EMPTY;
@@ -868,6 +1199,8 @@ impl SubjectTracker {
                 && psim >= sim_thr
                 && pred_mask.occluded_frac_q8 < occ_limit
                 && self.patch_color_consistent(&pred_mask.template, was_coasting)
+                && (!is_landmark_tap
+                    || self.matches_tap_anchor(&pred_mask.template, sim_thr, was_coasting))
             {
                 chosen_box = pred_box;
                 mask_out = pred_mask;
@@ -899,7 +1232,12 @@ impl SubjectTracker {
             return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
         }
 
-        // Verified unoccluded template match!
+        // Verified unoccluded template/landmark match!
+        self.last_uniqueness_q8 = if chosen_box == pred_box && !was_coasting {
+            refine_uniq_q8.min(192)
+        } else {
+            refine_uniq_q8
+        };
         let rdx = i32::from(chosen_box.center().x_q16) - i32::from(prev_center.x_q16);
         let rdy = i32::from(chosen_box.center().y_q16) - i32::from(prev_center.y_q16);
         let conf_q16 = (((i32::from(sim_q15).max(0) as u32) * 2).min(Q16_ONE) as u16).max(24_576);
@@ -916,12 +1254,122 @@ impl SubjectTracker {
             right_eye: mask_out
                 .right_eye
                 .or_else(|| self.right_eye.map(|e| translate_eye(e, rdx, rdy))),
-            embed_q7: Some(mask_out.template.embed_q7),
+            embed_q7: if self.external_embed_q7.is_some() {
+                None
+            } else {
+                Some(mask_out.template.embed_q7)
+            },
         };
         self.apply_verified_match(&target, &mask_out, sim_q15, None, meas_dt_us, optics);
         let cz_cyc = self.refresh_cross_zone(frame, optics);
         work.cycles_est = work.cycles_est.saturating_add(cz_cyc);
         Ok(self.build_output(optics, false, true, work, backend.sram_bytes()))
+    }
+
+    /// Updates a pinned [`TapRegime::SpotTap`] track: zero visual translation search, zero world
+    /// velocity, exact locked box dimensions, immutable `tap_anchor_template`, live dual
+    /// subject/obstacle mask refresh, and genuine foreground-occluder coasting.
+    fn update_spot_tap<B: MaskTrackBackend>(
+        &mut self,
+        frame: &FrameView<'_>,
+        ctx: SpotStepCtx,
+        optics: &TrackerOptics,
+        backend: &mut B,
+    ) -> Result<TrackerOutput, TrackerError> {
+        let SpotStepCtx {
+            pred_box,
+            shift,
+            dt_us,
+            mut work,
+        } = ctx;
+        let was_coasting = self.state == TrackState::CoastingOccluded;
+        let ref_tpl = if self.tap_anchor_template.valid {
+            self.tap_anchor_template
+        } else {
+            self.template
+        };
+        let mut mask_out = MaskEmbedOutput::EMPTY;
+        let mw = backend.extract_mask_and_embed(
+            frame,
+            pred_box,
+            TargetKind::GenericTap,
+            if ref_tpl.valid { Some(&ref_tpl) } else { None },
+            &mut mask_out,
+        )?;
+        work = work.add(mw);
+
+        let sim_q15 = if ref_tpl.valid {
+            ref_tpl.cosine_sim_q15(&mask_out.template.embed_q7)
+        } else {
+            Q15_MAX
+        };
+        let occ_limit = if was_coasting {
+            self.cfg.occlusion_cell_frac_q8.saturating_sub(12).max(48)
+        } else {
+            self.cfg.occlusion_cell_frac_q8.max(128)
+        };
+        // Trigger coasting only on a strong, genuine contrasting occluder (e.g. passing pole),
+        // never on photon shot noise, dim read noise, fence gaps, or periodic-window micro-gyro.
+        let severely_occluded = ref_tpl.valid
+            && mask_out.occluded_frac_q8 >= occ_limit
+            && !template_color_compatible(&ref_tpl, &mask_out.template, false);
+        if severely_occluded {
+            self.enter_or_continue_coast(
+                &CoastStep {
+                    pred_box,
+                    shift,
+                    dt_us,
+                    obs_mask: &mask_out.mask,
+                    obs_sim_q15: sim_q15,
+                },
+                optics,
+            );
+            return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
+        }
+
+        self.kalman.set_velocity_q16_per_s([0, 0]);
+        self.target_box = pred_box;
+        self.anchor = anchor_from_rel(pred_box, self.anchor_rel_q15);
+        self.locked_scale_q16 = pred_box.area_u64().isqrt().max(1) as u16;
+        self.appearance_sim_q15 = sim_q15.max(0);
+        self.confidence_q16 =
+            (42_000u32 + u32::from(ref_tpl.depth_continuity_q8) * 80).min(62_000) as u16;
+        self.occluded_us = 0;
+        self.since_meas_us = 0;
+        self.last_uniqueness_q8 = 0;
+        // Keep `self.template` pinned to immutable `self.tap_anchor_template` (0 noise walk).
+        if self.tap_anchor_template.valid {
+            self.template = self.tap_anchor_template;
+        }
+        if let Some(pa) = self.phase_anchor.as_mut() {
+            pa.age_frames = pa.age_frames.saturating_add(1);
+        }
+        self.last_mask = mask_out.mask;
+        self.state = TrackState::Locked;
+        self.update_pdaf_and_reframe_state(optics);
+        self.last_size_prior = self.compute_size_prior(optics);
+
+        let cz_cyc = self.refresh_cross_zone(frame, optics);
+        work.cycles_est = work.cycles_est.saturating_add(cz_cyc);
+        Ok(self.build_output(optics, false, true, work, backend.sram_bytes()))
+    }
+
+    /// Checks immutable `tap_anchor_template` agreement (`A3` drift clamp).
+    fn matches_tap_anchor(
+        &self,
+        obs: &AppearanceTemplate,
+        sim_thr: i16,
+        strict_color: bool,
+    ) -> bool {
+        if !self.tap_anchor_template.valid {
+            return true;
+        }
+        if !obs.valid {
+            return false;
+        }
+        let anchor_thr = sim_thr.saturating_sub(2_000).max(sim_thr.min(10_500));
+        self.tap_anchor_template.cosine_sim_q15(&obs.embed_q7) >= anchor_thr
+            && template_color_compatible(&self.tap_anchor_template, obs, strict_color)
     }
 
     fn match_active_candidate<B: MaskTrackBackend>(
@@ -939,18 +1387,37 @@ impl SubjectTracker {
             was_coasting,
         } = *ctx;
         let locked_kind = self.target_kind.unwrap_or(TargetKind::Person);
+        let is_semantic_tap = self.tap_regime == TapRegime::SemanticTap;
         let pred_id_box = pred_head.unwrap_or(pred_box);
         let pred_id_c = pred_id_box.center();
         let ref_span = u32::from(pred_id_box.width_q16().max(pred_id_box.height_q16())).max(2_048);
-        // Expand spatial gate slightly during occlusion coast to accommodate motion uncertainty.
-        let coast_bonus = if was_coasting {
-            ((self.occluded_us / 1_000) as u32 * 18).min(12_000)
+        // Expand spatial gate slightly during occlusion coast to accommodate motion uncertainty;
+        // keep `SemanticTap` tightly gated around the tapped person's predicted trajectory so a
+        // nearby higher-confidence distractor face can never steal the lock during brief occlusion.
+        let max_dist = if is_semantic_tap {
+            let coast_bonus = if was_coasting {
+                ((self.occluded_us / 1_000) as u32 * 8).min(3_200)
+            } else {
+                0
+            };
+            (ref_span * 19 / 20 + self.kalman.pos_uncertainty_q16() + coast_bonus)
+                .clamp(4_096, 22_000)
         } else {
-            0
+            let coast_bonus = if was_coasting {
+                ((self.occluded_us / 1_000) as u32 * 18).min(12_000)
+            } else {
+                0
+            };
+            (ref_span * 7 / 4 + self.kalman.pos_uncertainty_q16() * 2 + coast_bonus)
+                .clamp(6_553, Q16_ONE)
         };
-        let max_dist = (ref_span * 7 / 4 + self.kalman.pos_uncertainty_q16() * 2 + coast_bonus)
-            .clamp(6_553, Q16_ONE);
         let max_dist_sq = u64::from(max_dist) * u64::from(max_dist);
+        let eye_dist_sq = if is_semantic_tap {
+            let ed = (ref_span * 3 / 4).max(3_072);
+            u64::from(ed) * u64::from(ed)
+        } else {
+            max_dist_sq
+        };
 
         // Apply sticky left/right eye hysteresis before scoring candidates.
         let mut preferred_eye: Option<EyeSide> = match locked_kind {
@@ -959,8 +1426,8 @@ impl SubjectTracker {
         };
         if let Some(cur_side) = preferred_eye {
             let other_side = cur_side.other();
-            let cur_e = find_same_face_eye(expanded, cur_side, pred_id_box, max_dist_sq);
-            let oth_e = find_same_face_eye(expanded, other_side, pred_id_box, max_dist_sq);
+            let cur_e = find_same_face_eye(expanded, cur_side, pred_id_box, eye_dist_sq);
+            let oth_e = find_same_face_eye(expanded, other_side, pred_id_box, eye_dist_sq);
             match (cur_e, oth_e) {
                 (Some(ce), Some(oe)) => {
                     let cr = eye_prominence_q16(&ce);
@@ -1036,13 +1503,26 @@ impl SubjectTracker {
                 (Some(ref_ext), Some(e)) => i64::from(cosine_similarity_q7_q15(ref_ext, e)) / 2,
                 _ => 0,
             };
-            let pre = tier_bonus
-                + same_kind_bonus
-                + i64::from(iou_id) / 2
-                + i64::from(iou_body) / 4
-                + i64::from(cand.score_q16) / 4
-                + emb_bonus
-                - dist_pen;
+            let pre = if is_semantic_tap {
+                // Prioritize trajectory continuity & re-ID over raw detector confidence so a
+                // higher-scoring neighboring distractor never steals an active user `SemanticTap`.
+                let d_pen = ((d2.isqrt() as i64) * 32_000) / i64::from(max_dist.max(1));
+                tier_bonus
+                    + same_kind_bonus
+                    + i64::from(iou_id)
+                    + i64::from(iou_body) / 2
+                    + i64::from(cand.score_q16) / 16
+                    + emb_bonus
+                    - d_pen
+            } else {
+                tier_bonus
+                    + same_kind_bonus
+                    + i64::from(iou_id) / 2
+                    + i64::from(iou_body) / 4
+                    + i64::from(cand.score_q16) / 4
+                    + emb_bonus
+                    - dist_pen
+            };
 
             for slot in 0..3 {
                 if pre > top_pre[slot] {
@@ -1180,7 +1660,43 @@ impl SubjectTracker {
                 (s, mask_out.occluded_frac_q8, cok)
             };
 
-            if sim_q15 >= sim_thr && occ_q8 < occ_limit && color_ok {
+            // For `SemanticTap`, also enforce immutable initial-tap identity (`tap_anchor_*` and
+            // torso signature) so a crossing higher-confidence distractor never steals ownership.
+            let semantic_anchor_ok = if is_semantic_tap {
+                let ext_ok = match (&self.tap_anchor_ext_embed_q7, &cand_ext) {
+                    (Some(anc_ext), Some(ext_emb)) => {
+                        let a_thr = sim_thr.saturating_sub(2_500).max(sim_thr.min(10_500));
+                        cosine_similarity_q7_q15(anc_ext, ext_emb) >= a_thr
+                    }
+                    _ => true,
+                };
+                let tpl_ok = if self.tap_anchor_ext_embed_q7.is_some() && cand_ext.is_some() {
+                    true
+                } else if let Some(ref pt) = parent_tpl_out {
+                    self.matches_tap_anchor(pt, sim_thr, was_coasting)
+                } else if !cross_tier
+                    || matches!(
+                        (locked_kind, cand.kind),
+                        (TargetKind::Face, TargetKind::Head) | (TargetKind::Head, TargetKind::Face)
+                    )
+                {
+                    self.matches_tap_anchor(&mask_out.template, sim_thr, was_coasting)
+                } else {
+                    true
+                };
+                let torso_ok = match (self.tap_anchor_torso_ycbcr, cand.person_box) {
+                    (Some(ref_t), Some(pb)) => {
+                        sample_torso_signature(frame, cand.identity_box(), pb)
+                            .is_none_or(|ct| ycbcr_dist(ref_t, ct) <= 52)
+                    }
+                    _ => true,
+                };
+                ext_ok && tpl_ok && torso_ok
+            } else {
+                true
+            };
+
+            if sim_q15 >= sim_thr && occ_q8 < occ_limit && color_ok && semantic_anchor_ok {
                 let mut final_cand = cand;
                 if mask_out.left_eye.is_some() && final_cand.left_eye.is_none() {
                     final_cand.left_eye = mask_out.left_eye;
@@ -1259,6 +1775,7 @@ impl SubjectTracker {
         meas_dt_us: u32,
         optics: &TrackerOptics,
     ) {
+        let prev_center = self.target_box.center();
         let prev_kind = self.target_kind;
         let kind_tier_changed =
             prev_kind.is_some_and(|pk| pk.cascade_tier() != target.kind.cascade_tier());
@@ -1270,6 +1787,22 @@ impl SubjectTracker {
             self.kalman.init(target.bbox);
             self.kalman.set_velocity_q16_per_s(vel);
             self.kalman.accum_gyro_shift_q16 = gyro_acc;
+        } else if self.tap_regime == TapRegime::LandmarkTap {
+            self.kalman.update_non_semantic(
+                target.bbox,
+                target.score_q16,
+                meas_dt_us,
+                self.last_uniqueness_q8,
+                Some(self.tap_fixed_size_q16),
+            );
+        } else if !target.kind.is_human_part() || self.last_uniqueness_q8 < 200 {
+            self.kalman.update_non_semantic(
+                target.bbox,
+                target.score_q16,
+                meas_dt_us,
+                self.last_uniqueness_q8,
+                None,
+            );
         } else {
             self.kalman
                 .update(target.bbox, target.score_q16, meas_dt_us);
@@ -1277,7 +1810,9 @@ impl SubjectTracker {
 
         self.target_kind = Some(target.kind);
         self.target_box = self.kalman.current_box();
-        self.anchor_rel_q15 = compute_anchor_rel(target.bbox, target.anchor);
+        if self.tap_regime != TapRegime::LandmarkTap {
+            self.anchor_rel_q15 = compute_anchor_rel(target.bbox, target.anchor);
+        }
         self.anchor = anchor_from_rel(self.target_box, self.anchor_rel_q15);
         self.head_or_face_box = target.head_or_face_box;
         self.person_box = target.person_box;
@@ -1289,15 +1824,47 @@ impl SubjectTracker {
         self.occluded_us = 0;
         self.since_meas_us = 0;
 
-        // Update appearance template ONLY when cleanly visible (low obstacle contamination).
+        // Update working appearance template ONLY when cleanly visible; for `LandmarkTap`, also
+        // require high fidelity to the immutable `tap_anchor_template` (`A3`) and non-trivial
+        // motion so neither stationary noise nor gradual appearance drift can walk the template.
         let mean_obs = mask_out.mask.mean_obstacle_q8();
         if kind_tier_changed {
             if mask_out.template.valid {
                 self.template = mask_out.template;
             }
+        } else if self.tap_regime == TapRegime::LandmarkTap {
+            let new_c = self.target_box.center();
+            let moved_above_db = new_c.x_q16.abs_diff(prev_center.x_q16) > 128
+                || new_c.y_q16.abs_diff(prev_center.y_q16) > 128;
+            let anchor_tight = !self.tap_anchor_template.valid
+                || (self
+                    .tap_anchor_template
+                    .cosine_sim_q15(&mask_out.template.embed_q7)
+                    >= 24_576
+                    && ycbcr_dist(
+                        self.tap_anchor_template.mean_ycbcr,
+                        mask_out.template.mean_ycbcr,
+                    ) <= 20);
+            if moved_above_db
+                && anchor_tight
+                && mean_obs < 64
+                && mask_out.occluded_frac_q8 < self.cfg.occlusion_cell_frac_q8 / 3
+            {
+                self.template
+                    .update_ema(&mask_out.template, self.cfg.template_ema_q8 / 2);
+            }
         } else if mean_obs < 96 && mask_out.occluded_frac_q8 < self.cfg.occlusion_cell_frac_q8 / 2 {
-            self.template
-                .update_ema(&mask_out.template, self.cfg.template_ema_q8);
+            let allow_sem_ema = self.tap_regime != TapRegime::SemanticTap
+                || !self.tap_anchor_template.valid
+                || matches!(target.kind, TargetKind::Eye(_))
+                || self
+                    .tap_anchor_template
+                    .cosine_sim_q15(&mask_out.template.embed_q7)
+                    >= 18_000;
+            if allow_sem_ema {
+                self.template
+                    .update_ema(&mask_out.template, self.cfg.template_ema_q8);
+            }
         }
         if let Some(pt) = parent_tpl {
             if !self.parent_template.valid {
@@ -1408,9 +1975,14 @@ impl SubjectTracker {
             let obs_mag = ((obs_dx * obs_dx + obs_dy * obs_dy) as u128).isqrt() as u64;
             let thr = u64::from(self.cfg.reframe_shift_thr_q16);
             // Gyro-consistent camera reframe: `dot(gyro_shift, obs_shift) > 0` and both >= thr.
-            let gyro_aligned =
-                gx * obs_dx + gy * obs_dy > 0 && gyro_mag >= thr && obs_mag >= thr * 3 / 4;
-            let left_inner_pdaf = self.ever_in_pdaf && !in_pdaf && obs_mag >= thr / 2;
+            // Non-semantic taps additionally require positive gyro motion to enter `Reframed` when
+            // leaving `pdaf_coverage_rect` so stationary motion never fabricates a camera reframe.
+            let dot = gx * obs_dx + gy * obs_dy;
+            let gyro_aligned = dot > 0 && gyro_mag >= thr && obs_mag >= thr * 3 / 4;
+            let left_inner_pdaf = self.ever_in_pdaf
+                && !in_pdaf
+                && obs_mag >= thr / 2
+                && (!self.tap_regime.is_non_semantic() || (dot > 0 && gyro_mag >= thr / 2));
             self.state = if gyro_aligned || left_inner_pdaf {
                 TrackState::Reframed
             } else {
@@ -1466,6 +2038,7 @@ impl SubjectTracker {
                 anchor: self.anchor,
                 target_box: self.target_box,
                 person_box: self.person_box,
+                tap_regime: self.tap_regime,
                 mask: &self.last_mask,
                 template: &self.template,
                 track_conf_q16: self.confidence_q16,
@@ -1485,11 +2058,25 @@ impl SubjectTracker {
     ) -> TrackerOutput {
         let active = self.state.has_active_track();
         let (reframe_cosine_q15, reframe_depth_ratio_q15, in_pdaf_zone) = if active {
-            let ray = compute_ray_pair(self.lock_anchor, self.anchor, optics);
             let in_p = optics
                 .pdaf_coverage_rect
                 .is_some_and(|r| r.contains_point(self.anchor));
-            (ray.cos_delta_q15, ray.depth_ratio_q15, in_p)
+            // Bound `reframe_cosine` / `reframe_depth_ratio` by actual integrated gyro rotation
+            // (`A2`): on a stationary camera (`accum_gyro_shift == 0`), visual displacement or
+            // lateral subject motion never fabricates a spurious 3D reframe cosine shift, while
+            // genuine gyro-driven focus-and-reframe uses exact pinhole ray trigonometry.
+            let reframe_pt = gyro_bounded_reframe_anchor(
+                self.lock_anchor,
+                self.anchor,
+                self.kalman.accum_gyro_shift_q16,
+            );
+            let (rcos, rratio) = if reframe_pt == self.lock_anchor {
+                (Q15_UNIT, Q15_UNIT)
+            } else {
+                let ray = compute_ray_pair(self.lock_anchor, reframe_pt, optics);
+                (ray.cos_delta_q15, ray.depth_ratio_q15)
+            };
+            (rcos, rratio, in_p)
         } else {
             (Q15_UNIT, Q15_UNIT, false)
         };
@@ -1515,6 +2102,7 @@ impl SubjectTracker {
             state: self.state,
             track_id: if active { self.track_id } else { 0 },
             target_kind: if active { self.target_kind } else { None },
+            tap_regime: self.tap_regime,
             target_box: if active {
                 self.target_box
             } else {
@@ -1568,6 +2156,260 @@ impl SubjectTracker {
 // Pure helper functions: hierarchy expansion, priority, eye hysteresis,
 // appearance gating, and geodesic/torso CrossZoneLink generation
 // ============================================================================
+
+fn resolve_tap_init_box(tap: TapRequest) -> Result<RectQ16, TrackerError> {
+    match tap {
+        TapRequest::Point {
+            point,
+            initial_side_q16,
+        } => {
+            let side = i32::from(initial_side_q16.max(512));
+            Ok(RectQ16::from_center_size_clamped(
+                i32::from(point.x_q16),
+                i32::from(point.y_q16),
+                side,
+                side,
+                4,
+            ))
+        }
+        TapRequest::Box(rect) => {
+            if !rect.is_valid() {
+                return Err(TrackerError::InvalidRect(
+                    "tap box requires x0 < x1, y0 < y1",
+                ));
+            }
+            Ok(rect)
+        }
+    }
+}
+
+/// Expands candidates for semantic tap hit-testing, also exposing an implicit `Person` target when
+/// a `Face`/`Head` candidate carries a linked `person_box` without a separate `Person` entry (so
+/// tapping a subject's torso/jacket binds cleanly to `SemanticTap(Person)`).
+fn expand_candidates_for_tap(
+    cands: &[SubjectCandidate],
+    out: &mut [ExpandedTarget; MAX_EXPANDED],
+) -> usize {
+    let mut n = expand_candidates(cands, out);
+    for c in cands {
+        if n >= MAX_EXPANDED {
+            break;
+        }
+        if matches!(c.kind, TargetKind::Face | TargetKind::Head) {
+            if let Some(pb) = c.person_box.filter(|r| r.is_valid()) {
+                let already = out[..n]
+                    .iter()
+                    .any(|e| e.kind == TargetKind::Person && e.bbox.iou_q16(pb) >= 39_321);
+                if !already {
+                    out[n] = ExpandedTarget {
+                        kind: TargetKind::Person,
+                        bbox: pb,
+                        anchor: TargetKind::Person.default_anchor(pb),
+                        score_q16: c.score_q16,
+                        head_or_face_box: Some(c.bbox),
+                        person_box: Some(pb),
+                        left_eye: c.left_eye,
+                        right_eye: c.right_eye,
+                        embed_q7: c.embed_q7,
+                    };
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Binds a user [`TapRequest`] to the most specific containing / tightly overlapping verified
+/// semantic `Eye`/`Face`/`Head`/`Person` candidate, ignoring higher-confidence distractors
+/// elsewhere in the frame and rejecting background taps just outside a subject's boundary.
+fn select_semantic_tap_target(
+    tap: TapRequest,
+    targets: &[ExpandedTarget],
+) -> Option<ExpandedTarget> {
+    let mut best: Option<(u8, u64, ExpandedTarget)> = None;
+    for &t in targets {
+        if !t.kind.is_human_part() || t.score_q16 < MIN_ACQUIRE_SCORE_Q16 || !t.bbox.is_valid() {
+            continue;
+        }
+        let tier = t.kind.cascade_tier();
+        let rank_opt: Option<u64> = match tap {
+            TapRequest::Point { point, .. } => {
+                let hit = match t.kind {
+                    TargetKind::Eye(_) => {
+                        let padded_eye = t.bbox.expanded_q8(48).contains_point(point);
+                        let inside_parent =
+                            t.head_or_face_box.is_none_or(|hb| hb.contains_point(point));
+                        padded_eye && inside_parent
+                    }
+                    TargetKind::Face | TargetKind::Head | TargetKind::Person => {
+                        t.bbox.contains_point(point)
+                    }
+                    TargetKind::GenericTap => false,
+                };
+                if !hit {
+                    None
+                } else {
+                    // Within the same tier, prefer the tightest enclosing box centered near `point`
+                    // (never let a larger/higher-score background overlap beat the tapped person!).
+                    let c = t.bbox.center();
+                    let hw = u64::from(t.bbox.width_q16().max(2)) / 2;
+                    let hh = u64::from(t.bbox.height_q16().max(2)) / 2;
+                    let nx =
+                        ((u64::from(point.x_q16.abs_diff(c.x_q16)) << 14) / hw.max(1)).min(32_768);
+                    let ny =
+                        ((u64::from(point.y_q16.abs_diff(c.y_q16)) << 14) / hh.max(1)).min(32_768);
+                    let centered = 65_536u64.saturating_sub(nx + ny);
+                    let scale = t.bbox.area_u64().isqrt().min(65_535);
+                    let tightness = 65_535u64.saturating_sub(scale);
+                    Some(centered * 4 + tightness * 3 + u64::from(t.score_q16) / 4)
+                }
+            }
+            TapRequest::Box(rect) => {
+                // An explicit drawn box already fixes the user's exact framing; promote to
+                // `SemanticTap` only when the box tightly frames a semantic subject (`IoU >= 0.72`)
+                // so a warm tungsten tabletop or wooden wall never triggers a bogus `Face` prior.
+                let iou = t.bbox.iou_q16(rect);
+                let parent_iou = t.head_or_face_box.map_or(0, |hb| hb.iou_q16(rect));
+                let tight_hit = match t.kind {
+                    TargetKind::Eye(_) => iou >= 47_186 || parent_iou >= 47_186,
+                    TargetKind::Face | TargetKind::Head | TargetKind::Person => iou >= 47_186,
+                    TargetKind::GenericTap => false,
+                };
+                if !tight_hit {
+                    None
+                } else {
+                    let align = u64::from(iou.max(parent_iou));
+                    Some(align * 4 + u64::from(t.score_q16) / 2)
+                }
+            }
+        };
+
+        if let Some(rank) = rank_opt {
+            if best.is_none_or(|(bt, br, _)| (tier, rank) > (bt, br)) {
+                best = Some((tier, rank, t));
+            }
+        }
+    }
+    best.map(|(_, _, t)| t)
+}
+
+/// Promotes a tapped `Face`/`Head` to an `Eye` on the SAME face when valid ocular landmarks are
+/// detected, preferring the eye closer to the user's tap point when both eyes are present.
+fn maybe_promote_tap_to_eye(
+    base: ExpandedTarget,
+    mask_out: &MaskEmbedOutput,
+    tap_point: Option<PointQ16>,
+) -> ExpandedTarget {
+    if !matches!(base.kind, TargetKind::Face | TargetKind::Head) {
+        return base;
+    }
+    let Some(pt) = tap_point else {
+        return maybe_promote_to_eye(base, mask_out);
+    };
+    let pick = match (mask_out.left_eye, mask_out.right_eye) {
+        (Some(l), Some(r)) => {
+            let dl = l.center.dist_sq(pt);
+            let dr = r.center.dist_sq(pt);
+            if dl <= dr {
+                Some(l)
+            } else {
+                Some(r)
+            }
+        }
+        (Some(l), None) => Some(l),
+        (None, Some(r)) => Some(r),
+        (None, None) => None,
+    };
+    let Some(eye) = pick else {
+        return base;
+    };
+    if eye.score_q16 < MIN_ACQUIRE_SCORE_Q16 || !eye.bbox.is_valid() {
+        return base;
+    }
+    ExpandedTarget {
+        kind: TargetKind::Eye(eye.side),
+        bbox: eye.bbox,
+        anchor: eye.center,
+        score_q16: eye.score_q16,
+        head_or_face_box: Some(base.bbox),
+        person_box: base.person_box,
+        left_eye: mask_out.left_eye,
+        right_eye: mask_out.right_eye,
+        embed_q7: base.embed_q7,
+    }
+}
+
+/// Samples a compact upper-torso YCbCr color cue below `head_box` within `person_box` (returns
+/// `None` when `person_box` has no distinct torso area below `head_box`).
+fn sample_torso_signature(
+    frame: &FrameView<'_>,
+    head_box: RectQ16,
+    person_box: RectQ16,
+) -> Option<[i8; 3]> {
+    if !person_box.is_valid() {
+        return None;
+    }
+    let top = if head_box.is_valid() && head_box.area_u64() * 5 < person_box.area_u64() * 4 {
+        head_box.y1_q16.max(person_box.y0_q16)
+    } else {
+        person_box
+            .y0_q16
+            .saturating_add(person_box.height_q16() / 4)
+    };
+    if person_box.y1_q16 <= top.saturating_add(512) {
+        return None;
+    }
+    let span_y = u32::from(person_box.y1_q16 - top);
+    let sy = (u32::from(top) + span_y / 3).min(Q16_ONE) as u16;
+    let pw = u32::from(person_box.width_q16());
+    let sx0 = (u32::from(person_box.x0_q16) + (pw * 3) / 8).min(Q16_ONE) as u16;
+    let sx1 = (u32::from(person_box.x0_q16) + (pw * 5) / 8).min(Q16_ONE) as u16;
+    let a = frame.sample_ycbcr_q16(sx0, sy);
+    let b = frame.sample_ycbcr_q16(sx1, sy);
+    Some([
+        ((i16::from(a[0]) + i16::from(b[0])) / 2) as i8,
+        ((i16::from(a[1]) + i16::from(b[1])) / 2) as i8,
+        ((i16::from(a[2]) + i16::from(b[2])) / 2) as i8,
+    ])
+}
+
+/// Bounds effective reframe anchor displacement by actual integrated camera gyro shift (`A2`) so
+/// stationary camera noise or lateral subject motion never fabricates a spurious `reframe_cosine`
+/// or `reframe_depth_ratio`, while true gyro-driven focus-and-reframe returns exact `cur_anchor`.
+#[inline]
+fn gyro_bounded_reframe_anchor(
+    lock_anchor: PointQ16,
+    cur_anchor: PointQ16,
+    accum_gyro_q16: [i32; 2],
+) -> PointQ16 {
+    let gx = i64::from(accum_gyro_q16[0]);
+    let gy = i64::from(accum_gyro_q16[1]);
+    let g2 = (gx * gx + gy * gy) as u128;
+    // Ignore sub-pixel gyro noise (`< 64 Q16 ≈ 0.6 px` on 640-wide frame).
+    if g2 < 64 * 64 {
+        return lock_anchor;
+    }
+    let odx = i64::from(cur_anchor.x_q16) - i64::from(lock_anchor.x_q16);
+    let ody = i64::from(cur_anchor.y_q16) - i64::from(lock_anchor.y_q16);
+    if gx * odx + gy * ody <= 0 {
+        return lock_anchor;
+    }
+    let o2 = (odx * odx + ody * ody) as u128;
+    let gyro_mag = g2.isqrt() as i64;
+    // Allow 25% rectilinear sec²(θ) perspective expansion beyond linear integrated shift; clamp
+    // any excess non-gyro visual excursion cleanly.
+    let max_obs = (gyro_mag * 5) / 4 + 256;
+    if o2 <= (max_obs as u128) * (max_obs as u128) {
+        return cur_anchor;
+    }
+    let obs_mag = (o2.isqrt() as i64).max(1);
+    let bx = (i64::from(lock_anchor.x_q16) + (odx * max_obs) / obs_mag).clamp(0, i64::from(Q16_ONE))
+        as u16;
+    let by = (i64::from(lock_anchor.y_q16) + (ody * max_obs) / obs_mag).clamp(0, i64::from(Q16_ONE))
+        as u16;
+    PointQ16::new(bx, by)
+}
 
 fn expand_candidates(
     cands: &[SubjectCandidate],
@@ -1875,6 +2717,7 @@ struct CrossZoneQuery<'a> {
     anchor: PointQ16,
     target_box: RectQ16,
     person_box: Option<RectQ16>,
+    tap_regime: TapRegime,
     mask: &'a SubjectMaskGrid,
     template: &'a AppearanceTemplate,
     track_conf_q16: u16,
@@ -2033,10 +2876,9 @@ fn insert_cross_zone_anchor(link: &mut CrossZoneLink, cand: CrossZoneAnchor) {
     link.anchors[pos] = cand;
 }
 
-/// Evaluates geodesic path continuity along an 8-step segment from `start` to `end` in `frame`.
-/// Returns `Some(penalty_0_255)` iff NO strong boundary edge or distinct background separates
-/// `start` from `end`; returns `None` when any boundary discontinuity is crossed (preventing
-/// background phase borrowing on isolated outer-zone subjects).
+/// Evaluates dense 24-step geodesic path continuity along the segment from `start` to `end` in
+/// `frame`. Returns `Some(penalty_0_255)` iff NO boundary edge, thin shadow/silhouette gap, or
+/// distinct background separates `start` from `end`; returns `None` on any discontinuity.
 fn geodesic_surface_continuity(
     frame: &FrameView<'_>,
     start: PointQ16,
@@ -2045,10 +2887,13 @@ fn geodesic_surface_continuity(
     step_limit: u32,
     dev_limit: u32,
 ) -> Option<u32> {
-    const STEPS: i32 = 10;
+    const STEPS: i32 = 24;
     let mut prev = frame.sample_ycbcr_q16(start.x_q16, start.y_q16);
     let mut max_step = 0u32;
     let mut max_dev = ycbcr_dist(prev, ref_color);
+    if max_dev > dev_limit {
+        return None;
+    }
     for s in 1..=STEPS {
         let x =
             (i32::from(start.x_q16) * (STEPS - s) + i32::from(end.x_q16) * s + STEPS / 2) / STEPS;
@@ -2075,32 +2920,129 @@ fn geodesic_surface_continuity(
     Some(pen)
 }
 
+/// Verifies a genuine finite-width contiguous same-object ribbon connecting `start` to `end` for
+/// non-semantic taps (`A5`): requires three parallel 24-step geodesic rays to remain unbroken AND
+/// both perpendicular outer flanks (`±28%` of frame) around the bridge midpoint to show distinct
+/// ambient background (rejecting unbounded sky/wall backdrops where a detached same-color
+/// foreground object sits inside the inner PDAF zone).
+fn non_semantic_ribbon_bridge(
+    frame: &FrameView<'_>,
+    start: PointQ16,
+    end: PointQ16,
+    ref_color: [i8; 3],
+    step_limit: u32,
+    dev_limit: u32,
+) -> Option<u32> {
+    let center_pen =
+        geodesic_surface_continuity(frame, start, end, ref_color, step_limit, dev_limit)?;
+
+    let dx = i64::from(end.x_q16) - i64::from(start.x_q16);
+    let dy = i64::from(end.y_q16) - i64::from(start.y_q16);
+    let len = ((dx * dx + dy * dy) as u128).isqrt() as i64;
+    if len < 64 {
+        return Some(center_pen);
+    }
+    // Unit perpendicular scaled to ribbon half-width (`1_536 Q16 ≈ 2.3%` of frame).
+    let rib_px = ((-dy * 1_536) / len) as i32;
+    let rib_py = ((dx * 1_536) / len) as i32;
+    let mut worst_pen = center_pen;
+    for sign in [-1i32, 1] {
+        let ox = sign * rib_px;
+        let oy = sign * rib_py;
+        let s_off = PointQ16::new(
+            (i32::from(start.x_q16) + ox).clamp(0, Q16_ONE as i32) as u16,
+            (i32::from(start.y_q16) + oy).clamp(0, Q16_ONE as i32) as u16,
+        );
+        let e_off = PointQ16::new(
+            (i32::from(end.x_q16) + ox).clamp(0, Q16_ONE as i32) as u16,
+            (i32::from(end.y_q16) + oy).clamp(0, Q16_ONE as i32) as u16,
+        );
+        let p = geodesic_surface_continuity(frame, s_off, e_off, ref_color, step_limit, dev_limit)?;
+        worst_pen = worst_pen.max(p);
+    }
+
+    // Perpendicular bounded-body check around the bridge midpoint: a real contiguous subject/body
+    // (tabletop, sign, arm, branch) has contrasting background on both lateral sides within ±30%
+    // of frame span, whereas an unbounded ambient wall or sky fills both flanks continuously.
+    let mid_x = (i32::from(start.x_q16) + i32::from(end.x_q16)) / 2;
+    let mid_y = (i32::from(start.y_q16) + i32::from(end.y_q16)) / 2;
+    let mut bounded_sides = 0u8;
+    for sign in [-1i64, 1] {
+        let mut side_distinct = false;
+        for reach_q16 in [11_796i64, 19_660i64] {
+            let fx = mid_x + ((sign * (-dy) * reach_q16) / len) as i32;
+            let fy = mid_y + ((sign * dx * reach_q16) / len) as i32;
+            if (0..=Q16_ONE as i32).contains(&fx) && (0..=Q16_ONE as i32).contains(&fy) {
+                let fc = frame.sample_ycbcr_q16(fx as u16, fy as u16);
+                if ycbcr_dist(fc, ref_color) >= 24 {
+                    side_distinct = true;
+                    break;
+                }
+            }
+        }
+        if side_distinct {
+            bounded_sides += 1;
+        }
+    }
+    if bounded_sides < 2 {
+        return None;
+    }
+    Some(worst_pen)
+}
+
+/// Returns `true` when `subj_col` is an unbounded ambient background tone matching two or more
+/// far-field frame periphery probes (`>= 35%` of frame span away from `anchor`).
+fn is_ambient_background_surface(
+    frame: &FrameView<'_>,
+    anchor: PointQ16,
+    subj_col: [i8; 3],
+) -> bool {
+    const MIN_FAR_DIST_SQ: u64 = 22_938u64 * 22_938u64;
+    let probes = [
+        PointQ16::new(1_024, 1_024),
+        PointQ16::new(64_511, 1_024),
+        PointQ16::new(1_024, 64_511),
+        PointQ16::new(64_511, 64_511),
+        PointQ16::new(Q16_HALF, 1_024),
+        PointQ16::new(Q16_HALF, 64_511),
+        PointQ16::new(1_024, Q16_HALF),
+        PointQ16::new(64_511, Q16_HALF),
+    ];
+    let mut matching_far = 0u32;
+    let mut distinct_far = 0u32;
+    for p in probes {
+        if p.dist_sq(anchor) < MIN_FAR_DIST_SQ {
+            continue;
+        }
+        let d = ycbcr_dist(frame.sample_ycbcr_q16(p.x_q16, p.y_q16), subj_col);
+        if d <= 28 {
+            matching_far += 1;
+        } else {
+            distinct_far += 1;
+        }
+    }
+    matching_far >= 2 || distinct_far < 3
+}
+
 /// Computes tile mean YCbCr and checks uniform consistency (rejects tiles split across an edge).
 fn sample_tile_coherence(frame: &FrameView<'_>, rect: RectQ16) -> ([i8; 3], u32) {
     let x0 = u32::from(rect.x0_q16);
     let y0 = u32::from(rect.y0_q16);
     let w = u32::from(rect.width_q16());
     let h = u32::from(rect.height_q16());
-    let mut samples = [[0i8; 3]; 4];
+    let mut samples = [[0i8; 3]; 5];
     let mut acc = [0i32; 3];
-    let mut k = 0usize;
-    for ry in [1u32, 3u32] {
-        for rx in [1u32, 3u32] {
-            let px = (x0 + (w * rx) / 4).min(Q16_ONE) as u16;
-            let py = (y0 + (h * ry) / 4).min(Q16_ONE) as u16;
-            let s = frame.sample_ycbcr_q16(px, py);
-            samples[k] = s;
-            acc[0] += i32::from(s[0]);
-            acc[1] += i32::from(s[1]);
-            acc[2] += i32::from(s[2]);
-            k += 1;
-        }
+    let coords = [(1u32, 1u32), (3, 1), (2, 2), (1, 3), (3, 3)];
+    for (k, (rx, ry)) in coords.into_iter().enumerate() {
+        let px = (x0 + (w * rx) / 4).min(Q16_ONE) as u16;
+        let py = (y0 + (h * ry) / 4).min(Q16_ONE) as u16;
+        let s = frame.sample_ycbcr_q16(px, py);
+        samples[k] = s;
+        acc[0] += i32::from(s[0]);
+        acc[1] += i32::from(s[1]);
+        acc[2] += i32::from(s[2]);
     }
-    let mean = [
-        ((acc[0] + 2) / 4) as i8,
-        ((acc[1] + 2) / 4) as i8,
-        ((acc[2] + 2) / 4) as i8,
-    ];
+    let mean = [(acc[0] / 5) as i8, (acc[1] / 5) as i8, (acc[2] / 5) as i8];
     let mut spread = 0u32;
     for s in samples {
         spread = spread.max(ycbcr_dist(s, mean));
@@ -2185,6 +3127,9 @@ fn build_cross_zone_link(
     } else {
         frame.sample_ycbcr_q16(q.anchor.x_q16, q.anchor.y_q16)
     };
+    let non_semantic_unbridged = q.tap_regime.is_non_semantic() && q.person_box.is_none();
+    let ambient_bg_tap =
+        non_semantic_unbridged && is_ambient_background_surface(frame, q.anchor, subj_col);
     let scene_has_structure = [
         PointQ16::new(1_024, 1_024),
         PointQ16::new(64_511, 1_024),
@@ -2197,8 +3142,17 @@ fn build_cross_zone_link(
 
     let pw = u32::from(pdaf_rect.width_q16());
     let ph = u32::from(pdaf_rect.height_q16());
-    // Max normalized Q16 reach for contiguous-surface bridging (~34% of frame span).
-    let max_surf_dist_sq: u64 = 22_282u64 * 22_282u64;
+    // Tighten contiguous-surface reach on non-semantic taps (`~26%` vs `~34%` of frame span) and
+    // disable it completely when tapping unbounded ambient background wall/sky (`A5`).
+    let max_surf_dist_sq: u64 = if non_semantic_unbridged {
+        17_039u64 * 17_039u64
+    } else {
+        22_282u64 * 22_282u64
+    };
+    // Cap non-semantic surface confidence below semantic `SameBodyTorso` so downstream Stage-3
+    // fusion treats it as a bounded surface cue rather than a high-confidence foreground lock.
+    const NON_SEM_OVERLAP_CAP_Q16: u16 = 38_010; // ~0.58
+    const NON_SEM_SURFACE_CAP_Q16: u16 = 36_044; // ~0.55
 
     for tr in 0..rows {
         let ty0 = u32::from(pdaf_rect.y0_q16) + (ph * (tr as u32)) / (rows as u32);
@@ -2219,7 +3173,7 @@ fn build_cross_zone_link(
                 y1_q16: ty1 as u16,
             };
             // Quick spatial reject before computing 3D ray metrics or sampling frame pixels.
-            let mask_hit = has_mask_ov && {
+            let mask_hit = has_mask_ov && !ambient_bg_tap && {
                 let idx = tr * cols + tc;
                 pdaf_proj.effective_weight[idx] >= 48
                     && pdaf_proj.coverage_q8[idx] >= 48
@@ -2233,6 +3187,7 @@ fn build_cross_zone_link(
             };
             let tc_pt = tile_rect.center();
             let surf_reach = scene_has_structure
+                && !ambient_bg_tap
                 && q.template.valid
                 && tc_pt.dist_sq(q.anchor) <= max_surf_dist_sq;
             if !mask_hit && torso_ov < 26_214 && !surf_reach {
@@ -2254,8 +3209,16 @@ fn build_cross_zone_link(
                 let idx = tr * cols + tc;
                 let eff = pdaf_proj.effective_weight[idx];
                 let cov = pdaf_proj.coverage_q8[idx];
-                let (tmean, _) = sample_tile_coherence(frame, tile_rect);
-                if ycbcr_dist(tmean, subj_col) <= 44 {
+                let (tmean, tspread) = sample_tile_coherence(frame, tile_rect);
+                let color_ok = if non_semantic_unbridged {
+                    ycbcr_dist(tmean, subj_col) <= 20
+                        && tspread <= 20
+                        && non_semantic_ribbon_bridge(frame, q.anchor, tc_pt, subj_col, 16, 20)
+                            .is_some()
+                } else {
+                    ycbcr_dist(tmean, subj_col) <= 44
+                };
+                if color_ok {
                     let purity_q8 = ((u32::from(eff) * 255) / u32::from(cov.max(1))).min(255);
                     if purity_q8 >= 120 {
                         let (_, ang_q10) = get_ray();
@@ -2263,7 +3226,12 @@ fn build_cross_zone_link(
                             * u64::from(purity_q8)
                             * ang_q10)
                             / (255 * 1_024);
-                        let conf = base.min(60_293) as u16;
+                        let cap = if non_semantic_unbridged {
+                            u64::from(NON_SEM_OVERLAP_CAP_Q16)
+                        } else {
+                            60_293
+                        };
+                        let conf = base.min(cap) as u16;
                         best_cand = Some((CrossZoneKind::SameMaskOverlap, conf));
                     }
                 }
@@ -2296,26 +3264,49 @@ fn build_cross_zone_link(
                 }
             }
 
-            // Source 3: Boundary-free contiguous surface/plane bridging target into `pdaf_rect`.
+            // Source 3: Boundary-free contiguous body/surface bridging target into `pdaf_rect`.
             if best_cand.is_none() && surf_reach {
                 let mad_tol = (u32::from(q.template.mad_ycbcr[0])
                     + u32::from(q.template.mad_ycbcr[1])
                     + u32::from(q.template.mad_ycbcr[2]))
                 .min(24);
-                let step_lim = 26 + mad_tol / 2;
-                let dev_lim = 30 + mad_tol;
-                let (tmean, tspread) = sample_tile_coherence(frame, tile_rect);
-                if ycbcr_dist(tmean, subj_col) <= dev_lim && tspread <= step_lim + 10 {
-                    if let Some(pen) = geodesic_surface_continuity(
-                        frame, q.anchor, tc_pt, subj_col, step_lim, dev_lim,
-                    ) {
-                        let (_, ang_q10) = get_ray();
-                        let qual_q8 = 255u64.saturating_sub(u64::from(pen) * 2 / 3);
-                        let conf =
-                            ((u64::from(q.track_conf_q16).max(36_000) * qual_q8 * ang_q10 * 7)
-                                / (255 * 1_024 * 8))
-                                .min(53_739) as u16;
-                        best_cand = Some((CrossZoneKind::ContiguousSurface, conf));
+                if non_semantic_unbridged {
+                    // Tight ribbon + bounded-flank verification rejects detached same-color
+                    // foreground objects, thin shadow edges, and slight shading steps (`A5`),
+                    // while preserving genuine contiguous-body cross-zone bridges.
+                    let step_lim = 14 + mad_tol / 4;
+                    let dev_lim = 16 + mad_tol / 3;
+                    let (tmean, tspread) = sample_tile_coherence(frame, tile_rect);
+                    if ycbcr_dist(tmean, subj_col) <= dev_lim && tspread <= step_lim + 4 {
+                        if let Some(pen) = non_semantic_ribbon_bridge(
+                            frame, q.anchor, tc_pt, subj_col, step_lim, dev_lim,
+                        ) {
+                            let (_, ang_q10) = get_ray();
+                            let qual_q8 = 255u64.saturating_sub(u64::from(pen) * 3 / 4);
+                            let conf =
+                                ((u64::from(q.track_conf_q16).max(34_000) * qual_q8 * ang_q10 * 5)
+                                    / (255 * 1_024 * 8))
+                                    .min(u64::from(NON_SEM_SURFACE_CAP_Q16))
+                                    as u16;
+                            best_cand = Some((CrossZoneKind::ContiguousSurface, conf));
+                        }
+                    }
+                } else {
+                    let step_lim = 26 + mad_tol / 2;
+                    let dev_lim = 30 + mad_tol;
+                    let (tmean, tspread) = sample_tile_coherence(frame, tile_rect);
+                    if ycbcr_dist(tmean, subj_col) <= dev_lim && tspread <= step_lim + 10 {
+                        if let Some(pen) = geodesic_surface_continuity(
+                            frame, q.anchor, tc_pt, subj_col, step_lim, dev_lim,
+                        ) {
+                            let (_, ang_q10) = get_ray();
+                            let qual_q8 = 255u64.saturating_sub(u64::from(pen) * 2 / 3);
+                            let conf =
+                                ((u64::from(q.track_conf_q16).max(36_000) * qual_q8 * ang_q10 * 7)
+                                    / (255 * 1_024 * 8))
+                                    .min(53_739) as u16;
+                            best_cand = Some((CrossZoneKind::ContiguousSurface, conf));
+                        }
                     }
                 }
             }

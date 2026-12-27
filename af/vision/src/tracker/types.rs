@@ -1073,10 +1073,10 @@ pub fn link_candidate_hierarchy(cands: &mut [SubjectCandidate]) {
     }
 }
 
-/// User tap-point or half-press-box generic-object tracking command.
+/// User tap-point or half-press-box touch-AF tracking command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TapRequest {
-    /// Touch-AF tap point plus initial box side in `Q16` (auto-fitted to local object mask).
+    /// Touch-AF tap point plus initial box side in `Q16` (tightened only onto cleanly bounded 2D objects).
     Point {
         point: PointQ16,
         initial_side_q16: u16,
@@ -1086,7 +1086,7 @@ pub enum TapRequest {
 }
 
 impl TapRequest {
-    /// Default touch-AF point selection (`~14%` initial window, tightened to local object).
+    /// Default touch-AF point selection (`~14%` initial window).
     #[inline]
     pub const fn point(point: PointQ16) -> Self {
         Self::Point {
@@ -1099,6 +1099,42 @@ impl TapRequest {
     #[inline]
     pub const fn from_box(rect: RectQ16) -> Self {
         Self::Box(rect)
+    }
+}
+
+/// Three-regime touch/box-AF operating mode ([`TapRegime::None`] during auto-detect).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum TapRegime {
+    /// Automatic hierarchical `Eye -> Face -> Head -> Person` acquisition (no user tap active).
+    #[default]
+    None = 0,
+    /// User tap bound to a verified `Eye`/`Face`/`Head`/`Person` detection: preserves full
+    /// semantic class, re-ID, torso bridge, and [`SizeDistancePrior`] under strict tap ownership
+    /// so no other face/person can hijack the track until [`super::SubjectTracker::clear_tap`].
+    SemanticTap = 1,
+    /// User tap on a unique 2D corner/object landmark passing both the rotationally invariant
+    /// Shi-Tomasi minimum-eigenvalue (`λ_min`) corner gate and the spatial autocorrelation
+    /// Peak-to-Sidelobe Ratio (`PSR`) uniqueness gate: tracks with aligned spatial correlation,
+    /// immutable anchor-template drift clamp, fixed box size, and damped Kalman velocity.
+    LandmarkTap = 2,
+    /// User tap on a low-texture surface, smooth sky gradient, 1D aperture edge, fence gap, or
+    /// periodic repeating pattern: pins at the tapped world ray with pure [`GyroSample`] pinhole
+    /// rotational shift compensation, zero visual translation/velocity, and fixed box size.
+    SpotTap = 3,
+}
+
+impl TapRegime {
+    /// `true` while the user owns target selection (`SemanticTap`, `LandmarkTap`, or `SpotTap`).
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// `true` for non-semantic touch-AF regimes (`LandmarkTap` or `SpotTap`).
+    #[inline]
+    pub const fn is_non_semantic(self) -> bool {
+        matches!(self, Self::LandmarkTap | Self::SpotTap)
     }
 }
 
@@ -2159,6 +2195,9 @@ pub struct TrackerOutput {
     pub track_id: u32,
     /// Active target class (`None` when `Searching`/`Lost`).
     pub target_kind: Option<TargetKind>,
+    /// Active touch/box-AF regime (`TapRegime::None` in automatic acquisition mode; preserved
+    /// across `CoastingOccluded`, `Lost`, and `whip_pan_reset` until explicit `clear_tap()`).
+    pub tap_regime: TapRegime,
     /// Tracked subject bounding box in normalized `Q16`.
     pub target_box: RectQ16,
     /// Exact priority focus-anchor point in normalized `Q16`.

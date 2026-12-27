@@ -23,9 +23,10 @@ use gr_af_vision::decode::DecodeConfig;
 use gr_af_vision::person_head::PersonHeadArena;
 use gr_af_vision::tracker::{
     write_grmk_header_and_crc, ClassicalMaskBackend, EyeSide, FrameView, GyroSample, MaskEmbedHead,
-    MaskEmbedOutput, MaskEmbedSpec, RectQ16, SubjectTracker, TapRequest, TargetKind,
-    TileMaskProjection, TrackState, TrackerConfig, TrackerOptics, TrackerOutput, EMBED_DIM,
-    MASK_HEAD_HEADER_BYTES, MASK_HEAD_MAX_SRAM_BYTES, MASK_HEAD_OUT_CH, MASK_HEAD_STEM_CIN,
+    MaskEmbedOutput, MaskEmbedSpec, PointQ16, RectQ16, SubjectTracker, TapRegime, TapRequest,
+    TargetKind, TileMaskProjection, TrackState, TrackerConfig, TrackerOptics, TrackerOutput,
+    EMBED_DIM, MASK_HEAD_HEADER_BYTES, MASK_HEAD_MAX_SRAM_BYTES, MASK_HEAD_OUT_CH,
+    MASK_HEAD_STEM_CIN,
 };
 use gr_af_vision::weights::OwnedPersonHeadWeights;
 
@@ -128,6 +129,7 @@ impl Fnv64 {
         self.u32(o.occluded_ms);
         self.u8(u8::from(o.whip_pan_reset));
         self.u8(u8::from(o.ran_detection));
+        self.u8(o.tap_regime as u8);
         // Hash backend-invariant cycle, MAC, latency, and energy telemetry (note `sram_bytes`
         // excludes `size_of::<SubjectTracker>()` only if pointer sizes differ; we hash both
         // `cycles_est`, `active_macs`, and exact IEEE-754 `latency_ms` & `energy_uj` bits!).
@@ -380,6 +382,132 @@ fn run_parity(aapcs: bool, weights_path: Option<&str>) -> Result<(), String> {
                 ));
             }
             classical_h.output(&o);
+        }
+
+        // Three-regime point-tap parity (`SpotTap` on noisy wall & periodic windows + outer bg
+        // cross-zone guard, `LandmarkTap` on 2D corner, `SemanticTap` + whip-pan ownership).
+        if focal_um == 18_000 {
+            let mut rng = SplitMix64(0x5441_5033_5245_4701);
+            let mut scene = vec![0u8; 128 * 96 * 3];
+
+            // (a) Noisy flat wall + outer detached same-color foreground -> SpotTap, 0 cross-zone.
+            tap_tr.reset();
+            for step in 0..16u32 {
+                for y in 0..96usize {
+                    for x in 0..128usize {
+                        let n = ((rng.next_u64() % 7) as i16) - 3;
+                        let v = (136i16 + n).clamp(0, 255) as u8;
+                        let o = (y * 128 + x) * 3;
+                        scene[o..o + 3].copy_from_slice(&[v, v - 2, v - 4]);
+                    }
+                }
+                let fv = FrameView::from_rgb(&scene, 128, 96).map_err(|e| e.to_string())?;
+                let o = if step == 0 {
+                    tap_tr
+                        .select_tap(
+                            &fv,
+                            TapRequest::point(PointQ16::new(5_900, 32_768)),
+                            &optics,
+                            &mut backend,
+                        )
+                        .map_err(|e| e.to_string())?
+                } else {
+                    tap_tr
+                        .step(&fv, &optics, GyroSample::stationary(16_667), &mut backend)
+                        .map_err(|e| e.to_string())?
+                };
+                if o.tap_regime != TapRegime::SpotTap || !o.cross_zone.is_empty() {
+                    return Err(format!("expected SpotTap with 0 cross_zone at step {step}"));
+                }
+                classical_h.output(&o);
+            }
+
+            // (b) Moving 2D architectural corner -> LandmarkTap.
+            tap_tr.reset();
+            for step in 0..16usize {
+                let cx = 44 + step;
+                let cy = 40 + (step / 2);
+                for y in 0..96usize {
+                    for x in 0..128usize {
+                        let rgb = if x >= cx && y >= cy {
+                            if x >= cx + 4 && y >= cy + 4 {
+                                [162u8, 140, 112]
+                            } else {
+                                [214, 198, 168]
+                            }
+                        } else {
+                            [72, 90, 116]
+                        };
+                        let o = (y * 128 + x) * 3;
+                        scene[o..o + 3].copy_from_slice(&rgb);
+                    }
+                }
+                let fv = FrameView::from_rgb(&scene, 128, 96).map_err(|e| e.to_string())?;
+                let o = if step == 0 {
+                    tap_tr
+                        .select_tap(
+                            &fv,
+                            TapRequest::point(PointQ16::new(22_528, 27_306)),
+                            &optics,
+                            &mut backend,
+                        )
+                        .map_err(|e| e.to_string())?
+                } else {
+                    tap_tr
+                        .step(&fv, &optics, GyroSample::stationary(16_667), &mut backend)
+                        .map_err(|e| e.to_string())?
+                };
+                if o.tap_regime != TapRegime::LandmarkTap || o.state != TrackState::Locked {
+                    return Err(format!("expected Locked LandmarkTap at step {step}"));
+                }
+                classical_h.output(&o);
+            }
+
+            // (c) SemanticTap on portrait + whip-pan stays Lost until clear_tap().
+            tap_tr.reset();
+            let prgb = render_portrait_rgb(160, 120, 32_768, false, false);
+            let pfv = FrameView::from_rgb(&prgb, 160, 120).map_err(|e| e.to_string())?;
+            let so = tap_tr
+                .select_tap(
+                    &pfv,
+                    TapRequest::point(PointQ16::new(32_768, 24_000)),
+                    &optics,
+                    &mut backend,
+                )
+                .map_err(|e| e.to_string())?;
+            if so.tap_regime != TapRegime::SemanticTap || !so.size_prior.is_active() {
+                return Err("expected active size_prior on SemanticTap".to_string());
+            }
+            classical_h.output(&so);
+            let wo = tap_tr
+                .step(
+                    &pfv,
+                    &optics,
+                    GyroSample {
+                        omega_pitch_urad_s: 0,
+                        omega_yaw_urad_s: 4_500_000,
+                        omega_roll_urad_s: 0,
+                        dt_us: 200_000,
+                    },
+                    &mut backend,
+                )
+                .map_err(|e| e.to_string())?;
+            let hold = tap_tr
+                .step(&pfv, &optics, GyroSample::stationary(16_667), &mut backend)
+                .map_err(|e| e.to_string())?;
+            if hold.state != TrackState::Lost || !tap_tr.is_tap_active() {
+                return Err("whip-pan leaked tap ownership to auto-detect".to_string());
+            }
+            classical_h.output(&wo);
+            classical_h.output(&hold);
+            tap_tr.clear_tap();
+            let rel = tap_tr
+                .step(&pfv, &optics, GyroSample::stationary(16_667), &mut backend)
+                .map_err(|e| e.to_string())?;
+            if rel.tap_regime != TapRegime::None || rel.state != TrackState::Locked {
+                return Err("clear_tap failed to resume auto-detect".to_string());
+            }
+            classical_h.output(&rel);
         }
     }
 

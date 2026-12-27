@@ -14,6 +14,18 @@ const MAX_Q20: i64 = (Q16_ONE as i64) << POS_SHIFT;
 const MAX_VEL_Q16_S: i64 = (Q16_ONE as i64) * 4;
 /// Maximum fractional scale rate (`+/- 2.0 / s` in `Q16/s`).
 const MAX_SCALE_RATE_Q16_S: i64 = (Q16_ONE as i64) * 2;
+/// Sub-pixel position deadband for semantic/default updates (`~0.45 px` at `640` width).
+const SEMANTIC_POS_DEADBAND_Q20: i64 = 48 << POS_SHIFT;
+/// Sub-pixel velocity deadband for semantic/default updates (`~0.95 px` at `640` width).
+const SEMANTIC_VEL_DEADBAND_Q20: i64 = 96 << POS_SHIFT;
+/// Sub-pixel position deadband for non-semantic landmark updates (`~0.85 px` at `640` width).
+const LANDMARK_POS_DEADBAND_Q20: i64 = 88 << POS_SHIFT;
+/// Velocity excitation deadband for non-semantic landmark updates (`~1.4 px` at `640` width).
+const LANDMARK_VEL_DEADBAND_Q20: i64 = 144 << POS_SHIFT;
+/// Sub-pixel box-size innovation deadband preventing fractional scale-rate chatter.
+const SIZE_RATE_DEADBAND_Q20: i64 = 96 << POS_SHIFT;
+/// Right/bottom border clamp threshold in `Q16` (`Q16_ONE - 1`).
+const BORDER_HI_Q16: u16 = (Q16_ONE - 1) as u16;
 /// Canonical unit (`1.0`) for pinhole ray tangent vectors (`Q14`, `16_384`).
 /// Keeps all ray norms & dot products strictly inside 64-bit integers (`<= 7.1e17 < i64::MAX`)
 /// across the full `0.5..=2000 mm` focal and `0.5..=200 mm` sensor domain (zero 128-bit div/sqrt).
@@ -284,6 +296,9 @@ pub struct KalmanBox2D {
     size_unc_q16: u32,
     /// Cumulative gyro-predicted 2D shift `(dx_q16, dy_q16)` since lock.
     pub accum_gyro_shift_q16: [i32; 2],
+    /// Signed consecutive same-direction innovation streak per axis (`[-8, 8]`) gating
+    /// non-semantic world-velocity excitation against single-frame noise hops.
+    vel_streak: [i8; 2],
     initialized: bool,
 }
 
@@ -294,6 +309,59 @@ pub struct KalmanPrediction {
     pub gyro_shift_q16: (i32, i32),
     /// `true` when predicted center moved well outside sensor boundaries.
     pub exited_frame: bool,
+}
+
+/// Internal per-update noise/damping policy separating semantic detections from patch landmarks.
+#[derive(Clone, Copy)]
+struct UpdateMode {
+    non_semantic: bool,
+    /// Correlation peak uniqueness quality (`Q8 0..=255`; `255` for verified semantic detections).
+    uniqueness_q8: u8,
+    /// Optional immutable `[width_q16, height_q16]` suppressing scale breathing on tap landmarks.
+    fixed_size_q16: Option<[u16; 2]>,
+}
+
+impl UpdateMode {
+    const SEMANTIC: Self = Self {
+        non_semantic: false,
+        uniqueness_q8: 255,
+        fixed_size_q16: None,
+    };
+}
+
+#[inline]
+const fn damp_velocity_tau(v_q16_s: i64, dt_us: i64, tau_us: i64) -> i64 {
+    if v_q16_s == 0 || dt_us <= 0 {
+        return v_q16_s;
+    }
+    (v_q16_s * tau_us) / (tau_us + dt_us)
+}
+
+#[inline]
+const fn advance_sign_streak(prev: i8, sign: i8) -> i8 {
+    if sign > 0 {
+        if prev > 0 {
+            if prev < 8 {
+                prev + 1
+            } else {
+                8
+            }
+        } else {
+            1
+        }
+    } else if sign < 0 {
+        if prev < 0 {
+            if prev > -8 {
+                prev - 1
+            } else {
+                -8
+            }
+        } else {
+            -1
+        }
+    } else {
+        0
+    }
 }
 
 impl KalmanBox2D {
@@ -310,6 +378,7 @@ impl KalmanBox2D {
             vel_unc_q16: 4_096,
             size_unc_q16: 512,
             accum_gyro_shift_q16: [0, 0],
+            vel_streak: [0, 0],
             initialized: false,
         }
     }
@@ -332,6 +401,7 @@ impl KalmanBox2D {
         self.vel_unc_q16 = 8_192;
         self.size_unc_q16 = 600;
         self.accum_gyro_shift_q16 = [0, 0];
+        self.vel_streak = [0, 0];
         self.initialized = true;
     }
 
@@ -356,6 +426,11 @@ impl KalmanBox2D {
         self.pos_unc_q16
     }
 
+    #[inline]
+    pub(super) const fn has_pending_motion(&self) -> bool {
+        self.vel_streak[0] != 0 || self.vel_streak[1] != 0
+    }
+
     /// Current filtered bounding box clamped cleanly to `[0, 65_535]`.
     pub fn current_box(&self) -> RectQ16 {
         if !self.initialized {
@@ -376,12 +451,55 @@ impl KalmanBox2D {
         gyro: GyroSample,
         coasting: bool,
     ) -> KalmanPrediction {
+        self.predict_inner(optics, gyro, coasting, false, None)
+    }
+
+    /// Propagates a non-semantic `LandmarkTap` box with fixed dimensions and exponential world-
+    /// velocity damping (retaining full coasting momentum across brief occlusions once verified).
+    pub(super) fn predict_landmark(
+        &mut self,
+        optics: &TrackerOptics,
+        gyro: GyroSample,
+        coasting: bool,
+        fixed_size_q16: [u16; 2],
+    ) -> KalmanPrediction {
+        self.predict_inner(optics, gyro, coasting, true, Some(fixed_size_q16))
+    }
+
+    /// Propagates a `SpotTap` box strictly via pinhole [`GyroSample`] rotational flow with zero
+    /// world velocity and exact locked `[width_q16, height_q16]` (`0` stationary drift/breathing).
+    pub(super) fn predict_spot_pinned(
+        &mut self,
+        optics: &TrackerOptics,
+        gyro: GyroSample,
+        fixed_size_q16: [u16; 2],
+    ) -> KalmanPrediction {
+        self.vx_q16_s = 0;
+        self.vy_q16_s = 0;
+        self.scale_rate_q16_s = 0;
+        self.vel_streak = [0, 0];
+        self.predict_inner(optics, gyro, false, true, Some(fixed_size_q16))
+    }
+
+    fn predict_inner(
+        &mut self,
+        optics: &TrackerOptics,
+        gyro: GyroSample,
+        coasting: bool,
+        damp_active_vel: bool,
+        fixed_size_q16: Option<[u16; 2]>,
+    ) -> KalmanPrediction {
         if !self.initialized {
             return KalmanPrediction {
                 bbox: RectQ16::EMPTY,
                 gyro_shift_q16: (0, 0),
                 exited_frame: false,
             };
+        }
+        if let Some([fw, fh]) = fixed_size_q16 {
+            self.w_q20 = i64::from(fw.max(2)) << POS_SHIFT;
+            self.h_q20 = i64::from(fh.max(2)) << POS_SHIFT;
+            self.scale_rate_q16_s = 0;
         }
         let dt_us = i64::from(gyro.dt_us.min(1_000_000));
         let cur_center = self.current_box().center();
@@ -409,8 +527,8 @@ impl KalmanBox2D {
             .saturating_add((i64::from(gy_q16)) << POS_SHIFT)
             .saturating_add(dy_vel_q20);
 
-        // Scale propagation (gentle damping so coasted boxes stay tight).
-        if !coasting && self.scale_rate_q16_s != 0 && dt_us > 0 {
+        // Scale propagation (disabled on fixed-size tap boxes and while coasting).
+        if fixed_size_q16.is_none() && !coasting && self.scale_rate_q16_s != 0 && dt_us > 0 {
             let ds_q16 = ((self.scale_rate_q16_s * dt_us) / 1_000_000).clamp(-16_384, 16_384);
             let dw = ((i128::from(self.w_q20) * i128::from(ds_q16)) >> 16) as i64;
             let dh = ((i128::from(self.h_q20) * i128::from(ds_q16)) >> 16) as i64;
@@ -425,6 +543,12 @@ impl KalmanBox2D {
             self.vx_q16_s = (self.vx_q16_s * damp_num) / 1_000_000;
             self.vy_q16_s = (self.vy_q16_s * damp_num) / 1_000_000;
             self.scale_rate_q16_s = (self.scale_rate_q16_s * 7) / 8;
+        } else if damp_active_vel && dt_us > 0 {
+            // Continuous non-semantic velocity decay (`tau = 850 ms` during prediction, tightened
+            // to `tau = 90 ms` whenever innovations fall inside the deadband) prevents open-loop
+            // drift amplification while keeping steady-state pan lag under 3 px.
+            self.vx_q16_s = damp_velocity_tau(self.vx_q16_s, dt_us, 850_000);
+            self.vy_q16_s = damp_velocity_tau(self.vy_q16_s, dt_us, 850_000);
         }
 
         // Check whether predicted center swept past the sensor edge by more than half box width.
@@ -435,14 +559,52 @@ impl KalmanBox2D {
             || self.cy_q20 < -half_h
             || self.cy_q20 > MAX_Q20 + half_h;
 
+        // Absorb outward world velocity on sensor-border contact so a subsequent border-clamped
+        // observation never reverses the velocity sign into a wall-to-wall ricochet.
+        if self.cx_q20 <= half_w && self.vx_q16_s < 0 {
+            self.vx_q16_s = 0;
+            self.vel_streak[0] = 0;
+            if !coasting && gx_q16 == 0 && half_w <= MAX_Q20 / 2 {
+                self.cx_q20 = self.cx_q20.max(half_w);
+            }
+        } else if self.cx_q20 >= MAX_Q20 - half_w && self.vx_q16_s > 0 {
+            self.vx_q16_s = 0;
+            self.vel_streak[0] = 0;
+            if !coasting && gx_q16 == 0 && half_w <= MAX_Q20 / 2 {
+                self.cx_q20 = self.cx_q20.min(MAX_Q20 - half_w);
+            }
+        }
+        if self.cy_q20 <= half_h && self.vy_q16_s < 0 {
+            self.vy_q16_s = 0;
+            self.vel_streak[1] = 0;
+            if !coasting && gy_q16 == 0 && half_h <= MAX_Q20 / 2 {
+                self.cy_q20 = self.cy_q20.max(half_h);
+            }
+        } else if self.cy_q20 >= MAX_Q20 - half_h && self.vy_q16_s > 0 {
+            self.vy_q16_s = 0;
+            self.vel_streak[1] = 0;
+            if !coasting && gy_q16 == 0 && half_h <= MAX_Q20 / 2 {
+                self.cy_q20 = self.cy_q20.min(MAX_Q20 - half_h);
+            }
+        }
+
         // Soft-clamp center slightly outside frame edges during active tracking.
         self.cx_q20 = self.cx_q20.max(-half_w).min(MAX_Q20 + half_w);
         self.cy_q20 = self.cy_q20.max(-half_h).min(MAX_Q20 + half_h);
 
-        // Grow covariance linearly with `dt_us` (process noise).
-        let q_pos = ((dt_us as u64) * 3_600 / 1_000_000) as u32 + 8;
+        // Grow covariance linearly with `dt_us` plus proportional gyro-scale/parallax uncertainty
+        // during active pans (`0` when stationary) so verified visual updates promptly correct
+        // residual gyro calibration or translational parallax error.
+        let q_gyro = (gx_q16.unsigned_abs().saturating_add(gy_q16.unsigned_abs())) / 6;
+        let q_pos = (((dt_us as u64) * 3_600 / 1_000_000) as u32)
+            .saturating_add(8)
+            .saturating_add(q_gyro);
         let q_vel = ((dt_us as u64) * 12_000 / 1_000_000) as u32 + 16;
-        let q_sz = ((dt_us as u64) * 2_000 / 1_000_000) as u32 + 4;
+        let q_sz = if fixed_size_q16.is_some() {
+            0
+        } else {
+            ((dt_us as u64) * 2_000 / 1_000_000) as u32 + 4
+        };
         self.pos_unc_q16 = self.pos_unc_q16.saturating_add(q_pos).min(32_768);
         self.vel_unc_q16 = self.vel_unc_q16.saturating_add(q_vel).min(65_535);
         self.size_unc_q16 = self.size_unc_q16.saturating_add(q_sz).min(32_768);
@@ -457,73 +619,244 @@ impl KalmanBox2D {
     /// Measurement update with observed `meas_box`, measurement confidence `meas_conf_q16`,
     /// and elapsed time since the previous measurement `meas_dt_us` (never called while occluded).
     pub fn update(&mut self, meas_box: RectQ16, meas_conf_q16: u16, meas_dt_us: u32) {
+        self.update_inner(meas_box, meas_conf_q16, meas_dt_us, UpdateMode::SEMANTIC);
+    }
+
+    /// Damped, deadbanded measurement update for non-semantic `LandmarkTap` / template-only tracks.
+    ///
+    /// Scales velocity gain by correlation peak uniqueness (`uniqueness_q8`), requires two
+    /// consecutive same-sign significant innovations before exciting world velocity from rest,
+    /// decays velocity rapidly when stationary or low-uniqueness, and keeps box size fixed when
+    /// `fixed_size_q16` is supplied.
+    pub(super) fn update_non_semantic(
+        &mut self,
+        meas_box: RectQ16,
+        meas_conf_q16: u16,
+        meas_dt_us: u32,
+        uniqueness_q8: u8,
+        fixed_size_q16: Option<[u16; 2]>,
+    ) {
+        self.update_inner(
+            meas_box,
+            meas_conf_q16,
+            meas_dt_us,
+            UpdateMode {
+                non_semantic: true,
+                uniqueness_q8,
+                fixed_size_q16,
+            },
+        );
+    }
+
+    fn update_inner(
+        &mut self,
+        meas_box: RectQ16,
+        meas_conf_q16: u16,
+        meas_dt_us: u32,
+        mode: UpdateMode,
+    ) {
         if !meas_box.is_valid() {
             return;
         }
         if !self.initialized {
             self.init(meas_box);
+            if let Some([fw, fh]) = mode.fixed_size_q16 {
+                self.w_q20 = i64::from(fw.max(2)) << POS_SHIFT;
+                self.h_q20 = i64::from(fh.max(2)) << POS_SHIFT;
+            }
             return;
         }
-        // Higher measurement confidence -> lower observation noise `r_pos`.
+        // Higher measurement confidence -> lower observation noise `r_pos` (sharper on high-PSR
+        // `LandmarkTap` corners so sub-pixel anchored matches track smooth pans without lag).
         let conf = u32::from(meas_conf_q16.max(4_096));
-        let r_pos = ((380u64 * u64::from(Q16_ONE)) / u64::from(conf)).clamp(120, 8_192) as u32;
+        let base_r: u64 = if mode.non_semantic && mode.uniqueness_q8 >= 192 {
+            200
+        } else {
+            380
+        };
+        let r_pos = ((base_r * u64::from(Q16_ONE)) / u64::from(conf)).clamp(120, 8_192) as u32;
         let r_sz = (r_pos * 3 / 2).min(12_288);
 
         // Kalman gain in Q10 (`0..=1024`): `K = P / (P + R)`.
+        let min_k_pos: u64 = if mode.non_semantic && mode.uniqueness_q8 >= 192 {
+            704
+        } else {
+            128
+        };
         let k_pos_q10 = ((u64::from(self.pos_unc_q16) << 10)
             / u64::from(self.pos_unc_q16 + r_pos).max(1))
-        .clamp(128, 960) as i64;
+        .clamp(min_k_pos, 960) as i64;
         let k_sz_q10 = ((u64::from(self.size_unc_q16) << 10)
             / u64::from(self.size_unc_q16 + r_sz).max(1))
         .clamp(96, 896) as i64;
 
+        let prev_cx_q20 = self.cx_q20;
+        let prev_cy_q20 = self.cy_q20;
+        let half_w = self.w_q20 / 2;
+        let half_h = self.h_q20 / 2;
+
         let mc = meas_box.center();
         let mcx_q20 = i64::from(mc.x_q16) << POS_SHIFT;
         let mcy_q20 = i64::from(mc.y_q16) << POS_SHIFT;
-        let innov_x_q20 = mcx_q20 - self.cx_q20;
-        let innov_y_q20 = mcy_q20 - self.cy_q20;
+        let raw_innov_x = mcx_q20 - prev_cx_q20;
+        let raw_innov_y = mcy_q20 - prev_cy_q20;
+
+        let (pos_db, vel_db) = if mode.non_semantic {
+            (LANDMARK_POS_DEADBAND_Q20, LANDMARK_VEL_DEADBAND_Q20)
+        } else {
+            (SEMANTIC_POS_DEADBAND_Q20, SEMANTIC_VEL_DEADBAND_Q20)
+        };
+        let innov_x_q20 = if raw_innov_x.abs() <= pos_db {
+            0
+        } else {
+            raw_innov_x
+        };
+        let innov_y_q20 = if raw_innov_y.abs() <= pos_db {
+            0
+        } else {
+            raw_innov_y
+        };
+
+        // Detect border-clamped observations (including 1/2-LSB odd-width center rounding) so
+        // frame-edge clipping never injects an inward rebound innovation into `vx_q16_s` / `vy_q16_s`.
+        let clamped_x = (meas_box.x0_q16 == 0 && prev_cx_q20 <= half_w && raw_innov_x >= -16)
+            || (meas_box.x1_q16 >= BORDER_HI_Q16
+                && prev_cx_q20 >= MAX_Q20 - half_w
+                && raw_innov_x <= 16);
+        let clamped_y = (meas_box.y0_q16 == 0 && prev_cy_q20 <= half_h && raw_innov_y >= -16)
+            || (meas_box.y1_q16 >= BORDER_HI_Q16
+                && prev_cy_q20 >= MAX_Q20 - half_h
+                && raw_innov_y <= 16);
 
         self.cx_q20 = (self.cx_q20 + ((k_pos_q10 * innov_x_q20) >> 10)).clamp(0, MAX_Q20);
         self.cy_q20 = (self.cy_q20 + ((k_pos_q10 * innov_y_q20) >> 10)).clamp(0, MAX_Q20);
 
-        let mw_q20 = i64::from(meas_box.width_q16().max(2)) << POS_SHIFT;
-        let mh_q20 = i64::from(meas_box.height_q16().max(2)) << POS_SHIFT;
         let prev_w = self.w_q20.max(32);
         let prev_h = self.h_q20.max(32);
-        let innov_w = mw_q20 - self.w_q20;
-        let innov_h = mh_q20 - self.h_q20;
-        self.w_q20 = (self.w_q20 + ((k_sz_q10 * innov_w) >> 10)).clamp(32, MAX_Q20);
-        self.h_q20 = (self.h_q20 + ((k_sz_q10 * innov_h) >> 10)).clamp(32, MAX_Q20);
+        let (innov_w, innov_h) = if let Some([fw, fh]) = mode.fixed_size_q16 {
+            self.w_q20 = i64::from(fw.max(2)) << POS_SHIFT;
+            self.h_q20 = i64::from(fh.max(2)) << POS_SHIFT;
+            self.scale_rate_q16_s = 0;
+            (0, 0)
+        } else {
+            let mw_q20 = i64::from(meas_box.width_q16().max(2)) << POS_SHIFT;
+            let mh_q20 = i64::from(meas_box.height_q16().max(2)) << POS_SHIFT;
+            let iw = mw_q20 - self.w_q20;
+            let ih = mh_q20 - self.h_q20;
+            if iw.abs() > pos_db {
+                self.w_q20 = (self.w_q20 + ((k_sz_q10 * iw) >> 10)).clamp(32, MAX_Q20);
+            }
+            if ih.abs() > pos_db {
+                self.h_q20 = (self.h_q20 + ((k_sz_q10 * ih) >> 10)).clamp(32, MAX_Q20);
+            }
+            (iw, ih)
+        };
 
         // Update world velocity from gyro-subtracted residual innovation.
         if meas_dt_us >= 2_000 {
-            let dt = i128::from(meas_dt_us.min(1_000_000));
-            let r_vel = 6_000u32;
-            let k_vel_q10 = ((u64::from(self.vel_unc_q16) << 10)
+            let dt_i64 = i64::from(meas_dt_us.min(1_000_000));
+            let dt = i128::from(dt_i64);
+            let r_vel = if mode.non_semantic {
+                10_000u32
+            } else {
+                6_000u32
+            };
+            let raw_k_vel = ((u64::from(self.vel_unc_q16) << 10)
                 / u64::from(self.vel_unc_q16 + r_vel).max(1))
-            .clamp(96, 640) as i128;
-            let dvx = ((k_vel_q10 * (i128::from(innov_x_q20) >> POS_SHIFT) * 1_000_000)
-                / (dt * 1_024)) as i64;
-            let dvy = ((k_vel_q10 * (i128::from(innov_y_q20) >> POS_SHIFT) * 1_000_000)
-                / (dt * 1_024)) as i64;
-            self.vx_q16_s = (self.vx_q16_s + dvx).clamp(-MAX_VEL_Q16_S, MAX_VEL_Q16_S);
-            self.vy_q16_s = (self.vy_q16_s + dvy).clamp(-MAX_VEL_Q16_S, MAX_VEL_Q16_S);
+            .clamp(96, if mode.non_semantic { 512 } else { 640 });
+            let k_vel_q10 = if mode.non_semantic {
+                ((raw_k_vel * u64::from(mode.uniqueness_q8)) / 255) as i128
+            } else {
+                raw_k_vel as i128
+            };
 
-            // Fractional log-scale innovation `0.5 * (dw/w + dh/h)`.
-            let sw_q16 = (i128::from(innov_w) << 16) / i128::from(prev_w);
-            let sh_q16 = (i128::from(innov_h) << 16) / i128::from(prev_h);
-            let s_innov_q16 = (sw_q16 + sh_q16) / 2;
-            let dvs = ((s_innov_q16 * 1_000_000) / (dt * 4)) as i64;
-            self.scale_rate_q16_s = (self.scale_rate_q16_s * 3 / 4 + dvs)
-                .clamp(-MAX_SCALE_RATE_Q16_S, MAX_SCALE_RATE_Q16_S);
+            // X-axis velocity update with border-clamp absorption, sub-pixel deadband, and
+            // consecutive-sign excitation gating on non-semantic / low-uniqueness updates.
+            if clamped_x {
+                self.vx_q16_s = 0;
+                self.vel_streak[0] = 0;
+            } else if raw_innov_x.abs() <= vel_db || (mode.non_semantic && mode.uniqueness_q8 < 48)
+            {
+                self.vel_streak[0] = 0;
+                let tau = if mode.non_semantic { 90_000 } else { 320_000 };
+                self.vx_q16_s = damp_velocity_tau(self.vx_q16_s, dt_i64, tau);
+            } else {
+                let sx = if raw_innov_x > 0 { 1 } else { -1 };
+                self.vel_streak[0] = advance_sign_streak(self.vel_streak[0], sx);
+                if !mode.non_semantic
+                    || self.vel_streak[0].unsigned_abs() >= 2
+                    || (self.vx_q16_s != 0 && (self.vx_q16_s > 0) != (raw_innov_x > 0))
+                {
+                    let dvx = ((k_vel_q10 * (i128::from(raw_innov_x) >> POS_SHIFT) * 1_000_000)
+                        / (dt * 1_024)) as i64;
+                    let base_vx = if mode.non_semantic && mode.uniqueness_q8 < 160 {
+                        damp_velocity_tau(self.vx_q16_s, dt_i64, 180_000)
+                    } else {
+                        self.vx_q16_s
+                    };
+                    self.vx_q16_s = (base_vx + dvx).clamp(-MAX_VEL_Q16_S, MAX_VEL_Q16_S);
+                } else {
+                    self.vx_q16_s = damp_velocity_tau(self.vx_q16_s, dt_i64, 140_000);
+                }
+            }
 
-            self.vel_unc_q16 =
-                (((1_024 - k_vel_q10 as u64) * u64::from(self.vel_unc_q16)) >> 10).max(256) as u32;
+            // Y-axis velocity update (symmetric).
+            if clamped_y {
+                self.vy_q16_s = 0;
+                self.vel_streak[1] = 0;
+            } else if raw_innov_y.abs() <= vel_db || (mode.non_semantic && mode.uniqueness_q8 < 48)
+            {
+                self.vel_streak[1] = 0;
+                let tau = if mode.non_semantic { 90_000 } else { 320_000 };
+                self.vy_q16_s = damp_velocity_tau(self.vy_q16_s, dt_i64, tau);
+            } else {
+                let sy = if raw_innov_y > 0 { 1 } else { -1 };
+                self.vel_streak[1] = advance_sign_streak(self.vel_streak[1], sy);
+                if !mode.non_semantic
+                    || self.vel_streak[1].unsigned_abs() >= 2
+                    || (self.vy_q16_s != 0 && (self.vy_q16_s > 0) != (raw_innov_y > 0))
+                {
+                    let dvy = ((k_vel_q10 * (i128::from(raw_innov_y) >> POS_SHIFT) * 1_000_000)
+                        / (dt * 1_024)) as i64;
+                    let base_vy = if mode.non_semantic && mode.uniqueness_q8 < 160 {
+                        damp_velocity_tau(self.vy_q16_s, dt_i64, 180_000)
+                    } else {
+                        self.vy_q16_s
+                    };
+                    self.vy_q16_s = (base_vy + dvy).clamp(-MAX_VEL_Q16_S, MAX_VEL_Q16_S);
+                } else {
+                    self.vy_q16_s = damp_velocity_tau(self.vy_q16_s, dt_i64, 140_000);
+                }
+            }
+
+            // Fractional log-scale innovation `0.5 * (dw/w + dh/h)` (disabled on fixed-size taps).
+            if mode.fixed_size_q16.is_none() {
+                if innov_w.abs() <= SIZE_RATE_DEADBAND_Q20
+                    && innov_h.abs() <= SIZE_RATE_DEADBAND_Q20
+                {
+                    self.scale_rate_q16_s = (self.scale_rate_q16_s * 3) / 4;
+                } else {
+                    let sw_q16 = (i128::from(innov_w) << 16) / i128::from(prev_w);
+                    let sh_q16 = (i128::from(innov_h) << 16) / i128::from(prev_h);
+                    let s_innov_q16 = (sw_q16 + sh_q16) / 2;
+                    let dvs = ((s_innov_q16 * 1_000_000) / (dt * 4)) as i64;
+                    self.scale_rate_q16_s = (self.scale_rate_q16_s * 3 / 4 + dvs)
+                        .clamp(-MAX_SCALE_RATE_Q16_S, MAX_SCALE_RATE_Q16_S);
+                }
+            }
+
+            if k_vel_q10 > 0 {
+                self.vel_unc_q16 = (((1_024 - k_vel_q10 as u64) * u64::from(self.vel_unc_q16))
+                    >> 10)
+                    .max(256) as u32;
+            }
         }
 
         self.pos_unc_q16 =
             (((1_024 - k_pos_q10 as u64) * u64::from(self.pos_unc_q16)) >> 10).max(64) as u32;
-        self.size_unc_q16 =
-            (((1_024 - k_sz_q10 as u64) * u64::from(self.size_unc_q16)) >> 10).max(64) as u32;
+        if mode.fixed_size_q16.is_none() {
+            self.size_unc_q16 =
+                (((1_024 - k_sz_q10 as u64) * u64::from(self.size_unc_q16)) >> 10).max(64) as u32;
+        }
     }
 }
