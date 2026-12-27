@@ -625,6 +625,7 @@ impl SensorShiftStage {
             self.move_axial_clamped(0.0, frame_dt_ms);
         } else {
             self.z_um = 0.0;
+            self.lateral_stepped_this_tick = false;
             if !self.has_lateral_stabilization() {
                 self.last_power_mw = 0.0;
             }

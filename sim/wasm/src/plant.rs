@@ -15,7 +15,30 @@ const CIPA_INTER_SHOT_S: f64 = 30.0;
 pub const ROI_GRID_SIDE: usize = 16;
 pub const ROI_GRID_CELLS: usize = ROI_GRID_SIDE * ROI_GRID_SIDE;
 
-/// Expandable hardware overrides applied cleanly atop any of the 8 built-in [`CameraProfile`]s.
+/// Ordered Autofocus Lab camera profiles: indices `0..=7` preserve `gr_af_core::profiles::ALL`
+/// identically, and indices `8..=10` append the firmware-verified 240 Hz contrast-only Panasonic
+/// Lumix GM1 (wide + tele) and GM5 Micro Four Thirds presets.
+pub const LAB_CAMERA_PROFILES: [&CameraProfile; 11] = [
+    &profiles::RICOH_GR4,
+    &profiles::RICOH_GR3,
+    &profiles::RICOH_GR3X,
+    &profiles::FUJI_X100VI,
+    &profiles::FUJI_XT30III,
+    &profiles::FUJI_XT30III_XC15_45,
+    &profiles::REF_FF_DUALPIXEL,
+    &profiles::REF_COMPACT_CDAF,
+    &profiles::PANASONIC_GM1_12_32,
+    &profiles::PANASONIC_GM1_12_32_TELE,
+    &profiles::PANASONIC_GM5_12_32,
+];
+
+/// Resolves an Autofocus Lab camera profile by index (clamped safely to [`LAB_CAMERA_PROFILES`]).
+#[inline]
+pub fn lab_camera_profile(camera_idx: usize) -> &'static CameraProfile {
+    LAB_CAMERA_PROFILES[camera_idx.min(LAB_CAMERA_PROFILES.len() - 1)]
+}
+
+/// Expandable hardware overrides applied cleanly atop any of the built-in [`CameraProfile`]s.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HardwareOverrides {
     /// Custom shooting aperture f-number (`None` = camera's wide-open `lens.min_f_number`).
@@ -39,9 +62,9 @@ impl Default for HardwareOverrides {
     }
 }
 
-/// Applies validated user hardware overrides to one of `gr_af_core::profiles::ALL` (`0..8`).
+/// Applies validated user hardware overrides to one of [`LAB_CAMERA_PROFILES`] (`0..11`).
 pub fn resolve_camera_profile(camera_idx: usize, ov: &HardwareOverrides) -> (CameraProfile, f64) {
-    let base = *profiles::ALL[camera_idx.min(profiles::ALL.len() - 1)];
+    let base = *lab_camera_profile(camera_idx);
     let mut profile = base;
 
     // 1. Lens motor speed scale (preserving actuator invariant `cold <= max`, `scan <= max`).
@@ -262,7 +285,7 @@ pub fn unit_normal(seed: u64, frame_idx: u64, slot: u64) -> f64 {
 }
 
 // =============================================================================
-// Battery pack & CIPA DC-002 shots-per-charge accounting (all 8 built-in bodies)
+// Battery pack & CIPA DC-002 shots-per-charge accounting (all built-in bodies)
 // =============================================================================
 
 /// Battery pack & CIPA baseline parameters matching the whole-system benchmark table.
@@ -285,6 +308,12 @@ impl BatteryModel {
             }
             "ref_ff_dualpixel" => ("Full-Frame 16.0 Wh", 16_000.0, 500.0),
             "ref_compact_cdaf" => ("Compact 5.0 Wh", 5_000.0, 220.0),
+            "panasonic_gm1_12_32" | "panasonic_gm1_12_32_tele" => {
+                ("Panasonic DMW-BLH7 (5.0 Wh)", 5_000.0, 230.0)
+            }
+            "panasonic_gm5_12_32" | "panasonic_gm5_12_32_tele" => {
+                ("Panasonic DMW-BLH7 (5.0 Wh)", 5_000.0, 210.0)
+            }
             _ => ("Standard 6.0 Wh", 6_000.0, 250.0),
         };
         let cap_mj = capacity_mwh * MWH_TO_MJ;
@@ -327,6 +356,7 @@ impl BatteryModel {
         let clock_scale =
             (800.0 / f64::from(profile.compute().clock_mhz.max(200))).clamp(0.35, 2.2);
         let cpu_mw = profile.compute().active_power_mw.max(80.0);
+        let evf_idle_mw = profile.compute().idle_power_mw.max(0.0);
         match battery_mode {
             0 => post_macro_home_mj.max(0.0),
             1 => {
@@ -344,21 +374,23 @@ impl BatteryModel {
                 };
                 let steady_s = 3.6;
                 let cpu_idle_mj = cpu_mw * duty.min(0.08) * steady_s;
+                let evf_mj = evf_idle_mw * steady_s;
                 let motor_mj = 26.0;
                 let coil_mj = if vernier_active { 42.0 * steady_s } else { 0.0 };
-                cpu_idle_mj + motor_mj + coil_mj + 0.2 * CIPA_INTER_SHOT_S
+                cpu_idle_mj + evf_mj + motor_mj + coil_mj + 0.2 * CIPA_INTER_SHOT_S
             }
             _ => {
                 // Naive Always-On: runs tracking + AF + actuator hold across the entire 30 s interval.
                 let cpu_frac = if tracking_enabled { 0.34 } else { 0.22 };
                 let cpu_mj = cpu_mw * cpu_frac * CIPA_INTER_SHOT_S;
+                let evf_mj = evf_idle_mw * CIPA_INTER_SHOT_S;
                 let motor_mj = 85.0 * CIPA_INTER_SHOT_S;
                 let coil_mj = if vernier_active {
                     115.0 * CIPA_INTER_SHOT_S
                 } else {
                     0.0
                 };
-                cpu_mj + motor_mj + coil_mj
+                cpu_mj + evf_mj + motor_mj + coil_mj
             }
         }
     }
@@ -1090,7 +1122,12 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
     };
 
     let snr_db = (20.0 * cell_snr_base.max(0.1).log10()).clamp(-20.0, 48.0);
-    let readout_fps = (1_000.0 / exp_ms.max(1000.0 / 60.0)).clamp(7.5, 60.0);
+    let max_fps = if matches!(profile.body.phase_detect, PhaseDetectSpec::None) {
+        profile.body.sensor.max_contrast_rate_hz.clamp(60.0, 240.0)
+    } else {
+        profile.body.sensor.live_view_rate_hz.clamp(60.0, 120.0)
+    };
+    let readout_fps = (1_000.0 / exp_ms.max(1_000.0 / max_fps)).clamp(7.5, max_fps);
 
     RoiOpticalObs {
         phase_cells,

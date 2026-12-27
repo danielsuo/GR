@@ -1446,3 +1446,250 @@ fn post_lock_600f_hold_cdaf_afc_servo_fence_gap_reframe_and_reset_ev() {
         tsnap[b + 3]
     );
 }
+
+#[test]
+fn panasonic_gm1_gm5_240hz_contrast_profiles_catalog_clamp_energy_and_tap_convergence() {
+    assert_eq!(LAB_CAMERA_PROFILES.len(), 11);
+    for (i, p) in profiles::ALL.iter().enumerate() {
+        assert_eq!(LAB_CAMERA_PROFILES[i].id.as_str(), p.id.as_str());
+    }
+    assert_eq!(LAB_CAMERA_PROFILES[8].id.as_str(), "panasonic_gm1_12_32");
+    assert_eq!(
+        LAB_CAMERA_PROFILES[9].id.as_str(),
+        "panasonic_gm1_12_32_tele"
+    );
+    assert_eq!(LAB_CAMERA_PROFILES[10].id.as_str(), "panasonic_gm5_12_32");
+
+    let mut lab = DualAfLab::new();
+    let cat = lab.write_catalog_json().to_string();
+    for required in [
+        "\"id\":\"panasonic_gm1_12_32\"",
+        "\"id\":\"panasonic_gm1_12_32_tele\"",
+        "\"id\":\"panasonic_gm5_12_32\"",
+        "\"vendor\":\"Panasonic\"",
+        "\"sensorFormat\":\"Micro Four Thirds\"",
+        "\"batteryName\":\"Panasonic DMW-BLH7 (5.0 Wh)\"",
+        "\"maxContrastHz\":240",
+        "\"hasIbis\":false",
+        "\"hasOis\":true",
+    ] {
+        assert!(cat.contains(required), "catalog missing {required}");
+    }
+
+    // Verify 0% phase, no IBIS, and lens aperture clamping on GM1 wide (f/3.54..f/22),
+    // GM1 tele (f/5.6..f/22), and GM5 wide (f/3.54..f/22).
+    for (cam_idx, expected_min_f, expect_evf) in
+        [(8usize, 3.54, false), (9, 5.6, false), (10, 3.54, true)]
+    {
+        let p = lab_camera_profile(cam_idx);
+        assert_eq!(p.body.phase_detect.coverage_area_fraction(), 0.0);
+        assert!(!body_has_native_ibis(p));
+        assert!(p.lens.has_ois);
+        assert_eq!(p.body.compute.idle_power_mw > 0.0, expect_evf);
+
+        lab.set_camera(cam_idx);
+        assert!(
+            (f64::from(lab.telemetry()[1]) - expected_min_f).abs() < 0.02,
+            "cam {cam_idx}: initial f-stop {} != {expected_min_f}",
+            lab.telemetry()[1]
+        );
+        assert_eq!(lab.telemetry()[3], 0.0, "cam {cam_idx}: expected 0% phase");
+        // Switching from f/1.4 or f/2.8 must clamp cleanly to the lens's true maximum aperture.
+        lab.set_aperture_live(Some(1.4));
+        assert!(
+            f64::from(lab.telemetry()[1]) >= expected_min_f - 1e-3,
+            "cam {cam_idx}: f/1.4 leaked below {expected_min_f}: {}",
+            lab.telemetry()[1]
+        );
+        lab.set_aperture_live(Some(2.8));
+        assert!(
+            f64::from(lab.telemetry()[1]) >= expected_min_f - 1e-3,
+            "cam {cam_idx}: f/2.8 leaked below {expected_min_f}: {}",
+            lab.telemetry()[1]
+        );
+        lab.set_aperture_live(Some(32.0));
+        assert!((f64::from(lab.telemetry()[1]) - 22.0).abs() < 0.02);
+
+        // 240 Hz contrast-only readout cadence in daylight portrait.
+        lab.set_aperture_live(None);
+        lab.set_scene(SceneKind::DaylightStreetPortrait);
+        lab.tick(1000.0 / 60.0);
+        let b_off = TELEM_GLOBAL_F32S + TELEM_SYS_F32S;
+        assert!(
+            lab.telemetry()[b_off + 78] >= 200.0,
+            "cam {cam_idx}: expected ~240 Hz readout cadence, got {}",
+            lab.telemetry()[b_off + 78]
+        );
+    }
+
+    // All 8 scenes + 0 safety violations for GM1 wide (8), GM1 tele (9), and GM5 (10).
+    for cam_idx in [8usize, 9, 10] {
+        let mut req = base_req(cam_idx, SceneKind::DaylightStreetPortrait);
+        req.all_scenes = true;
+        req.trials = 32;
+        req.cfg_b = AfSystemConfig::for_preset(AfPreset::FullWholeSystem);
+        let rep = run_paired_batch(&req, None);
+        assert_eq!(
+            rep.system_a.total_violations(),
+            0,
+            "cam {cam_idx} A safety violations"
+        );
+        assert_eq!(
+            rep.system_b.total_violations(),
+            0,
+            "cam {cam_idx} B safety violations"
+        );
+        assert!(
+            rep.system_b.sharp_per_100 >= rep.system_a.sharp_per_100,
+            "cam {cam_idx}: expected Whole-System ({:.1}) >= Stock ({:.1})",
+            rep.system_b.sharp_per_100,
+            rep.system_a.sharp_per_100
+        );
+        assert!(
+            rep.system_b.sharp_per_100 >= 70.0,
+            "cam {cam_idx}: expected strong Whole-System sharp/100, got {:.1}",
+            rep.system_b.sharp_per_100
+        );
+    }
+
+    // GM5 EVF energy & CIPA shots-per-charge accounting vs GM1 (no EVF) on identical stimuli.
+    for bmode in [BatteryMode::ZeroIdleReturnHome, BatteryMode::AlwaysOn] {
+        let mut req_gm1 = base_req(8, SceneKind::DaylightStreetPortrait);
+        req_gm1.trials = 16;
+        req_gm1.battery_mode = bmode;
+        req_gm1.cfg_b = AfSystemConfig::for_preset(AfPreset::FullWholeSystem);
+        let mut req_gm5 = req_gm1;
+        req_gm5.camera_idx = 10;
+
+        let rep_gm1 = run_paired_batch(&req_gm1, None);
+        let rep_gm5 = run_paired_batch(&req_gm5, None);
+        assert!(
+            rep_gm5.system_b.total_mj_per_photo > rep_gm1.system_b.total_mj_per_photo,
+            "GM5 ({:.1} mJ) should bill more energy than GM1 ({:.1} mJ) in {bmode:?}",
+            rep_gm5.system_b.total_mj_per_photo,
+            rep_gm1.system_b.total_mj_per_photo
+        );
+        assert!(
+            rep_gm5.system_b.est_shots_per_charge < rep_gm1.system_b.est_shots_per_charge,
+            "GM5 ({:.1} shots) should rate fewer shots than GM1 ({:.1} shots) in {bmode:?}",
+            rep_gm5.system_b.est_shots_per_charge,
+            rep_gm1.system_b.est_shots_per_charge
+        );
+    }
+
+    // Tricky taps + AF-S / AF-C / Snap + flat-wall hold across GM1 wide (8), GM1 tele (9), GM5 (10).
+    let b_off = TELEM_GLOBAL_F32S + TELEM_SYS_F32S;
+    for cam_idx in [8usize, 9, 10] {
+        for mode in [
+            ShootingMode::SingleShot,
+            ShootingMode::Continuous,
+            ShootingMode::FullPressSnap,
+        ] {
+            let mut tap_lab = DualAfLab::new();
+            tap_lab.set_camera(cam_idx);
+            tap_lab.set_scene(SceneKind::DaylightStreetPortrait);
+            tap_lab.set_preset(1, AfPreset::FullWholeSystem);
+            tap_lab.shooting_mode = mode;
+            // Textured background tap (~12.2 m)
+            tap_lab.tap_focus(0.84, 0.42);
+            if matches!(mode, ShootingMode::FullPressSnap) {
+                tap_lab.full_press_shutter();
+                for _ in 0..40 {
+                    tap_lab.tick(1000.0 / 60.0);
+                }
+                let ts = tap_lab.telemetry();
+                assert!(
+                    ts[b_off + 3] >= 90.0 && ts[b_off] >= 4.0,
+                    "cam {cam_idx} FullPressSnap bg tap: dist={:.2}m sharp={:.1}%",
+                    ts[b_off],
+                    ts[b_off + 3]
+                );
+            } else {
+                for _ in 0..100 {
+                    tap_lab.tick(1000.0 / 60.0);
+                }
+                let t0 = tap_lab.telemetry();
+                let z0 = t0[b_off + 1];
+                let bx0 = t0[b_off + 40];
+                let by0 = t0[b_off + 41];
+                assert!(
+                    t0[b_off + 3] >= 90.0 && t0[b_off] >= 4.0,
+                    "cam {cam_idx} {mode:?} bg tap: dist={:.2}m sharp={:.1}%",
+                    t0[b_off],
+                    t0[b_off + 3]
+                );
+                // Stationary post-lock stability: 0.00 µm z-jitter & < 2.5 px box drift over 60 frames.
+                let mut max_z = z0;
+                let mut min_z = z0;
+                let mut max_drift_px = 0.0f32;
+                for _ in 0..60 {
+                    tap_lab.tick(1000.0 / 60.0);
+                    let ti = tap_lab.telemetry();
+                    max_z = max_z.max(ti[b_off + 1]);
+                    min_z = min_z.min(ti[b_off + 1]);
+                    let drift =
+                        ((ti[b_off + 40] - bx0) * 640.0).hypot((ti[b_off + 41] - by0) * 480.0);
+                    max_drift_px = max_drift_px.max(drift);
+                }
+                assert!(
+                    (max_z - min_z) < 0.01,
+                    "cam {cam_idx} {mode:?} post-lock jitter {:.4} µm",
+                    max_z - min_z
+                );
+                assert!(
+                    max_drift_px < 2.5,
+                    "cam {cam_idx} {mode:?} box drift {max_drift_px:.2} px"
+                );
+            }
+            assert_eq!(tap_lab.sys_b.total_safety_violations(), 0);
+        }
+
+        // Foreground & portrait taps on GM1/GM5 settle sharply with 0.00 µm jitter.
+        let mut fg_lab = DualAfLab::new();
+        fg_lab.set_camera(cam_idx);
+        fg_lab.set_scene(SceneKind::DaylightStreetPortrait);
+        fg_lab.set_preset(1, AfPreset::FullWholeSystem);
+        fg_lab.tap_focus(0.13, 0.88);
+        for _ in 0..100 {
+            fg_lab.tick(1000.0 / 60.0);
+        }
+        let tf = fg_lab.telemetry();
+        assert!(
+            tf[b_off] < 0.90 && tf[b_off + 3] >= 90.0,
+            "cam {cam_idx} fg tap: dist={:.2}m sharp={:.1}%",
+            tf[b_off],
+            tf[b_off + 3]
+        );
+        let fz0 = tf[b_off + 1];
+        for _ in 0..30 {
+            fg_lab.tick(1000.0 / 60.0);
+            assert!(
+                (fg_lab.telemetry()[b_off + 1] - fz0).abs() < 0.01,
+                "cam {cam_idx} fg tap jitter"
+            );
+        }
+        assert_eq!(fg_lab.sys_b.total_safety_violations(), 0);
+
+        // Flat-wall honest hold (never claim false green lock).
+        let mut wall_lab = DualAfLab::new();
+        wall_lab.set_camera(cam_idx);
+        wall_lab.set_scene(SceneKind::FlatBlindsAndStripes);
+        wall_lab.world.pattern = PatternVariant::FlatWall;
+        wall_lab.rebuild_systems(true);
+        wall_lab.set_preset(1, AfPreset::FullWholeSystem);
+        for _ in 0..60 {
+            wall_lab.tick(1000.0 / 60.0);
+        }
+        let tw = wall_lab.telemetry();
+        let badge = tw[b_off + 18].round() as u32;
+        assert_ne!(
+            badge, 2,
+            "cam {cam_idx}: blank wall must not show green Sharp lock"
+        );
+        assert_ne!(
+            badge, 3,
+            "cam {cam_idx}: blank wall must not show FalseGreen lock"
+        );
+        assert_eq!(wall_lab.sys_b.total_safety_violations(), 0);
+    }
+}

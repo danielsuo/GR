@@ -505,6 +505,8 @@ input {
 
 .pop-body,
 .drawer-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 12px 14px 16px;
   overflow-y: auto;
   overscroll-behavior: contain;

@@ -16,7 +16,7 @@ use gr_af_core::{
     CameraProfile, ContinuousAfConfig, ContinuousAfServo, ControllerContext,
     CooperativeFusionInput, CooperativeFusionOutput, CooperativeOpticalFuser, CrossZonePhaseAnchor,
     FocusLimiter, FullPressSnapConfig, FullPressSnapInput, FullPressSnapResolver, FusionSource,
-    IdlePowerMode, MaskWeights, OperatingMode, PhaseCellObs, SizeDistanceBackup,
+    IdlePowerMode, MaskWeights, OperatingMode, PhaseCellObs, PhaseDetectSpec, SizeDistanceBackup,
     Stage3FusionConfig, TrackStatus, TrackedSnapEstimate, WakeRestConfig, WakeRestDecision,
     WakeRestGate, WakeRestObs, WakeRestTarget, MAX_CROSS_ZONE_ANCHORS,
 };
@@ -558,6 +558,8 @@ pub struct AfSystemInstance {
     prev_contrast_z: f64,
     contrast_drops: u8,
     contrast_steps: u8,
+    dfd_jumps: u8,
+    size_jumped: bool,
     best_contrast_fv: f64,
     best_contrast_z: f64,
     contrast_hold_fv: f64,
@@ -700,6 +702,8 @@ impl AfSystemInstance {
             prev_contrast_z: start_z_um,
             contrast_drops: 0,
             contrast_steps: 0,
+            dfd_jumps: 0,
+            size_jumped: false,
             best_contrast_fv: 0.0,
             best_contrast_z: start_z_um,
             contrast_hold_fv: 0.0,
@@ -740,6 +744,8 @@ impl AfSystemInstance {
         self.prev_contrast_z = cur_z;
         self.contrast_drops = 0;
         self.contrast_steps = 0;
+        self.dfd_jumps = 0;
+        self.size_jumped = false;
         self.best_contrast_fv = 0.0;
         self.best_contrast_z = cur_z;
         self.contrast_hold_fv = 0.0;
@@ -838,8 +844,25 @@ impl AfSystemInstance {
         if !already_done {
             self.xray.frame_cpu_ms = 0.0;
         }
+        let is_fast_cdaf = matches!(profile.body.phase_detect, PhaseDetectSpec::None)
+            && profile.body.sensor.max_contrast_rate_hz >= 200.0
+            && inp.s1_active
+            && !inp.af_locked
+            && !already_done
+            && !matches!(inp.shooting_mode, ShootingMode::FullPressSnap);
+        let sub_n: usize = if is_fast_cdaf {
+            let exp_ms_est =
+                (16.6 * 2.0_f64.powf(((4.0 - scene.ev) * 0.45).clamp(-3.0, 3.0))).clamp(1.0, 133.0);
+            let max_fps = profile.body.sensor.max_contrast_rate_hz.clamp(60.0, 240.0);
+            let fps_est = (1_000.0 / exp_ms_est.max(1_000.0 / max_fps)).clamp(7.5, max_fps);
+            ((fps_est / 60.0).floor() as usize).clamp(1, 4)
+        } else {
+            1
+        };
+        let sub_dt_ms = dt_ms / (sub_n as f64);
+
         let prev_opt_z = self.lens.true_lens_z_um() + self.shift.z_um;
-        self.lens.advance(profile, dt_ms);
+        self.lens.advance(profile, sub_dt_ms);
 
         // Synchronize WakeRestGate mode with user battery selector.
         let desired_idle = inp.battery_mode.to_idle_power_mode();
@@ -892,13 +915,24 @@ impl AfSystemInstance {
         if inp.af_locked || (already_done && !inp.s2_trigger) {
             // Update live-view exposure/ISO readout when f/ or light changes while focus stays locked.
             let ev_eff = scene.ev - 2.0 * (inp.aperture_f.max(0.7) / 2.8).log2();
-            let tier = AfFrameRateTier::from_ev(ev_eff);
-            let exp_ms = tier.frame_dt_ms().clamp(4.0, 133.0);
+            let exp_ms = if matches!(profile.body.phase_detect, PhaseDetectSpec::None) {
+                (16.6 * 2.0_f64.powf(((4.0 - scene.ev) * 0.45).clamp(-3.0, 3.0))).clamp(1.0, 133.0)
+            } else {
+                AfFrameRateTier::from_ev(ev_eff)
+                    .frame_dt_ms()
+                    .clamp(4.0, 133.0)
+            };
             let raw_iso = (100.0 * 2.0_f64.powf((9.0 - ev_eff).clamp(0.0, 9.0)))
                 .clamp(profile.body.sensor.base_iso, profile.body.sensor.max_iso);
             self.xray.iso = ((raw_iso / 50.0).round() * 50.0).clamp(100.0, 51_200.0) as u32;
             self.xray.exposure_ms = exp_ms as f32;
-            self.xray.readout_fps = (1_000.0 / exp_ms).clamp(7.5, 120.0) as f32;
+            let max_fps = if matches!(profile.body.phase_detect, PhaseDetectSpec::None) {
+                profile.body.sensor.max_contrast_rate_hz.clamp(60.0, 240.0)
+            } else {
+                profile.body.sensor.live_view_rate_hz.clamp(60.0, 120.0)
+            };
+            self.xray.readout_fps =
+                (1_000.0 / exp_ms.max(1_000.0 / max_fps)).clamp(7.5, max_fps) as f32;
             self.xray.velocity_xy = [0.0, 0.0];
             self.shift.freeze_post_lock();
             return;
@@ -966,8 +1000,50 @@ impl AfSystemInstance {
             1
         };
 
-        // Causal noisy optical observation over `self.active_roi` at `z_lens_true + z_sensor`.
-        let mut roi_obs = {
+        // Causal noisy optical observation + Stage 3+4 dispatch (supports 240 Hz sub-ticks on
+        // fast contrast-only bodies without altering 60 Hz display/tracker cadence).
+        for sub_i in 0..sub_n {
+            if sub_i > 0 {
+                self.lens.advance(profile, sub_dt_ms);
+                if matches!(inp.shooting_mode, ShootingMode::SingleShot)
+                    && self.terminal_status.is_some()
+                {
+                    break;
+                }
+            }
+            let obs_frame_idx = if sub_n > 1 {
+                inp.frame_idx.wrapping_mul(4).wrapping_add(sub_i as u64)
+            } else {
+                inp.frame_idx
+            };
+            let mut roi_obs = {
+                let obs_params = ObserveParams {
+                    profile,
+                    aperture_f: inp.aperture_f,
+                    scene,
+                    effective_z_um: self.effective_z_um(),
+                    roi: self.active_roi,
+                    shift: &self.shift,
+                    coadd_frames,
+                    seed: inp.seed,
+                    frame_idx: obs_frame_idx,
+                };
+                observe_roi(&obs_params)
+            };
+            self.roi_pdaf_fraction = if self.cfg.phase_enabled {
+                roi_obs.roi_pdaf_fraction
+            } else {
+                0.0
+            };
+            if !self.cfg.phase_enabled {
+                roi_obs.pdaf_zones.clear();
+                roi_obs.multi_peak = None;
+                roi_obs.phase_cells.fill(PhaseCellObs::INVALID);
+            }
+
+            // Populate live optical & mask X-Ray diagnostics (strictly causal observables!).
+            self.populate_optical_xray(profile, &roi_obs, coadd_frames);
+
             let obs_params = ObserveParams {
                 profile,
                 aperture_f: inp.aperture_f,
@@ -977,159 +1053,140 @@ impl AfSystemInstance {
                 shift: &self.shift,
                 coadd_frames,
                 seed: inp.seed,
-                frame_idx: inp.frame_idx,
+                frame_idx: obs_frame_idx,
             };
-            observe_roi(&obs_params)
-        };
-        self.roi_pdaf_fraction = if self.cfg.phase_enabled {
-            roi_obs.roi_pdaf_fraction
-        } else {
-            0.0
-        };
-        if !self.cfg.phase_enabled {
-            roi_obs.pdaf_zones.clear();
-            roi_obs.multi_peak = None;
-            roi_obs.phase_cells.fill(PhaseCellObs::INVALID);
-        }
 
-        // Populate live optical & mask X-Ray diagnostics (strictly causal observables!).
-        self.populate_optical_xray(profile, &roi_obs, coadd_frames);
-
-        let obs_params = ObserveParams {
-            profile,
-            aperture_f: inp.aperture_f,
-            scene,
-            effective_z_um: self.effective_z_um(),
-            roi: self.active_roi,
-            shift: &self.shift,
-            coadd_frames,
-            seed: inp.seed,
-            frame_idx: inp.frame_idx,
-        };
-
-        // Sample causal inner-zone phase at Stage-2 CrossZoneLink anchors when enabled.
-        let mut cz_anchors =
-            [CrossZonePhaseAnchor::new(0.0, 999.0, 0.0, 1.0, 0.0); MAX_CROSS_ZONE_ANCHORS];
-        let mut cz_len = 0usize;
-        self.anchor_count = 0;
-        if self.cfg.phase_enabled && self.cfg.cross_zone_enabled {
-            if let Some(ref to) = tracker_out {
-                for (slot, anc) in to.cross_zone.as_slice().iter().enumerate() {
-                    if cz_len >= MAX_CROSS_ZONE_ANCHORS {
-                        break;
-                    }
-                    let ax = q16_to_norm_f64(anc.center.x_q16);
-                    let ay = q16_to_norm_f64(anc.center.y_q16);
-                    if let Some((def_um, sig_um)) =
-                        observe_inner_phase_anchor(&obs_params, ax, ay, slot as u64)
-                    {
-                        let conf = f64::from(anc.same_object_conf()).clamp(0.0, 1.0);
-                        let depth_ratio = f64::from(anc.expected_depth_ratio_q15) / 32_768.0;
-                        let ang = f64::from(anc.angular_offset_rad());
-                        cz_anchors[cz_len] = CrossZonePhaseAnchor::new(
-                            def_um,
-                            sig_um,
-                            conf,
-                            depth_ratio.clamp(0.7, 1.4),
-                            ang,
-                        );
-                        self.anchors[cz_len] = AnchorVisual {
-                            x: ax as f32,
-                            y: ay as f32,
-                            conf: conf as f32,
-                        };
-                        cz_len += 1;
-                    }
-                }
-            }
-            // When primary face is in a phase-blind zone and connected person box reaches inside
-            // the camera's phase coverage (same tracked person, non-occluded), verify an inner
-            // torso/shoulder anchor if not already populated.
-            if cz_len == 0
-                && roi_obs.roi_pdaf_fraction < 0.25
-                && matches!(self.track_state, TrackState::Locked | TrackState::Reframed)
-            {
-                if let (Some(pb), Some(pdr)) = (self.person_box, pdaf_rect_norm(profile)) {
-                    let ix0 = pb[0].max(pdr[0] + 0.015);
-                    let iy0 = pb[1].max(pdr[1] + 0.015);
-                    let ix1 = pb[2].min(pdr[2] - 0.015);
-                    let iy1 = pb[3].min(pdr[3] - 0.015);
-                    if ix1 > ix0 + 0.02 && iy1 > iy0 + 0.02 {
-                        let ax = 0.5 * (ix0 + ix1);
-                        let ay = (iy0 + 0.35 * (iy1 - iy0)).clamp(iy0, iy1);
-                        if let Some((def_um, sig_um)) =
-                            observe_inner_phase_anchor(&obs_params, ax, ay, 3)
-                        {
-                            let rcx = 0.5 * (self.active_roi[0] + self.active_roi[2]);
-                            let rcy = 0.5 * (self.active_roi[1] + self.active_roi[3]);
-                            let ang = ((ax - rcx).hypot(ay - rcy) * 0.65).clamp(0.02, 0.75);
-                            cz_anchors[0] =
-                                CrossZonePhaseAnchor::new(def_um, sig_um * 1.15, 0.82, 1.0, ang);
-                            self.anchors[0] = AnchorVisual {
-                                x: ax as f32,
-                                y: ay as f32,
-                                conf: 0.82,
-                            };
-                            cz_len = 1;
+            // Sample causal inner-zone phase at Stage-2 CrossZoneLink anchors when enabled.
+            let mut cz_anchors =
+                [CrossZonePhaseAnchor::new(0.0, 999.0, 0.0, 1.0, 0.0); MAX_CROSS_ZONE_ANCHORS];
+            let mut cz_len = 0usize;
+            if sub_i == 0 {
+                self.anchor_count = 0;
+                if self.cfg.phase_enabled && self.cfg.cross_zone_enabled {
+                    if let Some(ref to) = tracker_out {
+                        for (slot, anc) in to.cross_zone.as_slice().iter().enumerate() {
+                            if cz_len >= MAX_CROSS_ZONE_ANCHORS {
+                                break;
+                            }
+                            let ax = q16_to_norm_f64(anc.center.x_q16);
+                            let ay = q16_to_norm_f64(anc.center.y_q16);
+                            if let Some((def_um, sig_um)) =
+                                observe_inner_phase_anchor(&obs_params, ax, ay, slot as u64)
+                            {
+                                let conf = f64::from(anc.same_object_conf()).clamp(0.0, 1.0);
+                                let depth_ratio =
+                                    f64::from(anc.expected_depth_ratio_q15) / 32_768.0;
+                                let ang = f64::from(anc.angular_offset_rad());
+                                cz_anchors[cz_len] = CrossZonePhaseAnchor::new(
+                                    def_um,
+                                    sig_um,
+                                    conf,
+                                    depth_ratio.clamp(0.7, 1.4),
+                                    ang,
+                                );
+                                self.anchors[cz_len] = AnchorVisual {
+                                    x: ax as f32,
+                                    y: ay as f32,
+                                    conf: conf as f32,
+                                };
+                                cz_len += 1;
+                            }
                         }
                     }
+                    if cz_len == 0
+                        && roi_obs.roi_pdaf_fraction < 0.25
+                        && matches!(self.track_state, TrackState::Locked | TrackState::Reframed)
+                    {
+                        if let (Some(pb), Some(pdr)) = (self.person_box, pdaf_rect_norm(profile)) {
+                            let ix0 = pb[0].max(pdr[0] + 0.015);
+                            let iy0 = pb[1].max(pdr[1] + 0.015);
+                            let ix1 = pb[2].min(pdr[2] - 0.015);
+                            let iy1 = pb[3].min(pdr[3] - 0.015);
+                            if ix1 > ix0 + 0.02 && iy1 > iy0 + 0.02 {
+                                let ax = 0.5 * (ix0 + ix1);
+                                let ay = (iy0 + 0.35 * (iy1 - iy0)).clamp(iy0, iy1);
+                                if let Some((def_um, sig_um)) =
+                                    observe_inner_phase_anchor(&obs_params, ax, ay, 3)
+                                {
+                                    let rcx = 0.5 * (self.active_roi[0] + self.active_roi[2]);
+                                    let rcy = 0.5 * (self.active_roi[1] + self.active_roi[3]);
+                                    let ang = ((ax - rcx).hypot(ay - rcy) * 0.65).clamp(0.02, 0.75);
+                                    cz_anchors[0] = CrossZonePhaseAnchor::new(
+                                        def_um,
+                                        sig_um * 1.15,
+                                        0.82,
+                                        1.0,
+                                        ang,
+                                    );
+                                    self.anchors[0] = AnchorVisual {
+                                        x: ax as f32,
+                                        y: ay as f32,
+                                        conf: 0.82,
+                                    };
+                                    cz_len = 1;
+                                }
+                            }
+                        }
+                    }
+                    self.anchor_count = cz_len as u8;
                 }
             }
-            self.anchor_count = cz_len as u8;
-        }
 
-        // Wait for multi-frame dark stack completion if accumulating, or active coarse lens slew.
-        if self.lens.is_slewing() {
-            self.shift.hold_axial_tick(dt_ms, true);
-            return;
-        }
-        if coadd_frames > 1 && self.terminal_status.is_none() {
-            self.coadd_accum = self.coadd_accum.saturating_add(1);
-            self.xray.stack_k = self.coadd_accum.min(coadd_frames);
-            self.xray.stack_n = coadd_frames;
-            if self.coadd_accum < coadd_frames.min(2) {
-                self.xray.reason_code = 7; // stacking dim frames
-                self.shift.hold_axial_tick(dt_ms, true);
-                self.bill_cpu_us(profile, 90.0);
-                return;
+            // Wait for multi-frame dark stack completion if accumulating, or active coarse lens slew.
+            if self.lens.is_slewing() {
+                self.shift.hold_axial_tick(sub_dt_ms, true);
+                continue;
             }
-            self.xray.stack_k = coadd_frames;
-            self.coadd_accum = 0;
-        } else {
-            self.xray.stack_k = 1;
-            self.xray.stack_n = coadd_frames.max(1);
-        }
+            if coadd_frames > 1 && self.terminal_status.is_none() {
+                self.coadd_accum = self.coadd_accum.saturating_add(1);
+                self.xray.stack_k = self.coadd_accum.min(coadd_frames);
+                self.xray.stack_n = coadd_frames;
+                if self.coadd_accum < coadd_frames.min(2) {
+                    self.xray.reason_code = 7; // stacking dim frames
+                    self.shift.hold_axial_tick(sub_dt_ms, true);
+                    self.bill_cpu_us(profile, 90.0);
+                    continue;
+                }
+                self.xray.stack_k = coadd_frames;
+                self.coadd_accum = 0;
+            } else {
+                self.xray.stack_k = 1;
+                self.xray.stack_n = coadd_frames.max(1);
+            }
 
-        // Full-Press Snap mode resolves immediately in a single zero-search-lag move.
-        if matches!(inp.shooting_mode, ShootingMode::FullPressSnap)
-            && (inp.s2_trigger || self.terminal_status.is_none())
-        {
-            self.execute_full_press_snap(profile, inp.aperture_f, scene, dt_ms);
-            return;
-        }
+            // Full-Press Snap mode resolves immediately in a single zero-search-lag move.
+            if matches!(inp.shooting_mode, ShootingMode::FullPressSnap)
+                && (inp.s2_trigger || self.terminal_status.is_none())
+            {
+                self.execute_full_press_snap(profile, inp.aperture_f, scene, sub_dt_ms);
+                break;
+            }
 
-        // Single-shot mode holds once locked/finished (until re-triggered by Space or Reset).
-        if matches!(inp.shooting_mode, ShootingMode::SingleShot) && self.terminal_status.is_some() {
-            self.shift.hold_axial_tick(dt_ms, true);
-            return;
-        }
+            // Single-shot mode holds once locked/finished (until re-triggered by Space or Reset).
+            if matches!(inp.shooting_mode, ShootingMode::SingleShot)
+                && self.terminal_status.is_some()
+            {
+                self.shift.hold_axial_tick(sub_dt_ms, true);
+                break;
+            }
 
-        // Dispatch to stock loop, upgraded BayesAfController loop, or full cooperative Stage 3+4!
-        let dctx = DispatchCtx {
-            profile,
-            aperture_f: inp.aperture_f,
-            shooting_mode: inp.shooting_mode,
-            scene,
-            roi_obs: &roi_obs,
-            coadd_frames,
-            dt_ms,
-        };
-        if self.cfg.stock_focus_loop {
-            self.step_stock_controller(&dctx);
-        } else if !self.cfg.cooperative_stages {
-            self.step_bayes_only_controller(&dctx);
-        } else {
-            self.step_cooperative_stages(&dctx, tracker_out.as_ref(), &cz_anchors[..cz_len]);
+            // Dispatch to stock loop, upgraded BayesAfController loop, or full cooperative Stage 3+4!
+            let dctx = DispatchCtx {
+                profile,
+                aperture_f: inp.aperture_f,
+                shooting_mode: inp.shooting_mode,
+                scene,
+                roi_obs: &roi_obs,
+                coadd_frames,
+                dt_ms: sub_dt_ms,
+            };
+            if self.cfg.stock_focus_loop {
+                self.step_stock_controller(&dctx);
+            } else if !self.cfg.cooperative_stages {
+                self.step_bayes_only_controller(&dctx);
+            } else {
+                self.step_cooperative_stages(&dctx, tracker_out.as_ref(), &cz_anchors[..cz_len]);
+            }
         }
 
         // Post-hoc audit: detect if the system snapped onto the passing foreground pole.
@@ -2462,18 +2519,40 @@ impl AfSystemInstance {
 
         // 3. Pure optical Stage-3 masked 2-frame DfD / 3-point parabolic contrast bracket search.
         if self.cfg.contrast_dfd_enabled && masked_c.valid {
+            let pure_cdaf_body =
+                profile.body.phase_detect.array().is_none() || !self.cfg.phase_enabled;
+            if !has_phase_like_support
+                && !self.size_jumped
+                && self.contrast_steps == 0
+                && matches!(fout.source, FusionSource::SizeBackup)
+                && fout.has_estimate
+                && self.fuser.cdaf_pose_count() <= 1
+            {
+                let size_z = fout.target_z_um.clamp(0.0, max_z);
+                if (size_z - cur_total_z).abs() > crit_half * 2.5 {
+                    self.size_jumped = true;
+                    self.fusion_source = FusionSource::SizeBackup;
+                    self.drive_canonical(profile, size_z, profile.actuator().max_velocity_sps);
+                    return;
+                }
+            }
             if matches!(fout.source, FusionSource::MaskedDfd)
                 && fout.has_optical_support
                 && !unverified_dfd
+                && !self.size_jumped
+                && self.dfd_jumps < if pure_cdaf_body { 1 } else { 2 }
+                && self.contrast_steps == 0
+                && self.fuser.cdaf_pose_count() <= 2
             {
                 let cmd_z = fout.command_z_um.clamp(0.0, max_z);
                 if (cmd_z - cur_total_z).abs() > crit_half * 0.65 {
+                    self.dfd_jumps = self.dfd_jumps.saturating_add(1);
                     self.drive_with_shift(profile, cmd_z, dt_ms, false);
                     return;
                 }
             }
             self.shift.recenter_axial(dt_ms);
-            if !low_contrast {
+            if !low_contrast && !pure_cdaf_body {
                 let next_z = self
                     .fuser
                     .next_contrast_bracket_z(
@@ -2652,9 +2731,11 @@ impl AfSystemInstance {
 
         self.xray.reason_code = 5;
         self.fusion_source = FusionSource::MaskedContrastPeak;
-        let fine_phase = self.contrast_drops >= 1 && self.best_contrast_fv > noise_floor * 2.8;
-        let step_um = if fine_phase {
-            (crit * 1.15).clamp(14.0, 52.0)
+        let near_peak = (self.contrast_drops >= 1
+            || self.best_contrast_fv.max(fv_hi) > noise_floor * 3.8)
+            && self.best_contrast_fv.max(fv_hi) > noise_floor * 2.8;
+        let step_um = if near_peak {
+            (crit * 0.90).clamp(12.0, 42.0)
         } else {
             (crit * 2.25).clamp(26.0, 110.0)
         };

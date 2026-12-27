@@ -484,6 +484,7 @@ function displayCameraName(name) {
     .replace(/\bCDAF\b/g, "Contrast")
     .replace(/\bAPS-C\b/g, "Crop")
     .replace(/\bFF\b/g, "Full-Frame")
+    .replace(/\bDMC-/g, "")
     .replace(/\s+OIS\s+PZ\b/g, "")
     .replace(/\s+R\s+WR\b/g, "")
     .trim();
@@ -496,21 +497,30 @@ function displaySensorFormat(fmt) {
   return fmt || "Sensor";
 }
 
-function shortCameraTitle(cam) {
-  const clean = displayCameraName(cam.name)
+function shortCameraTitle(cam, compact = false) {
+  let clean = displayCameraName(cam.name)
     .replace(/^Reference\s+/i, "Ref ")
+    .replace(/\s+Lumix\b/i, "")
     .replace(/\s+Full-Frame\b/i, "")
     .replace(/\s*\([^)]*\)/g, "")
     .replace(/\s+\+\s+.*$/, "")
     .replace(/\s+Compact\s+Contrast$/i, " Contrast")
     .replace(/\s+Dual-Pixel$/i, "")
     .trim();
+  if (compact) {
+    clean = clean
+      .replace(/^(?:Ricoh|Fujifilm|Panasonic)\s+/i, "")
+      .replace(/\s+f\/\d+(?:\.\d+)?$/i, "")
+      .trim();
+  }
   return `${clean} · ${Math.round(cam.equiv35Mm)}mm`;
 }
 
 function phaseDescription(cam) {
   if (cam.phaseKind === "contrast_only" || cam.phaseAreaPct < 0.5) {
-    return "Contrast focus only";
+    return cam.maxContrastHz >= 200
+      ? `${Math.round(cam.maxContrastHz)}/s contrast focus`
+      : "Contrast focus only";
   }
   if (cam.phaseKind === "dual_pixel") {
     return `${Math.round(cam.phaseAreaPct)}% full-sensor phase`;
@@ -1766,7 +1776,8 @@ function drawActiveOverlay(ctx, sceneBuf, w, h, realDpr, t, sOff, side, clipRang
     const fontPx = cssFontPx(12, dpr);
     ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
     ctx.fillStyle = "#f7f5f0";
-    let shiftLine = "Sensor shift: off";
+    let shiftLine =
+      pdPct < 0.5 ? "Contrast only · Shift off" : "Sensor shift: off";
     if (activeShift === 1) {
       shiftLine = `Shake cancel ${xyMag.toFixed(0)} µm`;
     } else if (activeShift >= 2) {
@@ -2133,7 +2144,7 @@ function syncLiveReadouts(t) {
   const afLocked = (Math.round(t[39]) & 32) !== 0;
   const phone = window.innerWidth <= 600;
 
-  dom.lblCamera.textContent = shortCameraTitle(cam);
+  dom.lblCamera.textContent = shortCameraTitle(cam, phone);
   dom.lblScene.textContent =
     state.customMediaKind === "photo"
       ? "Your Photo"
@@ -2563,8 +2574,13 @@ function buildCameraList() {
 
       const sub = document.createElement("span");
       sub.className = "item-sub";
-      const stab = cam.hasIbis ? "Built-in sensor shift" : "Fixed sensor";
-      sub.textContent = `${displaySensorFormat(cam.sensorFormat)} · ${phaseDescription(cam)} · ${stab}`;
+      const stab = cam.hasIbis
+        ? "Built-in sensor shift"
+        : cam.hasOis
+          ? "Fixed sensor · Lens stabilization"
+          : "Fixed sensor";
+      const vf = cam.hasEvf ? " · Viewfinder" : "";
+      sub.textContent = `${displaySensorFormat(cam.sensorFormat)} · ${phaseDescription(cam)} · ${stab}${vf}`;
 
       btn.append(top, sub);
       btn.addEventListener("click", () => {

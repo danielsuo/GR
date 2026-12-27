@@ -2,7 +2,7 @@
 //! built directly on the camera-agnostic `#![no_std]` [`gr_af_core`] and [`gr_af_vision`] crates.
 //!
 //! Runs Side-by-Side **System A** (default: Stock Camera) vs. **System B** (default: Full 4-Stage
-//! Whole-System) at 60–120 Hz on bit-identical scene, gyro, and photon-noise stimuli across all 8
+//! Whole-System) at 60–240 Hz on bit-identical scene, gyro, and photon-noise stimuli across all 11
 //! built-in camera profiles, all 8 interactive real-world scenarios (plus 100%-local dropped photos
 //! and live webcam frames), all 4 physical Sensor-Shift AF modes, all 3 shooting modes, all 4
 //! battery modes, optical Depth-of-Field + EV simulation, full 4-stage Model/AF X-Ray telemetry,
@@ -23,11 +23,11 @@ mod tests;
 
 use batch::{run_paired_batch, BatchReport, BatchRequest, BatchRunner};
 use fmt_num::JsonBuf;
-use gr_af_core::{profiles, PhaseDetectSpec};
+use gr_af_core::PhaseDetectSpec;
 use plant::{
     body_has_native_ibis, coc_um_to_sensor_and_vf_px, compute_dof_band, distance_m_to_extension_um,
-    false_lock_coc_um, pdaf_rect_norm, resolve_camera_profile, standard_coc_um, BatteryModel,
-    HardwareOverrides, ROI_GRID_CELLS,
+    false_lock_coc_um, lab_camera_profile, pdaf_rect_norm, resolve_camera_profile, standard_coc_um,
+    BatteryModel, HardwareOverrides, LAB_CAMERA_PROFILES, ROI_GRID_CELLS,
 };
 use scene::{SceneFrame, SceneKind, SceneWorld, LV_RGB_BYTES};
 use sensor_shift::{SensorShiftCapability, SensorShiftMode};
@@ -232,7 +232,7 @@ impl DualAfLab {
     }
 
     pub fn set_camera(&mut self, idx: usize) {
-        self.camera_idx = idx.min(profiles::ALL.len() - 1);
+        self.camera_idx = idx.min(LAB_CAMERA_PROFILES.len() - 1);
         // Reset custom aperture & phase coverage to the selected camera's authentic defaults.
         self.hw.aperture_f = None;
         self.hw.phase_area_pct = None;
@@ -278,7 +278,7 @@ impl DualAfLab {
     /// (or `None` for lens wide-open default) smoothly in place WITHOUT wiping lens focus, lock
     /// status, active subject track, user tap, or cumulative energy (`AC 1b`).
     pub fn set_aperture_live(&mut self, aperture_f: Option<f64>) {
-        let base = profiles::ALL[self.camera_idx.min(profiles::ALL.len() - 1)];
+        let base = lab_camera_profile(self.camera_idx);
         let min_f = base.lens.min_f_number.max(0.7);
         let max_f = base.lens.max_f_number.max(min_f);
         self.hw.aperture_f =
@@ -478,11 +478,11 @@ impl DualAfLab {
         &self.masks
     }
 
-    /// Builds static + live multi-vendor camera body + lens catalog JSON from `gr_af_core::profiles::ALL`.
+    /// Builds static + live multi-vendor camera body + lens catalog JSON from [`LAB_CAMERA_PROFILES`].
     pub fn write_catalog_json(&mut self) -> &str {
-        let mut jb = JsonBuf::with_capacity(3_600);
+        let mut jb = JsonBuf::with_capacity(5_400);
         jb.raw("{\"cameras\":[");
-        for (i, p) in profiles::ALL.iter().enumerate() {
+        for (i, p) in LAB_CAMERA_PROFILES.iter().enumerate() {
             if i > 0 {
                 jb.raw(",");
             }
@@ -518,7 +518,7 @@ impl DualAfLab {
             for (k, v, dec) in [
                 ("focalMm", p.lens.focal_length_mm, 1u8),
                 ("equiv35Mm", equiv35, 0),
-                ("minF", p.lens.min_f_number, 1),
+                ("minF", p.lens.min_f_number, 2),
                 ("maxF", p.lens.max_f_number, 1),
                 ("sensorW", p.body.sensor.width_mm, 1),
                 ("sensorH", p.body.sensor.height_mm, 1),
@@ -531,12 +531,17 @@ impl DualAfLab {
                 ("macroStrokeUm", p.lens.macro_stroke_um(), 0),
                 ("ratedShots", bat.cipa_baseline_shots, 0),
                 ("snapDistM", p.body.default_snap_distance_m(), 1),
+                ("maxContrastHz", p.body.sensor.max_contrast_rate_hz, 0),
             ] {
                 jb.kv_fixed(k, v, dec);
             }
             jb.kv_str("phaseKind", pd_kind);
             jb.raw(",\"hasIbis\":");
             jb.boolean(body_has_native_ibis(p));
+            jb.raw(",\"hasOis\":");
+            jb.boolean(p.lens.has_ois);
+            jb.raw(",\"hasEvf\":");
+            jb.boolean(p.body.compute.idle_power_mw > 0.0);
             jb.kv_u64("maxSps", u64::from(p.lens.actuator.max_velocity_sps), false);
             jb.kv_str("batteryName", bat.pack_name);
             jb.raw("}");
