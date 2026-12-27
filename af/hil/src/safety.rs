@@ -1,7 +1,8 @@
 //! Non-bypassable `GuardedTransport<T>` safety interlock wrapper, declarative
 //! `SafetyLimits` (with strict zero-silent-default TOML loader), interchangeable-lens
 //! per-lens safety overrides, and built-in camera profiles (`ricoh_gr4`, `ricoh_gr3`,
-//! `ricoh_gr3x`, `ref_ff_dualpixel`, `ref_compact_cdaf`, `fuji_x100vi`, `fuji_xt30iii`).
+//! `ricoh_gr3x`, `ref_ff_dualpixel`, `ref_compact_cdaf`, `fuji_x100vi`, `fuji_xt30iii`,
+//! `panasonic_gm1_12_32`, `panasonic_gm5_12_32`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
@@ -20,7 +21,8 @@ use crate::transport::{
     TetherTier, TetherTransport, TrialOutcome, TrialRequest,
 };
 
-/// Per-lens actuator safety limits for interchangeable-lens mounts (e.g. X-mount).
+/// Per-lens actuator safety limits for interchangeable-lens mounts (e.g. X-mount,
+/// Micro Four Thirds).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LensSafetyProfile {
     pub lens_id: String,
@@ -41,6 +43,10 @@ pub struct LensSafetyProfile {
     pub reversal_settle_ms: u32,
     pub nominal_backlash_steps: f64,
     pub has_ois: bool,
+    /// Optional minimum focus distance in meters (e.g. `0.20` m at 12-20 mm and
+    /// `0.30` m at 21-32 mm on Panasonic `H-FS12032`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_focus_distance_m: Option<f64>,
 }
 
 impl LensSafetyProfile {
@@ -96,6 +102,11 @@ impl LensSafetyProfile {
             || self.nominal_backlash_steps < 0.0
         {
             return Err(cfg_err("lens optical parameters invalid"));
+        }
+        if let Some(mfd) = self.min_focus_distance_m {
+            if !mfd.is_finite() || mfd <= 0.0 {
+                return Err(cfg_err("lens min_focus_distance_m must be finite and > 0"));
+            }
         }
         Ok(())
     }
@@ -198,11 +209,109 @@ const LENS_TOML_KEYS: &[&str] = &[
     "reversal_settle_ms",
     "nominal_backlash_steps",
     "has_ois",
+    "min_focus_distance_m",
 ];
+
+/// Verified Panasonic Lumix G Vario 12-32 mm f/3.5-5.6 (`H-FS12032`, v1.20)
+/// wide-end (12 mm, zone 0) focus-group stroke in steps.
+pub const H_FS12032_STROKE_MIN_STEPS: i32 = 1_570;
+/// Verified Panasonic `H-FS12032` tele-end (32 mm, zone 31) focus-group stroke in steps.
+pub const H_FS12032_STROKE_MAX_STEPS: i32 = 3_797;
+/// Verified Panasonic `H-FS12032` minimum focus distance across 12-20 mm (zones 0..=17).
+pub const H_FS12032_MFD_WIDE_M: f64 = 0.20;
+/// Verified Panasonic `H-FS12032` minimum focus distance across 21-32 mm (zones 18..=31).
+pub const H_FS12032_MFD_TELE_M: f64 = 0.30;
+
+/// One optical/stroke entry from the verified 32-zone `H-FS12032` zoom table.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MftZoomZone {
+    pub zone: u8,
+    pub focal_length_mm: u16,
+    pub open_f_number: f64,
+    pub t_stop: f64,
+    pub focus_stroke_steps: i32,
+    pub min_focus_distance_m: f64,
+}
+
+const fn z(
+    zone: u8,
+    focal_length_mm: u16,
+    open_f_number: f64,
+    t_stop: f64,
+    focus_stroke_steps: i32,
+    min_focus_distance_m: f64,
+) -> MftZoomZone {
+    MftZoomZone {
+        zone,
+        focal_length_mm,
+        open_f_number,
+        t_stop,
+        focus_stroke_steps,
+        min_focus_distance_m,
+    }
+}
+
+/// Verified 32-zone optical and focus-group stroke table for the Panasonic
+/// Lumix G Vario 12-32 mm f/3.5-5.6 ASPH. MEGA O.I.S. (`H-FS12032`, v1.20).
+///
+/// Zones `0..=17` cover `12-20 mm` (`0.20 m` MFD, stroke `1,570 -> 2,704`);
+/// zones `18..=31` cover `21-32 mm` (`0.30 m` MFD, peaking at `2,707` at zone
+/// 18, dipping to `2,431` at zone 21, and climbing to `3,797` at the 32 mm
+/// tele endpoint; zone 31 reports nominal `31 mm` in the table).
+pub const H_FS12032_ZOOM_ZONES: [MftZoomZone; 32] = [
+    z(0, 12, 3.50, 3.60, 1570, 0.20),
+    z(1, 13, 3.51, 3.61, 1578, 0.20),
+    z(2, 13, 3.55, 3.65, 1608, 0.20),
+    z(3, 13, 3.60, 3.71, 1652, 0.20),
+    z(4, 14, 3.67, 3.76, 1700, 0.20),
+    z(5, 14, 3.71, 3.81, 1751, 0.20),
+    z(6, 15, 3.77, 3.87, 1805, 0.20),
+    z(7, 15, 3.81, 3.92, 1861, 0.20),
+    z(8, 16, 3.87, 3.97, 1918, 0.20),
+    z(9, 16, 3.92, 4.03, 1976, 0.20),
+    z(10, 16, 3.98, 4.08, 2038, 0.20),
+    z(11, 17, 4.03, 4.14, 2104, 0.20),
+    z(12, 17, 4.09, 4.20, 2177, 0.20),
+    z(13, 18, 4.17, 4.26, 2257, 0.20),
+    z(14, 18, 4.21, 4.32, 2348, 0.20),
+    z(15, 19, 4.27, 4.38, 2449, 0.20),
+    z(16, 20, 4.59, 4.70, 2572, 0.20),
+    z(17, 20, 4.67, 4.77, 2704, 0.20),
+    z(18, 21, 4.74, 4.84, 2707, 0.30),
+    z(19, 22, 4.81, 4.91, 2590, 0.30),
+    z(20, 22, 4.88, 4.99, 2450, 0.30),
+    z(21, 23, 4.97, 5.06, 2431, 0.30),
+    z(22, 24, 5.04, 5.14, 2547, 0.30),
+    z(23, 25, 5.11, 5.22, 2666, 0.30),
+    z(24, 25, 5.19, 5.29, 2788, 0.30),
+    z(25, 26, 5.27, 5.37, 2914, 0.30),
+    z(26, 27, 5.34, 5.44, 3042, 0.30),
+    z(27, 28, 5.41, 5.51, 3180, 0.30),
+    z(28, 28, 5.48, 5.59, 3321, 0.30),
+    z(29, 29, 5.54, 5.66, 3475, 0.30),
+    z(30, 30, 5.60, 5.74, 3640, 0.30),
+    z(31, 31, 5.60, 5.80, 3797, 0.30),
+];
+
+/// Looks up the verified [`MftZoomZone`] for an `H-FS12032` focal length in
+/// `12..=32 mm` (returning the highest-indexed zone sharing that integer focal
+/// length, and zone 31 for the `32 mm` tele endpoint).
+pub fn h_fs12032_zone_for_focal_mm(focal_mm: u16) -> Option<MftZoomZone> {
+    if !(12..=32).contains(&focal_mm) {
+        return None;
+    }
+    if focal_mm == 32 {
+        return Some(H_FS12032_ZOOM_ZONES[31]);
+    }
+    H_FS12032_ZOOM_ZONES
+        .iter()
+        .copied()
+        .rfind(|entry| entry.focal_length_mm == focal_mm)
+}
 
 impl SafetyLimits {
     /// Canonical list of all built-in camera profile IDs.
-    pub const BUILTIN_PROFILES: [&'static str; 7] = [
+    pub const BUILTIN_PROFILES: [&'static str; 9] = [
         "ricoh_gr4",
         "ricoh_gr3",
         "ricoh_gr3x",
@@ -210,6 +319,8 @@ impl SafetyLimits {
         "ref_compact_cdaf",
         "fuji_x100vi",
         "fuji_xt30iii",
+        "panasonic_gm1_12_32",
+        "panasonic_gm5_12_32",
     ];
 
     /// Looks up default safety limits for a built-in profile ID.
@@ -381,6 +492,8 @@ impl SafetyLimits {
                 nominal_backlash_steps: req_f64(lt, &lp_prefix, "nominal_backlash_steps")
                     .map_err(toml_err)?,
                 has_ois: req_bool(lt, &lp_prefix, "has_ois").map_err(toml_err)?,
+                min_focus_distance_m: opt_f64(lt, &lp_prefix, "min_focus_distance_m")
+                    .map_err(toml_err)?,
             };
             if lens_table.insert(lp.lens_id.clone(), lp).is_some() {
                 return Err(cfg_err("duplicate lens_id in [[lens]] table"));
@@ -532,6 +645,9 @@ impl SafetyLimits {
                 lp.nominal_backlash_steps,
                 lp.has_ois,
             ));
+            if let Some(mfd) = lp.min_focus_distance_m {
+                s.push_str(&format!("min_focus_distance_m = {mfd:.4}\n"));
+            }
         }
         s
     }
@@ -837,6 +953,8 @@ impl CameraHilProfile {
                 hb_timeout_ms: 1_500,
             }),
             "fuji_xt30iii" => build_fuji_xt30iii(),
+            "panasonic_gm1_12_32" => build_panasonic_gm("panasonic_gm1_12_32", "SIM-PANASONIC_GM1"),
+            "panasonic_gm5_12_32" => build_panasonic_gm("panasonic_gm5_12_32", "SIM-PANASONIC_GM5"),
             other => {
                 return Err(TetherError::InvalidArgument(format!(
                     "unknown camera profile `{other}` (built-in: {:?})",
@@ -1015,6 +1133,7 @@ fn build_fuji_xt30iii() -> CameraHilProfile {
         reversal_settle_ms: 4,
         nominal_backlash_steps: 4.0,
         has_ois: false,
+        min_focus_distance_m: None,
     };
     let xf35_f14 = LensSafetyProfile {
         lens_id: "xf_35mm_f1_4_r".to_string(),
@@ -1035,6 +1154,7 @@ fn build_fuji_xt30iii() -> CameraHilProfile {
         reversal_settle_ms: 8,
         nominal_backlash_steps: 14.0,
         has_ois: false,
+        min_focus_distance_m: None,
     };
     let xf90_f2_lm = LensSafetyProfile {
         lens_id: "xf_90mm_f2_r_lm_wr".to_string(),
@@ -1055,6 +1175,7 @@ fn build_fuji_xt30iii() -> CameraHilProfile {
         reversal_settle_ms: 2,
         nominal_backlash_steps: 0.3,
         has_ois: false,
+        min_focus_distance_m: None,
     };
     let default_lens = xf23_f2.to_attached_info();
     let mut lens_table = BTreeMap::new();
@@ -1132,6 +1253,162 @@ fn build_fuji_xt30iii() -> CameraHilProfile {
         settle_ms: 4.0,
         lv_frame_ms: 16.67,
         nominal_focus_shift_steps_per_stop: 0.42,
+    }
+}
+
+fn h_fs12032_stop_profile(
+    lens_id: &str,
+    focal_length_mm: f64,
+    min_f_number: f64,
+    pos_max_steps: i32,
+    um_per_step: f64,
+    min_focus_distance_m: f64,
+) -> LensSafetyProfile {
+    // Stroke, open aperture, f/22 min aperture, and 0.20/0.30 m MFD are
+    // verified from H-FS12032 v1.20; `um_per_step` is a thin-lens
+    // `f^2 / (mfd - f) / stroke` estimate and `nominal_backlash_steps` /
+    // velocity caps are conservative estimates refined by `identify_body`.
+    LensSafetyProfile {
+        lens_id: lens_id.to_string(),
+        focal_length_mm,
+        min_f_number,
+        max_f_number: 22.0,
+        um_per_step,
+        actuator: ActuatorKind::Stepper,
+        pos_min_steps: 0,
+        pos_max_steps,
+        max_single_step_delta: 512,
+        min_velocity_sps: 40,
+        max_velocity_sps: 2_400,
+        cold_max_velocity_sps: 1_400,
+        // Conservative 20% duty cap: stock Wi-Fi `getstate` exposes no die temp.
+        duty_window_ms: 10_000,
+        max_duty_ms: 2_000,
+        min_cooldown_ms: 10,
+        reversal_settle_ms: 15,
+        nominal_backlash_steps: 6.0,
+        has_ois: true,
+        min_focus_distance_m: Some(min_focus_distance_m),
+    }
+}
+
+fn build_panasonic_gm(profile_id: &str, body_serial: &str) -> CameraHilProfile {
+    // 16.0 MP (4592x3448, 17.3x13.0 mm, 3.77 um) 4/3 Live MOS, pure CDAF
+    // (0% PDAF, no DFD), no IBIS, interchangeable Micro Four Thirds mount,
+    // paired with ringless H-FS12032 12-32 mm f/3.5-5.6 MEGA O.I.S.
+    // Zero-flash Tier 0 stock Wi-Fi `cam.cgi` tether (VGA 640x480 ~30 fps).
+    let z12 = h_fs12032_stop_profile(
+        "panasonic_h_fs12032_12mm",
+        12.0,
+        3.50,
+        H_FS12032_STROKE_MIN_STEPS,
+        0.4879,
+        H_FS12032_MFD_WIDE_M,
+    );
+    let z20 = h_fs12032_stop_profile(
+        "panasonic_h_fs12032_20mm",
+        20.0,
+        4.67,
+        2_704,
+        0.8218,
+        H_FS12032_MFD_WIDE_M,
+    );
+    let z21 = h_fs12032_stop_profile(
+        "panasonic_h_fs12032_21mm",
+        21.0,
+        4.74,
+        2_707,
+        0.5839,
+        H_FS12032_MFD_TELE_M,
+    );
+    let z32 = h_fs12032_stop_profile(
+        "panasonic_h_fs12032_32mm",
+        32.0,
+        5.60,
+        H_FS12032_STROKE_MAX_STEPS,
+        1.0063,
+        H_FS12032_MFD_TELE_M,
+    );
+    let default_lens = z12.to_attached_info();
+    let mut lens_table = BTreeMap::new();
+    for lp in [z12.clone(), z20, z21, z32] {
+        lens_table.insert(lp.lens_id.clone(), lp);
+    }
+
+    let caps = DeviceCaps {
+        camera_id: profile_id.to_string(),
+        body_serial: body_serial.to_string(),
+        firmware_version: "1.10".to_string(),
+        tier: TetherTier::Tier0Stock,
+        link: LinkKind::WifiStream,
+        phase_kind: PhaseSensorKind::None,
+        cfa_kind: ColorFilterKind::Bayer2x2,
+        pixel_pitch_um: 3.77,
+        coc_crit_um: 7.54,
+        active_width_px: 4592,
+        active_height_px: 3448,
+        lv_width_px: 640,
+        lv_height_px: 480,
+        phase_rows: 0,
+        phase_pairs_per_row: 0,
+        phase_adc_clip: 0,
+        nominal_phase_slope_px_per_step: 0.0,
+        nominal_read_noise_e: 2.2, // physical estimate for 16 MP 4/3 Live MOS
+        bench_timer_hz: 0,
+        max_hotswap_bytes: 0,
+        flags: CapabilityFlags {
+            af_trigger: true,
+            live_view_stream: true,
+            raw_still_capture: true,
+            ram_hot_swap: false,
+            on_silicon_bench: false,
+            hardware_watchdog: false,
+            // Closed-loop relative `cam.cgi` stepping with `ok,<cur>,<max>` readback.
+            exact_step_control: true,
+            raw_phase_stream: false,
+            af_trace_stream: false,
+            ab_controller_switch: false,
+            has_imu: false,
+            has_ibis: false,
+            interchangeable_lens: true,
+        },
+        lens: default_lens,
+    };
+    let safety = SafetyLimits {
+        profile_id: profile_id.to_string(),
+        pos_min_steps: z12.pos_min_steps,
+        pos_max_steps: z12.pos_max_steps,
+        max_single_step_delta: z12.max_single_step_delta,
+        min_velocity_sps: z12.min_velocity_sps,
+        max_velocity_sps: z12.max_velocity_sps,
+        cold_max_velocity_sps: z12.cold_max_velocity_sps,
+        cold_temp_deci_c: 50,
+        clamp_velocity: true,
+        duty_window_ms: z12.duty_window_ms,
+        max_duty_ms: z12.max_duty_ms,
+        min_cooldown_ms: z12.min_cooldown_ms,
+        reversal_settle_ms: z12.reversal_settle_ms,
+        max_shutter_actuations: 0,
+        // 4.9 Wh DMW-BLH7 drains rapidly on continuous 2.4 GHz Wi-Fi.
+        min_battery_soc_pct: 25,
+        max_temp_deci_c: 550,
+        allow_flash_writes: false,
+        // Minimum valid schema bound; `caps.flags.ram_hot_swap == false` blocks all hot-swaps.
+        max_hotswap_bytes: 1,
+        max_hotswap_latency_us: 50_000,
+        // Matches the 1-2 s `mode=getstate` Wi-Fi keepalive cadence.
+        heartbeat_timeout_ms: 2_000,
+        max_bracket_gyro_rad_s: 0.025,
+        expected_lens_id: z12.lens_id,
+        lens_table,
+    };
+    CameraHilProfile {
+        caps,
+        safety,
+        actuator_drive_mw: 650.0,
+        settle_ms: 6.0,
+        lv_frame_ms: 33.33,
+        nominal_focus_shift_steps_per_stop: 0.35,
     }
 }
 

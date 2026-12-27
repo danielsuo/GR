@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Core 3 Linux ARMv7-A Cortex-A7 NEON parity runner & HTTP Range/206 smoke harness"
+description = "Vendor-agnostic ARMv7-A Linux (Cortex-A7 NEON/VFPv4) QEMU parity runner & HTTP Range/206 smoke harness"
 
 [features]
 default = ["neon"]

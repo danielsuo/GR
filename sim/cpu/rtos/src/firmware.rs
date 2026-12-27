@@ -1,5 +1,7 @@
-//! Read-only `A7RTOS` firmware slice loader, SHA-256 verification, memory-map
-//! descriptors, and GR III `v2.21` / GR IIIx `v1.71` AF parity checks.
+//! Ricoh GR target-family fixture loader: read-only `A7RTOS` firmware slice
+//! loading, SHA-256 verification, memory-map descriptors, and GR III `v2.21` /
+//! GR IIIx `v1.71` AF parity checks (scoped strictly to `ricoh-gr3`,
+//! `ricoh-gr3x`, and `ricoh-gr4`).
 
 use std::fmt::Write as _;
 use std::fs;

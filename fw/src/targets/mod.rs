@@ -7,8 +7,12 @@
 //!   patch dry-runs, and `A7RTOS` AF/lens extractors.
 //! - [`panasonic_lumix`] — Panasonic Lumix DMC-GM1 (`panasonic-gm1`), DMC-GM5
 //!   (`panasonic-gm5`), and H-FS12032 12-32mm MEGA O.I.S. (`panasonic-h-fs12032`):
-//!   read-only structural/SHA-256/entropy inspection of `.bin` body and `.lin`
-//!   lens packages (zero unverified offset guessing; trial staging fails closed).
+//!   read-only byte-verified inspection of `UPD\0` + `panasonic\0` `.bin` body
+//!   containers (IEEE CRC-32, encryption/hash mode, section directory, ECDSA
+//!   P-256 status; zero decryption keys embedded) and `PL` `.lin` MFT lens
+//!   containers (32-B header + 32-B mirrored trailer, `sum_all_u32_le == 0`),
+//!   plus structural/SHA-256/entropy fallback for unrecognized-magic payloads
+//!   (trial staging and flash writes always fail closed).
 //! - [`fujifilm_x`] — Fujifilm X100VI (`fujifilm-x100vi`), X-T30 III
 //!   (`fujifilm-xt30iii`), XF 23mm f/2 (`fujifilm-xf23f2`), and XC 15-45mm OIS
 //!   PZ (`fujifilm-xc15-45`): tether/simulation + read-only `.DAT` inspection
@@ -61,6 +65,12 @@ mod dispatch {
         /// Container format was cleanly recognized, but this version or sibling
         /// variant is not pinned for verification or SD trial staging.
         UnverifiedContainerRecognized,
+        /// Byte-verified container header/trailer and non-cryptographic integrity
+        /// check (e.g. Panasonic `UPD\0` IEEE CRC-32 or `PL` `.lin`
+        /// `sum_all_u32_le == 0`) passed strictly in read-only mode. No
+        /// decryption keys are embedded, no digital signature is verified, and
+        /// trial staging / flash writes remain blocked.
+        ReadOnlyContainerChecksumVerified,
         /// Safe, format-agnostic read-only byte/SHA-256/entropy/safety report
         /// (no proprietary container field offsets assumed).
         ReadOnlyStructuralInspection,
@@ -379,11 +389,12 @@ mod dispatch {
             }
             return Ok(None);
         }
-        if let Some(name) = clean_name {
-            if !ricoh_gr::looks_like_ricoh_payload(Some(name), bytes) {
-                if let Some(id) = infer_non_ricoh_gate_target(name) {
-                    ensure_target_capability(id.descriptor(), capability)?;
-                }
+        if !ricoh_gr::looks_like_ricoh_payload(clean_name, bytes) {
+            if let Some(id) = clean_name
+                .and_then(infer_non_ricoh_gate_target)
+                .or_else(|| panasonic_lumix::infer_panasonic_gate_target_from_bytes(bytes))
+            {
+                ensure_target_capability(id.descriptor(), capability)?;
             }
         }
         Ok(None)
@@ -483,7 +494,7 @@ mod dispatch {
                     actual: entry_bytes.len(),
                 });
             }
-            let vendor = detect_non_ricoh_vendor(Some(entry_base))?;
+            let vendor = detect_non_ricoh_vendor(Some(entry_base), &entry_bytes)?;
             let payload = InspectionPayload {
                 outer_file_name: clean_name,
                 archive_sha256: Some(ricoh_gr::sha256_hex(bytes)),
@@ -509,7 +520,7 @@ mod dispatch {
             });
         }
 
-        let vendor = detect_non_ricoh_vendor(clean_name)?;
+        let vendor = detect_non_ricoh_vendor(clean_name, bytes)?;
         let payload = InspectionPayload {
             outer_file_name: clean_name,
             archive_sha256: None,
@@ -615,8 +626,14 @@ mod dispatch {
         Ok(())
     }
 
-    fn detect_non_ricoh_vendor(file_name: Option<&str>) -> Result<VendorId, InstallerError> {
+    fn detect_non_ricoh_vendor(
+        file_name: Option<&str>,
+        bytes: &[u8],
+    ) -> Result<VendorId, InstallerError> {
         let Some(name) = file_name else {
+            if panasonic_lumix::detect_package_kind_from_bytes(bytes).is_some() {
+                return Ok(VendorId::Panasonic);
+            }
             return Err(InstallerError::UnknownTarget(
                 "cannot auto-detect firmware vendor without a filename hint or `--target <slug>`"
                     .to_owned(),

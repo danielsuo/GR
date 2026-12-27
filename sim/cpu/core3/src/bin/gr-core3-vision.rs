@@ -1,6 +1,7 @@
-//! Standalone Core 3 `PersonHead-Nano` parity, inference, profile, and
-//! single-frame instruction-trace runner (compiles natively on `x86_64` and as
-//! a static `armv7-unknown-linux-musleabihf` ELF for `qemu-arm -cpu cortex-a7`).
+//! Standalone, vendor-agnostic ARMv7-A Linux `PersonHead-Nano` parity, inference,
+//! profile, and single-frame instruction-trace runner (compiles natively on
+//! `x86_64` and as a static `armv7-unknown-linux-musleabihf` ELF for
+//! `qemu-arm -cpu cortex-a7`; binary name preserved from Ricoh GR Core 3).
 
 use std::fs::File;
 use std::io::BufReader;

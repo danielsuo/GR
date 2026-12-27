@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Unicorn 2.1.5 ARM32 Cortex-A7 + VFPv4/NEON A7RTOS emulator, in-RAM code-cave overlay, and real-image 2D AF benchmark runner for Ricoh GR III/IIIx/IV"
+description = "Vendor-agnostic Unicorn 2.1.5 ARM32 Cortex-A7 + VFPv4/NEON RTOS harness and in-RAM code-cave overlay, with Ricoh GR III/IIIx/IV target fixtures"
 
 [lib]
 name = "gr_sim_cpu_rtos"

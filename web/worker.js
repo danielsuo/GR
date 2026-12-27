@@ -15,7 +15,9 @@ import initWasm, {
   evaluate_preflight_gates_json,
   firmware_registry_json,
   identity_patch_manifest_json,
+  inspect_firmware_any,
   inspect_firmware_wasm,
+  list_camera_targets,
   parse_stage_a_manifest_json,
   plan_sd_cleanup_json,
   protocol_constants_json,
@@ -28,6 +30,7 @@ import initWasm, {
 let initPromise = null;
 let CONSTANTS = null;
 let REGISTRY = null;
+let TARGETS = null;
 
 // Active verified firmware retained solely in worker RAM (never uploaded/cached).
 let activePackedBytes = null;
@@ -57,6 +60,7 @@ async function ensureReady() {
       await initWasm();
       CONSTANTS = JSON.parse(protocol_constants_json());
       REGISTRY = JSON.parse(firmware_registry_json());
+      TARGETS = JSON.parse(list_camera_targets());
       return CONSTANTS;
     })();
   }
@@ -107,12 +111,63 @@ async function hashFileStreaming(file, onProgress) {
   }
 }
 
+function looksLikeRicohFilename(name) {
+  if (!name) return false;
+  const lower = String(name).trim().toLowerCase();
+  return (
+    /^fwdc[a-z0-9_-]*\.bin$/.test(lower) ||
+    lower.startsWith("gr3_") ||
+    lower.startsWith("gr3x_") ||
+    lower.startsWith("gr4_")
+  );
+}
+
+function runRicohInspect(raw, fileName, expectedModel, store) {
+  const res = inspect_firmware_wasm(raw, fileName || null, expectedModel || null);
+  try {
+    const inspection = JSON.parse(res.inspection_json);
+    if (inspection.outcome === "verified") {
+      const packed = res.take_packed_bytes() || null;
+      if (store === "active") {
+        activeReport = inspection.report;
+        activePackedBytes = packed;
+        activeSourceBytes = packed || raw;
+        activeSourceHint = packed ? inspection.report.packed_filename : fileName || null;
+      } else if (store === "restore") {
+        if (!packed) {
+          throw new Error(
+            "[E_BACKUP_INVALID] factory restore requires an official .zip, fwdc*.bin, or gr-backup-*.zip",
+          );
+        }
+        restorePackedBytes = packed;
+        restoreMeta = {
+          model: inspection.report.model,
+          slug: inspection.report.slug,
+          display_name: inspection.report.display_name,
+          version: inspection.report.version,
+          packed_filename: inspection.report.packed_filename,
+          packed_len: inspection.report.packed_len,
+          packed_sha256: inspection.report.packed_sha256,
+          battery_model: inspection.report.battery_model,
+          card_kind: inspection.report.card_kind,
+        };
+      }
+    }
+    return { inspection, restoreMeta: store === "restore" ? restoreMeta : null };
+  } finally {
+    res.free();
+  }
+}
+
 async function handle(op, payload, emitProgress) {
   await ensureReady();
 
   switch (op) {
     case "init":
-      return { constants: CONSTANTS, registry: REGISTRY };
+      return { constants: CONSTANTS, registry: REGISTRY, targets: TARGETS };
+
+    case "list_camera_targets":
+      return { targets: TARGETS };
 
     case "clear_firmware":
       clearActiveFirmware();
@@ -134,41 +189,58 @@ async function handle(op, payload, emitProgress) {
       });
 
       emitProgress(0.45, "Checking SHA-256, unpacking & verifying partitions…");
-      const res = inspect_firmware_wasm(raw, file.name || null, expectedModel || null);
-      try {
-        const inspection = JSON.parse(res.inspection_json);
-        if (inspection.outcome === "verified") {
-          const packed = res.take_packed_bytes() || null;
-          if (store === "active") {
-            activeReport = inspection.report;
-            activePackedBytes = packed;
-            activeSourceBytes = packed || raw;
-            activeSourceHint = packed ? inspection.report.packed_filename : file.name || null;
-          } else if (store === "restore") {
-            if (!packed) {
-              throw new Error(
-                "[E_BACKUP_INVALID] factory restore requires an official .zip, fwdc*.bin, or gr-backup-*.zip",
-              );
-            }
-            restorePackedBytes = packed;
-            restoreMeta = {
-              model: inspection.report.model,
-              slug: inspection.report.slug,
-              display_name: inspection.report.display_name,
-              version: inspection.report.version,
-              packed_filename: inspection.report.packed_filename,
-              packed_len: inspection.report.packed_len,
-              packed_sha256: inspection.report.packed_sha256,
-              battery_model: inspection.report.battery_model,
-              card_kind: inspection.report.card_kind,
-            };
-          }
-        }
+      const out = runRicohInspect(raw, file.name || null, expectedModel || null, store);
+      emitProgress(1, "Done");
+      return out;
+    }
+
+    case "inspect_firmware_any": {
+      const { file, targetHint = null, expectedRicohModel = null } = payload;
+      // Always clear retained Ricoh firmware first so read-only or failed
+      // inspections can never leave stale bytes available for backup/staging.
+      clearActiveFirmware();
+
+      emitProgress(0.05, "Reading file locally…");
+      const raw = await readFileBytes(file, CONSTANTS.max_unpacked_len, (done, total) => {
+        const frac = total > 0 ? done / total : 1;
+        emitProgress(0.05 + frac * 0.35, "Reading file locally…");
+      });
+
+      const fileName = file.name || null;
+      const cleanHint = targetHint ? String(targetHint).trim() : null;
+      const hintedTarget = cleanHint
+        ? TARGETS.find((t) => t.slug === cleanHint || (t.aliases || []).includes(cleanHint))
+        : null;
+
+      // Fast path for standard Ricoh filenames (or an explicit Ricoh target)
+      // avoids unpacking a ~30 MB official archive twice while keeping 100% of
+      // the Ricoh verification/backup/staging path intact.
+      if (
+        (hintedTarget && hintedTarget.vendor === "ricoh") ||
+        (!cleanHint && looksLikeRicohFilename(fileName))
+      ) {
+        emitProgress(0.45, "Checking SHA-256, unpacking & verifying partitions…");
+        const out = runRicohInspect(
+          raw,
+          fileName,
+          hintedTarget ? hintedTarget.slug : expectedRicohModel,
+          "active",
+        );
         emitProgress(1, "Done");
-        return { inspection, restoreMeta: store === "restore" ? restoreMeta : null };
-      } finally {
-        res.free();
+        return { mode: "ricoh", inspection: out.inspection, report: null };
       }
+
+      emitProgress(0.45, "Inspecting firmware container locally (read-only)…");
+      const report = JSON.parse(inspect_firmware_any(raw, fileName, cleanHint));
+      if (report.vendor === "ricoh") {
+        emitProgress(0.75, "Verifying Ricoh GR partitions & safety fence…");
+        const out = runRicohInspect(raw, fileName, expectedRicohModel, "active");
+        emitProgress(1, "Done");
+        return { mode: "ricoh", inspection: out.inspection, report };
+      }
+
+      emitProgress(1, "Done");
+      return { mode: "readonly", inspection: null, report };
     }
 
     case "build_stock_backup_zip": {

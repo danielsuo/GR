@@ -1,6 +1,8 @@
-//! Non-destructive in-RAM `A7RTOS` patch overlay with fail-closed address-fence,
-//! cave-emptiness (`0x00`/`0xFF`), non-overlap, stock 4-byte SHA-256, and
-//! ARM (±32 MiB) / Thumb-2 (±16 MiB) `BL` & `BLX` range/interworking checks.
+//! Non-destructive in-RAM ARM32 RTOS patch overlay with fail-closed
+//! address-fence, cave-emptiness (`0x00`/`0xFF`), non-overlap, stock 4-byte
+//! SHA-256, and ARM (±32 MiB) / Thumb-2 (±16 MiB) `BL` & `BLX`
+//! range/interworking checks (currently parameterized with Ricoh GR `A7RTOS`
+//! layout and partition fences).
 //!
 //! No method in this module ever touches disk or emits a flashable firmware.
 

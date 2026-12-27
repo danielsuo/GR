@@ -25,10 +25,11 @@ fw/hil/ricoh_gr4/    gr-fw-hil-ricoh-gr4 Isolated zero-flash Ricoh GR IV v1.21 s
 cli/                 gr-cli              Multi-camera `gr` CLI (targets, inspect, profiles, verify, backup, stage-trial, ...)
 wasm/                gr-wasm             #![forbid(unsafe_code)] wasm-bindgen bridge (list_camera_targets, inspect_firmware_any,
                                          plus preserved Ricoh GR verification/staging and AF profile exports)
-web/                                     Self-hosted offline PWA + interactive 60 fps Autofocus Lab (web/af-lab/)
+web/                                     Self-hosted offline multi-camera verifier/inspector PWA + Autofocus Lab (web/af-lab/)
 af/core/             gr-af-core          #![no_std] (+ alloc/std/embedded-abi) CameraProfile, AfController, whole-system AF
 af/vision/           gr-af-vision        #![no_std] (+ alloc/std/neon) quantized INT8 AF/subject networks (scalar + ARMv7 NEON)
-af/hil/              gr-af-hil           Vendor-agnostic zero-flash tethered transport, sysid, bracket & A/B evaluation engine
+af/hil/              gr-af-hil           Vendor-agnostic zero-flash tethered transport, sysid, bracket & A/B engine
+                                         (+ GM1/GM5 H-FS12032 MFT safety profiles & trait-based panasonic_wifi cam.cgi adapter)
 af/data/             gr-af-data          Leakage-fenced optical/RGB-D dataset builder & shard verifier
 af/profiles/                             Declarative CameraProfile TOML presets (1:1 parity with gr_af_core::profiles::*)
 af/skills/ & af/scripts/                 Vendor-agnostic research playbooks, training, and benchmark drivers
@@ -36,8 +37,8 @@ sim/camera/          gr-sim-camera       2D split-pupil/defocus forward optics, 
 sim/world/           gr-sim-world        14-regime scenes, real linearized RGB-D loader, focus-bracket/JSONL trace replay
 sim/eval/            gr-sim-eval         Locked 3-way (train/val/locked_holdout) scorer, Pareto evaluator, `gr-sim` CLI
 sim/wasm/            gr-af-lab-wasm      #![no_std] + alloc real-time dual-instance Autofocus Lab WASM engine (no fw/sim deps)
-sim/cpu/core3/       gr-core3-qemu       ARMv7-A Cortex-A7 NEON user-space QEMU parity & HTTP Range/206 runner
-sim/cpu/rtos/        gr-sim-cpu-rtos     Unicorn ARM32 RTOS harness (GPL-isolated strictly to this single simulation crate)
+sim/cpu/core3/       gr-core3-qemu       Vendor-agnostic ARMv7-A Linux (Cortex-A7 NEON/VFPv4) QEMU parity & HTTP Range/206 harness
+sim/cpu/rtos/        gr-sim-cpu-rtos     Vendor-agnostic Unicorn ARM32 RTOS harness (GPL-isolated) + Ricoh GR target fixtures
 scripts/                                 Multi-vendor cleanliness/isolation fence (check_clean.py) & ARMv7 QEMU verifiers
 data/ & docs/                            Dataset manifest/calibration metadata (cache gitignored) & target documentation
 ```
@@ -76,9 +77,14 @@ registered hardware in `CAMERA_TARGETS`:
     trial pack, and safety-fenced in-RAM patch-manifest dry-run (`ricoh-gr3`, `ricoh-gr3x`,
     `ricoh-gr4`; legacy short aliases `gr3`, `gr3x`, `gr4` remain first-class).
   - `ContainerInspectReadOnly` — read-only in-memory structural, SHA-256, alignment, printable
-    ASCII preview, and 4,096-byte windowed Shannon entropy inspection with zero unverified
-    proprietary header-offset guesses (`panasonic-gm1`, `panasonic-gm5`,
-    `panasonic-h-fs12032`).
+    ASCII preview, and 4,096-byte windowed Shannon entropy inspection plus byte-verified public
+    container checks with zero embedded decryption keys and zero flash/trial writes:
+    - Panasonic Lumix body `.bin` (`panasonic-gm1`, `panasonic-gm5`): `UPD\0` + `panasonic\0`
+      header layout, IEEE CRC-32 validation, encryption/hash mode and section-count reporting, and
+      ECDSA-signed read-only safety status (never decrypted or repacked).
+    - Panasonic Lumix MFT lens `.lin` (`panasonic-h-fs12032`): 32-byte `PL` header + 32-byte
+      trailer, exact 32-bit LE negated word-sum (`sum_all_u32_le == 0`) integrity check, device ID
+      (e.g. `0x1020` = `H-FS12032` 12–32 mm), load address, payload size, and version reporting.
   - `TetherAndSimOnly` — closed-loop `af/` physics/controller evaluation, stock-protocol tether
     testing, and read-only file-level `.DAT` SHA-256/entropy/safety inspection with zero container
     unpacking (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`, `fujifilm-xc15-45`).
@@ -142,8 +148,23 @@ Every vendor defines a constant `FlashSafetyPolicy` verified at compile time:
   using strictly camera-observable signals (never oracle focal plane, true backlash, depth, or
   regime labels), reporting `AfStatus::{Locked, SnapFallback, Failed}`.
 - **Tethered HIL (`gr_af_hil` + `fw/hil/<target>`):** Defines camera-agnostic `TetherTransport`,
-  capability negotiation, system identification, focus-bracket ground truth, and stock-vs-candidate
-  A/B evaluation with dead-man watchdog revert and zero persistent flash writes.
+  `GuardedTransport`, capability negotiation, system identification, focus-bracket ground truth,
+  and stock-vs-candidate A/B evaluation with dead-man watchdog revert and zero persistent flash
+  writes. Built-in `CameraHilProfile` / `SafetyLimits` cover Ricoh GR III/IIIx/IV, Fujifilm X100VI
+  and X-T30 III, reference profiles, and Panasonic Lumix `panasonic_gm1_12_32` /
+  `panasonic_gm5_12_32` (interchangeable MFT `H-FS12032` 32-zone table: `1,570–3,797`-step stroke,
+  `0.20 m` MFD at `12–20 mm` / `0.30 m` at `21–32 mm`, `f/3.5–5.6`, `allow_flash_writes = false`).
+  `gr_af_hil::panasonic_wifi` provides a protocol-level, zero-flash `Tier0Stock` `cam.cgi` codec,
+  12-field `getinfo&type=lens` CSV parser, UDP MJPEG frame-header parser, and `TetherTransport`
+  adapter (with initial 1-step `normal` MF position sync) abstracted behind `CamCgiClient` with
+  zero raw sockets or hand-rolled HTTP framing.
+- **CPU execution harnesses (`sim/cpu/{core3,rtos}`):** Both crates keep their stable `Cargo.toml`
+  package names and workspace paths while separating vendor-agnostic ARM infrastructure from
+  target fixtures. `sim/cpu/core3` (`gr-core3-qemu`) is a firmware-free ARMv7-A Linux
+  (Cortex-A7 + NEON/VFPv4) QEMU parity and HTTP `Range`/`206` harness. `sim/cpu/rtos`
+  (`gr-sim-cpu-rtos`, the sole crate permitted to depend on GPL `unicorn-engine`) provides the
+  ARM32 `W^X` / AAPCS-sentinel / redzone execution harness, in-RAM `PatchOverlay`, and `RtosAfStep`
+  bridge, with Ricoh GR `A7RTOS` fixtures scoped under `gr_sim_cpu_rtos::targets::ricoh_gr`.
 
 ## 5. Locked 3-Way Evaluation & Verification Protocol
 

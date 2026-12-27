@@ -1,5 +1,7 @@
-//! Unicorn 2.1.5 ARM32 Cortex-A7 + VFPv4/NEON execution harness for Ricoh GR
-//! `A7RTOS` functions and freestanding C++17 code-cave overlays.
+//! Vendor-agnostic Unicorn 2.1.5 ARM32 Cortex-A7 + VFPv4/NEON RTOS execution
+//! harness (`W^X` arenas, AAPCS sentinels, stack redzones, MMIO stubs, and
+//! freestanding C++17 code-cave overlays), currently wired to Ricoh GR
+//! `A7RTOS` image fixtures ([`crate::targets::ricoh_gr`]).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;

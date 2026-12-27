@@ -23,10 +23,15 @@
 //!   plus lens-swap calibration invalidation).
 //! - [`hillclimb`]: Safe interleaved `Stock`-vs-`Candidate` trust-region Pareto
 //!   hill-climber (`<= 60` tethered trials, `0` shutter wear, auto-revert on fault).
+//! - [`panasonic_wifi`]: Protocol-level, zero-flash, trait-based Panasonic Lumix
+//!   stock Wi-Fi `cam.cgi` codec, UDP MJPEG frame-header parser, and
+//!   [`TetherTransport`] adapter (abstracted behind `CamCgiClient`; zero raw
+//!   sockets or hand-rolled HTTP stacks).
 //! - [`sim`]: Deterministic multi-camera physics [`SimTransport`] testbed.
 
 pub mod bracket;
 pub mod hillclimb;
+pub mod panasonic_wifi;
 pub mod rpc;
 pub mod safety;
 pub mod sim;
@@ -51,7 +56,9 @@ pub use rpc::{
     RPC_TRAILER_BYTES, RPC_VERSION,
 };
 pub use safety::{
-    CameraHilProfile, GuardedTransport, LensSafetyProfile, SafetyAudit, SafetyLimits,
+    h_fs12032_zone_for_focal_mm, CameraHilProfile, GuardedTransport, LensSafetyProfile,
+    MftZoomZone, SafetyAudit, SafetyLimits, H_FS12032_MFD_TELE_M, H_FS12032_MFD_WIDE_M,
+    H_FS12032_STROKE_MAX_STEPS, H_FS12032_STROKE_MIN_STEPS, H_FS12032_ZOOM_ZONES,
 };
 pub use sim::{BodyTolerance, SimFaults, SimScene, SimTransport};
 pub use sysid::{

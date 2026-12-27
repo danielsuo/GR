@@ -10,10 +10,10 @@
     <meta name="theme-color" content="#faf9f7" />
     <meta
       name="description"
-      content="Verify official Ricoh GR III, GR IIIx, and GR IV firmware, save a checked stock backup, and stage a reversible SD trial pack locally in three steps."
+      content="Verify official Ricoh GR III, GR IIIx, and GR IV firmware, save a checked stock backup, and stage a reversible SD trial pack — or inspect Panasonic Lumix and Fujifilm X firmware strictly read-only, 100% locally."
     />
     <meta name="referrer" content="no-referrer" />
-    <title>GR — Open Tools for Ricoh GR</title>
+    <title>GR — Open Camera Firmware Tools</title>
     <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
     <link rel="apple-touch-icon" href="./icons/icon-180.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -26,7 +26,7 @@
       <div class="header-inner">
         <div class="brand">
           <span class="brand-mark">GR<span class="brand-dot">.</span></span>
-          <span class="brand-tagline">Ricoh GR III · IIIx · IV</span>
+          <span class="brand-tagline">Ricoh GR · Lumix · Fujifilm X</span>
         </div>
         <div class="header-controls">
           <span id="sd-pill" class="status-indicator" aria-live="polite" hidden>
@@ -56,10 +56,12 @@
 
     <main id="main-content" class="shell">
       <section class="hero" aria-label="Overview">
-        <h1>Open tools for Ricoh&nbsp;GR</h1>
+        <h1>Open camera firmware tools</h1>
         <p class="hero-lead">
-          Verify official firmware, save a checked stock backup, and stage a reversible SD trial
-          pack locally in three steps. Removing the card leaves your camera 100% stock.
+          Verify official Ricoh&nbsp;GR firmware, save a checked stock backup, and stage a
+          reversible SD trial pack in three steps — or inspect Panasonic Lumix and Fujifilm&nbsp;X
+          body and lens packages strictly read-only. Removing the card leaves your camera 100%
+          stock.
         </p>
         <p class="hero-meta">
           <span id="hero-supported-fw">GR III v2.21 · GR IIIx v1.71 · GR IV v1.21</span> · 100%
@@ -140,16 +142,50 @@
         <div class="sheet">
           <div class="sheet-section">
             <div class="section-head">
-              <h2 id="heading-prepare">Verify official firmware</h2>
+              <h2 id="heading-prepare">Verify or inspect firmware</h2>
               <span id="fw-state-label" class="section-state">Not loaded</span>
             </div>
             <p class="section-copy">
-              Pick your camera and drop your own official Ricoh firmware download — either the
-              <code>.zip</code> archive or extracted <code>fwdc*.bin</code>. Everything is unpacked
-              and checked in WebAssembly inside this tab; nothing is ever uploaded.
+              Drop any official firmware file — Ricoh <code>.zip</code> / <code>fwdc*.bin</code>,
+              Panasonic Lumix <code>.bin</code> / <code>.lin</code>, or Fujifilm
+              <code>.DAT</code> — to auto-detect and check it in WebAssembly inside this tab.
+              Nothing is ever uploaded, and zero decryption keys are embedded.
             </p>
 
-            <div class="model-grid" role="group" aria-label="Camera model">
+            <div id="vendor-bar" class="vendor-bar" role="group" aria-label="Camera family">
+              <button
+                id="vendor-ricoh"
+                class="vendor-tab"
+                type="button"
+                data-vendor="ricoh"
+                aria-pressed="true"
+              >
+                <span class="vendor-tab-name">Ricoh GR</span>
+                <span class="vendor-tab-tier">Verify &amp; SD trial</span>
+              </button>
+              <button
+                id="vendor-panasonic"
+                class="vendor-tab"
+                type="button"
+                data-vendor="panasonic"
+                aria-pressed="false"
+              >
+                <span class="vendor-tab-name">Panasonic Lumix</span>
+                <span class="vendor-tab-tier">Read-only</span>
+              </button>
+              <button
+                id="vendor-fujifilm"
+                class="vendor-tab"
+                type="button"
+                data-vendor="fujifilm"
+                aria-pressed="false"
+              >
+                <span class="vendor-tab-name">Fujifilm X</span>
+                <span class="vendor-tab-tier">Read-only</span>
+              </button>
+            </div>
+
+            <div id="ricoh-model-grid" class="model-grid" role="group" aria-label="Camera model">
               <button
                 id="model-gr3"
                 class="model-card"
@@ -194,6 +230,21 @@
               </button>
             </div>
 
+            <div
+              id="catalog-target-grid"
+              class="model-grid catalog-grid"
+              role="group"
+              aria-label="Read-only camera and lens targets"
+              hidden
+            ></div>
+
+            <p id="catalog-target-note" class="model-note" hidden>
+              <span id="catalog-target-note-text"></span>
+              <button id="btn-clear-target-pin" class="link-btn inline-reset" type="button" hidden>
+                Use auto-detect
+              </button>
+            </p>
+
             <p id="model-hdf-note" class="model-note">
               <strong>HDF &amp; editions:</strong> GR III HDF uses this same official unified
               <code>fwdc239b.bin</code> package (alongside Street and Diary Editions).
@@ -228,7 +279,7 @@
                 type="file"
                 tabindex="-1"
                 aria-hidden="true"
-                accept=".zip,.ZIP,.bin,.BIN,application/zip,application/octet-stream"
+                accept=".zip,.ZIP,.bin,.BIN,.lin,.LIN,.dat,.DAT,application/zip,application/octet-stream"
               />
             </div>
 
@@ -275,6 +326,39 @@
               </details>
             </div>
 
+            <!-- Read-only multi-camera inspection result (Panasonic Lumix / Fujifilm X) -->
+            <div id="fw-readonly" class="callout callout-readonly" role="status" hidden>
+              <div class="fw-match-row">
+                <p id="fw-readonly-title" class="callout-title">Read-only firmware inspection</p>
+                <div class="badge-group">
+                  <span id="fw-readonly-integrity-badge" class="fw-match-badge"></span>
+                  <span id="fw-readonly-noflash-badge" class="fw-match-badge is-noflash">
+                    Read-only · No flash
+                  </span>
+                </div>
+              </div>
+              <p id="fw-readonly-body"></p>
+              <dl id="fw-readonly-specs" class="inspect-kv"></dl>
+              <div
+                id="fw-readonly-pills"
+                class="fence-pills"
+                aria-label="Active zero-flash safety policy"
+              ></div>
+              <p id="fw-readonly-warning" class="field-hint"></p>
+              <details id="fw-readonly-details" class="tech-details">
+                <summary id="fw-readonly-details-summary">
+                  Digests, sections &amp; entropy layout
+                </summary>
+                <pre id="fw-readonly-summary" class="code-preview"></pre>
+                <div id="fw-readonly-table-wrap" class="part-table-wrap" hidden>
+                  <table class="part-table">
+                    <thead id="fw-readonly-thead"></thead>
+                    <tbody id="fw-readonly-tbody"></tbody>
+                  </table>
+                </div>
+              </details>
+            </div>
+
             <!-- Model mismatch / unsupported / error result -->
             <div id="fw-alert" class="callout callout-err" role="alert" hidden>
               <div class="fw-match-row">
@@ -300,7 +384,7 @@
             </div>
           </div>
 
-          <div class="sheet-section">
+          <div id="backup-section" class="sheet-section">
             <div class="section-head">
               <h3>Save a verified stock backup</h3>
               <span id="backup-state-label" class="section-state">Required for flash builds</span>
@@ -350,9 +434,26 @@
               <p id="backup-status-body"></p>
             </div>
           </div>
+
+          <div id="readonly-gate-section" class="sheet-section" hidden>
+            <div class="section-head">
+              <h3>Zero-flash safety boundary</h3>
+              <span id="readonly-gate-tier" class="tag tag-warn">Read-only · No flash</span>
+            </div>
+            <p id="readonly-gate-copy" class="section-copy">
+              Stock backup creation, Stage A SD trial-pack staging, in-RAM patch dry-runs, and
+              on-camera flash writes are strictly disabled for this target tier. Never copy
+              firmware updater files to an SD card root during inspection or tethered testing.
+            </p>
+            <div class="btn-row">
+              <button id="btn-switch-to-ricoh" class="btn btn-sm" type="button">
+                Switch to Ricoh GR 3-step workflow
+              </button>
+            </div>
+          </div>
         </div>
 
-        <div class="step-next step-next-end">
+        <div id="prepare-next-row" class="step-next step-next-end">
           <button id="btn-to-stage" class="btn btn-primary" type="button">
             Continue to Stage →
           </button>
@@ -882,6 +983,39 @@
           <h2 id="heading-optional" class="eyebrow">Optional tools</h2>
         </div>
         <div class="tool-list">
+          <!-- 0. Registered multi-camera target catalog -->
+          <details id="drawer-targets" class="tool-drawer" data-drawer="targets">
+            <summary>
+              <span class="drawer-label">
+                <span class="drawer-title">Camera &amp; lens target catalog</span>
+                <span id="drawer-targets-hint" class="drawer-hint">
+                  Capability tiers &amp; zero-flash policies
+                </span>
+              </span>
+              <span class="drawer-icon" aria-hidden="true"></span>
+            </summary>
+            <div class="drawer-body">
+              <p class="section-copy">
+                Loaded directly from the Rust/WASM <code>CAMERA_TARGETS</code> registry. Every
+                vendor target enforces a non-bypassable zero-flash policy with no runtime override.
+              </p>
+              <div class="part-table-wrap">
+                <table class="part-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Target</th>
+                      <th scope="col">Mount / kind</th>
+                      <th scope="col">Support tier</th>
+                      <th scope="col">Files</th>
+                      <th scope="col">Flash</th>
+                    </tr>
+                  </thead>
+                  <tbody id="targets-catalog-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </details>
+
           <!-- 1. In-RAM patch-manifest dry-run -->
           <details id="drawer-dry-run" class="tool-drawer" data-drawer="dry-run">
             <summary>
@@ -1176,6 +1310,19 @@ cargo run --release -p gr-cli -- clean-sd /path/to/card</pre>
           <li class="roadmap-row">
             <div class="roadmap-main">
               <span class="roadmap-title">
+                Multi-camera read-only firmware inspector (Lumix &amp; Fujifilm X)
+              </span>
+              <span class="roadmap-desc">
+                Panasonic <code>UPD\0</code> body <code>.bin</code> IEEE CRC-32 &amp;
+                <code>PL</code> MFT lens <code>.lin</code> <code>sum32 == 0</code> checks (zero
+                keys embedded), plus Fujifilm <code>.DAT</code> SHA-256/entropy inspection.
+              </span>
+            </div>
+            <span class="tag tag-ok">Live today</span>
+          </li>
+          <li class="roadmap-row">
+            <div class="roadmap-main">
+              <span class="roadmap-title">
                 Hybrid AF, zero-wobble PDAF &amp; Software Focus Limiter
               </span>
               <span class="roadmap-desc">
@@ -1236,15 +1383,18 @@ cargo run --release -p gr-cli -- clean-sd /path/to/card</pre>
           <p>
             <strong>Independent project.</strong> GR is an unofficial, independent community
             project and is not affiliated with, endorsed by, or sponsored by Ricoh Company, Ltd.,
-            Ricoh Imaging Company, Ltd., or Adobe Inc. RICOH, GR, GR III, GR IIIx, and GR IV are
-            trademarks or registered trademarks of Ricoh Company, Ltd. Adobe and DNG are trademarks
-            of Adobe Inc. All other trademarks are the property of their respective owners.
+            Ricoh Imaging Company, Ltd., Panasonic Holdings Corporation, FUJIFILM Corporation, or
+            Adobe Inc. RICOH, GR, GR III, GR IIIx, and GR IV are trademarks or registered trademarks
+            of Ricoh Company, Ltd. Panasonic and LUMIX are trademarks of Panasonic Holdings
+            Corporation. FUJIFILM and FUJINON are trademarks of FUJIFILM Corporation. Adobe and DNG
+            are trademarks of Adobe Inc. All other trademarks are the property of their respective
+            owners.
           </p>
           <p>
-            <strong>No proprietary firmware or unlock tokens.</strong> No Ricoh firmware bytes,
-            debug tokens, passwords, calibration data, or copyrighted assets are hosted or
-            distributed here. You supply your own official firmware download obtained directly from
-            Ricoh Imaging, verified 100% locally on your device.
+            <strong>No proprietary firmware, keys, or unlock tokens.</strong> No vendor firmware
+            bytes, decryption keys, debug tokens, passwords, calibration data, or copyrighted assets
+            are hosted or distributed here. You supply your own official firmware download obtained
+            directly from the manufacturer, checked 100% locally on your device.
           </p>
           <p>
             <strong>No warranty — use at your own risk.</strong> This software is provided "as is",

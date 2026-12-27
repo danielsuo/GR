@@ -56,15 +56,7 @@ fn prof_gr4_hb(toml: &str) -> &str {
 
 #[test]
 fn t01_safety_limits_toml_strict_parsing_and_interchangeable_lenses() {
-    for id in [
-        "ricoh_gr4",
-        "ricoh_gr3",
-        "ricoh_gr3x",
-        "ref_ff_dualpixel",
-        "ref_compact_cdaf",
-        "fuji_x100vi",
-        "fuji_xt30iii",
-    ] {
+    for id in SafetyLimits::BUILTIN_PROFILES {
         let prof = CameraHilProfile::builtin(id).expect("builtin profile");
         prof.safety.validate().expect("valid builtin safety");
         let toml = prof.safety.to_toml_string();

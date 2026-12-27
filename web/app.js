@@ -28,6 +28,49 @@ const MODEL_SLUG_TO_ID = Object.freeze({
   gr4: "kb636",
 });
 
+const SHORT_TARGET_LABELS = Object.freeze({
+  "panasonic-gm1": "DMC-GM1",
+  "panasonic-gm5": "DMC-GM5",
+  "panasonic-h-fs12032": "H-FS12032",
+  "fujifilm-x100vi": "X100VI",
+  "fujifilm-xt30iii": "X-T30 III",
+  "fujifilm-xf23f2": "XF 23mm f/2",
+  "fujifilm-xc15-45": "XC 15–45mm",
+});
+
+const TARGET_KIND_LABELS = Object.freeze({
+  fixed_lens_body: "Fixed-lens body",
+  interchangeable_body: "Body",
+  interchangeable_lens: "Lens",
+});
+
+const SUPPORT_TIER_LABELS = Object.freeze({
+  container_verify_and_ram_trial: "Verify & SD trial",
+  container_inspect_read_only: "Inspect read-only",
+  tether_and_sim_only: "Tether & sim only",
+});
+
+const VENDOR_COPY = Object.freeze({
+  panasonic: Object.freeze({
+    label: "Panasonic Lumix",
+    dropTitle: "Drop a Lumix .bin, .lin, or .zip firmware file here",
+    dropHint:
+      "Read-only: checks UPD\\0 body headers, IEEE CRC-32, enc/hash modes, section directory & ECDSA status (zero keys), or PL lens 32-B header/trailer & sum32 == 0.",
+    gateTier: "container_inspect_read_only · No flash",
+    gateCopy:
+      "Panasonic Lumix bodies and MFT lenses are strictly read-only (ContainerInspectReadOnly). Stock backup, Stage A SD trial staging, patch dry-runs, and flash writes are blocked. Never copy *.bin or *.lin files to an SD card root during inspection or tethered testing.",
+  }),
+  fujifilm: Object.freeze({
+    label: "Fujifilm X",
+    dropTitle: "Drop FPUPDATE.DAT, XF*/XC*/GF*.DAT, or .zip here",
+    dropHint:
+      "Read-only: computes exact size, alignment, SHA-256, printable ASCII preview, 4,096-byte Shannon entropy layout, and zero-flash safety policy (no proprietary offsets assumed).",
+    gateTier: "tether_and_sim_only · No flash",
+    gateCopy:
+      "Fujifilm X bodies and lenses are strictly tether, simulation, and read-only inspection (TetherAndSimOnly). Stock backup, Stage A SD trial staging, patch dry-runs, and flash writes are blocked. Never copy FPUPDATE.DAT or XF*/XC*/GF*.DAT to an SD card root during testing.",
+  }),
+});
+
 function detectEnvironment() {
   const ua = navigator.userAgent || "";
   let osFamily = "other";
@@ -52,6 +95,11 @@ const ENV = detectEnvironment();
 const state = {
   constants: null,
   registry: [],
+  targets: [],
+  selectedVendor: "ricoh",
+  pinnedTargetSlug: null,
+  detectedTargetSlug: null,
+  readonlyReport: null,
   selectedSlug: "gr3",
   currentStep: "prepare",
   selectedMode: "none",
@@ -119,13 +167,29 @@ function isAbortError(err) {
   return Boolean(err && (err.name === "AbortError" || err.code === 20));
 }
 
+function normalizeErrorMessage(code, message) {
+  const text = String(message || code);
+  if (
+    code === "E_FW_HEADER_INVALID" &&
+    /^invalid Ricoh firmware container header\/footer:\s*(?:Panasonic |input carries Panasonic )/.test(
+      text,
+    )
+  ) {
+    return text.replace(
+      "invalid Ricoh firmware container header/footer:",
+      "Invalid firmware container header/footer:",
+    );
+  }
+  return text;
+}
+
 function extractError(err) {
   if (err && typeof err.code === "string" && err.code.startsWith("E_")) {
-    return { code: err.code, message: err.message || err.code };
+    return { code: err.code, message: normalizeErrorMessage(err.code, err.message || err.code) };
   }
   const raw = String((err && err.message) || err || "Unexpected error");
   const m = /^\[(E_[A-Z0-9_]+)\]\s*(.*)$/s.exec(raw);
-  if (m) return { code: m[1], message: m[2] };
+  if (m) return { code: m[1], message: normalizeErrorMessage(m[1], m[2]) };
   return { code: "E_IO", message: raw };
 }
 
@@ -381,9 +445,194 @@ function syncControls() {
   $("btn-clean-sd").disabled = busy;
 }
 
+function renderTargetsCatalogTable() {
+  const tbody = $("targets-catalog-tbody");
+  tbody.textContent = "";
+  $("drawer-targets-hint").textContent =
+    `${state.targets.length} registered targets · zero-flash policies`;
+
+  for (const t of state.targets) {
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
+    tdName.className = "mono";
+    tdName.textContent = t.slug;
+    tdName.title = t.display_name;
+
+    const tdKind = document.createElement("td");
+    const kindLabel = TARGET_KIND_LABELS[t.kind] || t.kind;
+    tdKind.textContent = `${t.mount} · ${kindLabel}`;
+
+    const tdTier = document.createElement("td");
+    const tierTag = document.createElement("span");
+    tierTag.className =
+      t.support_tier === "container_verify_and_ram_trial" ? "tag tag-ok" : "tag tag-warn";
+    tierTag.textContent = SUPPORT_TIER_LABELS[t.support_tier] || t.support_tier;
+    tierTag.title = t.support_tier;
+    tdTier.appendChild(tierTag);
+
+    const tdExt = document.createElement("td");
+    tdExt.className = "mono";
+    tdExt.textContent = (t.firmware_extensions || []).join(", ");
+
+    const tdFlash = document.createElement("td");
+    tdFlash.className = "mono";
+    tdFlash.textContent = t.safety_policy && t.safety_policy.flash_write_allowed ? "Blocked" : "Never";
+
+    tr.append(tdName, tdKind, tdTier, tdExt, tdFlash);
+    tbody.appendChild(tr);
+  }
+}
+
+function renderCatalogTargetGrid(vendor) {
+  const grid = $("catalog-target-grid");
+  grid.textContent = "";
+  const items = state.targets.filter((t) => t.vendor === vendor);
+  grid.classList.toggle("is-two-col", items.length === 4);
+
+  for (const t of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = `target-${t.slug}`;
+    btn.className = "model-card";
+    btn.dataset.targetSlug = t.slug;
+    btn.title = `${t.display_name} — ${t.hardware_summary}`;
+    const isPinned = state.pinnedTargetSlug === t.slug;
+    const isDetected = !isPinned && state.detectedTargetSlug === t.slug;
+    btn.setAttribute("aria-pressed", isPinned ? "true" : "false");
+    if (isDetected) btn.classList.add("is-detected");
+
+    const top = document.createElement("span");
+    top.className = "model-card-top";
+    const name = document.createElement("span");
+    name.className = "model-card-name";
+    name.textContent = SHORT_TARGET_LABELS[t.slug] || t.display_name;
+    const badge = document.createElement("span");
+    badge.className = "model-card-ver";
+    badge.textContent = isPinned ? "Pinned" : isDetected ? "Detected" : "RO";
+    top.append(name, badge);
+
+    const meta1 = document.createElement("span");
+    meta1.className = "model-card-meta";
+    meta1.textContent = `${t.mount} · ${TARGET_KIND_LABELS[t.kind] || t.kind}`;
+
+    const meta2 = document.createElement("span");
+    meta2.className = "model-card-meta";
+    meta2.textContent = `${(t.firmware_extensions || []).join(" / ")} · no flash`;
+
+    btn.append(top, meta1, meta2);
+    btn.addEventListener("click", () => {
+      if (state.busyCount === 0) togglePinnedTarget(t.slug);
+    });
+    grid.appendChild(btn);
+  }
+}
+
+function applyVendorCopy() {
+  const vendor = state.selectedVendor;
+  const isRicoh = vendor === "ricoh";
+
+  document.querySelectorAll(".vendor-tab").forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.dataset.vendor === vendor ? "true" : "false");
+  });
+
+  $("ricoh-model-grid").hidden = !isRicoh;
+  $("model-hdf-note").hidden = !isRicoh;
+  $("model-release-note").hidden = !isRicoh;
+  $("link-ricoh-download").hidden = !isRicoh;
+  $("backup-section").hidden = !isRicoh;
+  $("prepare-next-row").hidden = !isRicoh;
+
+  $("catalog-target-grid").hidden = isRicoh;
+  $("catalog-target-note").hidden = isRicoh;
+  $("readonly-gate-section").hidden = isRicoh;
+
+  if (isRicoh) {
+    applyModelCopy();
+    return;
+  }
+
+  const copy = VENDOR_COPY[vendor] || VENDOR_COPY.panasonic;
+  renderCatalogTargetGrid(vendor);
+
+  const pinned = state.pinnedTargetSlug
+    ? state.targets.find((t) => t.slug === state.pinnedTargetSlug)
+    : null;
+  const noteText = $("catalog-target-note-text");
+  noteText.textContent = "";
+  const strong = document.createElement("strong");
+  if (pinned) {
+    strong.textContent = `Pinned target (${pinned.slug}): `;
+    noteText.append(
+      strong,
+      document.createTextNode(
+        `${pinned.display_name}. Mismatched models, lenses, or extensions fail closed.`,
+      ),
+    );
+    $("btn-clear-target-pin").hidden = false;
+  } else {
+    strong.textContent = "Auto-detect active: ";
+    noteText.append(
+      strong,
+      document.createTextNode(
+        `drop any ${copy.label} (or Ricoh GR) package, or click a card above to enforce a specific target.`,
+      ),
+    );
+    $("btn-clear-target-pin").hidden = true;
+  }
+
+  $("fw-dropzone-title").textContent = copy.dropTitle;
+  $("fw-dropzone-hint").textContent = copy.dropHint;
+  $("readonly-gate-tier").textContent = copy.gateTier;
+  $("readonly-gate-copy").textContent = copy.gateCopy;
+}
+
+function clearInspectionUi({ keepLastFile = false } = {}) {
+  state.firmwareReport = null;
+  state.readonlyReport = null;
+  state.detectedTargetSlug = null;
+  state.firmwareStatus = "not_loaded";
+  state.backupReceipt = null;
+  state.pendingSwitchSlug = null;
+  state.pendingDirtyDirHandle = null;
+  if (!keepLastFile) state.lastDroppedFile = null;
+  state.lastSupportReport = "";
+  state.lastErrorCode = "NONE";
+
+  $("fw-verified").hidden = true;
+  $("fw-readonly").hidden = true;
+  $("fw-alert").hidden = true;
+  setStateLabel("fw-state-label", "Not loaded");
+  setStateLabel("backup-state-label", "Required for flash builds");
+  setSimpleCallout("backup", null);
+  $("stage-status").hidden = true;
+  $("flash-gate-status").hidden = true;
+  $("dryrun-status").hidden = true;
+  $("input-patch-manifest").value = "";
+  setSimpleCallout("ready", null);
+  resetStagedReadback();
+}
+
+async function selectVendor(vendor) {
+  if (!["ricoh", "panasonic", "fujifilm"].includes(vendor)) return;
+  if (state.selectedVendor === vendor && !state.pinnedTargetSlug) return;
+  state.selectedVendor = vendor;
+  state.pinnedTargetSlug = null;
+  clearInspectionUi();
+  applyVendorCopy();
+  await workerCall("clear_firmware");
+  syncControls();
+}
+
+async function togglePinnedTarget(slug) {
+  state.pinnedTargetSlug = state.pinnedTargetSlug === slug ? null : slug;
+  state.detectedTargetSlug = null;
+  applyVendorCopy();
+}
+
 function applyModelCopy() {
   const rel = currentRelease();
-  document.querySelectorAll(".model-card").forEach((btn) => {
+  document.querySelectorAll("#ricoh-model-grid .model-card").forEach((btn) => {
     btn.setAttribute("aria-pressed", btn.dataset.model === state.selectedSlug ? "true" : "false");
   });
   if (!rel) return;
@@ -395,7 +644,12 @@ function applyModelCopy() {
   hdfEl.append(strong, document.createTextNode(rel.hdf_note));
 
   $("model-release-note").textContent = rel.release_note;
-  $("fw-dropzone-title").textContent = `Drop ${rel.zip_filename} or ${rel.packed_filename} here`;
+  if (state.selectedVendor === "ricoh") {
+    $("fw-dropzone-title").textContent =
+      `Drop ${rel.zip_filename} or ${rel.packed_filename} here (or any Lumix / Fujifilm file)`;
+    $("fw-dropzone-hint").textContent =
+      "Ricoh GR: exact model, version, SHA-256, Type-2 LZSS, sum32 & 8-partition fence. Panasonic .bin/.lin and Fujifilm .DAT auto-detect as read-only.";
+  }
   const link = $("link-ricoh-download");
   link.href = rel.support_url;
   link.textContent = `Official Ricoh ${rel.display_name} page ↗`;
@@ -415,30 +669,12 @@ function applyModelCopy() {
 
 async function selectModel(slug, { keepLastFile = false } = {}) {
   if (!MODEL_SLUG_TO_ID[slug]) return;
-  if (state.selectedSlug === slug) return;
+  if (state.selectedVendor === "ricoh" && state.selectedSlug === slug) return;
+  state.selectedVendor = "ricoh";
+  state.pinnedTargetSlug = null;
   state.selectedSlug = slug;
-  state.firmwareReport = null;
-  state.firmwareStatus = "not_loaded";
-  state.backupReceipt = null;
-  state.pendingSwitchSlug = null;
-  state.pendingDirtyDirHandle = null;
-  if (!keepLastFile) state.lastDroppedFile = null;
-  state.lastSupportReport = "";
-  state.lastErrorCode = "NONE";
-
-  $("fw-verified").hidden = true;
-  $("fw-alert").hidden = true;
-  setStateLabel("fw-state-label", "Not loaded");
-  setStateLabel("backup-state-label", "Required for flash builds");
-  setSimpleCallout("backup", null);
-  $("stage-status").hidden = true;
-  $("flash-gate-status").hidden = true;
-  $("dryrun-status").hidden = true;
-  $("input-patch-manifest").value = "";
-  setSimpleCallout("ready", null);
-
-  resetStagedReadback();
-  applyModelCopy();
+  clearInspectionUi({ keepLastFile });
+  applyVendorCopy();
   await workerCall("clear_firmware");
   syncControls();
 }
@@ -477,7 +713,7 @@ function applyHashRoute() {
   const h = (location.hash || "").replace(/^#/, "").toLowerCase();
   if (["prepare", "stage", "ready"].includes(h)) {
     goToStep(h);
-  } else if (["dry-run", "restore", "clean", "faq"].includes(h)) {
+  } else if (["targets", "dry-run", "restore", "clean", "faq"].includes(h)) {
     openDrawer(h, { scroll: false });
   }
 }
@@ -488,6 +724,7 @@ function applyHashRoute() {
 
 function renderVerifiedFirmware(report) {
   $("fw-alert").hidden = true;
+  $("fw-readonly").hidden = true;
   $("fw-verified").hidden = false;
   setStateLabel("fw-state-label", `Verified v${report.version}`, "ok");
 
@@ -596,6 +833,294 @@ function renderVerifiedFirmware(report) {
   }
 }
 
+function appendKv(dl, label, value) {
+  const item = document.createElement("div");
+  item.className = "inspect-kv-item";
+  const dt = document.createElement("dt");
+  dt.textContent = label;
+  const dd = document.createElement("dd");
+  dd.textContent = value;
+  item.append(dt, dd);
+  dl.appendChild(item);
+}
+
+function populateReadonlyTable(headers, rows) {
+  const wrap = $("fw-readonly-table-wrap");
+  const thead = $("fw-readonly-thead");
+  const tbody = $("fw-readonly-tbody");
+  thead.textContent = "";
+  tbody.textContent = "";
+  if (!rows.length) {
+    wrap.hidden = true;
+    return;
+  }
+  const hr = document.createElement("tr");
+  for (const h of headers) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    if (h.num) th.className = "num";
+    th.textContent = h.label;
+    hr.appendChild(th);
+  }
+  thead.appendChild(hr);
+  for (const cells of rows) {
+    const tr = document.createElement("tr");
+    for (const c of cells) {
+      const td = document.createElement("td");
+      if (c.cls) td.className = c.cls;
+      if (c.title) td.title = c.title;
+      td.textContent = c.text;
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  wrap.hidden = false;
+}
+
+function formatSignatureStatus(status) {
+  switch (status) {
+    case "ecdsa_p256_present_unverified":
+      return "ECDSA P-256 present (unverified; no keys)";
+    case "ecdsa_p256_missing_or_zero":
+      return "ECDSA P-256 slot zeroed";
+    case "unsigned_plaintext":
+      return "Unsigned plaintext (no signature)";
+    case "unknown_mode_present_unverified":
+      return "Signature slot present (unknown mode)";
+    default:
+      return "Absent / zeroed";
+  }
+}
+
+function renderReadonlyInspection(report) {
+  $("fw-verified").hidden = true;
+  $("fw-alert").hidden = true;
+  const box = $("fw-readonly");
+  box.hidden = false;
+
+  const detail = report.detail || {};
+  const container = detail.container || null;
+  const st = report.structure;
+  const sf = report.safety;
+  const checksumOk = report.status === "read_only_container_checksum_verified";
+
+  box.className = `callout callout-readonly${checksumOk ? " is-checksum-ok" : ""}`;
+  $("fw-readonly-title").textContent = report.display_name;
+
+  const intBadge = $("fw-readonly-integrity-badge");
+  if (container && container.container_kind === "upd_body") {
+    intBadge.className = "fw-match-badge";
+    intBadge.textContent = "CRC-32 verified";
+    setStateLabel("fw-state-label", `Read-only · v${container.version_display}`, "ok");
+  } else if (container && container.container_kind === "pl_lens") {
+    intBadge.className = "fw-match-badge";
+    intBadge.textContent = "sum32 == 0 verified";
+    setStateLabel("fw-state-label", `Read-only · v${container.version_display}`, "ok");
+  } else {
+    intBadge.className = "fw-match-badge is-neutral";
+    intBadge.textContent = "Structural only";
+    setStateLabel("fw-state-label", "Read-only inspected");
+  }
+  $("fw-readonly-noflash-badge").textContent = "Read-only · No flash";
+
+  const dl = $("fw-readonly-specs");
+  dl.textContent = "";
+
+  const summaryLines = [
+    `target   : ${report.target_slug || "unpinned"} (${report.vendor})`,
+    `format   : ${report.format_classification}`,
+    `tier     : ${sf.support_tier} (flash_write_allowed=${sf.flash_write_allowed}, trial_staging_allowed=${sf.trial_staging_allowed})`,
+    `size     : ${st.size_bytes.toLocaleString()} B (align4=${st.aligned_4}, align16=${st.aligned_16}, align4096=${st.aligned_4096})`,
+    `sha256   : ${st.sha256}`,
+    `entropy  : ${st.entropy.overall_bits_per_byte.toFixed(4)} b/B (${st.entropy.window_count} × ${st.entropy.window_size_bytes} B windows)`,
+  ];
+  if (report.archive_entry_name && report.archive_sha256) {
+    summaryLines.push(`archive  : ${report.archive_entry_name} (${report.archive_sha256})`);
+  }
+
+  if (container && container.container_kind === "upd_body") {
+    const mirrorNote =
+      container.inner_header_mirror_present && !container.inner_header_mirror_matches
+        ? " Note: outer header differs from the inner signed UPD\\0 mirror."
+        : "";
+    $("fw-readonly-body").textContent = `${container.safety_status}${mirrorNote}`;
+    appendKv(
+      dl,
+      "Model / version",
+      `${container.model_id} · v${container.version_display} (${container.version_bcd_primary_hex})`,
+    );
+    appendKv(
+      dl,
+      "Outer IEEE CRC-32",
+      `${container.outer_crc32_hex} (${container.outer_crc32_verified ? "verified" : "failed"})`,
+    );
+    appendKv(dl, "Encryption mode", container.enc_mode_label);
+    appendKv(dl, "Hash / auth mode", container.hash_mode_label);
+    appendKv(dl, "Signature status", formatSignatureStatus(container.signature_status));
+    appendKv(
+      dl,
+      "Sections / size",
+      `${container.section_count} section(s) · ${formatBytes(st.size_bytes)}`,
+    );
+    appendKv(
+      dl,
+      "Build stamp (BCD)",
+      container.build_timestamp_display
+        ? `${container.build_timestamp_display} (${container.build_timestamp_bcd_hex})`
+        : container.build_timestamp_bcd_hex,
+    );
+    appendKv(dl, "Safety tier", sf.support_tier);
+
+    summaryLines.push(
+      `signed   : ${container.signed_extent_len} B @ +0x${container.signed_extent_offset.toString(16)} sha256=${container.signed_extent_sha256}`,
+      `mirror   : present=${container.inner_header_mirror_present}, matches=${container.inner_header_mirror_matches}`,
+    );
+    $("fw-readonly-details-summary").textContent =
+      `Section directory (${container.section_count}), SHA-256 & entropy`;
+    populateReadonlyTable(
+      [
+        { label: "Section" },
+        { label: "Size", num: true },
+        { label: "Flags" },
+        { label: "IV" },
+        { label: "Declared SHA-256" },
+      ],
+      (container.sections || []).map((s) => [
+        { text: s.name, cls: "mono" },
+        {
+          text: formatBytes(s.size_bytes),
+          cls: "mono num",
+          title: `${s.size_bytes.toLocaleString()} bytes`,
+        },
+        { text: String(s.flags), cls: "mono" },
+        { text: s.iv_present ? "yes" : "no", cls: "mono" },
+        {
+          text: `${s.declared_plaintext_sha256.slice(0, 12)}…`,
+          cls: "mono",
+          title: s.declared_plaintext_sha256,
+        },
+      ]),
+    );
+  } else if (container && container.container_kind === "pl_lens") {
+    $("fw-readonly-body").textContent = container.safety_status;
+    appendKv(
+      dl,
+      "Device ID",
+      container.known_lens_name
+        ? `${container.device_id_hex} · ${container.known_lens_name}`
+        : container.device_id_hex,
+    );
+    appendKv(dl, "Version", `v${container.version_display} (${container.version_bcd_hex})`);
+    appendKv(
+      dl,
+      "Word-sum check",
+      `${container.trailer_checksum_le_hex} (sum_all_u32_le == 0)`,
+    );
+    appendKv(
+      dl,
+      "Trailer mirror",
+      container.trailer_mirrors_header_28b ? "28/28 B exact match" : "mismatch",
+    );
+    appendKv(
+      dl,
+      "Load addr / top",
+      `${container.load_address_hex} → ${container.implied_flash_top_hex}`,
+    );
+    appendKv(
+      dl,
+      "Payload size",
+      `${formatBytes(container.payload_size_bytes)} (${container.payload_size_bytes.toLocaleString()} B)`,
+    );
+    appendKv(dl, "Signature status", formatSignatureStatus(container.signature_status));
+    appendKv(dl, "Safety tier", sf.support_tier);
+
+    summaryLines.push(
+      `flags    : ${container.format_flags_hex} (sentinel=${container.payload_end_sentinel_present})`,
+      `payload  : sha256=${container.payload_sha256}`,
+    );
+    $("fw-readonly-details-summary").textContent = "Digests & entropy layout";
+    populateReadonlyTable(
+      [
+        { label: "Offset" },
+        { label: "Length", num: true },
+        { label: "Regime" },
+        { label: "Entropy (b/B)", num: true },
+      ],
+      (st.sections || []).map((sec) => [
+        { text: `0x${sec.offset_bytes.toString(16)}`, cls: "mono" },
+        { text: formatBytes(sec.len_bytes), cls: "mono num" },
+        { text: sec.regime, cls: "mono" },
+        { text: sec.mean_entropy_bits_per_byte.toFixed(4), cls: "mono num" },
+      ]),
+    );
+  } else {
+    $("fw-readonly-body").textContent =
+      `Format-agnostic read-only byte inspection (${detail.package_kind || report.format_classification}). ` +
+      "No proprietary header offsets were assumed and no container checksum was claimed verified.";
+    appendKv(dl, "Package kind", detail.package_kind || report.format_classification);
+    appendKv(dl, "Mount", detail.mount || "—");
+    appendKv(
+      dl,
+      "Size",
+      `${formatBytes(st.size_bytes)} (${st.size_bytes.toLocaleString()} B)`,
+    );
+    appendKv(
+      dl,
+      "Shannon entropy",
+      `${st.entropy.overall_bits_per_byte.toFixed(4)} bits/byte`,
+    );
+    appendKv(dl, "SHA-256", `${st.sha256.slice(0, 16)}…`);
+    appendKv(dl, "Safety tier", sf.support_tier);
+
+    if (st.header_ascii_preview && st.header_ascii_preview.length > 0) {
+      summaryLines.push(
+        `ascii    : ${st.header_ascii_preview.map((t) => `+0x${t.offset_bytes.toString(16)}:"${t.text}"`).join(", ")}`,
+      );
+    }
+    $("fw-readonly-details-summary").textContent = "Digests & entropy layout";
+    populateReadonlyTable(
+      [
+        { label: "Offset" },
+        { label: "Length", num: true },
+        { label: "Regime" },
+        { label: "Entropy (b/B)", num: true },
+      ],
+      (st.sections || []).map((sec) => [
+        { text: `0x${sec.offset_bytes.toString(16)}`, cls: "mono" },
+        { text: formatBytes(sec.len_bytes), cls: "mono num" },
+        { text: sec.regime, cls: "mono" },
+        { text: sec.mean_entropy_bits_per_byte.toFixed(4), cls: "mono num" },
+      ]),
+    );
+  }
+
+  summaryLines.push(`blocked  : ${(sf.blocked_updater_globs || []).join(", ")}`);
+  $("fw-readonly-summary").textContent = summaryLines.join("\n");
+
+  const pills = $("fw-readonly-pills");
+  pills.textContent = "";
+  const pillItems = [
+    ["✓ Flash writes blocked", false],
+    ["✓ SD trial blocked", false],
+    [
+      sf.updater_filename_blocked_from_sd_root
+        ? "✓ SD-root updater blocked"
+        : "– SD-root check n/a",
+      !sf.updater_filename_blocked_from_sd_root,
+    ],
+    ["✓ All partitions fenced", !sf.fence_all_partitions],
+    ["✓ Power-cycle: 100% stock", !sf.power_cycle_restores_stock],
+  ];
+  for (const [label, muted] of pillItems) {
+    const span = document.createElement("span");
+    span.className = `fence-pill${muted ? " is-absent" : ""}`;
+    span.textContent = label;
+    pills.appendChild(span);
+  }
+
+  $("fw-readonly-warning").textContent = detail.sd_root_warning || sf.power_cycle_invariant;
+}
+
 function renderFirmwareAlert({
   tone = "err",
   title,
@@ -607,6 +1132,7 @@ function renderFirmwareAlert({
   showRequestSupport = false,
 }) {
   $("fw-verified").hidden = true;
+  $("fw-readonly").hidden = true;
   const box = $("fw-alert");
   box.hidden = false;
   box.className = `callout callout-${tone}`;
@@ -635,11 +1161,14 @@ async function inspectFirmwareFile(file) {
   if (!file) return;
   state.lastDroppedFile = file;
   state.firmwareReport = null;
+  state.readonlyReport = null;
+  state.detectedTargetSlug = null;
   state.backupReceipt = null;
   state.pendingSwitchSlug = null;
   state.lastSupportReport = "";
   state.pendingDirtyDirHandle = null;
   $("fw-verified").hidden = true;
+  $("fw-readonly").hidden = true;
   $("fw-alert").hidden = true;
   $("stage-status").hidden = true;
   $("flash-gate-status").hidden = true;
@@ -648,15 +1177,50 @@ async function inspectFirmwareFile(file) {
   setSimpleCallout("backup", null);
   setSimpleCallout("ready", null);
   resetStagedReadback();
-  setStateLabel("fw-state-label", "Verifying…");
+  if (state.selectedVendor !== "ricoh") {
+    renderCatalogTargetGrid(state.selectedVendor);
+  }
+  setStateLabel("fw-state-label", "Inspecting…");
+
+  const targetHint = state.selectedVendor === "ricoh" ? null : state.pinnedTargetSlug;
+  const expectedRicohModel = state.selectedVendor === "ricoh" ? state.selectedSlug : null;
 
   setBusy(1);
   try {
-    const { inspection } = await workerCall(
-      "inspect_firmware",
-      { file, expectedModel: state.selectedSlug, store: "active" },
+    const result = await workerCall(
+      "inspect_firmware_any",
+      { file, targetHint, expectedRicohModel },
       (frac, label) => setProgress("fw", frac, label),
     );
+
+    if (result.mode === "readonly") {
+      const report = result.report;
+      state.readonlyReport = report;
+      state.firmwareStatus = "not_loaded";
+      state.lastErrorCode = "NONE";
+      if (report.vendor === "panasonic" || report.vendor === "fujifilm") {
+        if (state.selectedVendor !== report.vendor) {
+          state.selectedVendor = report.vendor;
+          state.pinnedTargetSlug = null;
+        }
+        state.detectedTargetSlug = report.target_slug || null;
+        applyVendorCopy();
+      }
+      renderReadonlyInspection(report);
+      return;
+    }
+
+    const { inspection } = result;
+    if (state.selectedVendor !== "ricoh") {
+      state.selectedVendor = "ricoh";
+      state.pinnedTargetSlug = null;
+      if (inspection.outcome === "verified" && MODEL_SLUG_TO_ID[inspection.report.slug]) {
+        state.selectedSlug = inspection.report.slug;
+      } else if (inspection.slug && MODEL_SLUG_TO_ID[inspection.slug]) {
+        state.selectedSlug = inspection.slug;
+      }
+      applyVendorCopy();
+    }
 
     if (inspection.outcome === "verified") {
       state.firmwareReport = inspection.report;
@@ -1770,8 +2334,22 @@ function bindEvents() {
   $("btn-back-stage").addEventListener("click", () => goToStep("stage", { updateHash: true }));
   window.addEventListener("hashchange", applyHashRoute);
 
-  // Model selector
-  document.querySelectorAll(".model-card").forEach((btn) => {
+  // Vendor family & Ricoh model selector
+  document.querySelectorAll(".vendor-tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (state.busyCount === 0) selectVendor(btn.dataset.vendor);
+    });
+  });
+  $("btn-clear-target-pin").addEventListener("click", () => {
+    if (state.busyCount === 0) {
+      state.pinnedTargetSlug = null;
+      applyVendorCopy();
+    }
+  });
+  $("btn-switch-to-ricoh").addEventListener("click", () => {
+    if (state.busyCount === 0) selectVendor("ricoh");
+  });
+  document.querySelectorAll("#ricoh-model-grid .model-card").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (state.busyCount === 0) selectModel(btn.dataset.model);
     });
@@ -1935,16 +2513,20 @@ async function boot() {
   document.documentElement.dataset.stagedReadback = "false";
 
   try {
-    const { constants, registry } = await workerCall("init");
+    const { constants, registry, targets } = await workerCall("init");
     state.constants = constants;
     state.registry = registry;
-    $("hero-supported-fw").textContent = registry
-      .map((r) => `${r.display_name} v${r.version}`)
-      .join(" · ");
+    state.targets = Array.isArray(targets) ? targets : [];
+    const ricohSummary = registry.map((r) => `${r.display_name} v${r.version}`).join(" · ");
+    $("hero-supported-fw").textContent =
+      state.targets.length > 0
+        ? `${state.targets.length} targets · ${ricohSummary}`
+        : ricohSummary;
     $("hero-flash-status").textContent = isFlashEnabled()
       ? "Flash enabled"
       : "On-camera flash gated";
-    applyModelCopy();
+    renderTargetsCatalogTable();
+    applyVendorCopy();
     syncControls();
     applyHashRoute();
     document.documentElement.dataset.grReady = "true";

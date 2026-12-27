@@ -547,3 +547,224 @@ fn stage_and_mutating_commands_fail_closed_on_read_only_and_tether_only_targets(
         "got: {trav_err}"
     );
 }
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn synthetic_panasonic_upd_gm5() -> Vec<u8> {
+    let body_len = 0x400 + 64;
+    let mut buf = vec![0u8; 0x200 + body_len];
+    buf[0x00..0x04].copy_from_slice(b"UPD\0");
+    buf[0x04..0x08].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[0x08..0x0C].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[0x0C..0x0F].copy_from_slice(b"GM5");
+    buf[0x1C..0x1E].copy_from_slice(&0x0110u16.to_le_bytes());
+    buf[0x1E..0x20].copy_from_slice(&0x0110u16.to_le_bytes());
+    buf[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
+    buf[0x24..0x28].copy_from_slice(&0x0127_1748u32.to_le_bytes());
+    buf[0x2C..0x30].copy_from_slice(&3u32.to_le_bytes());
+    buf[0x34..0x38].copy_from_slice(&3u32.to_le_bytes());
+    buf[0x38..0x3C].copy_from_slice(&0x200u32.to_le_bytes());
+    buf[0x3C..0x40].copy_from_slice(&(body_len as u32).to_le_bytes());
+
+    let mut mirror = [0u8; 0x40];
+    mirror.copy_from_slice(&buf[..0x40]);
+    let body = &mut buf[0x200..];
+    body[..10].copy_from_slice(b"panasonic\0");
+    body[0x20..0x60].fill(0x2a);
+    body[0xA0..0xE0].copy_from_slice(&mirror);
+    body[0xE8..0xEC].copy_from_slice(&2u32.to_le_bytes());
+    for (i, (name, rel, flash)) in [("program", 0x400u32, 0u32), ("armcode", 0x420, 0x0176_0000)]
+        .into_iter()
+        .enumerate()
+    {
+        let e = &mut body[0xEC + i * 0x5C..0xEC + (i + 1) * 0x5C];
+        e[..name.len()].copy_from_slice(name.as_bytes());
+        e[0x0C..0x10].copy_from_slice(&rel.to_le_bytes());
+        e[0x10..0x14].copy_from_slice(&32u32.to_le_bytes());
+        e[0x14..0x18].copy_from_slice(&flash.to_le_bytes());
+        e[0x18..0x1C].copy_from_slice(&3u32.to_le_bytes());
+        e[0x3C..0x4C].fill(0x11);
+    }
+    body[0x400..0x440].fill(0x7c);
+    let crc = crc32_ieee(&buf[0x200..]);
+    buf[0x40..0x44].copy_from_slice(&crc.to_le_bytes());
+    buf
+}
+
+fn synthetic_panasonic_pl_12_32() -> Vec<u8> {
+    let payload_len = 64usize;
+    let mut buf = vec![0u8; 0x20 + payload_len + 0x20];
+    buf[0x00..0x02].copy_from_slice(b"PL");
+    buf[0x02..0x04].copy_from_slice(&0x1020u16.to_le_bytes());
+    buf[0x04..0x08].copy_from_slice(&0x0000_1000u32.to_le_bytes());
+    buf[0x08..0x0C].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    buf[0x0C..0x10].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    buf[0x10..0x12].copy_from_slice(&0x1200u16.to_le_bytes());
+    buf[0x20..0x50].fill(0x33);
+    for i in 0..16usize {
+        buf[0x50 + i] = (i as u8) * 0x11;
+    }
+    let mut hdr = [0u8; 0x1C];
+    hdr.copy_from_slice(&buf[..0x1C]);
+    let trl = buf.len() - 0x20;
+    buf[trl..trl + 0x1C].copy_from_slice(&hdr);
+    let sum = sum_u32_le(&buf[..buf.len() - 4]).unwrap();
+    let end = buf.len();
+    buf[end - 4..end].copy_from_slice(&sum.wrapping_neg().to_le_bytes());
+    buf
+}
+
+#[test]
+fn inspect_verifies_panasonic_upd_and_pl_containers_and_rejects_tamper() {
+    let tmp = TempDir::new("pana_containers");
+    let sd = tmp.path().join("sd");
+    fs::create_dir(&sd).unwrap();
+
+    // Valid UPD\0 GM5 body .bin (auto-detected even under a generic filename).
+    let upd = synthetic_panasonic_upd_gm5();
+    let upd_path = tmp.path().join("body_update.bin");
+    fs::write(&upd_path, &upd).unwrap();
+    let out = gr_bin()
+        .arg("inspect")
+        .arg(&upd_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["target_slug"], "panasonic-gm5");
+    assert_eq!(v["status"], "read_only_container_checksum_verified");
+    assert_eq!(v["format_classification"], "panasonic_lumix_upd_body_bin");
+    assert_eq!(v["detail"]["integrity_status"], "crc32_verified_read_only");
+    assert_eq!(v["detail"]["container"]["container_kind"], "upd_body");
+    assert_eq!(v["detail"]["container"]["model_id"], "GM5");
+    assert_eq!(v["detail"]["container"]["version_display"], "1.10");
+    assert_eq!(v["detail"]["container"]["enc_mode_raw"], 3);
+    assert_eq!(v["detail"]["container"]["hash_mode_raw"], 3);
+    assert_eq!(v["detail"]["container"]["section_count"], 2);
+    assert_eq!(v["detail"]["container"]["outer_crc32_verified"], true);
+    assert_eq!(
+        v["detail"]["container"]["signature_status"],
+        "ecdsa_p256_present_unverified"
+    );
+    assert_eq!(v["safety"]["support_tier"], "container_inspect_read_only");
+    assert_eq!(v["safety"]["flash_write_allowed"], false);
+    assert_eq!(v["safety"]["trial_staging_allowed"], false);
+
+    // Mismatched --target, tampered CRC-32, truncated header, and stage-trial all fail closed.
+    let mismatch = gr_bin()
+        .arg("inspect")
+        .arg(&upd_path)
+        .args(["--target", "panasonic-gm1"])
+        .output()
+        .unwrap();
+    assert!(!mismatch.status.success());
+    assert!(String::from_utf8_lossy(&mismatch.stderr).contains("[E_TARGET_MISMATCH]"));
+
+    let mut bad_upd = upd.clone();
+    bad_upd[0x610] ^= 0x01;
+    let bad_upd_path = tmp.path().join("GM5_bad.bin");
+    fs::write(&bad_upd_path, &bad_upd).unwrap();
+    let bad_out = gr_bin().arg("inspect").arg(&bad_upd_path).output().unwrap();
+    assert!(!bad_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_out.stderr).contains("[E_PART_SUM32_MISMATCH]"));
+
+    let trunc_upd_path = tmp.path().join("GM5_trunc.bin");
+    fs::write(&trunc_upd_path, &upd[..128]).unwrap();
+    let trunc_out = gr_bin()
+        .arg("inspect")
+        .arg(&trunc_upd_path)
+        .output()
+        .unwrap();
+    assert!(!trunc_out.status.success());
+    assert!(String::from_utf8_lossy(&trunc_out.stderr).contains("[E_FW_TRUNCATED]"));
+
+    let stage_upd = gr_bin()
+        .arg("stage-trial")
+        .arg(&upd_path)
+        .arg("--sd")
+        .arg(&sd)
+        .output()
+        .unwrap();
+    assert!(!stage_upd.status.success());
+    assert!(String::from_utf8_lossy(&stage_upd.stderr).contains("[E_TARGET_UNSUPPORTED]"));
+    assert_eq!(fs::read_dir(&sd).unwrap().count(), 0);
+
+    // Valid PL ES102012.lin (H-FS12032 12-32mm v1.20) inside ZIP and raw.
+    let pl = synthetic_panasonic_pl_12_32();
+    let pl_zip = write_store_zip(&[("ES102012.lin", &pl)]).unwrap();
+    let pl_zip_path = tmp.path().join("FS12032V12.zip");
+    fs::write(&pl_zip_path, &pl_zip).unwrap();
+    let pl_out = gr_bin()
+        .arg("inspect")
+        .arg(&pl_zip_path)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        pl_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pl_out.stderr)
+    );
+    let pv: serde_json::Value = serde_json::from_slice(&pl_out.stdout).unwrap();
+    assert_eq!(pv["target_slug"], "panasonic-h-fs12032");
+    assert_eq!(pv["status"], "read_only_container_checksum_verified");
+    assert_eq!(
+        pv["detail"]["integrity_status"],
+        "word_sum_verified_read_only"
+    );
+    assert_eq!(pv["detail"]["container"]["container_kind"], "pl_lens");
+    assert_eq!(pv["detail"]["container"]["device_id_hex"], "0x1020");
+    assert_eq!(pv["detail"]["container"]["load_address_hex"], "0x00010000");
+    assert_eq!(pv["detail"]["container"]["payload_size_bytes"], 64);
+    assert_eq!(pv["detail"]["container"]["version_display"], "1.20");
+    assert_eq!(pv["detail"]["container"]["sum_all_u32_le_zero"], true);
+    assert_eq!(
+        pv["detail"]["container"]["signature_status"],
+        "unsigned_plaintext"
+    );
+
+    // Tampered word-sum, truncated trailer, and stage-trial on .lin fail closed.
+    let mut bad_pl = pl.clone();
+    bad_pl[0x24] ^= 0x04;
+    let bad_pl_path = tmp.path().join("ES102012.lin");
+    fs::write(&bad_pl_path, &bad_pl).unwrap();
+    let bad_pl_out = gr_bin().arg("inspect").arg(&bad_pl_path).output().unwrap();
+    assert!(!bad_pl_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_pl_out.stderr).contains("[E_PART_SUM32_MISMATCH]"));
+
+    let trunc_pl_path = tmp.path().join("ES102012_short.lin");
+    fs::write(&trunc_pl_path, &pl[..pl.len() - 8]).unwrap();
+    let trunc_pl_out = gr_bin()
+        .arg("inspect")
+        .arg(&trunc_pl_path)
+        .output()
+        .unwrap();
+    assert!(!trunc_pl_out.status.success());
+    assert!(String::from_utf8_lossy(&trunc_pl_out.stderr).contains("[E_FW_TRUNCATED]"));
+
+    let stage_pl = gr_bin()
+        .arg("stage-trial")
+        .arg(&pl_zip_path)
+        .arg("--sd")
+        .arg(&sd)
+        .output()
+        .unwrap();
+    assert!(!stage_pl.status.success());
+    assert!(String::from_utf8_lossy(&stage_pl.stderr).contains("[E_TARGET_UNSUPPORTED]"));
+    assert_eq!(fs::read_dir(&sd).unwrap().count(), 0);
+}

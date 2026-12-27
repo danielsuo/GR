@@ -31,7 +31,8 @@ use serde::Serialize;
 )]
 struct Cli {
     /// Built-in camera profile slug (`ricoh_gr4`, `ricoh_gr3`, `ricoh_gr3x`,
-    /// `ref_ff_dualpixel`, `ref_compact_cdaf`, `fuji_x100vi`, `fuji_xt30iii`).
+    /// `ref_ff_dualpixel`, `ref_compact_cdaf`, `fuji_x100vi`, `fuji_xt30iii`,
+    /// `panasonic_gm1_12_32`, `panasonic_gm5_12_32`).
     #[arg(long, default_value = "ricoh_gr4")]
     camera: String,
 

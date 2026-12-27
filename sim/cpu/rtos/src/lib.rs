@@ -1,7 +1,22 @@
-//! Unicorn 2.1.5 ARM32 Cortex-A7 + VFPv4/NEON `A7RTOS` function emulator,
-//! non-destructive in-RAM patch overlay, freestanding C++17 code-cave verifier,
-//! and pluggable [`RtosAfStep`] differential bridge for Ricoh GR III `v2.21`,
-//! GR IIIx `v1.71`, and GR IV `v1.21`.
+//! Vendor-agnostic Unicorn 2.1.5 ARM32 Cortex-A7 + VFPv4/NEON RTOS emulation
+//! harness, non-destructive in-RAM patch overlay, and freestanding C++17
+//! code-cave verifier, paired with isolated Ricoh GR target-family fixtures.
+//!
+//! ## Scope & Layering
+//!
+//! - **Reusable ARM32 RTOS harness infrastructure:** [`harness`] (`W^X` mapping,
+//!   AAPCS callee-saved sentinels, stack redzones, instruction watchdog, MMIO
+//!   stubs), [`patch`] (in-RAM-only `BL`/`BLX` overlay and cave-fill checks),
+//!   [`error`], and the pluggable [`RtosAfStep`] differential bridge in
+//!   [`sim_bridge`]. `unicorn-engine` (GPL) is confined strictly to this crate.
+//! - **Target-specific fixtures ([`targets::ricoh_gr`]):** [`firmware`],
+//!   [`af_functions`], [`gr4_trace`], and [`rgbd_bench`] (plus the Ricoh-specific
+//!   `A7RTOS` memory-map/partition fences and differential suites) apply strictly
+//!   to the Ricoh GR `ContainerVerifyAndRamTrial` family (`ricoh-gr3` `v2.21`,
+//!   `ricoh-gr3x` `v1.71`, `ricoh-gr4` `v1.21`). Read-only and tether-only
+//!   targets (Panasonic Lumix, Fujifilm X) register no RTOS firmware fixtures
+//!   here. Existing top-level module paths and the `gr-sim-cpu-rtos` package
+//!   name remain unchanged for stability.
 
 pub mod af_functions;
 pub mod error;
@@ -11,6 +26,16 @@ pub mod harness;
 pub mod patch;
 pub mod rgbd_bench;
 pub mod sim_bridge;
+
+/// Target-scoped RTOS firmware fixture namespaces layered on top of the ARM32
+/// emulation harness.
+pub mod targets {
+    /// Ricoh GR III `v2.21`, GR IIIx `v1.71`, and GR IV `v1.21` `A7RTOS`
+    /// fixture modules (re-exported from the stable top-level paths).
+    pub mod ricoh_gr {
+        pub use crate::{af_functions, firmware, gr4_trace, rgbd_bench};
+    }
+}
 
 pub use error::{EmuError, FirmwareError, MemoryFaultKind, PatchError, RedzoneZone};
 pub use firmware::{

@@ -20,9 +20,10 @@ shared crates.
    - `SupportTier::ContainerVerifyAndRamTrial` — promote only after official container framing,
      checksums, partition write fences, verified off-card backup, and reversible SD/RAM-only trial
      behavior (remove card + power-cycle = 100% stock) are clean-room proven and covered by tests.
-3. **Zero proprietary bytes in git:** Never commit vendor firmware images (`.bin`, `.lin`, `.DAT`,
-   `.fw`, `.rom`, `.elf`), extracted sections, hex dumps, or debug unlock tokens. Optional
-   real-firmware tests must read user-supplied paths from environment variables and skip when unset.
+3. **Zero proprietary bytes or keys in git:** Never commit vendor firmware images (`.bin`, `.lin`,
+   `.DAT`, `.fw`, `.rom`, `.elf`), extracted sections, hex dumps, decryption keys, or debug unlock
+   tokens. Optional real-firmware tests must read user-supplied paths from environment variables and
+   skip when unset.
 4. **Strict layer isolation:** Keep `af/core`, `af/vision`, and `af/profiles` 100% free of
    firmware addresses, partition tags, and updater filenames. Keep each vendor's container logic in
    its own `fw/src/targets/<vendor>.rs` module and keep GPL dependencies out of `fw/*`, `af/*`,
@@ -59,9 +60,11 @@ shared crates.
   `gate_target_capability_for_input`). Verify that `stage_trial_pack_for_target` returns
   `Err(InstallerError::UnsupportedForTarget { target, tier, capability: SdRamTrialPack })` for any
   non-`ContainerVerifyAndRamTrial` target.
-- `gr targets`, `gr inspect`, `gr stage-trial` (in `cli/`), and `list_camera_targets` /
-  `inspect_firmware_any` (in `wasm/`) pick up the new target automatically from `CAMERA_TARGETS`
-  and `inspect_firmware_bytes`.
+- `gr targets`, `gr inspect`, `gr stage-trial` (in `cli/`), `list_camera_targets` /
+  `inspect_firmware_any` (in `wasm/`), and the multi-camera inspector in `web/` pick up the new
+  target from `CAMERA_TARGETS` and `inspect_firmware_bytes` (add a compact rendering branch in
+  `web/app.js` only if your vendor adds structured `VendorInspectionDetail` fields, keeping strict
+  CSP and zero inline styles).
 
 ### 3. Add an Autofocus Simulation Profile (`af/profiles/` & `af/core/`)
 
@@ -74,15 +77,24 @@ shared crates.
 
 ### 4. Add Tethered HIL or Volatile RAM Hooks (Optional)
 
-- **Zero-flash stock tether (`fw/hil/<target>/`):** Implement `gr_af_hil::TetherTransport` using
-  only safe stock camera interfaces (live view, focus trigger/step, still capture, EXIF/MakerNote
-  readout) behind injected transport traits, guarding all filesystem paths against the vendor's
-  `FlashSafetyPolicy`.
+- **Zero-flash stock tether (`af/hil/` & `fw/hil/<target>/`):** Register `CameraHilProfile` and
+  `SafetyLimits` (with `[lenses.<id>]` entries for interchangeable mounts or zoom stops) in
+  `af/hil/src/safety.rs`. Implement `gr_af_hil::TetherTransport` using only safe stock camera
+  interfaces (live view, focus trigger/step, still capture, EXIF/MakerNote readout) behind injected
+  transport traits with zero raw sockets or hand-rolled HTTP stacks (see
+  `af/hil/src/panasonic_wifi.rs` for a firmware-free `CamCgiClient` protocol adapter, or
+  `fw/hil/<target>/` when binding to target-specific firmware/mailbox code), tested through
+  `GuardedTransport<T>` and guarded against the vendor's `FlashSafetyPolicy`.
 - **Volatile RAM hook contract (`fw/hooks/src/targets/<target>.rs`):** Only after a target earns
   `ContainerVerifyAndRamTrial`, bind its `#![no_std]` `TargetHookContract` (`CaveRegionDescriptor`,
   4-byte SHA-256-only `HookSiteSpec`, `HookActuatorFence`, and `HookMailboxSpec`) to
   `gr_fw_hooks::contract` and register it in `fw/hooks/src/targets/mod.rs`. Keep all host
   cross-compiler drivers behind `#[cfg(feature = "std")]`.
+- **CPU harness fixtures (`sim/cpu/{core3,rtos}/`):** Reuse `sim/cpu/core3` (`gr-core3-qemu`)
+  directly for any ARMv7-A Linux/NEON kernel parity check. For verified ARM32 RTOS targets, add
+  SHA-256-gated fixture modules scoped under `gr_sim_cpu_rtos::targets::<vendor>` (matching
+  `targets::ricoh_gr`) while keeping `unicorn-engine` isolated to `sim/cpu/rtos` and preserving
+  existing `Cargo.toml` package/member paths.
 
 ### 5. Extend Repo Hygiene & Run Verification
 

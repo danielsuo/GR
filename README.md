@@ -4,9 +4,10 @@ Clean-room, zero-flash multi-camera firmware inspection, tethered testing, and w
 autofocus in Rust.
 
 - **Web app:** [https://danielsuo.com/GR](https://danielsuo.com/GR) — 100% client-side,
-  offline-ready WebAssembly PWA for local firmware verification, checked stock backups,
-  reversible Stage A SD trial packs, and safety-fenced in-RAM patch-manifest dry-runs (adapted
-  from [`danielsuo/x.5`](https://github.com/danielsuo/x.5)).
+  offline-ready WebAssembly PWA for multi-camera firmware inspection (read-only Panasonic Lumix
+  `.bin`/`.lin` and Fujifilm X `.DAT` reports) plus Ricoh GR III/IIIx/IV pinned verification,
+  checked stock backups, reversible Stage A SD trial packs, and safety-fenced in-RAM patch-manifest
+  dry-runs (adapted from [`danielsuo/x.5`](https://github.com/danielsuo/x.5)).
 - **Autofocus Lab:** [https://danielsuo.com/GR/af-lab/](https://danielsuo.com/GR/af-lab/) —
   interactive 60 fps browser lab running the production `#![no_std]` Rust/WASM autofocus stack.
 - **Repository:** [https://github.com/danielsuo/GR](https://github.com/danielsuo/GR) (existing
@@ -14,9 +15,9 @@ autofocus in Rust.
 
 Every layer separates a shared, vendor-agnostic core (`fw`, `fw/hooks`, `af`, `sim`, `cli`,
 `wasm`, `web`) from strictly isolated per-vendor and per-body targets. No proprietary firmware
-bytes, binary dumps, unverified header guesses, debug unlock tokens, or flashable-image writers
-exist in this repository. Persistent flash writes are unconditionally disabled across every vendor
-(`FLASH_INSTALL_ENABLED = false`, `flash_write_allowed = false`).
+bytes, binary dumps, decryption keys, unverified header guesses, debug unlock tokens, or
+flashable-image writers exist in this repository. Persistent flash writes are unconditionally
+disabled across every vendor (`FLASH_INSTALL_ENABLED = false`, `flash_write_allowed = false`).
 
 ## Registered Camera & Lens Targets
 
@@ -27,9 +28,9 @@ Run `cargo run -p gr-cli -- targets` (or `--json`) to inspect the live catalog (
 | `ricoh-gr3` | `gr3`, `kb588` | Ricoh | Fixed-lens body (GR III, 18.3 mm f/2.8, pinned `v2.21`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, AF sim | Never |
 | `ricoh-gr3x` | `gr3x`, `kb609` | Ricoh | Fixed-lens body (GR IIIx, 26.1 mm f/2.8, pinned `v1.71`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, AF sim | Never |
 | `ricoh-gr4` | `gr4`, `kb636` | Ricoh | Fixed-lens body (GR IV, 18.3 mm f/2.8, pinned `v1.21`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, stock tether HIL, AF sim | Never |
-| `panasonic-gm1` | `gm1`, `dmc-gm1` | Panasonic Lumix | Interchangeable MFT body (DMC-GM1, 16 MP, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (SHA-256, size, alignment, entropy, safety) | Never |
-| `panasonic-gm5` | `gm5`, `dmc-gm5` | Panasonic Lumix | Interchangeable MFT body (DMC-GM5, 16 MP, EVF, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (SHA-256, size, alignment, entropy, safety) | Never |
-| `panasonic-h-fs12032` | `h-fs12032`, `lumix-12-32` | Panasonic Lumix | Interchangeable MFT lens (12–32 mm f/3.5–5.6 ASPH. MEGA O.I.S.) | `container_inspect_read_only` | Read-only `.lin` inspect (SHA-256, size, alignment, entropy, safety) | Never |
+| `panasonic-gm1` | `gm1`, `dmc-gm1` | Panasonic Lumix | Interchangeable MFT body (DMC-GM1, 16 MP, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (`UPD\0`/`panasonic\0` header, IEEE CRC-32, crypto/hash mode, section count, ECDSA-signed status, zero keys); `af/hil` `panasonic_gm1_12_32` profile + trait-based `cam.cgi` protocol adapter | Never |
+| `panasonic-gm5` | `gm5`, `dmc-gm5` | Panasonic Lumix | Interchangeable MFT body (DMC-GM5, 16 MP, EVF, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (`UPD\0`/`panasonic\0` header, IEEE CRC-32, crypto/hash mode, section count, ECDSA-signed status, zero keys); `af/hil` `panasonic_gm5_12_32` profile + trait-based `cam.cgi` protocol adapter | Never |
+| `panasonic-h-fs12032` | `h-fs12032`, `lumix-12-32` | Panasonic Lumix | Interchangeable MFT lens (12–32 mm f/3.5–5.6 ASPH. MEGA O.I.S.) | `container_inspect_read_only` | Read-only `.lin` inspect (32-B `PL` header/trailer, `sum_all_u32_le == 0`, device ID `0x1020`, load addr, payload size, version); `af/hil` 32-zone MFT lens safety table (`1,570–3,797` steps, `0.20/0.30 m` MFD) | Never |
 | `fujifilm-x100vi` | `x100vi`, `fuji_x100vi` | Fujifilm | Fixed-lens body (X100VI, 40.2 MP X-Trans, 23 mm f/2 II) | `tether_and_sim_only` | AF sim, read-only `FPUPDATE.DAT` inspect | Never |
 | `fujifilm-xt30iii` | `xt30iii`, `fuji_xt30iii` | Fujifilm | Interchangeable X-mount body (X-T30 III, 26.1 MP X-Trans) | `tether_and_sim_only` | AF sim, read-only `FPUPDATE.DAT` inspect | Never |
 | `fujifilm-xf23f2` | `xf23f2` | Fujifilm | Interchangeable X-mount lens (XF 23 mm f/2 R WR) | `tether_and_sim_only` | AF sim (with X-T30 III), read-only `XF*.DAT` inspect | Never |
@@ -78,16 +79,22 @@ JavaScript override:
 - **`wasm/` (`gr-wasm`)** — Thin `#![forbid(unsafe_code)]` `wasm-bindgen` bridge over `gr-fw` and
   `gr-af-core::profiles`, exposing multi-camera `list_camera_targets` and `inspect_firmware_any`
   alongside the existing web worker entry points.
-- **`web/`** — Self-hosted offline PWA and interactive Autofocus Lab (`web/af-lab/`), built into
-  gitignored `web/dist/` by `./web/build.sh`.
+- **`web/`** — Self-hosted offline multi-camera firmware verifier & read-only inspector PWA
+  (consuming `list_camera_targets` and `inspect_firmware_any` under strict CSP with zero inline
+  styles) and interactive Autofocus Lab (`web/af-lab/`), built into gitignored `web/dist/` by
+  `./web/build.sh`.
 - **`af/` (`gr-af-core`, `gr-af-vision`, `gr-af-hil`, `gr-af-data`, `af/profiles/`)** —
   Firmware-free, camera-agnostic `#![no_std]` autofocus controllers, quantized INT8 vision
   runtimes (scalar + Cortex-A7 NEON), declarative camera/lens TOML profiles, zero-flash tethered
-  calibration/evaluation protocol, and training/dataset pipeline.
+  calibration/evaluation protocol (including `GuardedTransport`, `panasonic_gm1_12_32` /
+  `panasonic_gm5_12_32` MFT safety profiles, and the trait-based `panasonic_wifi` `cam.cgi` codec
+  and `TetherTransport` adapter with zero raw sockets), and training/dataset pipeline.
 - **`sim/` (`gr-sim-camera`, `gr-sim-world`, `gr-sim-eval`, `gr-af-lab-wasm`, `gr-core3-qemu`,
   `gr-sim-cpu-rtos`)** — Closed-loop 2D forward optics, actuator/backlash/battery physics,
-  14-regime and real RGB-D locked 3-way evaluation (`gr-sim`), browser lab WASM engine, Cortex-A7
-  QEMU parity runner, and GPL-isolated Unicorn ARM32 RTOS harness.
+  14-regime and real RGB-D locked 3-way evaluation (`gr-sim`), browser lab WASM engine, and
+  vendor-agnostic ARM CPU harness infrastructure: `sim/cpu/core3` (ARMv7-A Linux Cortex-A7
+  NEON/VFPv4 QEMU parity runner) and `sim/cpu/rtos` (GPL-isolated Unicorn ARM32 RTOS harness with
+  Ricoh GR target fixtures under `targets::ricoh_gr`).
 - **`docs/`** — [`SPEC.md`](SPEC.md) (architecture, safety & evaluation spec),
   [`docs/adding_a_camera.md`](docs/adding_a_camera.md) (new vendor/body/lens onboarding guide),
   and [`docs/harnessed_functions.md`](docs/harnessed_functions.md) (Ricoh GR family RTOS & cave
@@ -104,7 +111,7 @@ cargo run -p gr-cli -- targets --json
 # (supply your own official vendor download; auto-detects or accepts --target <slug>)
 cargo run -p gr-cli -- inspect path/to/gr4_v121.zip
 cargo run -p gr-cli -- inspect path/to/GM1__V11.bin --target panasonic-gm1
-cargo run -p gr-cli -- inspect path/to/FS12032V11.lin --target panasonic-h-fs12032
+cargo run -p gr-cli -- inspect path/to/ES102012.lin --target panasonic-h-fs12032
 cargo run -p gr-cli -- inspect path/to/FPUPDATE.DAT --target fujifilm-x100vi
 
 # Inspect built-in camera-agnostic AF simulation profiles (bodies, lenses, and zoom settings)

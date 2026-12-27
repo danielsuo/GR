@@ -1,5 +1,6 @@
-//! `gr-rtos-emu` CLI: hermetic + firmware-backed self-test (`selftest`) and
-//! stock-vs-patched C++ code-cave JSON differential runner (`diff`).
+//! `gr-rtos-emu` CLI: hermetic ARM32/NEON harness self-test (`selftest`) and
+//! Ricoh GR `A7RTOS` fixture-backed stock-vs-patched C++ code-cave JSON
+//! differential runner (`diff`).
 
 use std::collections::BTreeMap;
 use std::fs;

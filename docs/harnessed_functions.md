@@ -9,10 +9,12 @@
 > `fw/hooks/src/contract.rs`) are strictly isolated from these symbols. See [`../SPEC.md`](../SPEC.md)
 > and [`adding_a_camera.md`](adding_a_camera.md) for the multi-camera architecture.
 
-Clean-room specification for the Ricoh GR RTOS execution harness (`sim/cpu/rtos`, `gr-sim-cpu-rtos`
-/ `gr-rtos-emu` CLI) and the Ricoh GR hook targets inside `fw/hooks` (`gr-fw-hooks::targets::{ricoh_gr3,
-ricoh_gr4}`). Contains symbolic virtual addresses, clean-room C++ prototypes, struct offsets, and
-measured emulation telemetry only — **zero proprietary firmware bytes**.
+Clean-room specification for the Ricoh GR target fixtures (`gr_sim_cpu_rtos::targets::ricoh_gr`)
+running on the vendor-agnostic ARM32 RTOS execution harness (`sim/cpu/rtos`, `gr-sim-cpu-rtos` /
+`gr-rtos-emu` CLI) and the Ricoh GR hook targets inside `fw/hooks`
+(`gr-fw-hooks::targets::{ricoh_gr3, ricoh_gr4}`). Contains symbolic virtual addresses, clean-room
+C++ prototypes, struct offsets, and measured emulation telemetry only — **zero proprietary firmware
+bytes**.
 
 ## 1. Ricoh GR Target Isolation & Module Layout
 
@@ -31,11 +33,15 @@ measured emulation telemetry only — **zero proprietary firmware bytes**.
   `cpp/zaf_conf_neon_mlp.cpp`, `cpp/gr4_v121_hooks.cpp`).
 - `fw/hil/ricoh_gr4/` (`gr-fw-hil-ricoh-gr4`) — Zero-flash Ricoh GR IV `v1.21` stock-tether bridge
   and volatile Core 3 Linux `af-camd` / Stage B shared-RAM mailbox target.
-- `sim/cpu/rtos/` (`gr-sim-cpu-rtos`, binary `gr-rtos-emu`) — SHA-256-gated Ricoh `A7RTOS` loader,
-  Unicorn `=2.1.5` (`default-features = false, features = ["arch_arm"]`, installed via Cargo — zero
-  `vendor/` tree or checked-in binaries) Cortex-A7 + VFPv4/NEON harness, non-destructive in-RAM
-  `PatchOverlay`, stock AF/lens wrappers, pluggable `RtosAfStep` closed-loop simulation trait, and
-  JSON differential runner.
+- `sim/cpu/core3/` (`gr-core3-qemu`, binaries `gr-core3-parity`, `gr-core3-vision`) —
+  Vendor-agnostic, firmware-free ARMv7-A Linux (Cortex-A7 + NEON/VFPv4) QEMU parity and HTTP
+  `Range`/`206` harness (package name and path preserved from the Ricoh GR Core 3 companion CPU).
+- `sim/cpu/rtos/` (`gr-sim-cpu-rtos`, binary `gr-rtos-emu`) — Vendor-agnostic Unicorn `=2.1.5`
+  (`default-features = false, features = ["arch_arm"]`, installed via Cargo — zero `vendor/` tree
+  or checked-in binaries) ARM32 Cortex-A7 + VFPv4/NEON harness, non-destructive in-RAM
+  `PatchOverlay`, and pluggable `RtosAfStep` closed-loop simulation trait, paired with the
+  Ricoh GR target fixtures (`targets::ricoh_gr`: SHA-256-gated `A7RTOS` loader, stock AF/lens
+  wrappers, GR IV trace decoder, and JSON differential/RGB-D runners).
 - `docs/harnessed_functions.md` — Verified Ricoh GR III/IIIx/IV VAs, prototypes, struct layouts,
   and measured instruction/latency budgets.
 
