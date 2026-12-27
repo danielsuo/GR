@@ -477,3 +477,972 @@ fn ff_f14_eye_vs_shoulder_dof_stripes_blank_wall_whip_pan_and_hw_overrides() {
     assert_eq!(lab.sys_b.shift.coil_energy_mj, 0.0);
     assert_eq!(lab.sys_b.total_safety_violations(), 0);
 }
+
+#[test]
+fn tap_anywhere_stays_anchored_locks_honestly_and_never_bounces_across_all_scenes() {
+    use crate::plant::{resolve_camera_profile, standard_coc_um};
+    use crate::system::LockBadge;
+
+    fn roi_center(r: [f64; 4]) -> [f64; 2] {
+        [0.5 * (r[0] + r[2]), 0.5 * (r[1] + r[3])]
+    }
+
+    // 1. Portrait eye, textured café awning (4.8 m), foreground table (1.2 m), and flat sky (11 m)
+    //    in both AF-S and AF-C across 90 frames (1.5 s): zero drift, zero bounce, exact plane lock.
+    for mode in [ShootingMode::SingleShot, ShootingMode::Continuous] {
+        for &(tx, ty, expect_dist_opt, max_drift, label) in &[
+            (0.47, 0.36, Some(2.10_f64), 0.11, "portrait_eye"),
+            (0.74, 0.44, Some(4.095_f64), 0.09, "cafe_midground"),
+            (0.13, 0.88, Some(0.672_f64), 0.09, "fg_cafe_table"),
+            (0.12, 0.10, Some(9.50_f64), 0.09, "distant_facade"),
+            (0.50, 0.09, None, 0.08, "flat_open_sky"),
+        ] {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(0); // Ricoh GR IV
+            lab.set_scene(SceneKind::DaylightStreetPortrait);
+            lab.shooting_mode = mode;
+            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.tap_focus(tx, ty);
+
+            let mut z_min = f64::INFINITY;
+            let mut z_max = f64::NEG_INFINITY;
+            let mut anchor_c: Option<[f64; 2]> = None;
+            let mut max_seen_drift = 0.0_f64;
+            for f in 0..90 {
+                lab.tick(1000.0 / 60.0);
+                let c = roi_center(lab.sys_b.active_roi);
+                if f >= 2 {
+                    let ref_c = *anchor_c.get_or_insert(c);
+                    max_seen_drift = max_seen_drift.max((c[0] - ref_c[0]).hypot(c[1] - ref_c[1]));
+                }
+                if f >= 40 {
+                    let z = lab.sys_b.effective_z_um();
+                    z_min = z_min.min(z);
+                    z_max = z_max.max(z);
+                }
+            }
+            let (prof, ap) = resolve_camera_profile(lab.camera_idx, &lab.hw);
+            let crit_half = prof.lens.critical_half_dof_um(ap);
+            // Active ROI must keep covering the tapped point AND stay rock-solid (zero drift/skating).
+            let r = lab.sys_b.active_roi;
+            assert!(
+                tx >= r[0] - 0.03 && tx <= r[2] + 0.03 && ty >= r[1] - 0.03 && ty <= r[3] + 0.03,
+                "{label} ({mode:?}): final roi={r:?} no longer covers tap ({tx},{ty})"
+            );
+            assert!(
+                max_seen_drift <= max_drift,
+                "{label} ({mode:?}): tap box drifted {max_seen_drift:.3} > {max_drift:.3} from initial bind; final roi={r:?}",
+            );
+            let z_span = z_max - z_min;
+            assert!(
+                z_span <= crit_half * 1.15,
+                "{label} ({mode:?}): focus bounced by {z_span:.1} um (crit_half={crit_half:.1} um)"
+            );
+            if let Some(target_m) = expect_dist_opt {
+                let coc = lab.sys_b.plane_blur_and_sharpness(&prof, ap, target_m).0;
+                let std_coc = standard_coc_um(&prof);
+                assert!(
+                    coc <= std_coc * 1.05,
+                    "{label} ({mode:?}): expected sharp lock on {target_m}m, got focus={:.2}m coc={coc:.1}um > {std_coc:.1}um badge={:?} src={:?} kind={} roi={:?}",
+                    lab.sys_b.focused_distance_m(&prof, ap),
+                    lab.sys_b.badge,
+                    lab.sys_b.fusion_source,
+                    lab.sys_b.target_kind_code,
+                    lab.sys_b.active_roi
+                );
+            } else {
+                // Unfocusable flat sky MUST NOT claim a false green lock!
+                assert_ne!(
+                    lab.sys_b.badge,
+                    LockBadge::Locked,
+                    "{label} ({mode:?}): false green lock on featureless sky!"
+                );
+            }
+            assert_eq!(lab.sys_b.total_safety_violations(), 0);
+        }
+    }
+
+    // 2. Behind chain-link fence tap (2.3 m face behind 0.9 m fence), outer phase-blind corner tap,
+    //    dim-bar face & dark-wall taps, flat blank wall tap, blinds & stripes taps.
+    for &(cam, scene, pat, tx, ty, expect_sharp, label) in &[
+        (
+            0usize,
+            SceneKind::ClutterAndObstacles,
+            PatternVariant::HorizontalBlinds,
+            0.50,
+            0.36,
+            true,
+            "behind_fence_face",
+        ),
+        (
+            0,
+            SceneKind::OuterCornerPhaseBlind,
+            PatternVariant::HorizontalBlinds,
+            0.84,
+            0.24,
+            true,
+            "outer_corner_eye",
+        ),
+        (
+            0,
+            SceneKind::DimBarAndNight,
+            PatternVariant::HorizontalBlinds,
+            0.50,
+            0.36,
+            true,
+            "dim_bar_face",
+        ),
+        (
+            7,
+            SceneKind::DimBarAndNight,
+            PatternVariant::HorizontalBlinds,
+            0.50,
+            0.36,
+            true,
+            "cdaf_dim_bar_face",
+        ),
+        (
+            0,
+            SceneKind::FlatBlindsAndStripes,
+            PatternVariant::FlatWall,
+            0.32,
+            0.42,
+            false,
+            "flat_blank_wall",
+        ),
+        (
+            0,
+            SceneKind::FlatBlindsAndStripes,
+            PatternVariant::HorizontalBlinds,
+            0.50,
+            0.50,
+            true,
+            "horizontal_blinds_tap",
+        ),
+        (
+            0,
+            SceneKind::FlatBlindsAndStripes,
+            PatternVariant::RepeatingStripes,
+            0.50,
+            0.50,
+            true,
+            "repeating_stripes_tap",
+        ),
+    ] {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(cam);
+        lab.set_scene(scene);
+        lab.world.pattern = pat;
+        lab.shooting_mode = ShootingMode::Continuous;
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.tap_focus(tx, ty);
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        let mut ref_c: Option<[f64; 2]> = None;
+        let mut max_drift = 0.0_f64;
+        for f in 0..120 {
+            lab.tick(1000.0 / 60.0);
+            if f >= 24 {
+                let c = roi_center(lab.sys_b.active_roi);
+                let rc = *ref_c.get_or_insert(c);
+                max_drift = max_drift.max((c[0] - rc[0]).hypot(c[1] - rc[1]));
+            }
+            if f >= 60 {
+                let z = lab.sys_b.effective_z_um();
+                z_min = z_min.min(z);
+                z_max = z_max.max(z);
+            }
+        }
+        let r = lab.sys_b.active_roi;
+        // Final ROI must stay on the tapped point (allowing <= 0.04 semantic nose->eye promotion).
+        assert!(
+            tx >= r[0] - 0.04 && tx <= r[2] + 0.04 && ty >= r[1] - 0.04 && ty <= r[3] + 0.04,
+            "{label}: final roi {r:?} lost tap ({tx},{ty})"
+        );
+        assert!(
+            max_drift <= 0.055,
+            "{label}: tap box drifted {max_drift:.4} from initial bind (roi={r:?})"
+        );
+        let (prof, ap) = resolve_camera_profile(lab.camera_idx, &lab.hw);
+        let crit_half = prof.lens.critical_half_dof_um(ap);
+        assert!(
+            (z_max - z_min) <= crit_half * 1.4,
+            "{label}: continuous-AF focus bounced {:.1} um (crit_half={crit_half:.1})",
+            z_max - z_min
+        );
+        if expect_sharp {
+            let (_, sp, _) = lab.last_scene.eval_target();
+            let coc = lab
+                .sys_b
+                .plane_blur_and_sharpness(&prof, ap, sp.distance_m)
+                .0;
+            assert!(
+                coc <= standard_coc_um(&prof) * 1.15,
+                "{label}: expected sharp lock on {:.2}m, got {:.2}m (coc={coc:.1}um badge={:?} src={:?} rc={} kind={})",
+                sp.distance_m,
+                lab.sys_b.focused_distance_m(&prof, ap),
+                lab.sys_b.badge,
+                lab.sys_b.fusion_source,
+                lab.sys_b.xray.reason_code,
+                lab.sys_b.target_kind_code
+            );
+        } else {
+            assert!(
+                matches!(lab.sys_b.badge, LockBadge::Failed | LockBadge::SnapFallback),
+                "{label}: expected honest no-lock fallback, got {:?}",
+                lab.sys_b.badge
+            );
+        }
+        assert_eq!(lab.sys_b.total_safety_violations(), 0);
+    }
+
+    // 3. Full-Frame 50mm f/1.4 eye tap (2.10 m) vs shoulder tap (2.19 m) + clear tap (-1, -1).
+    let mut lab = DualAfLab::new();
+    lab.set_camera(6); // ref_ff_dualpixel 50mm f/1.4
+    lab.set_scene(SceneKind::DaylightStreetPortrait);
+    lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    lab.tap_focus(0.47, 0.36);
+    for _ in 0..36 {
+        lab.tick(1000.0 / 60.0);
+    }
+    let (ff, ap) = resolve_camera_profile(lab.camera_idx, &lab.hw);
+    let d_eye = lab.sys_b.focused_distance_m(&ff, ap);
+    lab.tap_focus(0.65, 0.78);
+    for _ in 0..36 {
+        lab.tick(1000.0 / 60.0);
+    }
+    let d_shoulder = lab.sys_b.focused_distance_m(&ff, ap);
+    assert!(
+        (d_eye - 2.10).abs() < 0.05 && d_shoulder > d_eye + 0.04,
+        "FF 50/1.4 eye vs shoulder tap failed: eye={d_eye:.3}m shoulder={d_shoulder:.3}m"
+    );
+    lab.tap_focus(-1.0, -1.0);
+    assert_eq!(
+        lab.telemetry()[42],
+        0.0,
+        "tap clear should reset global tap_active flag"
+    );
+}
+
+#[test]
+fn aperture_clamping_iso_dof_coupling_scene_ev_reset_and_vendor_catalog() {
+    let mut lab = DualAfLab::new();
+    let cat = lab.write_catalog_json().to_string();
+    for required in [
+        "\"vendor\":\"Ricoh\"",
+        "\"vendor\":\"Fujifilm\"",
+        "\"vendor\":\"Reference\"",
+        "\"lensName\":",
+        "\"mount\":",
+        "\"sensorFormat\":\"APS-C\"",
+        "\"sensorFormat\":\"Full-Frame\"",
+    ] {
+        assert!(cat.contains(required), "catalog missing {required}");
+    }
+    assert_eq!(
+        crate::vendor_from_profile_id("panasonic_gm1_12_32"),
+        "Panasonic"
+    );
+    assert_eq!(crate::vendor_from_profile_id("sony_a7iv_fe50"), "Sony");
+    assert_eq!(crate::vendor_from_profile_id("nikon_z6iii"), "Nikon");
+    assert_eq!(crate::vendor_from_profile_id("canon_r8"), "Canon");
+    assert_eq!(crate::sensor_format_label(21.63), "Micro Four Thirds");
+
+    // GR IV f/2.8..f/16 clamps out-of-range requests strictly to [2.8, 16.0].
+    lab.set_camera(0);
+    lab.set_aperture_live(Some(1.4));
+    assert!((lab.telemetry()[1] - 2.8).abs() < 1e-4);
+    lab.set_aperture_live(Some(32.0));
+    assert!((lab.telemetry()[1] - 16.0).abs() < 1e-4);
+
+    // XC 15-45mm f/3.5..f/22 clamps to [3.5, 22.0].
+    lab.set_camera(5);
+    assert!((lab.telemetry()[1] - 3.5).abs() < 1e-4);
+    lab.set_aperture_live(Some(2.0));
+    assert!((lab.telemetry()[1] - 3.5).abs() < 1e-4);
+    lab.set_aperture_live(Some(22.0));
+    assert!((lab.telemetry()[1] - 22.0).abs() < 1e-4);
+
+    // Full-Frame 50mm f/1.4: stopping down f/1.4 -> f/5.6 -> f/11 monotonically expands DoF,
+    // monotonically reduces background blur px, and monotonically raises Auto-ISO while keeping tap.
+    lab.set_camera(6);
+    lab.set_scene(SceneKind::DaylightStreetPortrait);
+    lab.world.ev_override = Some(8.0); // Indoor café window light: Auto-ISO scales cleanly with f-stop.
+    lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    lab.tap_focus(0.47, 0.36);
+    for _ in 0..24 {
+        lab.tick(1000.0 / 60.0);
+    }
+    let t14 = *lab.telemetry();
+    let b = crate::TELEM_GLOBAL_F32S + crate::TELEM_SYS_F32S;
+    let dof14 = t14[b + 16] - t14[b + 15];
+    let bg_blur14 = t14[b + 9];
+    let iso14 = t14[b + 76];
+
+    lab.set_aperture_live(Some(5.6));
+    for _ in 0..6 {
+        lab.tick(1000.0 / 60.0);
+    }
+    let t56 = *lab.telemetry();
+    let dof56 = t56[b + 16] - t56[b + 15];
+    let bg_blur56 = t56[b + 9];
+    let iso56 = t56[b + 76];
+    assert_eq!(
+        t56[42], 1.0,
+        "live aperture change must preserve active user tap"
+    );
+    assert!(
+        dof56 > dof14 * 3.0,
+        "DoF failed to widen: {dof14:.3} -> {dof56:.3}"
+    );
+    assert!(
+        bg_blur56 < bg_blur14 * 0.45,
+        "bg blur failed to tighten: {bg_blur14:.2} -> {bg_blur56:.2}"
+    );
+    assert!(
+        iso56 > iso14,
+        "ISO/exposure must respond to 4-stop aperture stop-down: {iso14} -> {iso56}"
+    );
+
+    // Switching scenes automatically resets custom EV override so dark EV never leaks across scenes.
+    lab.world.ev_override = Some(-3.0);
+    lab.set_scene(SceneKind::DaylightStreetPortrait);
+    assert_eq!(lab.world.ev_override, None);
+    assert!(lab.telemetry()[2] > 10.0);
+}
+
+#[test]
+fn custom_photo_and_webcam_rgb_tap_and_flat_frame_stay_stable() {
+    use crate::scene::{LV_HEIGHT, LV_RGB_BYTES, LV_WIDTH};
+    use crate::system::LockBadge;
+
+    // 1. Uniform flat-gray uploaded frame: honest LowContrast, 0 false green, 0 tap drift.
+    let flat = vec![118u8; LV_RGB_BYTES];
+    let mut lab = DualAfLab::new();
+    lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    lab.shooting_mode = ShootingMode::Continuous;
+    assert!(lab.world.set_custom_rgb(&flat));
+    lab.rebuild_systems(true);
+    lab.tap_focus(0.28, 0.34);
+    for _ in 0..60 {
+        lab.tick(1000.0 / 60.0);
+    }
+    assert_ne!(
+        lab.sys_b.badge,
+        LockBadge::Locked,
+        "flat custom RGB must never lock false-green"
+    );
+    let cx = 0.5 * (lab.sys_b.active_roi[0] + lab.sys_b.active_roi[2]);
+    let cy = 0.5 * (lab.sys_b.active_roi[1] + lab.sys_b.active_roi[3]);
+    assert!(
+        (cx - 0.28).hypot(cy - 0.34) <= 0.08,
+        "flat custom RGB tap drifted to ({cx:.3},{cy:.3})"
+    );
+
+    // 2. Textured custom RGB frame with localized checkerboard target at (0.72, 0.42): locks steady.
+    let mut tex = vec![92u8; LV_RGB_BYTES];
+    for y in 0..LV_HEIGHT {
+        for x in 0..LV_WIDTH {
+            let nx = x as f64 / LV_WIDTH as f64;
+            let ny = y as f64 / LV_HEIGHT as f64;
+            if (nx - 0.72).abs() < 0.12 && (ny - 0.42).abs() < 0.14 {
+                // Natural aperiodic portrait-like features (distinct vertical/horizontal edges).
+                let wave = ((x as f64 * 0.73).sin()
+                    + (y as f64 * 0.61).cos()
+                    + ((x * 7 + y * 13) as f64 * 0.19).sin())
+                    * 58.0;
+                let v = (138.0 + wave).clamp(24.0, 236.0) as u8;
+                let idx = (y * LV_WIDTH + x) * 3;
+                tex[idx] = v;
+                tex[idx + 1] = v.saturating_sub(14);
+                tex[idx + 2] = v.saturating_sub(28);
+            }
+        }
+    }
+    assert!(lab.world.set_custom_rgb(&tex));
+    lab.rebuild_systems(true);
+    lab.tap_focus(0.72, 0.42);
+    let mut z_min = f64::INFINITY;
+    let mut z_max = f64::NEG_INFINITY;
+    for f in 0..70 {
+        lab.tick(1000.0 / 60.0);
+        if f >= 35 {
+            let z = lab.sys_b.effective_z_um();
+            z_min = z_min.min(z);
+            z_max = z_max.max(z);
+        }
+    }
+    assert_eq!(
+        lab.sys_b.badge,
+        LockBadge::Locked,
+        "textured custom RGB tap should lock cleanly"
+    );
+    let cx2 = 0.5 * (lab.sys_b.active_roi[0] + lab.sys_b.active_roi[2]);
+    let cy2 = 0.5 * (lab.sys_b.active_roi[1] + lab.sys_b.active_roi[3]);
+    assert!((cx2 - 0.72).hypot(cy2 - 0.42) <= 0.09);
+    assert!(
+        (z_max - z_min) <= 12.0,
+        "custom RGB focus bounced {:.1} um",
+        z_max - z_min
+    );
+    assert_eq!(lab.sys_b.total_safety_violations(), 0);
+}
+
+#[test]
+fn kp_actuator_pose_parity_afs_freeze_ev_continuity_and_obstacle_bitmask() {
+    use crate::plant::{
+        distance_m_to_extension_um, extension_um_to_distance_m, resolve_camera_profile, LensPlant,
+    };
+    use crate::scene::{ObstacleFlags, LV_RGB_BYTES};
+    use crate::system::LockBadge;
+
+    // 1. LensPlant <-> KpActuatorPose exact unit parity across all 8 cameras & 0.06 m..inf
+    //    (especially RICOH_GR4 inf_pulse=-130, image_plane_um_per_step=7.32 vs nominal=10.248).
+    for (cam_idx, _) in profiles::ALL.iter().enumerate() {
+        let (prof, ap) = resolve_camera_profile(cam_idx, &Default::default());
+        let plant = LensPlant::new(&prof, 0.0, 0x51A7 + cam_idx as u64);
+        let act = prof.actuator();
+        let pos_min = act.pos_min_steps.min(act.pos_max_steps);
+        let pos_max = act.pos_max_steps.max(pos_min + 1);
+        let kp_inf = act.infinity_pos_steps.clamp(pos_min, pos_max - 1);
+        let kp_ups = if prof.lens.image_plane_um_per_step > 0.0 {
+            prof.lens.image_plane_um_per_step
+        } else {
+            prof.nominal_um_per_step()
+        };
+        for &d_m in &[0.06_f64, 0.12, 0.35, 0.80, 2.10, 5.00, 12.5, 999.0] {
+            let z = distance_m_to_extension_um(&prof, ap, d_m);
+            let pulse = plant.z_um_to_pulse(z);
+            let z_plant = plant.pulse_to_z_um(pulse as f64);
+            let z_kp = ((pulse - kp_inf) as f64 * kp_ups).max(0.0);
+            assert!(
+                (z_plant - z_kp).abs() <= 1e-6,
+                "cam {cam_idx} ({}) d={d_m}: LensPlant {z_plant:.2} um != KpActuatorPose {z_kp:.2} um",
+                prof.lens.name
+            );
+            // Single-rate adapter round-trips into physical KpActuatorPose within 1 step.
+            let sr = plant.to_single_rate_pulse(&prof);
+            let back = plant.from_single_rate_target(&prof, sr);
+            assert!((back - plant.z_um_to_pulse(plant.true_lens_z_um())).abs() <= 1);
+            let round_d = extension_um_to_distance_m(&prof, ap, z_plant);
+            assert!(round_d.is_finite() && round_d > 0.04);
+        }
+
+        // Verify FullWholeSystem + SensorShift AF-C & Snap on every camera never clamp to 999 m.
+        for mode in [ShootingMode::Continuous, ShootingMode::FullPressSnap] {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(cam_idx);
+            lab.set_scene(SceneKind::DaylightStreetPortrait);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.shooting_mode = mode;
+            for _ in 0..36 {
+                lab.tick(1000.0 / 60.0);
+            }
+            let focused_m = lab.sys_b.focused_distance_m(&prof, ap);
+            assert!(
+                (1.4..3.2).contains(&focused_m),
+                "cam {cam_idx} ({}) {mode:?}: bad focus distance {focused_m:.2} m (expected ~2.1 m)",
+                prof.lens.name
+            );
+            assert_eq!(lab.sys_b.total_safety_violations(), 0);
+        }
+    }
+
+    // 2. Obstacle bitmask matches web/af-lab UI contract identically (1=Glasses, 2=Fence, 4=Branches, 8=Glare).
+    let g = ObstacleFlags::from_bits(1);
+    let f = ObstacleFlags::from_bits(2);
+    let b = ObstacleFlags::from_bits(4);
+    let w = ObstacleFlags::from_bits(8);
+    assert!(g.glasses && !g.fence && !g.branches && !g.glare);
+    assert!(f.fence && !f.glasses && !f.branches && !f.glare);
+    assert!(b.branches && !b.glasses && !b.fence && !b.glare);
+    assert!(w.glare && !w.glasses && !w.fence && !w.branches);
+
+    // 3. AF-S post-lock freezes ROI dead-still (< 0.001 norm == 0.0 px drift over 120 frames)
+    //    and clear_tap() restores automatic subject focus immediately.
+    let mut lab = DualAfLab::new();
+    lab.set_camera(0);
+    lab.set_scene(SceneKind::DaylightStreetPortrait);
+    lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    lab.shooting_mode = ShootingMode::SingleShot;
+    lab.tap_focus(0.14, 0.18); // 12.5 m distant facade
+    for _ in 0..24 {
+        lab.tick(1000.0 / 60.0);
+    }
+    assert_eq!(lab.sys_b.badge, LockBadge::Locked);
+    let locked_roi = lab.sys_b.active_roi;
+    let locked_z = lab.sys_b.effective_z_um();
+    for _ in 0..120 {
+        lab.tick(1000.0 / 60.0);
+        for (k, &lr) in locked_roi.iter().enumerate() {
+            assert!(
+                (lab.sys_b.active_roi[k] - lr).abs() < 1e-6,
+                "AF-S post-lock ROI moved on edge {k}"
+            );
+        }
+        assert!(
+            (lab.sys_b.effective_z_um() - locked_z).abs() < 1e-3,
+            "AF-S post-lock focus distance moved"
+        );
+    }
+    lab.tap_focus(-1.0, -1.0);
+    for _ in 0..24 {
+        lab.tick(1000.0 / 60.0);
+    }
+    assert_eq!(lab.sys_b.badge, LockBadge::Locked);
+    let (gr4, ap28) = resolve_camera_profile(0, &lab.hw);
+    let auto_m = lab.sys_b.focused_distance_m(&gr4, ap28);
+    assert!(
+        (1.85..2.35).contains(&auto_m),
+        "clear_tap failed to re-lock on ~2.1 m portrait: got {auto_m:.2} m"
+    );
+
+    // 4. Continuous monotonic EV -4..+15 scene luma (no flat +8..+13.5 plateau, no +2.0/+2.5 cliff).
+    let evs = [-4.0_f64, -1.5, 1.0, 2.0, 2.5, 5.0, 8.0, 11.0, 13.5, 15.0];
+    let mut lumas = Vec::with_capacity(evs.len());
+    for &ev in &evs {
+        lab.world.ev_override = Some(ev);
+        lab.tick(1000.0 / 60.0);
+        let rgb = &lab.lv_rgb;
+        assert_eq!(rgb.len(), LV_RGB_BYTES);
+        let sum: f64 = rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| 0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64)
+            .sum();
+        lumas.push(sum / (LV_RGB_BYTES / 3) as f64);
+    }
+    for i in 1..lumas.len() {
+        assert!(
+            lumas[i] > lumas[i - 1] + 0.8,
+            "EV {} -> {} not strictly increasing: {:.2} -> {:.2}",
+            evs[i - 1],
+            evs[i],
+            lumas[i - 1],
+            lumas[i]
+        );
+    }
+    // Transition +2.0 -> +2.5 (half stop) must be gentle (< 18 luma units, zero cliff).
+    assert!(
+        (lumas[4] - lumas[3]) < 18.0,
+        "EV +2.0 -> +2.5 cliff detected: {:.2} -> {:.2}",
+        lumas[3],
+        lumas[4]
+    );
+}
+
+#[test]
+fn post_lock_600f_hold_cdaf_afc_servo_fence_gap_reframe_and_reset_ev() {
+    let b = TELEM_GLOBAL_F32S + TELEM_SYS_F32S;
+
+    // 1. P1.1: 600-frame post-lock AF-S hold across ALL 8 scenes (incl. sc=6 Dim Bar with
+    //    AxialVernierTrim): zero silent thermal Z drop, zero post-lock coil energy creep, 0.0 mW
+    //    instantaneous coil power once locked, and zero stroke/slew/duty violations; plus 600-frame
+    //    AF-C across all 8 scenes with zero violations and seamless lens offload under duty cap.
+    for sc in 0..8u8 {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(0);
+        lab.set_scene(SceneKind::from_u8(sc));
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.shooting_mode = ShootingMode::SingleShot;
+        let mut locked_state: Option<(f32, f32, f32)> = None;
+        for _ in 0..600 {
+            lab.tick(1000.0 / 60.0);
+            let t = lab.telemetry();
+            if locked_state.is_none()
+                && lab.sys_b.terminal_status.is_some()
+                && !lab.sys_b.lens.is_in_transit()
+            {
+                locked_state = Some((t[b], t[b + 20], t[b + 31]));
+            }
+            if let Some((d0, z0, mj0)) = locked_state {
+                assert!(
+                    (t[b] - d0).abs() < 1e-3,
+                    "sc={sc}: post-lock AF-S focus drifted {d0:.3}m -> {:.3}m",
+                    t[b]
+                );
+                assert!(
+                    (t[b + 20] - z0).abs() < 1e-3,
+                    "sc={sc}: post-lock AF-S vernier z dropped {z0:.2} -> {:.2} um",
+                    t[b + 20]
+                );
+                assert!(
+                    (t[b + 31] - mj0).abs() < 1e-3,
+                    "sc={sc}: post-lock AF-S coil energy crept {mj0:.2} -> {:.2} mJ",
+                    t[b + 31]
+                );
+                assert!(
+                    t[b + 25] <= 0.01,
+                    "sc={sc}: post-lock AF-S coil power did not drop to 0 mW: {:.2} mW",
+                    t[b + 25]
+                );
+            }
+        }
+        let tf = lab.telemetry();
+        assert_eq!(lab.sys_b.total_safety_violations(), 0, "sc={sc} AF-S viol");
+        if sc == 6 {
+            assert_eq!(
+                tf[b + 18].round() as i32,
+                2,
+                "sc=6 Dim Bar dropped green Sharp lock after 600f: d={:.2}m sh={:.1}%",
+                tf[b],
+                tf[b + 3]
+            );
+            assert!(
+                tf[b + 3] >= 90.0,
+                "sc=6 Dim Bar sharpness {:.1}% < 90% at f=600 (d={:.2}m)",
+                tf[b + 3],
+                tf[b]
+            );
+        }
+
+        // 600-frame AF-C run: 0 violations and finite, bounded power on every scene.
+        let mut afc = DualAfLab::new();
+        afc.set_camera(0);
+        afc.set_scene(SceneKind::from_u8(sc));
+        afc.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        afc.shooting_mode = ShootingMode::Continuous;
+        for _ in 0..600 {
+            afc.tick(1000.0 / 60.0);
+        }
+        let ta = afc.telemetry();
+        assert_eq!(afc.sys_b.total_safety_violations(), 0, "sc={sc} AF-C viol");
+        assert!(
+            ta[b + 25].is_finite() && ta[b + 25] <= 260.0,
+            "sc={sc} AF-C coil power out of physical range: {:.2} mW",
+            ta[b + 25]
+        );
+    }
+
+    // 2. P1.2: MaskGridSize (16 / 8 / 4) wiring, all 4 BatteryMode variants, and EV reset.
+    let mut g_lab = DualAfLab::new();
+    for raw in [16u8, 8, 4] {
+        g_lab.set_b_toggle(1, raw);
+        assert_eq!(g_lab.sys_b.cfg.mask_grid as u8, raw);
+    }
+    assert_eq!(MaskGridSize::from_u8(0), MaskGridSize::Grid16x16);
+    let mut est_by_mode = [0.0_f32; 4];
+    for bm in 0..4u8 {
+        let mut bl = DualAfLab::new();
+        bl.battery_mode = BatteryMode::from_u8(bm);
+        for _ in 0..12 {
+            bl.tick(1000.0 / 60.0);
+        }
+        est_by_mode[usize::from(bm)] = bl.telemetry()[b + 34];
+        assert!(est_by_mode[usize::from(bm)] > 50.0);
+    }
+    // Strict monotonic battery ordering across all 4 modes:
+    // 0 (ZeroIdleReturnHome) > 1 (RaiseToShoot) > 2 (ContinuousTrack) > 3 (AlwaysOn).
+    assert!(
+        est_by_mode[0] > est_by_mode[1]
+            && est_by_mode[1] > est_by_mode[2]
+            && est_by_mode[2] > est_by_mode[3],
+        "expected strictly decreasing battery shot estimates across 0..=3: {est_by_mode:?}"
+    );
+    g_lab.set_scene(SceneKind::DaylightStreetPortrait);
+    let default_ev = g_lab.world.effective_ev();
+    g_lab.world.ev_override = Some(-2.0);
+    assert!((g_lab.world.effective_ev() - (-2.0)).abs() < 1e-6);
+    g_lab.world.ev_override = None;
+    assert!((g_lab.world.effective_ev() - default_ev).abs() < 1e-6);
+
+    // 3. P1.3: 0%-phase camera (`cam=7` REF_COMPACT_CDAF) AF-C wired through real `af/core`
+    //    `ContinuousAfServo::step_with_contrast` — acquires midground, distant background, and near
+    //    foreground cleanly to green `Sharp` (`ui_badge=2`, `>= 90%`) and holds dead-still (`<= 2 um`).
+    for (tx, ty, label) in [
+        (0.78, 0.44, "cdaf_midground_r1"),
+        (0.14, 0.18, "cdaf_background_r1"),
+        (0.13, 0.88, "cdaf_foreground_r1"),
+        (0.82, 0.56, "cdaf_midground"),
+        (0.84, 0.22, "cdaf_background"),
+        (0.14, 0.88, "cdaf_foreground"),
+        (0.50, 0.36, "cdaf_portrait_face"),
+    ] {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(7);
+        lab.set_scene(SceneKind::DaylightStreetPortrait);
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.shooting_mode = ShootingMode::Continuous;
+        lab.tap_focus(tx, ty);
+        let mut z_min = f64::INFINITY;
+        let mut z_max = f64::NEG_INFINITY;
+        for f in 0..180 {
+            lab.tick(1000.0 / 60.0);
+            if f >= 120 {
+                let z = lab.sys_b.effective_z_um();
+                z_min = z_min.min(z);
+                z_max = z_max.max(z);
+            }
+        }
+        let t = lab.telemetry();
+        assert_eq!(
+            t[b + 18].round() as i32,
+            2,
+            "{label}: expected ui_badge=2 (Sharp), got {} focus={:.2}m tgt={:.2}m sharp={:.1}%",
+            t[b + 18],
+            t[b],
+            t[45],
+            t[b + 3]
+        );
+        assert!(
+            t[b + 3] >= 90.0,
+            "{label}: sharpness {:.1}% < 90% (focus={:.2}m tgt={:.2}m)",
+            t[b + 3],
+            t[b],
+            t[45]
+        );
+        assert!(
+            (z_max - z_min) <= 2.0,
+            "{label}: post-settle CDAF AF-C oscillated {:.1} um (expected <= 2.0 um)",
+            z_max - z_min
+        );
+    }
+
+    // 4. P1.3 / P1.4: Narrow fence-gap non-semantic taps in sc=3 preserve obstacle_ignore on both
+    //    AF-S and AF-C so System B focuses cleanly through the 0.85 m fence onto background (12.5 m),
+    //    midground (3.8 m), and foreground table (0.67 m) with >= 92% sharpness.
+    for mode in [ShootingMode::SingleShot, ShootingMode::Continuous] {
+        for (tx, ty, label) in [
+            (0.25, 0.54, "fence_gap_bg_r1"),
+            (0.84, 0.24, "fence_gap_bg"),
+            (0.82, 0.56, "fence_gap_mg"),
+            (0.14, 0.88, "fence_gap_fg"),
+        ] {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(0);
+            lab.set_scene(SceneKind::from_u8(3));
+            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.shooting_mode = mode;
+            lab.tap_focus(tx, ty);
+            for _ in 0..90 {
+                lab.tick(1000.0 / 60.0);
+            }
+            let t = lab.telemetry();
+            assert_eq!(
+                t[b + 18].round() as i32,
+                2,
+                "{label} ({mode:?}): expected Sharp, got badge={} focus={:.2}m tgt={:.2}m sh={:.1}%",
+                t[b + 18],
+                t[b],
+                t[45],
+                t[b + 3]
+            );
+            assert!(
+                t[b + 3] >= 92.0,
+                "{label} ({mode:?}): trapped on fence: focus={:.2}m tgt={:.2}m sh={:.1}%",
+                t[b],
+                t[45],
+                t[b + 3]
+            );
+        }
+    }
+
+    // 5. P1.4: Tap face on sc=5 Reframe & Whip Pan, run 120f AF-C — focus stays pinned on the
+    //    moving ~2.15 m face (never dragged to 12.5 m background by stale initial tap coordinates)
+    //    and post-hoc eval_target() follows the tapped face (sharpness >= 95%, ui_badge = 2).
+    let mut rf = DualAfLab::new();
+    rf.set_camera(0);
+    rf.set_scene(SceneKind::from_u8(5));
+    rf.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    rf.shooting_mode = ShootingMode::Continuous;
+    rf.tap_focus(0.50, 0.381);
+    for _ in 0..120 {
+        rf.tick(1000.0 / 60.0);
+    }
+    let tr = rf.telemetry();
+    assert!(
+        (1.85..=2.50).contains(&f64::from(tr[b]))
+            && (1.85..=2.50).contains(&f64::from(tr[45]))
+            && tr[b + 3] >= 95.0
+            && tr[b + 18].round() as i32 == 2,
+        "sc=5 reframe tap pulled off face: focus={:.2}m tgt={:.2}m sh={:.1}% badge={}",
+        tr[b],
+        tr[45],
+        tr[b + 3],
+        tr[b + 18]
+    );
+
+    // 6. GR IV AF-C fresh taps converge all the way to the exact target depth (never parking early
+    //    inside the wider stationary anti-wobble deadband) and P2.2 face box stays compact (head-only).
+    for (tx, ty, lo_m, hi_m, label) in [
+        (0.14, 0.18, 9.5_f64, 18.0_f64, "gr4_afc_bg_r1"),
+        (0.78, 0.44, 3.6_f64, 4.7_f64, "gr4_afc_mg_r1"),
+        (0.84, 0.22, 9.5_f64, 18.0_f64, "gr4_afc_bg"),
+        (0.82, 0.56, 3.6_f64, 4.7_f64, "gr4_afc_mg"),
+        (0.14, 0.88, 0.62_f64, 0.73_f64, "gr4_afc_fg"),
+    ] {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(0);
+        lab.set_scene(SceneKind::DaylightStreetPortrait);
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.shooting_mode = ShootingMode::Continuous;
+        lab.tap_focus(tx, ty);
+        for _ in 0..60 {
+            lab.tick(1000.0 / 60.0);
+        }
+        let tc = lab.telemetry();
+        assert!(
+            (lo_m..=hi_m).contains(&f64::from(tc[b])) && tc[b + 3] >= 95.0,
+            "{label}: stayed parked instead of converging: focus={:.2}m tgt={:.2}m sharp={:.1}%",
+            tc[b],
+            tc[45],
+            tc[b + 3]
+        );
+    }
+
+    // P2.2: Portrait face/head box stays compact around the head (height < 0.34, never 0.65 tall).
+    let mut ff = DualAfLab::new();
+    ff.set_camera(6);
+    ff.set_scene(SceneKind::DaylightStreetPortrait);
+    ff.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    for _ in 0..12 {
+        ff.tick(1000.0 / 60.0);
+    }
+    let box_h = ff.sys_b.track_box[3] - ff.sys_b.track_box[1];
+    assert!(
+        box_h < 0.34,
+        "P2.2: portrait face/eye box over-extended onto torso: {:?} (h={box_h:.3})",
+        ff.sys_b.track_box
+    );
+
+    // 6. R2-P1.2: `AfCommand::MoveAndFinish { status: Locked }` (StockCamera, StockPlusMask, &
+    // ContrastOnly) and `FullPressSnap` with `need_lens` advance the lens all the way to
+    // `target_pulse` instead of cancelling the pending move inside `finish_single_shot`.
+    let a = TELEM_GLOBAL_F32S;
+    for (cam, preset, expect_move_and_finish, min_sharp, label) in [
+        (0usize, AfPreset::StockCamera, true, 90.0, "StockCamera GR4"),
+        (
+            1usize,
+            AfPreset::StockCamera,
+            false,
+            90.0,
+            "StockCamera APSC",
+        ),
+        (
+            0usize,
+            AfPreset::UpgradedFocusLoopOnly,
+            false,
+            92.0,
+            "UpgradedFocusLoopOnly GR4",
+        ),
+        (
+            6usize,
+            AfPreset::StockPlusMask,
+            true,
+            90.0,
+            "StockPlusMask FF",
+        ),
+        (
+            7usize,
+            AfPreset::ContrastOnly,
+            true,
+            90.0,
+            "ContrastOnly CDAF",
+        ),
+    ] {
+        let mut mf = DualAfLab::new();
+        mf.set_camera(cam);
+        mf.set_scene(SceneKind::DaylightStreetPortrait);
+        mf.set_preset(0, preset);
+        mf.shooting_mode = ShootingMode::SingleShot;
+        if matches!(preset, AfPreset::ContrastOnly) {
+            mf.tap_focus(0.50, 0.41);
+        }
+        let start_pulse = mf.sys_a.lens.commanded_pulse;
+        let mut pulse_on_finish_tick = None;
+        let mut finished_target_pulse = None;
+        for _ in 0..80 {
+            mf.tick(1000.0 / 60.0);
+            if mf.sys_a.terminal_status == Some(gr_af_core::AfStatus::Locked) {
+                if pulse_on_finish_tick.is_none() {
+                    pulse_on_finish_tick = Some(mf.sys_a.lens.commanded_pulse);
+                }
+                if !mf.sys_a.lens.is_in_transit() && finished_target_pulse.is_none() {
+                    finished_target_pulse = Some(mf.sys_a.lens.commanded_pulse);
+                }
+            }
+        }
+        let ts = mf.telemetry();
+        assert_eq!(
+            mf.sys_a.terminal_status,
+            Some(gr_af_core::AfStatus::Locked),
+            "{label}: did not finish Locked"
+        );
+        if expect_move_and_finish {
+            assert_ne!(
+                pulse_on_finish_tick, finished_target_pulse,
+                "{label}: MoveAndFinish pending move was cancelled before lens.advance"
+            );
+        }
+        assert!(!mf.sys_a.lens.is_in_transit(), "{label}: still in transit");
+        assert_ne!(
+            mf.sys_a.lens.commanded_pulse, start_pulse,
+            "{label}: MoveAndFinish never moved commanded_pulse"
+        );
+        assert_eq!(
+            finished_target_pulse,
+            Some(mf.sys_a.lens.commanded_pulse),
+            "{label}: drifted after settling at MoveAndFinish target_pulse"
+        );
+        assert!(
+            (1.85..=2.45).contains(&f64::from(ts[a])) && f64::from(ts[a + 3]) >= min_sharp,
+            "{label}: failed to execute MoveAndFinish: d={:.2}m sh={:.1}%",
+            ts[a],
+            ts[a + 3]
+        );
+    }
+
+    // FullPressSnap with `need_lens`: a live preview frame detects the 0.67 m foreground while
+    // the lens is still near ~3 m, then `full_press_shutter()` finishes with `AfStatus::Locked`
+    // and a large `> axial_limit_um` pending lens slew that must advance to completion.
+    let mut snap_lab = DualAfLab::new();
+    snap_lab.set_camera(0);
+    snap_lab.set_scene(SceneKind::DaylightStreetPortrait);
+    snap_lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    snap_lab.shooting_mode = ShootingMode::Continuous;
+    snap_lab.tap_focus(0.13, 0.88);
+    snap_lab.tick(1000.0 / 60.0);
+    // Park the lens back at infinity while preserving the live preview estimate at 0.67 m (~520 µm
+    // > ±160 µm axial limit) so `FullPressSnap` MUST take `need_lens = true` with `status: Locked`.
+    snap_lab
+        .sys_b
+        .lens
+        .command_move(&profiles::RICOH_GR4, None, -130, 10_000);
+    snap_lab.sys_b.lens.advance(&profiles::RICOH_GR4, 80.0);
+    assert!(!snap_lab.sys_b.lens.is_in_transit());
+    let snap_start_pulse = snap_lab.sys_b.lens.commanded_pulse;
+    snap_lab.shooting_mode = ShootingMode::FullPressSnap;
+    snap_lab.full_press_shutter();
+    snap_lab.tick(1000.0 / 60.0);
+    assert_eq!(
+        snap_lab.sys_b.terminal_status,
+        Some(gr_af_core::AfStatus::Locked)
+    );
+    assert!(
+        snap_lab.sys_b.lens.is_in_transit(),
+        "FullPressSnap with need_lens cancelled its pending lens slew"
+    );
+    let snap_pulse_on_finish = snap_lab.sys_b.lens.commanded_pulse;
+    for _ in 0..24 {
+        snap_lab.tick(1000.0 / 60.0);
+    }
+    let tsnap = snap_lab.telemetry();
+    assert_ne!(
+        snap_pulse_on_finish, snap_lab.sys_b.lens.commanded_pulse,
+        "FullPressSnap pending lens slew never advanced to target_pulse"
+    );
+    assert!(!snap_lab.sys_b.lens.is_in_transit());
+    assert_ne!(
+        snap_lab.sys_b.lens.commanded_pulse, snap_start_pulse,
+        "FullPressSnap with need_lens cancelled its pending lens move"
+    );
+    assert!(
+        tsnap[b] < 0.90 && tsnap[b + 3] >= 90.0,
+        "FullPressSnap with need_lens cancelled its lens slew: d={:.2}m sh={:.1}%",
+        tsnap[b],
+        tsnap[b + 3]
+    );
+}

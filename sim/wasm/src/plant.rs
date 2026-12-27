@@ -89,17 +89,14 @@ pub fn resolve_camera_profile(camera_idx: usize, ov: &HardwareOverrides) -> (Cam
         }
     }
 
-    // 3. Aperture override (allows experimenting from f/1.4 to max_f_number).
-    let max_f = profile.lens.max_f_number.max(profile.lens.min_f_number);
+    // 3. Aperture override, clamped strictly to the mounted lens's authentic physical range
+    //    `[min_f_number, max_f_number]` (e.g. GR IV f/2.8–f/16, X100VI f/2–f/16, 15-45 f/3.5–f/22,
+    //    Full-Frame 50 mm f/1.4–f/16).
+    let min_f = profile.lens.min_f_number.max(0.7);
+    let max_f = profile.lens.max_f_number.max(min_f);
     let aperture_f = match ov.aperture_f {
-        Some(f) if f.is_finite() => {
-            let clamped = f.clamp(1.2, max_f);
-            if clamped < profile.lens.min_f_number {
-                profile.lens.min_f_number = clamped;
-            }
-            clamped
-        }
-        _ => profile.lens.min_f_number,
+        Some(f) if f.is_finite() && f > 0.0 => f.clamp(min_f, max_f),
+        _ => min_f,
     };
 
     // Boundary invariant: fall back to unmodified base if any custom combination fails validate().
@@ -144,7 +141,7 @@ pub fn distance_m_to_extension_um(
     aperture_f: f64,
     distance_m: f64,
 ) -> f64 {
-    let d = distance_m.clamp(0.08, 1_000.0);
+    let d = distance_m.clamp(0.06, 1_000.0);
     let shift = profile.lens.focus_shift_um(aperture_f);
     (profile.lens.extension_um(d) + shift).clamp(0.0, profile.lens.macro_stroke_um().max(500.0))
 }
@@ -209,11 +206,28 @@ pub fn coc_um_to_sensor_and_vf_px(
     (sensor_px, vf_diam_px)
 }
 
-/// Converts a circle-of-confusion diameter (`µm`) to normalized sharpness / MTF50 ratio `[0, 1]`.
+/// Canonical standard circle-of-confusion diameter (`µm`) shared across DoF band, sharpness %,
+/// lock/miss grading, focus peaking, and 100-shot batch scoring (single source of truth).
+#[inline]
+pub fn standard_coc_um(profile: &CameraProfile) -> f64 {
+    profile.lens.coc_standard_um.max(10.0)
+}
+
+/// Canonical false-lock circle-of-confusion threshold (`1.40 × standard_coc_um`), strictly derived
+/// from the camera format's `coc_standard_um` so no frame can ever claim green Sharp lock while far
+/// outside the displayed DoF band or showing low sharpness %.
+#[inline]
+pub fn false_lock_coc_um(profile: &CameraProfile) -> f64 {
+    standard_coc_um(profile) * 1.40
+}
+
+/// Converts a circle-of-confusion diameter (`µm`) to normalized perceptual sharpness `[0, 1]`
+/// anchored to `standard_coc_um(profile)` (`100%` on-plane, `>= 86%` pin-sharp `<= 0.5× CoC`,
+/// `>= 61%` across the entire `[near_m, far_m]` DoF & focus-peaking band, `< 44%` on a miss).
 pub fn coc_to_sharpness(profile: &CameraProfile, coc_um: f64) -> f64 {
-    let crit = profile.lens.coc_limit_um.max(6.0);
-    let ratio = coc_um.max(0.0) / crit;
-    (1.0 / (1.0 + 0.58 * ratio * ratio)).clamp(0.0, 1.0)
+    let std_coc = standard_coc_um(profile);
+    let ratio = coc_um.max(0.0) / std_coc;
+    (1.0 / (1.0 + 0.65 * ratio * ratio)).clamp(0.0, 1.0)
 }
 
 // =============================================================================
@@ -355,8 +369,15 @@ impl BatteryModel {
 // =============================================================================
 
 /// Physical lens actuator state for one camera instance (hidden true optical plane + open-loop pulse).
+///
+/// Uses the exact same `(inf_pulse, um_per_step)` hardware coordinate frame as
+/// `gr_af_core`'s `KpActuatorPose::from_profile` (e.g. `RICOH_GR4`: `inf_pulse = -130`,
+/// `image_plane_um_per_step = 7.32 µm/step`), so `ContinuousAfServo`, `FullPressSnapResolver`,
+/// `WakeRestGate`, and `CooperativeOpticalFuser` map pulses <-> `z_um` with zero bias across
+/// all 8+ camera profiles and every distance `0.06 m..∞`.
 #[derive(Debug, Clone)]
 pub struct LensPlant {
+    pub inf_pulse: i32,
     pub um_per_step: f64,
     pub pos_min: i32,
     pub pos_max: i32,
@@ -385,9 +406,30 @@ pub struct LensPlant {
 }
 
 impl LensPlant {
+    /// Resolves `(inf_pulse, um_per_step)` identically to `gr_af_core::KpActuatorPose::from_profile`.
+    pub fn pose_params(profile: &CameraProfile) -> (i32, f64) {
+        let act = profile.actuator();
+        let pos_min = act.pos_min_steps.min(act.pos_max_steps);
+        let pos_max = act.pos_max_steps.max(pos_min + 1);
+        let inf_pulse = act.infinity_pos_steps.clamp(pos_min, pos_max - 1);
+        let raw_ups = if profile.lens.image_plane_um_per_step.is_finite()
+            && profile.lens.image_plane_um_per_step > 0.0
+        {
+            profile.lens.image_plane_um_per_step
+        } else {
+            profile.nominal_um_per_step()
+        };
+        let um_per_step = if raw_ups.is_finite() && raw_ups > 0.0 {
+            raw_ups.max(0.05)
+        } else {
+            1.0
+        };
+        (inf_pulse, um_per_step)
+    }
+
     pub fn new(profile: &CameraProfile, start_z_um: f64, body_seed: u64) -> Self {
         let act = profile.actuator();
-        let um_per_step = profile.nominal_um_per_step().max(0.25);
+        let (inf_pulse, um_per_step) = Self::pose_params(profile);
         let nominal_lash = f64::from(act.nominal_backlash_steps_i32().max(0));
         // Deterministic per-body backlash drift (~±22% on geared steppers, 0 on direct-drive VCM/linear).
         let drift = if act.requires_anti_backlash() && nominal_lash > 0.5 {
@@ -397,10 +439,16 @@ impl LensPlant {
             0.0
         };
         let actual_lash = (nominal_lash + drift).max(0.0);
-        let pos_min = act.pos_min_steps;
+        let pos_min = act.pos_min_steps.min(act.pos_max_steps);
         let pos_max = act.pos_max_steps.max(pos_min + 1);
-        let start_p = ((start_z_um / um_per_step).round() as i32).clamp(0, pos_max);
+        let z0 = if start_z_um.is_finite() {
+            start_z_um.max(0.0)
+        } else {
+            0.0
+        };
+        let start_p = (inf_pulse + (z0 / um_per_step).round() as i32).clamp(inf_pulse, pos_max);
         Self {
+            inf_pulse,
             um_per_step,
             pos_min,
             pos_max,
@@ -425,9 +473,96 @@ impl LensPlant {
         }
     }
 
+    /// Converts an image-plane extension `z_um >= 0` into a physical optical pulse in
+    /// `[inf_pulse, pos_max]` (exact inverse of [`Self::pulse_to_z_um`]).
+    #[inline]
+    pub fn z_um_to_pulse(&self, z_um: f64) -> i32 {
+        let z = if z_um.is_finite() { z_um.max(0.0) } else { 0.0 };
+        let steps = (z / self.um_per_step).round().clamp(0.0, 1_000_000.0) as i32;
+        self.inf_pulse
+            .saturating_add(steps)
+            .clamp(self.inf_pulse, self.pos_max)
+    }
+
+    /// Converts a physical optical pulse into image-plane extension `z_um >= 0` (exact match to
+    /// `KpActuatorPose`: `(pulse - inf_pulse) * image_plane_um_per_step`).
+    #[inline]
+    pub fn pulse_to_z_um(&self, optical_pulse: f64) -> f64 {
+        ((optical_pulse - f64::from(self.inf_pulse)) * self.um_per_step).max(0.0)
+    }
+
+    /// Returns whether this camera uses a non-zero `infinity_pos_steps` or distinct single-rate
+    /// `nominal_um_per_step` (true for `RICOH_GR4`: `inf = -130, ups = 7.32, nom = 10.248`).
+    #[inline]
+    pub fn needs_single_rate_adapter(&self, profile: &CameraProfile) -> bool {
+        let nom = profile.nominal_um_per_step().max(0.05);
+        self.inf_pulse != 0 || (self.um_per_step - nom).abs() > 1e-4
+    }
+
+    /// Projects the current commanded pulse into generic single-rate `AfController` coordinates
+    /// (`[0, pos_max_steps]` at `profile.nominal_um_per_step()`, preserving backlash flank).
+    pub fn to_single_rate_pulse(&self, profile: &CameraProfile) -> i32 {
+        if !self.needs_single_rate_adapter(profile) {
+            return self.commanded_pulse;
+        }
+        let nom = profile.nominal_um_per_step().max(0.05);
+        let lash = profile.actuator().nominal_backlash_steps_i32().max(0);
+        let opt_z = self.estimated_open_loop_z_um(profile);
+        let sr_opt = ((opt_z / nom).round() as i32).clamp(0, self.pos_max);
+        match self.motor_dir {
+            MotorDir::Near => sr_opt,
+            MotorDir::Far => (sr_opt - lash).clamp(self.pos_min, self.pos_max),
+        }
+    }
+
+    /// Maps a target pulse produced by a generic single-rate `AfController` (`BaselineAfController`
+    /// or `BayesAfController`) back into physical `KpActuatorPose` actuator coordinates.
+    pub fn from_single_rate_target(&self, profile: &CameraProfile, sr_target: i32) -> i32 {
+        if !self.needs_single_rate_adapter(profile) {
+            return sr_target.clamp(self.pos_min, self.pos_max);
+        }
+        let nom = profile.nominal_um_per_step().max(0.05);
+        let lash = profile.actuator().nominal_backlash_steps_i32().max(0);
+        let sr_cur = self.to_single_rate_pulse(profile);
+        if sr_target == sr_cur {
+            return self.commanded_pulse;
+        }
+        if sr_target > sr_cur {
+            // Moving Near: controller lands seated at optical `sr_target * nom`.
+            self.z_um_to_pulse(f64::from(sr_target.max(0)) * nom)
+        } else {
+            // Moving Far (1-leg): controller intends optical `(sr_target + lash) * nom`.
+            let opt_z = f64::from((sr_target + lash).max(0)) * nom;
+            (self.z_um_to_pulse(opt_z) - lash).clamp(self.pos_min, self.pos_max)
+        }
+    }
+
+    /// Maps a 2-leg `(via_pulse, target_pulse)` from a generic single-rate `AfController` into
+    /// physical `KpActuatorPose` coordinates (preserving full anti-backlash pullback seating).
+    pub fn from_single_rate_via(
+        &self,
+        profile: &CameraProfile,
+        sr_via: i32,
+        sr_target: i32,
+    ) -> (i32, i32) {
+        if !self.needs_single_rate_adapter(profile) {
+            return (
+                sr_via.clamp(self.pos_min, self.pos_max),
+                sr_target.clamp(self.pos_min, self.pos_max),
+            );
+        }
+        let nom = profile.nominal_um_per_step().max(0.05);
+        let lash = profile.actuator().nominal_backlash_steps_i32().max(0);
+        let phys_target = self.z_um_to_pulse(f64::from(sr_target.max(0)) * nom);
+        let pullback_um = f64::from((sr_target - sr_via).max(0)) * nom;
+        let pullback_steps = ((pullback_um / self.um_per_step).round() as i32).max(lash + 4);
+        let phys_via = (phys_target - pullback_steps).clamp(self.pos_min, phys_target);
+        (phys_via, phys_target)
+    }
+
     /// True physical lens image-plane extension (`µm`, excluding sensor shift).
     pub fn true_lens_z_um(&self) -> f64 {
-        (self.true_optical_pulse * self.um_per_step).max(0.0)
+        self.pulse_to_z_um(self.true_optical_pulse)
     }
 
     /// Controller-estimated open-loop lens extension (`µm`, strictly causal).
@@ -437,7 +572,7 @@ impl LensPlant {
             MotorDir::Near => self.commanded_pulse,
             MotorDir::Far => self.commanded_pulse + lash,
         };
-        (f64::from(opt_p) * self.um_per_step).max(0.0)
+        self.pulse_to_z_um(f64::from(opt_p))
     }
 
     pub const fn is_slewing(&self) -> bool {
@@ -551,6 +686,18 @@ impl LensPlant {
         actual_step.abs()
     }
 
+    /// True while the stepper/VCM is still slewing toward a pending via or target pulse.
+    pub fn is_in_transit(&self) -> bool {
+        self.pending_via.is_some() || self.pending_target != self.commanded_pulse
+    }
+
+    /// Cancels any residual in-flight target once single-shot lock is latched so the motor
+    /// holds dead-still at its locked pulse.
+    pub fn freeze_at_current(&mut self) {
+        self.pending_via = None;
+        self.pending_target = self.commanded_pulse;
+    }
+
     /// True if focus visibly hunted back and forth (`>= 3` reversals and `> 22%` stroke excursion,
     /// excluding clean small 2-leg anti-backlash seating).
     pub fn visible_hunt(&self) -> bool {
@@ -601,13 +748,26 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
     let coadd = f64::from(p.coadd_frames.clamp(1, 8));
     let ev_eff = scene.ev - 2.0 * (p.aperture_f / 2.8).max(0.35).log2();
 
-    // Exposure & ISO schedule across EV -4..+15.
+    // Standard 1/3-stop camera exposure & sensitivity schedule across EV -4..+15.
     let exp_ms =
-        (16.6 * 2.0_f64.powf(((4.0 - scene.ev) * 0.45).clamp(-3.0, 3.0))).clamp(1.5, 133.0);
+        (16.6 * 2.0_f64.powf(((4.0 - scene.ev) * 0.45).clamp(-3.0, 3.0))).clamp(1.0, 133.0);
     let exposure_us = (exp_ms * 1_000.0).round() as u32;
-    let iso = (100.0 * 2.0_f64.powf((9.0 - scene.ev).clamp(0.0, 9.5)))
-        .round()
-        .clamp(100.0, profile.body.sensor.max_iso.max(6_400.0)) as u32;
+    let max_iso = profile.body.sensor.max_iso.clamp(6_400.0, 51_200.0);
+    let raw_iso = (100.0 * 2.0_f64.powf((9.0 - ev_eff).clamp(0.0, 9.0))).clamp(100.0, max_iso);
+    const STD_ISOS: [u32; 28] = [
+        100, 125, 160, 200, 250, 320, 400, 500, 640, 800, 1_000, 1_250, 1_600, 2_000, 2_500, 3_200,
+        4_000, 5_000, 6_400, 8_000, 10_000, 12_800, 16_000, 20_000, 25_600, 32_000, 40_000, 51_200,
+    ];
+    let iso = STD_ISOS
+        .iter()
+        .copied()
+        .filter(|&v| f64::from(v) <= max_iso * 1.02)
+        .min_by(|&a, &b| {
+            (f64::from(a) - raw_iso)
+                .abs()
+                .total_cmp(&(f64::from(b) - raw_iso).abs())
+        })
+        .unwrap_or(100);
 
     // Rotational camera-shake smear in pixels, attenuated when LateralIbis is active.
     let omega = scene.gyro_rad_s[0].hypot(scene.gyro_rad_s[1]);
@@ -636,9 +796,9 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
 
     let crit_half = profile.lens.critical_half_dof_um(p.aperture_f).max(6.0);
     let dof_scale = (crit_half / 14.0).clamp(0.45, 3.2);
-    let sigma_hi = 40.0 * dof_scale;
-    let sigma_lo = 165.0 * dof_scale;
-    let noise_floor = (1.15 + 5.2 / cell_snr_base.max(0.25)) / coadd.sqrt();
+    let sigma_hi = 38.0 * (p.aperture_f / 2.8).clamp(0.45, 4.0);
+    let sigma_lo = 215.0 * dof_scale;
+    let noise_floor = (0.76 + 5.2 / cell_snr_base.max(0.25)) / coadd.sqrt();
 
     let rx0 = p.roi[0].clamp(0.0, 0.96);
     let ry0 = p.roi[1].clamp(0.0, 0.96);
@@ -705,8 +865,8 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
             let fv_hi = (amp * clip_boost * (0.88 * g_hi + 0.12 * g_lo)
                 + noise_floor * (1.0 + 0.28 * n_hi))
                 .max(0.05);
-            let fv_lo =
-                (amp * 1.15 * clip_boost * g_lo + noise_floor * (1.0 + 0.24 * n_lo)).max(0.05);
+            let fv_lo = (amp * 1.15 * clip_boost * g_lo + noise_floor * 0.85 * (1.0 + 0.24 * n_lo))
+                .max(0.05);
             let hv = sp.hv_ratio.clamp(0.0, 1.0);
             contrast_cells[idx] = ContrastCellObs {
                 fv_hi_h: fv_hi * hv,
@@ -990,28 +1150,24 @@ pub fn diagnostic_oracle_mask(scene: &SceneFrame, roi: [f64; 4], grid_side: u8) 
     let ry0 = roi[1].clamp(0.0, 0.96);
     let rw = (roi[2] - rx0).clamp(0.04, 1.0 - rx0);
     let rh = (roi[3] - ry0).clamp(0.04, 1.0 - ry0);
+    let target_layer = scene.user_tap.map_or(SurfaceLayer::Subject, |[tx, ty]| {
+        scene.sample_underlying_point(tx, ty).layer
+    });
     for r in 0..ROI_GRID_SIDE {
         let ny = ry0 + ((r as f64 + 0.5) / ROI_GRID_SIDE as f64) * rh;
         for c in 0..ROI_GRID_SIDE {
             let nx = rx0 + ((c as f64 + 0.5) / ROI_GRID_SIDE as f64) * rw;
             let idx = r * ROI_GRID_SIDE + c;
-            match scene.sample_point(nx, ny).layer {
-                SurfaceLayer::Subject => {
-                    subj[idx] = 248;
-                    obs[idx] = 0;
-                }
-                SurfaceLayer::Glasses
-                | SurfaceLayer::Fence
-                | SurfaceLayer::Branches
-                | SurfaceLayer::Glare
-                | SurfaceLayer::Pole => {
-                    subj[idx] = 32;
-                    obs[idx] = 252;
-                }
-                SurfaceLayer::Background => {
-                    subj[idx] = 0;
-                    obs[idx] = 80;
-                }
+            let layer = scene.sample_point(nx, ny).layer;
+            if layer.is_obstacle() {
+                subj[idx] = 24;
+                obs[idx] = 252;
+            } else if layer == target_layer {
+                subj[idx] = 248;
+                obs[idx] = 0;
+            } else {
+                subj[idx] = 0;
+                obs[idx] = 96;
             }
         }
     }

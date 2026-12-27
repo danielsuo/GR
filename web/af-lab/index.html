@@ -1,1002 +1,544 @@
 <!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta
-      http-equiv="Content-Security-Policy"
-      content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'"
-    />
-    <meta name="theme-color" content="#faf9f7" />
-    <meta
-      name="description"
-      content="Interactive 60 fps Rust and WebAssembly Autofocus Lab: compare 8 simulated cameras, 8 real-world scenes, optical depth of field, EV light levels, subject tracking masks, on-sensor phase, and sensor-shift autofocus side by side."
-    />
-    <meta name="referrer" content="no-referrer" />
-    <title>GR — Autofocus Lab</title>
-    <link rel="icon" type="image/svg+xml" href="../icons/icon.svg" />
-    <link rel="apple-touch-icon" href="../icons/icon-180.png" />
-    <link rel="stylesheet" href="./lab.css" />
-  </head>
-  <body>
-    <a class="skip-link" href="#main-content">Skip to lab</a>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; media-src 'self' blob: mediastream:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f4f2ee">
+  <title>Autofocus Lab — Interactive Camera Focus Comparison</title>
+  <link rel="icon" href="../icons/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./lab.css">
+</head>
+<body>
+  <div class="shell" id="app-shell" data-view="dual">
+    <!-- Top bar: 3 calm controls (Camera, Scene, Lab) -->
+    <header class="topbar" aria-label="Camera and scene controls">
+      <button type="button" class="pill-btn top-pill" id="btn-camera" aria-haspopup="dialog" aria-expanded="false" aria-controls="pop-camera">
+        <span class="pill-label" id="lbl-camera">Ricoh GR IV · 28mm</span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </button>
 
-    <header class="site-header">
-      <div class="header-inner">
-        <div class="brand-group">
-          <a class="brand" href="../index.html" title="Return to GR firmware tools">
-            <span class="brand-mark">GR<span class="brand-dot">.</span></span>
-          </a>
-          <span class="brand-sep" aria-hidden="true">/</span>
-          <span class="brand-title">Autofocus Lab</span>
-          <span
-            id="engine-pill"
-            class="engine-pill"
-            role="status"
-            aria-live="polite"
-            title="Compiled directly from the camera-agnostic Rust autofocus engine and running 100% locally in your browser."
-          >
-            <span class="status-dot" aria-hidden="true"></span>
-            <span id="engine-pill-text">Loading engine…</span>
-          </span>
-        </div>
-        <nav class="header-actions" aria-label="Lab actions">
-          <a class="nav-btn" href="../index.html" title="Back to GR firmware backup and SD card tools">
-            Firmware Tools
-          </a>
-          <button
-            id="btn-theme"
-            class="nav-btn"
-            type="button"
-            aria-pressed="false"
-            title="Switch between gallery light and darkroom theme (shortcut: D)"
-          >
-            Dark
-          </button>
-          <button
-            id="btn-shortcuts"
-            class="nav-btn"
-            type="button"
-            title="Show keyboard shortcuts (shortcut: ?)"
-          >
-            Keys
-          </button>
-        </nav>
-      </div>
+      <button type="button" class="pill-btn top-pill" id="btn-scene" aria-haspopup="dialog" aria-expanded="false" aria-controls="pop-scene">
+        <span class="pill-label" id="lbl-scene">Daylight Portrait</span>
+        <span class="chev" aria-hidden="true">▾</span>
+      </button>
+
+      <button type="button" class="pill-btn lab-btn" id="btn-lab" aria-haspopup="dialog" aria-expanded="false" aria-controls="lab-drawer" aria-label="Open Lab controls and measurements">
+        <span class="pill-label">Lab</span>
+        <span class="menu-glyph" aria-hidden="true">☰</span>
+      </button>
     </header>
 
-    <main id="main-content" class="lab-shell">
-      <section class="intro-bar" aria-label="Overview">
-        <div class="intro-copy">
-          <h1>Autofocus Lab</h1>
-          <p class="intro-sub">
-            Compare two autofocus systems side by side on the exact same camera, lens, light, hand
-            motion, and photon noise — running our real camera autofocus code in WebAssembly.
-          </p>
+    <!-- Main live camera viewfinder stage (>= 80% of screen, zero scroll) -->
+    <main class="stage" id="vf-stage" aria-label="Live camera viewfinder">
+      <!-- Side-by-side dual view (default on desktop) -->
+      <div class="dual-grid" id="dual-grid">
+        <div class="vf-frame" id="frame-a">
+          <canvas id="vf-a" class="vf-canvas" width="960" height="720" role="img" aria-label="System A live viewfinder. Tap anywhere to focus, drag to reframe, hold to lock focus, double-tap for automatic focus."></canvas>
         </div>
-        <div class="intro-actions">
-          <button
-            id="btn-run-batch"
-            class="btn btn-accent"
-            type="button"
-            title="Run 100 paired trials in WebAssembly across random starting focus distances and noise seeds (shortcut: B)"
-          >
-            Run 100-Shot Test
-          </button>
-          <select
-            id="select-batch-scope"
-            class="select select-compact"
-            aria-label="100-shot test scope"
-            title="Choose whether the 100-shot benchmark tests the current scene or samples across all 8 scenes."
-          >
-            <option value="scene">This scene</option>
-            <option value="all">All 8 scenes</option>
-          </select>
+        <div class="vf-frame" id="frame-b">
+          <canvas id="vf-b" class="vf-canvas" width="960" height="720" role="img" aria-label="System B live viewfinder. Tap anywhere to focus, drag to reframe, hold to lock focus, double-tap for automatic focus."></canvas>
         </div>
-      </section>
+      </div>
 
-      <!-- Top Control Deck: Camera & Scene, Optical DoF & EV, Custom Hardware -->
-      <section class="control-deck" aria-label="Camera, scene, depth of field, and light">
-        <div class="deck-grid">
+      <!-- Interactive split-curtain & single full-bleed view (default on tablet and phone) -->
+      <div class="single-wrap" id="single-wrap" hidden>
+        <div class="vf-frame vf-frame-full" id="frame-split">
+          <canvas id="vf-split" class="vf-canvas" width="960" height="720" tabindex="0" role="slider" aria-label="Split comparison viewfinder. Tap anywhere to focus, drag the center handle or press Left and Right arrows to compare System A and System B." aria-valuemin="10" aria-valuemax="90" aria-valuenow="50"></canvas>
+        </div>
+      </div>
+
+      <!-- Single 1-line plain-English legend chip (shown only when an overlay lens is active) -->
+      <div class="overlay-legend" id="overlay-legend" role="status" aria-live="polite" hidden></div>
+
+      <!-- Subtle capture flash curtain -->
+      <div class="shutter-flash" id="shutter-flash" aria-hidden="true"></div>
+
+      <!-- Brief non-blocking status toast (e.g. Focus locked, Returned to automatic focus) -->
+      <div class="status-toast" id="status-toast" role="status" aria-live="polite" hidden></div>
+    </main>
+
+    <!-- Bottom camera dock: 3 controls on load (+ conditional Auto release pill when tapped/locked) -->
+    <footer class="dock" aria-label="Optics, shutter, and overlay controls">
+      <div class="dock-side dock-left">
+        <button type="button" class="pill-btn dock-pill" id="btn-exposure" aria-haspopup="dialog" aria-expanded="false" aria-controls="pop-exposure">
+          <span class="pill-label" id="lbl-exposure">f/2.8 · Daylight · Single</span>
+          <span class="chev" aria-hidden="true">▾</span>
+        </button>
+        <button type="button" class="pill-btn auto-pill" id="btn-auto" aria-label="Return to automatic subject focus" hidden>
+          <span>Auto</span>
+        </button>
+      </div>
+
+      <div class="dock-center">
+        <button type="button" class="shutter-btn" id="btn-shutter" aria-label="Shutter: hold to half-press and focus, click to capture and inspect full-resolution sharpness">
+          <span class="shutter-core" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <div class="dock-side dock-right">
+        <button type="button" class="pill-btn dock-pill" id="btn-overlay" aria-haspopup="dialog" aria-expanded="false" aria-controls="pop-overlay">
+          <span class="pill-label" id="lbl-overlay">Overlay: Off</span>
+          <span class="chev" aria-hidden="true">▾</span>
+        </button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Shared backdrop scrim for floating popovers and mobile sheet -->
+  <div class="scrim" id="scrim" hidden></div>
+
+  <!-- 1. Camera popover: multi-vendor body + lens catalog + collapsible custom hardware -->
+  <section class="popover pop-top pop-left" id="pop-camera" role="dialog" aria-modal="false" aria-labelledby="title-camera" hidden>
+    <div class="pop-head">
+      <h2 class="pop-title" id="title-camera">Camera &amp; Lens</h2>
+      <button type="button" class="icon-btn" data-close-pop aria-label="Close camera menu">✕</button>
+    </div>
+    <div class="pop-body">
+      <div class="cam-list" id="cam-list" role="listbox" aria-label="Camera body and lens profiles"></div>
+
+      <details class="hw-details" id="hw-details">
+        <summary class="hw-summary">Custom Hardware</summary>
+        <div class="hw-panel">
           <div class="field">
-            <label class="field-label" for="select-camera">
-              <span>Camera</span>
-              <span id="camera-spec-note" class="field-note">28 mm · f/2.8 · 64% phase</span>
-            </label>
-            <select
-              id="select-camera"
-              class="select"
-              title="Pick one of the 8 built-in camera bodies and lenses. Sensor size, focal length, aperture, phase coverage, motor speed, stabilizer travel, and battery pack all update together."
-            ></select>
+            <div class="field-row">
+              <label for="hw-phase">Phase sensor coverage</label>
+              <span class="field-val" id="val-hw-phase">Camera default</span>
+            </div>
+            <input type="range" id="hw-phase" min="0" max="98" step="1" value="64">
           </div>
 
           <div class="field">
-            <label class="field-label" for="select-scene">
-              Scene
-              <span id="scene-spec-note" class="field-note">Subject at 2.20 m</span>
-            </label>
-            <select
-              id="select-scene"
-              class="select"
-              title="Pick a real-world shooting situation. Both viewfinders receive identical subject motion, camera shake, obstacles, and light."
-            >
-              <option value="0">1. Daylight Street Portrait (eye &amp; face)</option>
-              <option value="1">2. Macro Close-Up to Street Jump</option>
-              <option value="2">3. Outer-Corner Subject (outside phase zone)</option>
-              <option value="3">4. Foreground Obstacles (fence, glasses, branches, glare)</option>
-              <option value="4">5. Walking Person + Passing Street Pole</option>
-              <option value="5">6. Focus &amp; Reframe + Fast Whip-Pan</option>
-              <option value="6">7. Dim Bar &amp; Night Street</option>
-              <option value="7">8. Horizontal Blinds, Repeating Stripes &amp; Blank Wall</option>
+            <div class="field-row">
+              <label for="hw-motor">Lens motor speed</label>
+              <span class="field-val" id="val-hw-motor">1.00× stock</span>
+            </div>
+            <input type="range" id="hw-motor" min="0.25" max="2.5" step="0.05" value="1">
+          </div>
+
+          <div class="field">
+            <label for="hw-shift-cap">Sensor-shift hardware</label>
+            <select id="hw-shift-cap">
+              <option value="0">From camera body</option>
+              <option value="1">Simulated test stage</option>
+              <option value="2">Disabled (fixed sensor)</option>
             </select>
           </div>
 
-          <div class="field field-dof">
-            <label class="field-label" for="slider-aperture">
-              Aperture (depth of field)
-              <output id="out-aperture" class="field-readout" for="slider-aperture">f/2.8</output>
-            </label>
-            <input
-              id="slider-aperture"
-              class="slider"
-              type="range"
-              min="1.4"
-              max="16"
-              step="0.1"
-              value="2.8"
-              title="Controls lens opening (f-number) and optical depth of field. Lower f-numbers like f/1.4 give a razor-thin sharp slice (even separating eye from shoulder); higher f-numbers like f/8 keep near and far sharp together."
-            />
-            <div class="slider-sub">
-              <span id="dof-summary">Sharp depth: —</span>
-              <button
-                id="btn-aperture-native"
-                class="text-btn"
-                type="button"
-                title="Reset aperture to this camera lens's native wide-open f-number"
-              >
-                Lens default
-              </button>
-            </div>
-          </div>
-
-          <div class="field field-ev">
-            <label class="field-label" for="slider-ev">
-              Light level (EV)
-              <output id="out-ev" class="field-readout" for="slider-ev">EV +12.0</output>
-            </label>
-            <input
-              id="slider-ev"
-              class="slider"
-              type="range"
-              min="-4"
-              max="15"
-              step="0.5"
-              value="12"
-              title="Controls scene brightness from pitch-dark night (EV −4) to bright sun (EV +15). Drives viewfinder grain, ISO and shutter speed, focus signal-to-noise, multi-frame dark stacking, and low-light snap fallback."
-            />
-            <div class="ev-presets" role="group" aria-label="Quick lighting presets">
-              <button class="chip chip-xs" type="button" data-ev="-3" title="Dark night street (EV −3)">
-                Night −3
-              </button>
-              <button class="chip chip-xs" type="button" data-ev="-1" title="Candlelit dim bar (EV −1)">
-                Dim −1
-              </button>
-              <button class="chip chip-xs" type="button" data-ev="5" title="Warm indoor room (EV +5)">
-                Indoor +5
-              </button>
-              <button class="chip chip-xs" type="button" data-ev="11" title="Bright overcast day (EV +11)">
-                Overcast +11
-              </button>
-              <button class="chip chip-xs" type="button" data-ev="15" title="Direct midday sun (EV +15)">
-                Sunny +15
-              </button>
-              <button
-                id="btn-ev-scene"
-                class="text-btn"
-                type="button"
-                title="Return to the current scene's natural light level"
-              >
-                Auto
-              </button>
-            </div>
-          </div>
+          <button type="button" class="ghost-btn full-btn" id="btn-hw-reset">Restore Stock Hardware</button>
         </div>
+      </details>
+    </div>
+  </section>
 
-        <!-- Scene Obstacles, Pattern, & Local Photo/Webcam Strip -->
-        <div class="scene-extras">
-          <div class="extras-group" role="group" aria-label="Toggle foreground obstacles">
-            <span class="group-tag">Obstacles</span>
-            <button
-              class="chip"
-              type="button"
-              data-obstacle="1"
-              aria-pressed="false"
-              title="Place a bright chain-link wire fence in front of the subject (around 1.0 m)"
-            >
-              Fence
-            </button>
-            <button
-              class="chip"
-              type="button"
-              data-obstacle="4"
-              aria-pressed="false"
-              title="Add reflective eyeglass frames slightly closer than the subject's iris"
-            >
-              Glasses
-            </button>
-            <button
-              class="chip"
-              type="button"
-              data-obstacle="2"
-              aria-pressed="false"
-              title="Add overhanging foreground branches cutting across the upper frame"
-            >
-              Branches
-            </button>
-            <button
-              class="chip"
-              type="button"
-              data-obstacle="8"
-              aria-pressed="false"
-              title="Add a bright reflection across a foreground café window pane"
-            >
-              Window glare
-            </button>
-          </div>
+  <!-- 2. Scene popover: all 8 scenes, surface pattern, foreground obstacles, pan/reset, local photo/webcam -->
+  <section class="popover pop-top pop-center" id="pop-scene" role="dialog" aria-modal="false" aria-labelledby="title-scene" hidden>
+    <div class="pop-head">
+      <h2 class="pop-title" id="title-scene">Scene</h2>
+      <button type="button" class="icon-btn" data-close-pop aria-label="Close scene menu">✕</button>
+    </div>
+    <div class="pop-body">
+      <div class="scene-list" id="scene-list" role="listbox" aria-label="Test scenes"></div>
 
-          <div id="pattern-group" class="extras-group" role="group" aria-label="Pattern texture" hidden>
-            <span class="group-tag">Surface</span>
-            <button
-              class="chip"
-              type="button"
-              data-pattern="0"
-              aria-pressed="true"
-              title="Strictly horizontal window blinds: invisible to horizontal-only phase pixels unless lateral sensor shift or contrast assists"
-            >
-              Horizontal blinds
-            </button>
-            <button
-              class="chip"
-              type="button"
-              data-pattern="1"
-              aria-pressed="false"
-              title="Repeating vertical stripes: creates multiple look-alike phase matches that need anti-stripe peak checking"
-            >
-              Repeating stripes
-            </button>
-            <button
-              class="chip"
-              type="button"
-              data-pattern="2"
-              aria-pressed="false"
-              title="Featureless blank plaster wall: zero optical detail, testing honest no-lock instead of a false green beep"
-            >
-              Blank wall
-            </button>
-          </div>
-
-          <div class="extras-group extras-source" role="group" aria-label="Local photo or webcam input">
-            <span class="group-tag">Source</span>
-            <label
-              class="chip chip-file"
-              for="input-photo"
-              title="Use any photo from your device (or drop an image onto a viewfinder). Processed 100% locally in your browser with real depth-of-field blur and obstacles — never uploaded."
-            >
-              Drop / Photo
-            </label>
-            <input id="input-photo" class="sr-only" type="file" accept="image/*" />
-            <button
-              id="btn-webcam"
-              class="chip"
-              type="button"
-              aria-pressed="false"
-              title="Feed your live camera into both autofocus systems (100% local in your browser, never leaves your device)"
-            >
-              Webcam
-            </button>
-            <button
-              id="btn-clear-source"
-              class="chip"
-              type="button"
-              hidden
-              title="Return to the built-in simulated scene"
-            >
-              Use scene
-            </button>
-            <span id="source-badge" class="inline-note" hidden>Local photo</span>
-          </div>
+      <div class="sub-block" id="pattern-block" hidden>
+        <div class="sub-label">Wall surface</div>
+        <div class="seg-row" role="group" aria-label="Wall surface pattern">
+          <button type="button" class="seg-btn" data-pattern="0" aria-pressed="true">Blinds</button>
+          <button type="button" class="seg-btn" data-pattern="1" aria-pressed="false">Stripes</button>
+          <button type="button" class="seg-btn" data-pattern="2" aria-pressed="false">Blank Wall</button>
         </div>
-
-        <!-- Expandable Custom Hardware What-If Sliders -->
-        <details id="details-hardware" class="hw-drawer">
-          <summary title="Customize phase-detect sensor coverage, lens motor speed, subject distance, and sensor-shift hardware on top of any camera">
-            Custom camera &amp; scene tweaks
-            <span id="hw-override-badge" class="drawer-meta">Camera defaults</span>
-          </summary>
-          <div class="hw-grid">
-            <div class="field">
-              <label class="field-label" for="slider-phase-area">
-                Phase-detect sensor area
-                <output id="out-phase-area" class="field-readout" for="slider-phase-area">64%</output>
-              </label>
-              <input
-                id="slider-phase-area"
-                class="slider"
-                type="range"
-                min="0"
-                max="100"
-                step="1"
-                value="64"
-                title="Percentage of the image sensor covered by fast phase-detect pixels. Set 0% for contrast-only or 100% for edge-to-edge coverage."
-              />
-            </div>
-
-            <div class="field">
-              <label class="field-label" for="slider-motor-speed">
-                Lens focus motor speed
-                <output id="out-motor-speed" class="field-readout" for="slider-motor-speed">1.00×</output>
-              </label>
-              <input
-                id="slider-motor-speed"
-                class="slider"
-                type="range"
-                min="0.25"
-                max="2.5"
-                step="0.05"
-                value="1"
-                title="Scales the lens focus motor's maximum speed and acceleration relative to the chosen camera's real motor."
-              />
-            </div>
-
-            <div class="field">
-              <label class="field-label" for="select-shift-cap">
-                Sensor-shift hardware
-              </label>
-              <select
-                id="select-shift-cap"
-                class="select"
-                title="Choose whether sensor-shift uses the camera's real stabilizer spec, tests what-if hardware on fixed-sensor cameras, or locks sensor shift off."
-              >
-                <option value="0">Camera default (auto)</option>
-                <option value="1">Built-in lateral stabilizer (X/Y)</option>
-                <option value="2">What-if lateral + axial shift (X/Y/Z)</option>
-                <option value="3">Locked off (fixed sensor)</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label class="field-label" for="slider-subj-dist">
-                Subject distance
-                <output id="out-subj-dist" class="field-readout" for="slider-subj-dist">2.20 m</output>
-              </label>
-              <input
-                id="slider-subj-dist"
-                class="slider"
-                type="range"
-                min="0"
-                max="100"
-                step="1"
-                value="54"
-                title="Move the main subject from 8 cm macro close-up out to 12 m street distance in real time."
-              />
-            </div>
-
-            <div class="hw-reset-row">
-              <button id="btn-hw-reset" class="btn btn-sm" type="button">
-                Reset to factory camera
-              </button>
-            </div>
-          </div>
-        </details>
-      </section>
-
-      <!-- Shutter, Slow-Mo, Canvas Gesture & Mobile Pane Bar -->
-      <section class="transport-bar" aria-label="Shutter and playback controls">
-        <div class="transport-left">
-          <button
-            id="btn-half-press"
-            class="btn btn-primary"
-            type="button"
-            title="Half-press the shutter button to focus both systems from the same starting point (shortcut: Space)"
-          >
-            Half-Press Focus
-          </button>
-          <button
-            id="btn-shutter"
-            class="btn"
-            type="button"
-            title="Press the shutter all the way to capture and compare a 1:1 magnified sharpness loupe (shortcut: Enter)"
-          >
-            Take Photo · 1:1
-          </button>
-          <button
-            id="btn-slowmo"
-            class="btn"
-            type="button"
-            aria-pressed="false"
-            title="Slow playback to quarter speed (0.25×) so you can watch every micro-step and sensor shift (shortcut: S)"
-          >
-            0.25× Slow-Mo
-          </button>
-          <button
-            id="btn-pause"
-            class="btn"
-            type="button"
-            aria-pressed="false"
-            title="Pause or resume the live simulation (shortcut: P)"
-          >
-            Pause
-          </button>
-          <button
-            id="btn-whip-pan"
-            class="btn"
-            type="button"
-            title="Swing the camera rapidly (gyro whip-pan) to test whether stale subject focus memory flushes cleanly (shortcut: W)"
-          >
-            Whip-Pan
-          </button>
-          <button
-            id="btn-reset"
-            class="btn"
-            type="button"
-            title="Restart the current scene from time zero (shortcut: R)"
-          >
-            Reset
-          </button>
-        </div>
-
-        <div class="transport-right" role="group" aria-label="Viewfinder pointer tool">
-          <span class="group-tag">Pointer</span>
-          <button
-            class="chip"
-            type="button"
-            data-tool="tap"
-            aria-pressed="true"
-            title="Tap or click anywhere in either viewfinder to place the focus target and lock tracking onto it"
-          >
-            Tap focus
-          </button>
-          <button
-            class="chip"
-            type="button"
-            data-tool="move"
-            aria-pressed="false"
-            title="Drag the subject anywhere across the frame (including into the phase-blind outer corner)"
-          >
-            Drag subject
-          </button>
-          <button
-            class="chip"
-            type="button"
-            data-tool="pan"
-            aria-pressed="false"
-            title="Drag to pan and reframe the camera with live gyroscope angular velocity"
-          >
-            Pan camera
-          </button>
-        </div>
-      </section>
-
-      <!-- Mobile viewport switcher (visible on compact phones so viewfinders stay large and crisp) -->
-      <div class="mobile-view-switch" role="group" aria-label="Viewfinder comparison layout">
-        <button class="chip" type="button" data-pane="both" aria-pressed="true">Stacked A &amp; B</button>
-        <button class="chip" type="button" data-pane="a" aria-pressed="false">System A only</button>
-        <button class="chip" type="button" data-pane="b" aria-pressed="false">System B only</button>
       </div>
 
-      <!-- Debug & Model X-Ray Overlay Toggles -->
-      <section class="overlay-bar" aria-label="Viewfinder debug and model overlays">
-        <span class="group-tag">Debug overlays</span>
-        <button
-          class="chip"
-          type="button"
-          data-overlay="phase"
-          aria-pressed="true"
-          title="Show the on-sensor phase-detect zone boundary and per-zone near/far phase defocus signals (µm)"
-        >
-          Phase zone
-        </button>
-        <button
-          class="chip"
-          type="button"
-          data-overlay="mask"
-          aria-pressed="true"
-          title="Show the live 16×16 / 8×8 / 4×4 subject mask (emerald) and ignored foreground obstacle mask (coral)"
-        >
-          Mask heatmap
-        </button>
-        <button
-          class="chip"
-          type="button"
-          data-overlay="tracker"
-          aria-pressed="true"
-          title="Show what the subject tracker sees: eye/face/head/person box, sticky ID, similarity score, motion vector, gyro pan, occlusion coast timer, and size-based distance estimate"
-        >
-          Model &amp; tracker X-ray
-        </button>
-        <button
-          class="chip"
-          type="button"
-          data-overlay="shift"
-          aria-pressed="true"
-          title="Show cross-zone borrowed inner-phase links, low-light frame stacking (k/4), and the live lateral X/Y and axial ±µm sensor-shift gauge"
-        >
-          Phase borrow &amp; shift
-        </button>
-        <button
-          class="chip"
-          type="button"
-          data-overlay="peaking"
-          aria-pressed="false"
-          title="Highlight crisp edges that currently fall inside the lens's in-focus depth-of-field band (focus peaking)"
-        >
-          Focus peaking
-        </button>
-        <button
-          class="chip"
-          type="button"
-          data-overlay="curve"
-          aria-pressed="true"
-          title="Show the live focus-curve and multi-peak inspector: sampled contrast curve, chosen subject peak vs. rejected obstacle/stripe peaks, and distance belief ± uncertainty"
-        >
-          Focus curve X-ray
-        </button>
-      </section>
+      <div class="sub-block">
+        <div class="sub-label">Foreground obstacles</div>
+        <div class="chip-wrap" role="group" aria-label="Foreground obstacles">
+          <button type="button" class="chip-btn" data-obs="1" aria-pressed="false">Glasses</button>
+          <button type="button" class="chip-btn" data-obs="2" aria-pressed="false">Chain Fence</button>
+          <button type="button" class="chip-btn" data-obs="4" aria-pressed="false">Branches</button>
+          <button type="button" class="chip-btn" data-obs="8" aria-pressed="false">Window Glare</button>
+          <button type="button" class="chip-btn" data-obs="16" id="chip-obs-pole" aria-pressed="false">Passing Pole</button>
+        </div>
+      </div>
 
-      <!-- Side-by-Side Viewfinders: System A vs System B -->
-      <section id="vf-grid" class="vf-grid" data-pane="both" aria-label="Side-by-side autofocus viewfinders">
-        <!-- SYSTEM A -->
-        <article id="pane-a" class="vf-card" aria-label="System A viewfinder">
-          <div class="vf-head">
-            <div class="vf-title-row">
-              <span class="sys-tag sys-tag-a">System A</span>
-              <select
-                id="select-preset-a"
-                class="select select-preset"
-                aria-label="System A autofocus preset"
-                title="Choose the autofocus system running on the left viewfinder (defaults to Stock Camera)"
-              >
-                <option value="0" selected>Stock Camera</option>
-                <option value="1">Contrast-Only</option>
-                <option value="2">Hybrid Phase</option>
-                <option value="3">Stock + Subject/Obstacle Mask</option>
-                <option value="4">Upgraded Focus Loop Only</option>
-                <option value="5">Full 4-Stage Whole-System</option>
-                <option value="6">Full 4-Stage + Sensor-Shift</option>
-                <option value="7">Perfect-Mask Ceiling (diagnostic)</option>
-              </select>
-            </div>
-            <div class="vf-badges">
-              <span id="prov-a" class="prov-badge" hidden></span>
-              <span id="lock-a" class="lock-badge" data-state="focusing">Focusing</span>
-            </div>
+      <div class="sub-block">
+        <div class="action-pair">
+          <button type="button" class="ghost-btn" id="btn-whip-pan">Quick Camera Pan</button>
+          <button type="button" class="ghost-btn" id="btn-scene-reset">Reset Scene</button>
+        </div>
+      </div>
+
+      <div class="sub-block">
+        <div class="sub-label">Your own photo or camera (stays on device)</div>
+        <div class="action-pair">
+          <label class="ghost-btn file-btn" for="input-photo">Choose Photo</label>
+          <input type="file" id="input-photo" class="sr-only" accept="image/*">
+          <button type="button" class="ghost-btn" id="btn-webcam">Live Camera</button>
+        </div>
+        <button type="button" class="ghost-btn full-btn mt-gap" id="btn-clear-media" hidden>Return to Built-In Scene</button>
+        <p class="hint-text" id="media-status" hidden></p>
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. Tactile optics & focus-mode dial popover (Aperture, Light, Focus Mode) -->
+  <section class="popover pop-bottom pop-left" id="pop-exposure" role="dialog" aria-modal="false" aria-labelledby="title-exposure" hidden>
+    <div class="pop-head">
+      <h2 class="pop-title" id="title-exposure">Aperture, Light &amp; Mode</h2>
+      <button type="button" class="icon-btn" data-close-pop aria-label="Close aperture and light controls">✕</button>
+    </div>
+    <div class="pop-body">
+      <div class="field">
+        <div class="field-row">
+          <label for="dial-aperture">Aperture</label>
+          <span class="field-val" id="val-aperture">f/2.8 · Sharp 1.5–3.5 m</span>
+        </div>
+        <input type="range" id="dial-aperture" min="0.485" max="4.0" step="0.02" value="1.485">
+        <div class="stop-row" id="aperture-stops" role="group" aria-label="Standard aperture stops"></div>
+      </div>
+
+      <div class="field">
+        <div class="field-row">
+          <label for="dial-light">Scene light</label>
+          <span class="field-val" id="val-light">Bright daylight (+12.5)</span>
+        </div>
+        <input type="range" id="dial-light" min="-4" max="15" step="0.5" value="12.5">
+        <div class="chip-wrap" role="group" aria-label="Lighting presets">
+          <button type="button" class="chip-btn" data-light="-3.5">Night</button>
+          <button type="button" class="chip-btn" data-light="-1.5">Dim Bar</button>
+          <button type="button" class="chip-btn" data-light="5">Indoor</button>
+          <button type="button" class="chip-btn" data-light="9.5">Overcast</button>
+          <button type="button" class="chip-btn" data-light="13">Daylight</button>
+          <button type="button" class="chip-btn" data-light="scene" id="btn-light-default">Scene Default</button>
+        </div>
+      </div>
+
+      <div class="field">
+        <div class="sub-label">Focus mode</div>
+        <div class="seg-row" role="group" aria-label="Focus mode">
+          <button type="button" class="seg-btn" data-mode="0" aria-pressed="true">Single</button>
+          <button type="button" class="seg-btn" data-mode="1" aria-pressed="false">Continuous</button>
+          <button type="button" class="seg-btn" data-mode="2" aria-pressed="false">Snap</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4. Mutually exclusive 1-at-a-time Overlay lens popover -->
+  <section class="popover pop-bottom pop-right" id="pop-overlay" role="dialog" aria-modal="false" aria-labelledby="title-overlay" hidden>
+    <div class="pop-head">
+      <h2 class="pop-title" id="title-overlay">Viewfinder Overlay</h2>
+      <button type="button" class="icon-btn" data-close-pop aria-label="Close overlay menu">✕</button>
+    </div>
+    <div class="pop-body">
+      <div class="overlay-list" role="radiogroup" aria-label="Choose one viewfinder overlay lens">
+        <button type="button" class="overlay-item" role="radio" data-overlay="off" aria-checked="true">
+          <span class="ov-name">Off</span>
+          <span class="ov-desc">Clean camera viewfinder and focus reticle only</span>
+        </button>
+        <button type="button" class="overlay-item" role="radio" data-overlay="mask" aria-checked="false">
+          <span class="ov-name">Subject &amp; Obstacle Mask</span>
+          <span class="ov-desc">Shows kept subject pixels and ignored foreground clutter</span>
+        </button>
+        <button type="button" class="overlay-item" role="radio" data-overlay="tracker" aria-checked="false">
+          <span class="ov-name">Tracker &amp; Model</span>
+          <span class="ov-desc">Eye, face, and body priority frames with motion vector</span>
+        </button>
+        <button type="button" class="overlay-item" role="radio" data-overlay="phase" aria-checked="false">
+          <span class="ov-name">Phase &amp; Sensor Shift</span>
+          <span class="ov-desc">Phase zone, borrowed body depth, and live sensor movement</span>
+        </button>
+        <button type="button" class="overlay-item" role="radio" data-overlay="peaking" aria-checked="false">
+          <span class="ov-name">Focus Peaking</span>
+          <span class="ov-desc">Highlights edges that are physically sharp right now</span>
+        </button>
+        <button type="button" class="overlay-item" role="radio" data-overlay="curve" aria-checked="false">
+          <span class="ov-name">Focus Curve</span>
+          <span class="ov-desc">Depth confidence from close-up to infinity</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 5. Non-shifting Lab slide-over drawer (380 px right on desktop, 52 dvh sheet on tablet/phone) -->
+  <aside class="drawer" id="lab-drawer" role="dialog" aria-modal="false" aria-labelledby="title-lab" hidden>
+    <div class="drawer-head">
+      <h2 class="pop-title" id="title-lab">Autofocus Lab</h2>
+      <button type="button" class="icon-btn" id="btn-lab-close" aria-label="Close Lab drawer">✕</button>
+    </div>
+
+    <div class="tab-bar" role="tablist" aria-label="Lab sections">
+      <button type="button" class="tab-btn" role="tab" id="tab-compare" data-tab="compare" aria-selected="true" aria-controls="pane-compare">Compare</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-inspect" data-tab="inspect" aria-selected="false" aria-controls="pane-inspect">Inspect</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-batch" data-tab="batch" aria-selected="false" aria-controls="pane-batch">100-Shot</button>
+      <button type="button" class="tab-btn" role="tab" id="tab-more" data-tab="more" aria-selected="false" aria-controls="pane-more">More</button>
+    </div>
+
+    <div class="drawer-body">
+      <!-- Tab 1: Compare -->
+      <div class="tab-pane" id="pane-compare" role="tabpanel" aria-labelledby="tab-compare">
+        <div class="field">
+          <div class="sub-label">Viewfinder layout</div>
+          <div class="seg-row" role="group" aria-label="Viewfinder layout">
+            <button type="button" class="seg-btn" data-view-mode="dual" aria-pressed="true">A | B</button>
+            <button type="button" class="seg-btn" data-view-mode="split" aria-pressed="false">Split</button>
+            <button type="button" class="seg-btn" data-view-mode="single" aria-pressed="false">Single</button>
           </div>
-
-          <div class="vf-stage">
-            <canvas
-              id="canvas-a"
-              class="vf-canvas"
-              width="640"
-              height="480"
-              aria-label="System A live defocused viewfinder"
-            ></canvas>
+          <div class="seg-row mt-gap" id="single-side-row" role="group" aria-label="Single viewfinder system" hidden>
+            <button type="button" class="seg-btn" data-single-side="b" aria-pressed="true">System B</button>
+            <button type="button" class="seg-btn" data-single-side="a" aria-pressed="false">System A</button>
           </div>
+        </div>
 
-          <!-- Optical DoF Distance Ruler -->
-          <div class="dof-strip">
-            <canvas
-              id="dof-a"
-              class="dof-canvas"
-              width="640"
-              height="44"
-              aria-label="System A optical depth-of-field distance scale"
-            ></canvas>
-            <p id="dof-text-a" class="dof-caption">Focused — · Sharp band — · Blur —</p>
+        <div class="field">
+          <label for="sel-preset-a">System A (baseline)</label>
+          <select id="sel-preset-a">
+            <option value="0" selected>Stock Camera</option>
+            <option value="1">Contrast Focus Only</option>
+            <option value="2">Hybrid Phase Focus</option>
+            <option value="3">Stock + Subject Mask</option>
+            <option value="4">Improved Focus Loop Only</option>
+            <option value="5">Whole-System (All 4 Stages)</option>
+            <option value="6">Whole-System + Sensor Shift</option>
+            <option value="7">Ideal Mask Upper Bound</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="sel-preset-b">System B (comparison)</label>
+          <select id="sel-preset-b">
+            <option value="0">Stock Camera</option>
+            <option value="1">Contrast Focus Only</option>
+            <option value="2">Hybrid Phase Focus</option>
+            <option value="3">Stock + Subject Mask</option>
+            <option value="4">Improved Focus Loop Only</option>
+            <option value="5">Whole-System (All 4 Stages)</option>
+            <option value="6" selected>Whole-System + Sensor Shift</option>
+            <option value="7">Ideal Mask Upper Bound</option>
+            <option value="8" disabled>Custom Module Mix</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <div class="sub-label">Playback</div>
+          <div class="seg-row" role="group" aria-label="Simulation playback">
+            <button type="button" class="seg-btn" id="btn-play" aria-pressed="true">Pause</button>
+            <button type="button" class="seg-btn" id="btn-slowmo" aria-pressed="false">0.25× Slow</button>
+            <button type="button" class="seg-btn" id="btn-reset-all">Reset</button>
           </div>
+        </div>
 
-          <!-- Live 4-Metric Readout -->
-          <dl class="metric-row">
-            <div class="metric" title="Subject sharpness at the current lens and sensor position (100% = dead-on subject iris)">
-              <dt>Sharpness</dt>
-              <dd id="m-sharp-a">—</dd>
-            </div>
-            <div class="metric" title="Time from shutter half-press to confirmed focus lock">
-              <dt>Lock time</dt>
-              <dd id="m-lock-a">—</dd>
-            </div>
-            <div class="metric" title="Total focus energy per photo: lens motor + AF chip + sensor-shift coils + standby">
-              <dt>Energy</dt>
-              <dd id="m-energy-a">—</dd>
-            </div>
-            <div class="metric" title="Estimated photos per full battery charge (compared with the camera's rated shots)">
-              <dt>Battery</dt>
-              <dd id="m-bat-a">—</dd>
-            </div>
+        <div class="field">
+          <div class="sub-label">System B modules</div>
+          <div class="toggle-list">
+            <label class="toggle-row" for="tog-tracking">
+              <span>Subject &amp; eye tracking</span>
+              <input type="checkbox" id="tog-tracking" data-btog="0" checked>
+            </label>
+            <label class="toggle-row" for="tog-phase">
+              <span>On-sensor phase focus</span>
+              <input type="checkbox" id="tog-phase" data-btog="2" checked>
+            </label>
+            <label class="toggle-row" for="tog-cross">
+              <span>Cross-zone phase borrow</span>
+              <input type="checkbox" id="tog-cross" data-btog="3" checked>
+            </label>
+            <label class="toggle-row" for="tog-dfd">
+              <span>Masked contrast &amp; defocus</span>
+              <input type="checkbox" id="tog-dfd" data-btog="4" checked>
+            </label>
+            <label class="toggle-row" for="tog-dark">
+              <span>Low-light frame stacking</span>
+              <input type="checkbox" id="tog-dark" data-btog="5" checked>
+            </label>
+            <label class="toggle-row" for="tog-stripe">
+              <span>Repeating-pattern guard</span>
+              <input type="checkbox" id="tog-stripe" data-btog="6" checked>
+            </label>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="sel-mask-grid">Subject mask detail</label>
+          <select id="sel-mask-grid">
+            <option value="16" selected>Fine grid (16 × 16)</option>
+            <option value="8">Medium grid (8 × 8)</option>
+            <option value="4">Coarse grid (4 × 4)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <div class="field-row">
+            <label for="sel-shift-mode">Sensor-shift stage</label>
+            <span class="prov-badge" id="lbl-shift-prov">Experimental shift</span>
+          </div>
+          <select id="sel-shift-mode">
+            <option value="0">Off (lens motor only)</option>
+            <option value="1">Lateral shake cancel</option>
+            <option value="2">Axial micro-dither (±20 µm)</option>
+            <option value="3" selected>Full 3-axis vernier (±160 µm)</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="sel-battery">Standby battery policy</label>
+          <select id="sel-battery">
+            <option value="0" selected>Zero-idle sleep between shots</option>
+            <option value="1">Raise-to-shoot quick wake</option>
+            <option value="2">Continuous standby tracking</option>
+            <option value="3">Always-warm instant hold</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Tab 2: Inspect -->
+      <div class="tab-pane" id="pane-inspect" role="tabpanel" aria-labelledby="tab-inspect" hidden>
+        <div class="why-card">
+          <div class="why-row">
+            <span class="sys-tag tag-a">System A</span>
+            <p class="why-text" id="why-a">Acquiring focus on subject.</p>
+          </div>
+          <div class="why-row">
+            <span class="sys-tag tag-b">System B</span>
+            <p class="why-text" id="why-b">Acquiring focus on subject.</p>
+          </div>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-label">System B four-stage pipeline</div>
+          <dl class="stage-list">
+            <div class="stage-row"><dt>1. Wake &amp; light</dt><dd id="st-1">Active · 60 frames/s</dd></div>
+            <div class="stage-row"><dt>2. Subject mask</dt><dd id="st-2">Eye tracked · 16×16 mask</dd></div>
+            <div class="stage-row"><dt>3. Optical focus</dt><dd id="st-3">Masked on-sensor phase</dd></div>
+            <div class="stage-row"><dt>4. Motor &amp; shift</dt><dd id="st-4">Backlash-free + fine vernier</dd></div>
           </dl>
-
-          <!-- 4-Stage Live Decision Strip -->
-          <div class="decision-strip" aria-label="System A live decision trace">
-            <p id="why-a" class="why-line">Waiting for first frame…</p>
-            <div class="stage-pills">
-              <span id="st1-a" class="stage-pill" title="Stage 1: Power & wake gate">1. Power: —</span>
-              <span id="st2-a" class="stage-pill" title="Stage 2: Subject, eye & obstacle mask tracking">2. Track: —</span>
-              <span id="st3-a" class="stage-pill" title="Stage 3: Phase, contrast & sensor-shift optical fusion">3. Optics: —</span>
-              <span id="st4-a" class="stage-pill" title="Stage 4: Focus drive, confidence & chip time">4. Lock: —</span>
-            </div>
-          </div>
-        </article>
-
-        <!-- SYSTEM B -->
-        <article id="pane-b" class="vf-card vf-card-b" aria-label="System B viewfinder">
-          <div class="vf-head">
-            <div class="vf-title-row">
-              <span class="sys-tag sys-tag-b">System B</span>
-              <select
-                id="select-preset-b"
-                class="select select-preset"
-                aria-label="System B autofocus preset"
-                title="Choose the autofocus system running on the right viewfinder, or customize any switch below"
-              >
-                <option value="0">Stock Camera</option>
-                <option value="1">Contrast-Only</option>
-                <option value="2">Hybrid Phase</option>
-                <option value="3">Stock + Subject/Obstacle Mask</option>
-                <option value="4">Upgraded Focus Loop Only</option>
-                <option value="5" selected>Full 4-Stage Whole-System</option>
-                <option value="6">Full 4-Stage + Sensor-Shift</option>
-                <option value="7">Perfect-Mask Ceiling (diagnostic)</option>
-              </select>
-            </div>
-            <div class="vf-badges">
-              <span id="prov-b" class="prov-badge" hidden></span>
-              <span id="lock-b" class="lock-badge" data-state="focusing">Focusing</span>
-            </div>
-          </div>
-
-          <div class="vf-stage">
-            <canvas
-              id="canvas-b"
-              class="vf-canvas"
-              width="640"
-              height="480"
-              aria-label="System B live defocused viewfinder"
-            ></canvas>
-          </div>
-
-          <!-- Optical DoF Distance Ruler -->
-          <div class="dof-strip">
-            <canvas
-              id="dof-b"
-              class="dof-canvas"
-              width="640"
-              height="44"
-              aria-label="System B optical depth-of-field distance scale"
-            ></canvas>
-            <p id="dof-text-b" class="dof-caption">Focused — · Sharp band — · Blur —</p>
-          </div>
-
-          <!-- Live 4-Metric Readout -->
-          <dl class="metric-row">
-            <div class="metric" title="Subject sharpness at the current lens and sensor position (100% = dead-on subject iris)">
-              <dt>Sharpness</dt>
-              <dd id="m-sharp-b">—</dd>
-            </div>
-            <div class="metric" title="Time from shutter half-press to confirmed focus lock">
-              <dt>Lock time</dt>
-              <dd id="m-lock-b">—</dd>
-            </div>
-            <div class="metric" title="Total focus energy per photo: lens motor + AF chip + sensor-shift coils + standby">
-              <dt>Energy</dt>
-              <dd id="m-energy-b">—</dd>
-            </div>
-            <div class="metric" title="Estimated photos per full battery charge (compared with the camera's rated shots)">
-              <dt>Battery</dt>
-              <dd id="m-bat-b">—</dd>
-            </div>
-          </dl>
-
-          <!-- 4-Stage Live Decision Strip -->
-          <div class="decision-strip" aria-label="System B live decision trace">
-            <p id="why-b" class="why-line">Waiting for first frame…</p>
-            <div class="stage-pills">
-              <span id="st1-b" class="stage-pill" title="Stage 1: Power & wake gate">1. Power: —</span>
-              <span id="st2-b" class="stage-pill" title="Stage 2: Subject, eye & obstacle mask tracking">2. Track: —</span>
-              <span id="st3-b" class="stage-pill" title="Stage 3: Phase, contrast & sensor-shift optical fusion">3. Optics: —</span>
-              <span id="st4-b" class="stage-pill" title="Stage 4: Focus drive, confidence & chip time">4. Lock: —</span>
-            </div>
-          </div>
-        </article>
-      </section>
-
-      <!-- 1:1 Shutter Capture Loupe Comparison (shown on Take Photo / Enter) -->
-      <section id="loupe-card" class="panel-card" aria-label="1:1 shutter sharpness comparison" hidden>
-        <div class="panel-head">
-          <div>
-            <h2>Shutter Capture · 1:1 Sharpness Loupe</h2>
-            <p id="loupe-subtitle" class="panel-sub">Magnified crop around the subject at shutter release.</p>
-          </div>
-          <button id="btn-close-loupe" class="btn btn-sm" type="button">Close</button>
         </div>
-        <div class="loupe-grid">
-          <figure class="loupe-pane">
-            <canvas id="loupe-a" class="loupe-canvas" width="320" height="180"></canvas>
-            <figcaption id="loupe-cap-a">System A —</figcaption>
-          </figure>
-          <figure class="loupe-pane">
-            <canvas id="loupe-b" class="loupe-canvas" width="320" height="180"></canvas>
-            <figcaption id="loupe-cap-b">System B —</figcaption>
-          </figure>
-        </div>
-      </section>
 
-      <!-- 100-Shot Paired Benchmark Card -->
-      <section id="batch-card" class="panel-card" aria-label="100-shot comparison results" hidden>
-        <div class="panel-head">
-          <div>
-            <h2>100-Shot Paired Test Results</h2>
-            <p id="batch-subtitle" class="panel-sub">
-              Identical starting positions, motion, and photon noise across all 100 photos.
-            </p>
-          </div>
-          <div class="panel-actions">
-            <span id="batch-safety-pill" class="safety-pill">0 hardware limit violations</span>
-            <button id="btn-close-batch" class="btn btn-sm" type="button">Close</button>
-          </div>
+        <div class="sub-block">
+          <div class="sub-label">Sharp depth zone (close-up to infinity)</div>
+          <canvas id="dof-canvas" class="chart-canvas" width="680" height="148" role="img" aria-label="Depth of field ruler comparing System A and System B sharp focus zone against target distance"></canvas>
+          <p class="chart-legend">Band = sharp zone · Diamond = target · Line = focused distance · Tick = hyperfocal</p>
         </div>
-        <div class="table-scroll">
-          <table class="score-table">
+
+        <div class="sub-block">
+          <div class="sub-label">Focus &amp; sensor-shift history</div>
+          <canvas id="timeline-canvas" class="chart-canvas" width="680" height="168" role="img" aria-label="Live timeline of target distance, System A focus, System B focus, and sensor-shift trim"></canvas>
+          <p class="chart-legend">Dashed = target · Gray = System A · Blue = System B · Gold = sensor shift</p>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-label">Live measurements</div>
+          <table class="metric-table" aria-label="Live System A versus System B measurements">
             <thead>
-              <tr>
-                <th scope="col">What matters in real photos</th>
-                <th id="th-batch-a" scope="col">System A</th>
-                <th id="th-batch-b" scope="col">System B</th>
-                <th scope="col">Change (B vs A)</th>
-              </tr>
+              <tr><th scope="col">Measure</th><th scope="col">System A</th><th scope="col">System B</th></tr>
+            </thead>
+            <tbody id="inspect-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Tab 3: 100-Shot paired benchmark -->
+      <div class="tab-pane" id="pane-batch" role="tabpanel" aria-labelledby="tab-batch" hidden>
+        <p class="pane-intro">Run 100 paired shots with identical random start distances, camera shake, and light noise on both systems.</p>
+
+        <div class="field">
+          <div class="sub-label">Test scope</div>
+          <div class="seg-row" role="group" aria-label="100-shot test scope">
+            <button type="button" class="seg-btn" data-batch-scope="scene" aria-pressed="true">Current Scene</button>
+            <button type="button" class="seg-btn" data-batch-scope="all" aria-pressed="false">All 8 Scenes</button>
+          </div>
+        </div>
+
+        <div class="action-pair">
+          <button type="button" class="primary-btn" id="btn-batch-run">Run 100-Shot Test</button>
+          <button type="button" class="ghost-btn" id="btn-batch-cancel" hidden>Stop</button>
+        </div>
+
+        <div class="progress-block" id="batch-progress-wrap" hidden>
+          <progress class="batch-progress" id="batch-progress" max="100" value="0"></progress>
+          <span class="hint-text" id="batch-progress-text">Running 0 of 100 shots…</span>
+        </div>
+
+        <div class="batch-results" id="batch-results" aria-live="polite" hidden>
+          <p class="batch-summary" id="batch-summary"></p>
+          <table class="metric-table" aria-label="100-shot benchmark results">
+            <thead>
+              <tr><th scope="col">100-Shot Result</th><th scope="col">System A</th><th scope="col">System B</th></tr>
             </thead>
             <tbody id="batch-tbody"></tbody>
           </table>
         </div>
-        <p id="batch-footnote" class="panel-note"></p>
-      </section>
-
-      <!-- Synchronized Focus Distance & Sensor-Shift Timeline -->
-      <section class="panel-card" aria-label="Focus distance and sensor-shift timeline">
-        <div class="panel-head panel-head-tight">
-          <div>
-            <h2>Live Focus &amp; Sensor-Shift Timeline</h2>
-            <p class="panel-sub">
-              Subject distance (dashed) vs. System A (vermilion), System B (emerald + sharp depth
-              band), and sensor-shift travel (µm).
-            </p>
-          </div>
-          <span id="timeline-readout" class="mono-note">0 ms</span>
-        </div>
-        <canvas
-          id="canvas-timeline"
-          class="timeline-canvas"
-          width="1200"
-          height="190"
-          aria-label="Synchronized focus distance and sensor-shift position timeline"
-        ></canvas>
-      </section>
-
-      <!-- Modular System B Mix-and-Match Switches + Shooting & Battery Modes -->
-      <section class="modular-grid" aria-label="Mix-and-match autofocus switches and modes">
-        <details id="details-modular" class="panel-card drawer-card" open>
-          <summary class="drawer-summary">
-            <span>Mix &amp; Match System B Mechanisms</span>
-            <span id="b-config-summary" class="drawer-meta">Full 4-Stage Whole-System</span>
-          </summary>
-
-          <div class="modular-body">
-            <div class="toggle-grid">
-              <label
-                class="switch-row"
-                title="Tracks eyes, faces, heads, people, or your tapped point with a persistent ID, separates foreground obstacles (fences, glasses, branches, poles), and coasts smoothly behind brief occlusions."
-              >
-                <input id="tog-tracking" type="checkbox" checked />
-                <span class="switch-text">
-                  <strong>Subject, eye &amp; obstacle tracking</strong>
-                  <small>Eye → face → person ID + foreground obstacle mask</small>
-                </span>
-              </label>
-
-              <label
-                class="switch-row"
-                title="Reads fast signed distance direction from on-sensor phase-detect pixels, weighted by the subject mask so foreground clutter does not hijack focus."
-              >
-                <input id="tog-phase" type="checkbox" checked />
-                <span class="switch-text">
-                  <strong>On-sensor phase detect</strong>
-                  <small>Single-jump signed focus direction inside phase zone</small>
-                </span>
-              </label>
-
-              <label
-                class="switch-row"
-                title="When a face or tapped detail sits in a phase-blind outer corner, borrows phase distance from the same person's connected torso inside the phase zone (verified by final contrast check)."
-              >
-                <input id="tog-cross-zone" type="checkbox" checked />
-                <span class="switch-text">
-                  <strong>Borrow inner-zone phase</strong>
-                  <small>Uses connected body inside phase zone for corner subjects</small>
-                </span>
-              </label>
-
-              <label
-                class="switch-row"
-                title="Measures masked edge sharpness and two-frame blur change so the camera still focuses cleanly with zero phase pixels, horizontal edges, or thin macro depth of field."
-              >
-                <input id="tog-contrast" type="checkbox" checked />
-                <span class="switch-text">
-                  <strong>Contrast + two-frame blur</strong>
-                  <small>Sharpness curve + blur-change fallback everywhere</small>
-                </span>
-              </label>
-
-              <label
-                class="switch-row"
-                title="Combines 2 to 4 short low-light frames in dim bars and night scenes to recover clean focus direction instead of hunting wildly."
-              >
-                <input id="tog-dark-stack" type="checkbox" checked />
-                <span class="switch-text">
-                  <strong>Dark multi-frame stacking</strong>
-                  <small>Stacks 2–4 dim frames (guided by gyro stability)</small>
-                </span>
-              </label>
-
-              <label
-                class="switch-row"
-                title="Detects when repeating patterns (fences, striped shirts, grilles) produce multiple look-alike phase matches and probes the true peak instead of snapping to a false alias."
-              >
-                <input id="tog-anti-stripe" type="checkbox" checked />
-                <span class="switch-text">
-                  <strong>Anti-stripe peak check</strong>
-                  <small>Rejects false look-alike peaks on fences &amp; stripes</small>
-                </span>
-              </label>
-            </div>
-
-            <div class="sub-selects">
-              <div class="field">
-                <label class="field-label" for="select-mask-grid">
-                  Subject mask grid
-                  <span id="mask-grid-note" class="field-note">256 tiles</span>
-                </label>
-                <select
-                  id="select-mask-grid"
-                  class="select"
-                  title="Fineness of the subject and obstacle weight grid over the focus region. 16×16 threads cleanly between narrow fence wires; 4×4 matches coarser legacy zone grids."
-                >
-                  <option value="0" selected>16×16 fine mask (sees through fences)</option>
-                  <option value="1">8×8 medium mask</option>
-                  <option value="2">4×4 coarse zone mask</option>
-                </select>
-              </div>
-
-              <div class="field">
-                <label class="field-label" for="select-sensor-shift">
-                  Sensor-shift autofocus
-                  <span id="shift-spec-note" class="field-note">Lens only · 0 mJ coil</span>
-                </label>
-                <select
-                  id="select-sensor-shift"
-                  class="select"
-                  title="Uses the moving image sensor to assist or refine autofocus, with exact physical stroke limits, voice-coil speed, coarse handoff to the main lens, and honest battery billing."
-                >
-                  <option value="0" selected>Off — lens motor only</option>
-                  <option value="1">Lateral stabilizer (X/Y) — dark hold + horizontal-blind shift</option>
-                  <option value="2">Axial micro-step (±20 µm) — instant 2-frame direction sign</option>
-                  <option value="3">Axial fine focus (±160 µm) — fast sensor trim + lens handoff</option>
-                </select>
-                <p id="shift-explain" class="helper-line">
-                  Moves only the lens focus group. Zero sensor-shift coil power.
-                </p>
-              </div>
-            </div>
-          </div>
-        </details>
-
-        <details id="details-modes" class="panel-card drawer-card" open>
-          <summary class="drawer-summary">
-            <span>Shooting Mode, Battery &amp; Model Weights</span>
-            <span id="mode-summary" class="drawer-meta">Single-shot · Zero-idle</span>
-          </summary>
-
-          <div class="modes-body">
-            <div class="field">
-              <label class="field-label" for="select-shooting-mode">Shooting mode</label>
-              <select
-                id="select-shooting-mode"
-                class="select"
-                title="Single-shot locks once on half-press; Continuous follows moving subjects smoothly without breathing; Full-press snap captures immediately when you mash the shutter."
-              >
-                <option value="0" selected>Single-shot (lock on half-press)</option>
-                <option value="1">Continuous (follow moving subjects)</option>
-                <option value="2">Full-press snap (instant street capture)</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label class="field-label" for="select-battery-mode">Battery &amp; wake policy</label>
-              <select
-                id="select-battery-mode"
-                class="select"
-                title="Controls when the autofocus system sleeps vs. pre-tracks before half-press, and reports the exact cost in millijoules per photo and shots per battery charge."
-              >
-                <option value="0" selected>Zero-idle + post-macro return (best battery)</option>
-                <option value="1">Raise-to-shoot (wakes on gyro lift)</option>
-                <option value="2">Continuous pre-track (tracks while active)</option>
-                <option value="3">Always-on preview (highest standby drain)</option>
-              </select>
-            </div>
-
-            <div class="energy-box" aria-label="Energy and battery comparison">
-              <div class="energy-head">
-                <span class="field-label">Per-photo energy breakdown</span>
-                <span id="battery-pack-note" class="field-note">DB-120 · 250 rated</span>
-              </div>
-              <canvas
-                id="canvas-energy"
-                class="energy-canvas"
-                width="460"
-                height="92"
-                aria-label="System A versus System B per-photo energy breakdown"
-              ></canvas>
-              <p id="energy-detail" class="helper-line">
-                Lens motor · AF chip · Sensor-shift coils · Standby
-              </p>
-            </div>
-
-            <div class="model-box">
-              <span class="field-label">Active vision &amp; tracking models</span>
-              <p id="model-status" class="helper-line">
-                Real 16×16 subject/obstacle mask tracker + INT8 person/face detector (0 cloud calls).
-              </p>
-            </div>
-          </div>
-        </details>
-      </section>
-    </main>
-
-    <footer class="site-footer">
-      <div class="footer-inner">
-        <span>
-          GR Autofocus Lab · Real <code>gr-af-core</code> &amp; <code>gr-af-vision</code> in
-          WebAssembly · 100% local in your browser
-        </span>
-        <span class="footer-links">
-          <a href="../index.html">Firmware Tools</a>
-          <span aria-hidden="true">·</span>
-          <a href="https://github.com/danielsuo/GR" target="_blank" rel="noopener noreferrer">
-            GitHub
-          </a>
-        </span>
       </div>
-    </footer>
 
-    <!-- Accessible Keyboard Shortcuts Dialog -->
-    <dialog id="dialog-shortcuts" class="modal" aria-labelledby="shortcuts-title">
-      <div class="modal-inner">
-        <div class="modal-head">
-          <h2 id="shortcuts-title">Keyboard Shortcuts</h2>
-          <button id="btn-close-shortcuts" class="btn btn-sm" type="button">Close</button>
+      <!-- Tab 4: More -->
+      <div class="tab-pane" id="pane-more" role="tabpanel" aria-labelledby="tab-more" hidden>
+        <div class="field">
+          <div class="sub-label">Appearance</div>
+          <div class="seg-row" role="group" aria-label="Color theme">
+            <button type="button" class="seg-btn" data-theme-pick="light" aria-pressed="true">Gallery Light</button>
+            <button type="button" class="seg-btn" data-theme-pick="dark" aria-pressed="false">Darkroom</button>
+          </div>
         </div>
-        <dl class="kbd-list">
-          <div><dt><kbd>Space</kbd></dt><dd>Half-press shutter to focus both systems</dd></div>
-          <div><dt><kbd>Enter</kbd></dt><dd>Take photo &amp; open 1:1 sharpness loupe</dd></div>
-          <div><dt><kbd>B</kbd></dt><dd>Run 100-shot paired comparison test</dd></div>
-          <div><dt><kbd>S</kbd></dt><dd>Toggle 0.25× slow-motion replay</dd></div>
-          <div><dt><kbd>P</kbd></dt><dd>Pause or resume live simulation</dd></div>
-          <div><dt><kbd>W</kbd></dt><dd>Trigger fast camera whip-pan (gyro reset)</dd></div>
-          <div><dt><kbd>R</kbd></dt><dd>Reset current scene to start</dd></div>
-          <div><dt><kbd>1</kbd>–<kbd>8</kbd></dt><dd>Jump directly to scenes 1 through 8</dd></div>
-          <div><dt><kbd>D</kbd></dt><dd>Toggle gallery light / darkroom theme</dd></div>
-          <div><dt><kbd>?</kbd> / <kbd>Esc</kbd></dt><dd>Open or close dialogs</dd></div>
-        </dl>
-      </div>
-    </dialog>
 
-    <script type="module" src="./lab.js"></script>
-  </body>
+        <div class="sub-block">
+          <div class="sub-label">Subject model weights</div>
+          <p class="hint-text" id="weights-status">Loading compact subject detector…</p>
+          <div class="action-pair mt-gap">
+            <label class="ghost-btn file-btn" for="input-person-w">Subject Weights</label>
+            <input type="file" id="input-person-w" class="sr-only" accept=".q7,.bin">
+            <label class="ghost-btn file-btn" for="input-mask-w">Mask Weights</label>
+            <input type="file" id="input-mask-w" class="sr-only" accept=".grmk,.bin">
+          </div>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-label">Keyboard shortcuts</div>
+          <dl class="shortcut-list">
+            <div class="stage-row"><dt>Space (hold)</dt><dd>Half-press shutter to focus</dd></div>
+            <div class="stage-row"><dt>Enter</dt><dd>Capture &amp; open sharpness loupe</dd></div>
+            <div class="stage-row"><dt>A / Double-tap</dt><dd>Automatic subject focus</dd></div>
+            <div class="stage-row"><dt>V</dt><dd>Cycle A | B, Split, Single</dd></div>
+            <div class="stage-row"><dt>1 – 6</dt><dd>Select overlay lens</dd></div>
+            <div class="stage-row"><dt>L · R · Esc</dt><dd>Lab drawer · Reset · Close</dd></div>
+          </dl>
+        </div>
+
+        <div class="sub-block">
+          <div class="sub-label">About this lab</div>
+          <p class="hint-text" id="engine-status">Real multi-camera autofocus and optical physics engine running locally in your browser. Zero network uploads.</p>
+          <a class="ghost-btn full-btn mt-gap link-btn" href="../">Back to Camera Firmware Lab</a>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- 6. Centered 1:1 Sharpness Loupe capture comparison modal -->
+  <div class="loupe-backdrop" id="loupe-modal" role="dialog" aria-modal="true" aria-labelledby="title-loupe" hidden>
+    <div class="loupe-card">
+      <div class="pop-head">
+        <h2 class="pop-title" id="title-loupe">Captured 1:1 Sharpness Comparison</h2>
+        <button type="button" class="icon-btn" id="btn-loupe-close" aria-label="Close sharpness comparison">✕</button>
+      </div>
+      <p class="loupe-sub" id="loupe-subtitle">Magnified detail at the focused target point.</p>
+      <div class="loupe-grid">
+        <figure class="loupe-pane">
+          <canvas id="loupe-a" class="loupe-canvas" width="320" height="240"></canvas>
+          <figcaption class="loupe-cap" id="loupe-cap-a">System A</figcaption>
+        </figure>
+        <figure class="loupe-pane">
+          <canvas id="loupe-b" class="loupe-canvas" width="320" height="240"></canvas>
+          <figcaption class="loupe-cap" id="loupe-cap-b">System B</figcaption>
+        </figure>
+      </div>
+      <div class="loupe-foot">
+        <button type="button" class="primary-btn" id="btn-loupe-done">Keep Shooting</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hidden local webcam capture element (never leaves browser) -->
+  <video id="webcam-video" playsinline muted hidden></video>
+
+  <script type="module" src="./lab.js"></script>
+</body>
 </html>

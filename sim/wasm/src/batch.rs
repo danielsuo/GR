@@ -7,8 +7,8 @@
 
 use crate::fmt_num::JsonBuf;
 use crate::plant::{
-    coc_to_sharpness, distance_m_to_extension_um, resolve_camera_profile, splitmix64, uniform01,
-    BatteryModel, HardwareOverrides,
+    coc_to_sharpness, distance_m_to_extension_um, false_lock_coc_um, resolve_camera_profile,
+    splitmix64, standard_coc_um, uniform01, BatteryModel, HardwareOverrides,
 };
 use crate::scene::{ObstacleFlags, PatternVariant, SceneKind, SceneWorld, LV_RGB_BYTES};
 use crate::sensor_shift::{SensorShiftMode, MAX_COIL_DUTY_FRACTION};
@@ -114,26 +114,97 @@ struct ArmAccum {
     locks_ms: Vec<f64>,
 }
 
-/// Runs `req.trials` (clamped `1..=200`) paired A-vs-B trials with bit-identical stimuli.
-pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchReport {
-    let n = req.trials.clamp(1, 200);
-    let (profile, aperture_f) = resolve_camera_profile(req.camera_idx, &req.hw);
-    let bat = BatteryModel::for_profile(&profile);
-    let std_coc = profile.lens.coc_standard_um.max(12.0);
-    let crit_coc = profile.lens.coc_limit_um.max(6.0);
+/// Incremental non-blocking paired batch runner (yields cleanly between `rAF` chunks so the UI
+/// never stalls for >50 ms while producing bit-identical results to [`run_paired_batch`]).
+pub struct BatchRunner {
+    req: BatchRequest,
+    total: u32,
+    done: u32,
+    profile: gr_af_core::CameraProfile,
+    aperture_f: f64,
+    bat: BatteryModel,
+    std_coc: f64,
+    crit_coc: f64,
+    fl_coc: f64,
+    acc_a: ArmAccum,
+    acc_b: ArmAccum,
+    lv_rgb: Box<[u8; LV_RGB_BYTES]>,
+    empty_weights: VisionWeightsBank,
+}
 
-    let mut acc_a = ArmAccum {
-        locks_ms: Vec::with_capacity(n as usize),
-        ..ArmAccum::default()
-    };
-    let mut acc_b = ArmAccum {
-        locks_ms: Vec::with_capacity(n as usize),
-        ..ArmAccum::default()
-    };
-    let mut lv_rgb = [0u8; LV_RGB_BYTES];
-    let mut empty_weights = VisionWeightsBank::new();
+impl BatchRunner {
+    pub fn new(req: BatchRequest) -> Self {
+        let total = req.trials.clamp(1, 200);
+        let (profile, aperture_f) = resolve_camera_profile(req.camera_idx, &req.hw);
+        let bat = BatteryModel::for_profile(&profile);
+        let std_coc = standard_coc_um(&profile);
+        let crit_coc = profile.lens.coc_limit_um.max(6.0);
+        let fl_coc = false_lock_coc_um(&profile);
+        Self {
+            req,
+            total,
+            done: 0,
+            profile,
+            aperture_f,
+            bat,
+            std_coc,
+            crit_coc,
+            fl_coc,
+            acc_a: ArmAccum {
+                locks_ms: Vec::with_capacity(total as usize),
+                ..ArmAccum::default()
+            },
+            acc_b: ArmAccum {
+                locks_ms: Vec::with_capacity(total as usize),
+                ..ArmAccum::default()
+            },
+            lv_rgb: Box::new([0u8; LV_RGB_BYTES]),
+            empty_weights: VisionWeightsBank::new(),
+        }
+    }
 
-    for ti in 0..n {
+    pub const fn done(&self) -> u32 {
+        self.done
+    }
+
+    pub const fn total(&self) -> u32 {
+        self.total
+    }
+
+    pub const fn is_complete(&self) -> bool {
+        self.done >= self.total
+    }
+
+    /// Advances up to `chunk` paired trials and returns completed trial count (`0..=total`).
+    pub fn step(&mut self, chunk: u32, custom_rgb: Option<&[u8]>) -> u32 {
+        let end = self.done.saturating_add(chunk.max(1)).min(self.total);
+        let fov = [
+            self.profile.body.sensor.width_mm / self.profile.lens.focal_length_mm.max(4.0),
+            self.profile.body.sensor.height_mm / self.profile.lens.focal_length_mm.max(4.0),
+        ];
+        for ti in self.done..end {
+            self.run_one(ti, fov, custom_rgb);
+        }
+        self.done = end;
+        self.done
+    }
+
+    pub fn finish(self) -> BatchReport {
+        let n = self.done.max(1);
+        BatchReport {
+            trials: n,
+            all_scenes: self.req.all_scenes,
+            seed: self.req.seed,
+            system_a: finalize_accum(self.acc_a, n, &self.bat, self.req.cfg_a.oracle_mask),
+            system_b: finalize_accum(self.acc_b, n, &self.bat, self.req.cfg_b.oracle_mask),
+        }
+    }
+
+    fn run_one(&mut self, ti: u32, fov: [f64; 2], custom_rgb: Option<&[u8]>) {
+        let req = &self.req;
+        let profile = &self.profile;
+        let aperture_f = self.aperture_f;
+        let (std_coc, crit_coc, fl_coc) = (self.std_coc, self.crit_coc, self.fl_coc);
         let t_seed = splitmix64(req.seed ^ u64::from(ti).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let kind = if req.all_scenes {
             SceneKind::ALL[(ti as usize) % SceneKind::ALL.len()]
@@ -192,10 +263,10 @@ pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchR
                 }
             }
         };
-        let start_z = distance_m_to_extension_um(&profile, aperture_f, start_d);
+        let start_z = distance_m_to_extension_um(profile, aperture_f, start_d);
 
         let mut sys_a = AfSystemInstance::new(
-            &profile,
+            profile,
             aperture_f,
             req.hw.sensor_shift_capability,
             req.cfg_a,
@@ -204,7 +275,7 @@ pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchR
             t_seed,
         );
         let mut sys_b = AfSystemInstance::new(
-            &profile,
+            profile,
             aperture_f,
             req.hw.sensor_shift_capability,
             req.cfg_b,
@@ -214,7 +285,6 @@ pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchR
         );
 
         let dt_ms = 1000.0 / 60.0;
-        // Brief 4-frame Stage-1 preview phase followed by active shutter focus phase.
         let preview_frames: u64 = match req.battery_mode {
             BatteryMode::RaiseToShoot | BatteryMode::ContinuousTrack | BatteryMode::AlwaysOn => 8,
             BatteryMode::ZeroIdleReturnHome => 3,
@@ -225,19 +295,17 @@ pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchR
             ShootingMode::FullPressSnap => 16,
         };
         let total_frames = preview_frames + active_frames;
-        let mut last_scene = world.evaluate(0.0, dt_ms, t_seed);
+        let mut last_scene = world.evaluate_with_fov(0.0, dt_ms, t_seed, fov);
         let mut had_occlusion = false;
 
         for fi in 0..total_frames {
             let t_ms = (fi as f64) * dt_ms;
-            let sf = world.evaluate(t_ms, dt_ms, t_seed);
+            let sf = world.evaluate_with_fov(t_ms, dt_ms, t_seed, fov);
             if sf.pole_occluding {
                 had_occlusion = true;
             }
-            // Refresh live-view pixels at 20 Hz in batch mode (matching tracker 10-15 Hz cadence)
-            // for <100 ms in-browser 100-shot execution while keeping A & B 100% bit-identical!
             if fi == 0 || fi == preview_frames || fi % 3 == 0 {
-                sf.render_live_view_rgb(world.custom_rgb_slice(), &mut lv_rgb);
+                sf.render_live_view_rgb(world.custom_rgb_slice(), &mut self.lv_rgb);
             }
             let s1 = fi >= preview_frames;
             let s2 = matches!(req.shooting_mode, ShootingMode::FullPressSnap)
@@ -252,34 +320,36 @@ pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchR
             };
 
             sys_a.step(StepInput {
-                profile: &profile,
+                profile,
                 aperture_f,
                 capability: req.hw.sensor_shift_capability,
                 shooting_mode: req.shooting_mode,
                 battery_mode: req.battery_mode,
                 scene: &sf,
-                lv_rgb: &lv_rgb,
+                lv_rgb: &self.lv_rgb,
                 s1_active: s1_eff,
                 s2_trigger: s2,
+                af_locked: false,
                 seed: t_seed,
                 frame_idx: fi,
                 use_neural_weights: false,
-                weights: &mut empty_weights,
+                weights: &mut self.empty_weights,
             });
             sys_b.step(StepInput {
-                profile: &profile,
+                profile,
                 aperture_f,
                 capability: req.hw.sensor_shift_capability,
                 shooting_mode: req.shooting_mode,
                 battery_mode: req.battery_mode,
                 scene: &sf,
-                lv_rgb: &lv_rgb,
+                lv_rgb: &self.lv_rgb,
                 s1_active: s1_eff,
                 s2_trigger: s2,
+                af_locked: false,
                 seed: t_seed,
                 frame_idx: fi,
                 use_neural_weights: false,
-                weights: &mut empty_weights,
+                weights: &mut self.empty_weights,
             });
             last_scene = sf;
 
@@ -300,26 +370,27 @@ pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchR
             .clamp(0.14, 30.0);
 
         let score_ctx = ScoreCtx {
-            profile: &profile,
+            profile,
             aperture_f,
             battery_mode: req.battery_mode,
             scene: &last_scene,
             shutter_subj_m,
             std_coc,
             crit_coc,
+            fl_coc,
             had_occlusion,
         };
-        record_trial(&mut acc_a, &sys_a, &score_ctx);
-        record_trial(&mut acc_b, &sys_b, &score_ctx);
+        record_trial(&mut self.acc_a, &sys_a, &score_ctx);
+        record_trial(&mut self.acc_b, &sys_b, &score_ctx);
     }
+}
 
-    BatchReport {
-        trials: n,
-        all_scenes: req.all_scenes,
-        seed: req.seed,
-        system_a: finalize_accum(acc_a, n, &bat, req.cfg_a.oracle_mask),
-        system_b: finalize_accum(acc_b, n, &bat, req.cfg_b.oracle_mask),
-    }
+/// Runs `req.trials` (clamped `1..=200`) paired A-vs-B trials with bit-identical stimuli.
+pub fn run_paired_batch(req: &BatchRequest, custom_rgb: Option<&[u8]>) -> BatchReport {
+    let mut runner = BatchRunner::new(*req);
+    let total = runner.total();
+    runner.step(total, custom_rgb);
+    runner.finish()
 }
 
 struct ScoreCtx<'a> {
@@ -330,6 +401,7 @@ struct ScoreCtx<'a> {
     shutter_subj_m: f64,
     std_coc: f64,
     crit_coc: f64,
+    fl_coc: f64,
     had_occlusion: bool,
 }
 
@@ -339,8 +411,8 @@ fn record_trial(acc: &mut ArmAccum, sys: &AfSystemInstance, ctx: &ScoreCtx<'_>) 
     let defocus = (eff_z - z_true).abs();
     let coc = ctx.profile.lens.coc_diameter_um(defocus, ctx.aperture_f);
     let sharp_ratio = coc_to_sharpness(ctx.profile, coc);
-    let is_sharp = !ctx.scene.unfocusable && coc <= ctx.std_coc * 1.15;
-    let is_pin_sharp = !ctx.scene.unfocusable && coc <= ctx.crit_coc * 1.25;
+    let is_sharp = !ctx.scene.unfocusable && coc <= ctx.std_coc;
+    let is_pin_sharp = !ctx.scene.unfocusable && coc <= (ctx.std_coc * 0.5).max(ctx.crit_coc);
     if is_sharp {
         acc.sharp += 1;
     }
@@ -355,7 +427,7 @@ fn record_trial(acc: &mut ArmAccum, sys: &AfSystemInstance, ctx: &ScoreCtx<'_>) 
 
     let claimed_green = matches!(sys.terminal_status, Some(AfStatus::Locked))
         || (sys.terminal_status.is_none() && matches!(sys.badge, LockBadge::Locked));
-    if claimed_green && (ctx.scene.unfocusable || coc > ctx.std_coc * 1.75) {
+    if claimed_green && (ctx.scene.unfocusable || coc > ctx.fl_coc) {
         acc.false_green += 1;
     }
     if ctx.scene.unfocusable {
@@ -513,9 +585,7 @@ fn write_arm_json(jb: &mut JsonBuf, a: &BatchArmSummary) {
         ("falseGreenPer100", a.false_green_per_100, 1),
         ("huntsPer100", a.visible_hunts_per_100, 1),
         ("wrongSubjectPer100", a.wrong_subject_per_100, 1),
-        ("obstacleSnapsPer100", a.obstacle_snaps_per_100, 1),
         ("wrongFirstStepPer100", a.wrong_first_step_per_100, 1),
-        ("honestFallbackPer100", a.honest_fallback_per_100, 1),
         ("sharpnessPct", a.mean_sharpness_pct, 1),
         ("lensMotorMj", a.lens_motor_mj, 2),
         ("computeMj", a.compute_mj, 2),
@@ -528,6 +598,19 @@ fn write_arm_json(jb: &mut JsonBuf, a: &BatchArmSummary) {
         ("peakAxialUm", a.peak_axial_shift_um, 1),
     ] {
         jb.kv_fixed(k, v, dec);
+    }
+    // Emit JSON `null` (never `-1.0` sentinel numbers) when an occlusion/unfocusable subset is N/A.
+    for (k, v) in [
+        ("obstacleSnapsPer100", a.obstacle_snaps_per_100),
+        ("honestFallbackPer100", a.honest_fallback_per_100),
+    ] {
+        if v.is_finite() && v >= 0.0 {
+            jb.kv_fixed(k, v, 1);
+        } else {
+            jb.raw(",\"");
+            jb.raw(k);
+            jb.raw("\":null");
+        }
     }
     for (k, v) in [
         ("coarseHandoffs", a.coarse_lens_handoffs),

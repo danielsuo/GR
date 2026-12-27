@@ -199,8 +199,9 @@ pub struct SensorShiftStage {
     pub peak_abs_xy_um: f64,
     /// Quadrature phase toggle (`0` or `1`) for half-pixel orthogonal/anti-alias shift.
     quadrature_phase: u8,
-    /// Cumulative active coil drive time (`ms`) and elapsed active episode time (`ms`).
+    /// Cumulative active X-Y and Z coil drive times (`ms`) and elapsed active episode time (`ms`).
     active_drive_ms: f64,
+    axial_drive_ms: f64,
     elapsed_ms: f64,
     /// Cumulative voice-coil electrical energy billed during active focus (`mJ`).
     pub coil_energy_mj: f64,
@@ -214,6 +215,7 @@ pub struct SensorShiftStage {
     pub stroke_violations: u32,
     pub slew_violations: u32,
     pub duty_violations: u32,
+    lateral_stepped_this_tick: bool,
     dither: DitherPairState,
 }
 
@@ -227,16 +229,14 @@ impl SensorShiftStage {
         let area_mm2 = (profile.body.sensor.width_mm * profile.body.sensor.height_mm).max(20.0);
         let mass_scale = (area_mm2 / REF_APSC_AREA_MM2).clamp(0.45, 3.2);
         let lateral_max_um = match active_mode {
-            SensorShiftMode::LateralIbis => {
+            SensorShiftMode::LateralIbis | SensorShiftMode::AxialVernierTrim => {
                 if profile.body.ibis_max_shift_um > 1.0 {
                     profile.body.ibis_max_shift_um.min(1_200.0)
                 } else {
                     WHAT_IF_LATERAL_MAX_UM
                 }
             }
-            SensorShiftMode::Off
-            | SensorShiftMode::AxialMicroDither
-            | SensorShiftMode::AxialVernierTrim => 0.0,
+            SensorShiftMode::Off | SensorShiftMode::AxialMicroDither => 0.0,
         };
         let axial_max_um = active_mode.axial_limit_um();
         Self {
@@ -253,6 +253,7 @@ impl SensorShiftStage {
             peak_abs_xy_um: 0.0,
             quadrature_phase: 0,
             active_drive_ms: 0.0,
+            axial_drive_ms: 0.0,
             elapsed_ms: 0.0,
             coil_energy_mj: 0.0,
             last_power_mw: 0.0,
@@ -261,6 +262,7 @@ impl SensorShiftStage {
             stroke_violations: 0,
             slew_violations: 0,
             duty_violations: 0,
+            lateral_stepped_this_tick: false,
             dither: DitherPairState::default(),
         }
     }
@@ -272,6 +274,7 @@ impl SensorShiftStage {
         self.peak_abs_xy_um = 0.0;
         self.quadrature_phase = 0;
         self.active_drive_ms = 0.0;
+        self.axial_drive_ms = 0.0;
         self.elapsed_ms = 0.0;
         self.coil_energy_mj = 0.0;
         self.last_power_mw = 0.0;
@@ -280,6 +283,7 @@ impl SensorShiftStage {
         self.stroke_violations = 0;
         self.slew_violations = 0;
         self.duty_violations = 0;
+        self.lateral_stepped_this_tick = false;
         self.dither = DitherPairState::default();
     }
 
@@ -295,13 +299,17 @@ impl SensorShiftStage {
         if self.elapsed_ms <= 1e-6 {
             0.0
         } else {
-            (self.active_drive_ms / self.elapsed_ms).clamp(0.0, 1.0)
+            (self.active_drive_ms.max(self.axial_drive_ms) / self.elapsed_ms).clamp(0.0, 1.0)
         }
     }
 
-    /// True when active lateral X-Y gyro shake compensation is engaged.
+    /// True when active lateral X-Y gyro shake compensation is engaged (`LateralIbis` or full
+    /// 3-axis X-Y + Z `AxialVernierTrim`).
     pub const fn has_lateral_stabilization(&self) -> bool {
-        matches!(self.active_mode, SensorShiftMode::LateralIbis)
+        matches!(
+            self.active_mode,
+            SensorShiftMode::LateralIbis | SensorShiftMode::AxialVernierTrim
+        )
     }
 
     /// Residual rotational smear multiplier after closed-loop X-Y IBIS (`1.0` = unstabilized).
@@ -330,7 +338,7 @@ impl SensorShiftStage {
     /// Orthogonal half-pixel shift coupling (`0.0..=0.58`) converting pure horizontal edges into
     /// phase-correlatable quadrature gradients and suppressing periodic-stripe spatial aliasing.
     pub fn lateral_orthogonal_gain(&self, gyro_omega_rad_s: f64) -> f64 {
-        if !matches!(self.active_mode, SensorShiftMode::LateralIbis) {
+        if !self.has_lateral_stabilization() {
             return 0.0;
         }
         // During rapid panning (> 1.1 rad/s), sub-pixel quadrature pairing degrades gracefully.
@@ -347,7 +355,7 @@ impl SensorShiftStage {
         active: bool,
     ) {
         let dt = frame_dt_ms.clamp(0.5, 250.0);
-        if !matches!(self.active_mode, SensorShiftMode::LateralIbis) {
+        if !self.has_lateral_stabilization() {
             self.xy_um = [0.0, 0.0];
             if matches!(self.active_mode, SensorShiftMode::Off) {
                 self.last_power_mw = 0.0;
@@ -355,6 +363,7 @@ impl SensorShiftStage {
             return;
         }
         self.elapsed_ms += dt;
+        self.lateral_stepped_this_tick = true;
         if !active {
             // Smoothly park when idle/asleep (`0 mW` coil hold when parked on flexures).
             self.move_xy_clamped([0.0, 0.0], dt, false);
@@ -382,11 +391,28 @@ impl SensorShiftStage {
         let dx_raw = target_xy[0].clamp(-self.lateral_max_um, self.lateral_max_um) - self.xy_um[0];
         let dy_raw = target_xy[1].clamp(-self.lateral_max_um, self.lateral_max_um) - self.xy_um[1];
         let dist = dx_raw.hypot(dy_raw);
-        let (dx, dy) = if dist > max_step && dist > 1e-9 {
+        let (cand_dx, cand_dy) = if dist > max_step && dist > 1e-9 {
             let s = max_step / dist;
             (dx_raw * s, dy_raw * s)
         } else {
             (dx_raw, dy_raw)
+        };
+        let cand_mag = cand_dx.hypot(cand_dy);
+        let projected_drive_ms = if cand_mag > 0.05 {
+            (cand_mag / MAX_LATERAL_SLEW_UM_PER_MS).clamp(0.25, dt_ms * 0.50)
+        } else {
+            0.0
+        };
+        // Gate active lateral slew *before* moving the stage if projected thermal duty would
+        // approach the voice-coil cap; every executed move is billed and accounted honestly.
+        let duty_yield = cand_mag > 0.05
+            && self.elapsed_ms > 50.0
+            && self.active_drive_ms + projected_drive_ms
+                > self.elapsed_ms * (MAX_COIL_DUTY_FRACTION * 0.92);
+        let (dx, dy) = if duty_yield {
+            (0.0, 0.0)
+        } else {
+            (cand_dx, cand_dy)
         };
         self.xy_um[0] = (self.xy_um[0] + dx).clamp(-self.lateral_max_um, self.lateral_max_um);
         self.xy_um[1] = (self.xy_um[1] + dy).clamp(-self.lateral_max_um, self.lateral_max_um);
@@ -409,12 +435,18 @@ impl SensorShiftStage {
             };
             // X-Y voice-coil suspension bias (~24 mW APS-C) + flexure deflection I^2*R + dynamic move mJ.
             let hold_mw = self.mass_scale * (24.0 + 72.0 * frac * frac);
-            let move_mj = self.mass_scale * (0.0035 * step_mag + 0.14);
+            let move_mj = if step_mag > 0.05 {
+                self.mass_scale * (0.0035 * step_mag + 0.14)
+            } else {
+                0.0
+            };
             let e_mj = hold_mw * (dt_ms * 1e-3) + move_mj;
             self.coil_energy_mj += e_mj;
             self.last_power_mw = e_mj / (dt_ms * 1e-3);
-            let drive_ms = (step_mag / MAX_LATERAL_SLEW_UM_PER_MS).clamp(0.25, dt_ms * 0.55);
-            self.active_drive_ms += drive_ms;
+            if step_mag > 0.05 {
+                let drive_ms = (step_mag / MAX_LATERAL_SLEW_UM_PER_MS).clamp(0.25, dt_ms * 0.50);
+                self.active_drive_ms += drive_ms;
+            }
             self.check_duty_guard();
         } else {
             self.last_power_mw = 0.0;
@@ -463,7 +495,7 @@ impl SensorShiftStage {
             let lo_mean = 0.5 * (lo_p + lo_m);
             let snr_hi = hi_mean / nf;
             let snr_lo = lo_mean / nf;
-            if snr_hi < 0.85 && snr_lo < 1.05 {
+            if snr_hi < 0.90 && snr_lo < 1.10 {
                 self.dither.failed_pairs = self.dither.failed_pairs.saturating_add(1);
                 return MicroDitherReading::default();
             }
@@ -471,7 +503,7 @@ impl SensorShiftStage {
             // FV(z) = A * exp(-(z - z*)^2 / (2 * w^2)) => z* - z0 = w^2 * ln(FV+/FV-) / dz.
             // Use high-band near focus and low-band in moderate/wide blur (strictly causal!).
             let dof_scale = (crit_half_dof_um / 14.0).clamp(0.45, 3.2);
-            let w_hi = 42.0 * dof_scale;
+            let w_hi = 40.0 * dof_scale;
             let w_lo = 165.0 * dof_scale;
             let log_hi = (hi_p / hi_m).ln().clamp(-2.5, 2.5);
             let log_lo = (lo_p / lo_m).ln().clamp(-2.5, 2.5);
@@ -480,26 +512,34 @@ impl SensorShiftStage {
             // Blend toward high-band when sharp high-frequency contrast is already prominent,
             // and toward low-band when heavily defocused (`hi_mean << lo_mean`).
             let sharpness_ratio = (hi_mean / lo_mean.max(1e-3)).clamp(0.0, 1.0);
-            let alpha_hi = if snr_hi > 2.2 && sharpness_ratio > 0.38 {
-                ((sharpness_ratio - 0.30) / 0.45).clamp(0.15, 0.92)
+            let alpha_hi = if snr_hi > 1.25 && sharpness_ratio > 0.34 {
+                ((sharpness_ratio - 0.26) / 0.42).clamp(0.20, 0.95)
             } else {
                 0.0
             };
             let center_z = 0.5 * (self.dither.pos_z_um + self.z_um);
-            let mut raw_defocus = alpha_hi * est_hi + (1.0 - alpha_hi) * est_lo + center_z;
+            let snr_eff = snr_hi.max(snr_lo);
+            // Bound single-pair dither step by measured SNR so low-light photon noise on wide-DoF
+            // lenses (e.g. 15 mm f/3.5 at EV -1.5) never flings the lens into the macro rail (`B4`).
+            let max_pair_jump = if snr_eff < 4.0 {
+                (crit_half_dof_um.max(12.0) * (2.2 + 1.35 * snr_eff)).clamp(90.0, 480.0)
+            } else {
+                1_400.0
+            };
+            let mut raw_defocus = (alpha_hi * est_hi + (1.0 - alpha_hi) * est_lo + center_z)
+                .clamp(-max_pair_jump, max_pair_jump);
             // In wide Lorentzian blur (`alpha_hi == 0`, low high-band contrast), log-slope gives
             // exact sign while flattening magnitude: maintain brisk approach stride toward the peak.
-            if alpha_hi < 0.05 && log_lo.abs() > 0.012 && sharpness_ratio < 0.36 {
-                let min_stride = (crit_half_dof_um * 5.2).clamp(65.0, 240.0);
+            if alpha_hi < 0.05 && log_lo.abs() > 0.015 && sharpness_ratio < 0.36 && snr_eff >= 1.8 {
+                let min_stride = (crit_half_dof_um * 4.2).clamp(60.0, 210.0);
                 if raw_defocus.abs() < min_stride {
                     raw_defocus = log_lo.signum() * min_stride;
                 }
             }
             let diff_z = ((hi_p - hi_m).abs().max((lo_p - lo_m).abs())) / (0.32 * nf);
-            let snr_eff = snr_hi.max(snr_lo);
             let conf = ((snr_eff / (snr_eff + 1.8)) * (diff_z / (diff_z + 1.1)).clamp(0.15, 1.0))
                 .clamp(0.0, 0.96);
-            let valid = conf >= 0.14 && diff_z >= 0.45;
+            let valid = conf >= 0.16 && diff_z >= 0.50;
             if valid {
                 self.dither.failed_pairs = 0;
             } else {
@@ -535,7 +575,7 @@ impl SensorShiftStage {
             return false;
         }
         // Respect voice-coil thermal duty headroom.
-        if self.elapsed_ms > 40.0 && self.duty_fraction() > MAX_COIL_DUTY_FRACTION * 0.85 {
+        if self.elapsed_ms > 40.0 && self.duty_fraction() > MAX_COIL_DUTY_FRACTION * 0.75 {
             self.recenter_axial(frame_dt_ms);
             return false;
         }
@@ -585,7 +625,9 @@ impl SensorShiftStage {
             self.move_axial_clamped(0.0, frame_dt_ms);
         } else {
             self.z_um = 0.0;
-            self.last_power_mw = 0.0;
+            if !self.has_lateral_stabilization() {
+                self.last_power_mw = 0.0;
+            }
         }
     }
 
@@ -615,7 +657,7 @@ impl SensorShiftStage {
         let residual_um = desired_total_z_um - est_lens_opt_z_um;
         let limit = self.axial_max_um;
         // Guard thermal duty: if near cap, offload cleanly to main lens and recenter.
-        if self.elapsed_ms > 50.0 && self.duty_fraction() > MAX_COIL_DUTY_FRACTION * 0.88 {
+        if self.elapsed_ms > 40.0 && self.duty_fraction() > MAX_COIL_DUTY_FRACTION * 0.78 {
             self.recenter_count += 1;
             self.move_axial_clamped(0.0, frame_dt_ms);
             return (true, desired_total_z_um);
@@ -655,32 +697,58 @@ impl SensorShiftStage {
         self.move_axial_clamped(clamped, frame_dt_ms);
     }
 
+    /// Freezes the sensor-shift stage after a completed Single-Shot (AF-S) lock or during Focus
+    /// Lock (AF-L): preserves the locked vernier trim & completed per-shot energy ledger while
+    /// resetting instantaneous coil power to `0.0 mW` (never diverging power or snapping `z_um`).
+    pub fn freeze_post_lock(&mut self) {
+        self.lateral_stepped_this_tick = false;
+        self.dither.phase = 0;
+        self.last_power_mw = 0.0;
+    }
+
     /// Bills holding power for one frame while `AxialVernierTrim` holds a non-zero Z offset.
-    pub fn hold_axial_tick(&mut self, frame_dt_ms: f64, active: bool) {
+    /// Returns `true` if thermal duty protection required recentering `z_um` to `0.0` so the
+    /// caller can offload the released axial offset onto the main lens motor seamlessly.
+    pub fn hold_axial_tick(&mut self, frame_dt_ms: f64, active: bool) -> bool {
         if !matches!(
             self.active_mode,
             SensorShiftMode::AxialMicroDither | SensorShiftMode::AxialVernierTrim
         ) {
-            return;
+            self.lateral_stepped_this_tick = false;
+            return false;
         }
         if !active {
             self.recenter_axial(frame_dt_ms);
-            return;
+            return false;
         }
+        let had_lateral = self.lateral_stepped_this_tick;
+        self.lateral_stepped_this_tick = false;
         let dt = frame_dt_ms.clamp(0.5, 250.0);
-        self.elapsed_ms += dt;
+        if !had_lateral {
+            self.elapsed_ms += dt;
+            self.last_power_mw = 0.0;
+        }
         if self.z_um.abs() > 0.1 {
+            // Respect Z-coil thermal duty: if sustained spring hold approaches duty cap, signal
+            // caller to offload onto the main lens motor and park cleanly at `0.0 µm`.
+            let frac = (self.z_um.abs() / self.axial_max_um.max(1.0)).clamp(0.0, 1.0);
+            let add_drive_ms = dt * (0.08 + 0.32 * frac * frac);
+            if self.elapsed_ms > 50.0
+                && self.axial_drive_ms + add_drive_ms
+                    > self.elapsed_ms * (MAX_COIL_DUTY_FRACTION * 0.86)
+            {
+                self.z_um = 0.0;
+                self.recenter_count += 1;
+                return true;
+            }
             let hold_mw = self.axial_hold_power_mw(self.z_um);
             let e_mj = hold_mw * (dt * 1e-3);
             self.coil_energy_mj += e_mj;
-            self.last_power_mw = hold_mw;
-            // Static spring hold uses lower thermal duty than rapid slewing.
-            let frac = (self.z_um.abs() / self.axial_max_um.max(1.0)).clamp(0.0, 1.0);
-            self.active_drive_ms += dt * (0.08 + 0.32 * frac * frac);
+            self.last_power_mw += hold_mw;
+            self.axial_drive_ms += add_drive_ms;
             self.check_duty_guard();
-        } else {
-            self.last_power_mw = 0.0;
         }
+        false
     }
 
     fn axial_hold_power_mw(&self, z_um: f64) -> f64 {
@@ -700,8 +768,13 @@ impl SensorShiftStage {
     }
 
     fn move_axial_clamped(&mut self, requested_z_um: f64, frame_dt_ms: f64) {
+        let had_lateral = self.lateral_stepped_this_tick;
+        self.lateral_stepped_this_tick = false;
         let dt = frame_dt_ms.clamp(0.5, 250.0);
-        self.elapsed_ms += dt;
+        if !had_lateral {
+            self.elapsed_ms += dt;
+            self.last_power_mw = 0.0;
+        }
         let max_slew = self.active_mode.max_axial_slew_um_per_ms();
         let max_delta = max_slew * dt;
         let bounded = requested_z_um.clamp(-self.axial_max_um, self.axial_max_um);
@@ -738,14 +811,14 @@ impl SensorShiftStage {
         };
         let total_mj = hold_mw * (dt * 1e-3) + dyn_mj;
         self.coil_energy_mj += total_mj;
-        self.last_power_mw = total_mj / (dt * 1e-3);
+        self.last_power_mw += total_mj / (dt * 1e-3);
         let hold_frac = if self.axial_max_um > 0.0 {
             (new_z.abs() / self.axial_max_um).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let duty_ms = (move_time_ms + dt * 0.24 * hold_frac * hold_frac).min(dt * 0.78);
-        self.active_drive_ms += duty_ms;
+        let duty_ms = (move_time_ms + dt * 0.20 * hold_frac * hold_frac).min(dt * 0.48);
+        self.axial_drive_ms += duty_ms;
         self.check_duty_guard();
     }
 

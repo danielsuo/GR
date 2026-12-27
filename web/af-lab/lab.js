@@ -1,2417 +1,3241 @@
-// GR Autofocus Lab — zero-dependency, strict-CSP ES module driving the real
-// `gr-af-core` + `gr-af-vision` dual-instance WebAssembly engine (`gr_af_lab_wasm.wasm`).
+// Autofocus Lab — Interactive Multi-Camera Autofocus Comparison
+// Zero external dependencies, zero inline style mutations (strict CSP style-src 'self'),
+// single-source-of-truth rendering & telemetry driven by gr_af_lab_wasm.wasm.
 
-const GLOBAL_LEN = 40;
-const SYS_LEN = 104;
+const DEFAULT_SEED_LO = 20261227;
+const DEFAULT_SEED_HI = 0;
+const TELEM_GLOBAL = 48;
+const TELEM_SYS = 106;
 const LV_W = 128;
 const LV_H = 96;
-const LV_RGB_BYTES = LV_W * LV_H * 3;
-const BASE_VF_W = 640;
-const BASE_VF_H = 480;
+const LV_BYTES = LV_W * LV_H * 3;
+const PHYSICS_DT_MS = 1000 / 60;
+const TAP_SLOP_PX = 10;
+const HOLD_LOCK_MS = 450;
+const DOUBLE_TAP_MS = 300;
+const CLICK_SHUTTER_MS = 280;
+const SPLIT_GRAB_PX = 28;
+const TIMELINE_CAP = 180;
 
-const PRESET_NAMES = [
-  "Stock Camera",
-  "Contrast-Only",
+const STANDARD_STOPS = [1.4, 2.0, 2.8, 4.0, 5.6, 8.0, 11, 16, 22];
+
+const SCENES = [
+  {
+    idx: 0,
+    short: "Daylight Portrait",
+    name: "Daylight Street Portrait",
+    desc: "Eye, face, café terrace, and distant street in bright sun",
+    defaultLight: 12.5,
+  },
+  {
+    idx: 1,
+    short: "Close-Up to Street",
+    name: "Close-Up to Street Jump",
+    desc: "Starts at close range and jumps out to a street portrait",
+    defaultLight: 11.5,
+  },
+  {
+    idx: 2,
+    short: "Outer Corner",
+    name: "Outer Corner Subject",
+    desc: "Face outside central phase zone; body crosses inner zone",
+    defaultLight: 11.0,
+  },
+  {
+    idx: 3,
+    short: "Fence & Clutter",
+    name: "Foreground Fence & Glasses",
+    desc: "Portrait behind a close chain-link fence and glasses",
+    defaultLight: 11.5,
+  },
+  {
+    idx: 4,
+    short: "Walking & Pole",
+    name: "Walking Subject & Pole",
+    desc: "Approaching walker passes behind a close streetlamp pole",
+    defaultLight: 11.0,
+  },
+  {
+    idx: 5,
+    short: "Pan & Reframe",
+    name: "Camera Pan & Reframe",
+    desc: "Handheld reframe followed by a sudden camera whip-pan",
+    defaultLight: 11.5,
+  },
+  {
+    idx: 6,
+    short: "Dim Bar",
+    name: "Dim Bar & Night Street",
+    desc: "Candlelit portrait with bright bistro sign and hand tremor",
+    defaultLight: -1.5,
+  },
+  {
+    idx: 7,
+    short: "Blinds & Wall",
+    name: "Blinds, Stripes & Blank Wall",
+    desc: "Horizontal blinds, repeating vertical slats, or smooth wall",
+    defaultLight: 9.5,
+  },
+];
+
+const PRESET_SHORT = [
+  "Stock",
+  "Contrast Only",
   "Hybrid Phase",
-  "Stock + Subject/Obstacle Mask",
-  "Upgraded Focus Loop Only",
-  "Full 4-Stage Whole-System",
-  "Full 4-Stage + Sensor-Shift",
-  "Perfect-Mask Ceiling",
+  "Stock + Mask",
+  "Focus Loop",
+  "Whole-System",
+  "Whole-System + Shift",
+  "Ideal Mask",
+  "Custom",
 ];
 
-// Preset toggle configurations kept in sync with `AfSystemConfig::for_preset` in `sim/wasm`.
 const PRESET_TOGGLES = [
-  { track: false, grid: 0, phase: true, cross: false, contrast: true, dark: false, stripe: false, shift: 0 },
-  { track: false, grid: 0, phase: false, cross: false, contrast: true, dark: false, stripe: false, shift: 0 },
-  { track: false, grid: 0, phase: true, cross: false, contrast: true, dark: false, stripe: false, shift: 0 },
-  { track: true, grid: 0, phase: true, cross: false, contrast: true, dark: false, stripe: false, shift: 0 },
-  { track: false, grid: 0, phase: true, cross: false, contrast: true, dark: true, stripe: true, shift: 0 },
-  { track: true, grid: 0, phase: true, cross: true, contrast: true, dark: true, stripe: true, shift: 0 },
-  { track: true, grid: 0, phase: true, cross: true, contrast: true, dark: true, stripe: true, shift: 3 },
-  { track: true, grid: 0, phase: true, cross: true, contrast: true, dark: true, stripe: true, shift: 0 },
+  // [tracking, maskGrid, phase, cross, dfd, dark, stripe, shift] — exact parity w/ AfSystemConfig::for_preset
+  [false, 16, true, false, true, false, false, 0],
+  [false, 16, false, false, true, false, false, 0],
+  [false, 16, true, false, true, false, false, 0],
+  [true, 16, true, false, true, false, false, 0],
+  [false, 16, true, false, true, true, true, 0],
+  [true, 16, true, true, true, true, true, 0],
+  [true, 16, true, true, true, true, true, 3],
+  [true, 16, true, true, true, true, true, 0],
 ];
 
-const SCENE_SHORT = [
-  "Street portrait",
-  "Macro to street",
-  "Outer corner",
-  "Foreground obstacles",
-  "Walking + pole",
-  "Reframe + whip-pan",
-  "Dim bar & night",
-  "Blinds / stripes / wall",
-];
+const OVERLAY_KEYS = ["off", "mask", "tracker", "phase", "peaking", "curve"];
 
-const BADGE_INFO = [
-  { label: "Idle · 0 mW", state: "idle" },
-  { label: "Focusing…", state: "focusing" },
-  { label: "Sharp lock", state: "locked" },
-  { label: "False green", state: "false" },
-  { label: "No lock (honest)", state: "honest" },
-  { label: "Snap distance", state: "snap" },
-  { label: "Coasting", state: "snap" },
-];
-
-const WAKE_LABELS = [
-  "Zero-idle (0 mW)",
-  "Macro park wait",
-  "Parked from macro",
-  "Motion hold",
-  "Active (S1)",
-  "Raise watch",
-  "Raise ready",
-  "Raise pre-focused",
-  "Continuous track",
-];
-const FUSION_LABELS = [
-  "Masked phase",
-  "Multi-peak check",
-  "Borrowed phase",
-  "Contrast peak",
-  "2-frame blur",
-  "Reframe memory",
-  "Subject-size jump",
-  "Low signal",
-];
-const AFC_LABELS = ["Single-shot", "Holding lock", "Following", "Coasting", "Re-acquiring"];
-const TARGET_LABELS = ["Zone", "Left eye", "Right eye", "Face", "Head", "Person", "Tapped point"];
-const TRACK_STATE_LABELS = ["Searching", "Tracking", "Coasting", "Reframed", "Lost"];
-const SHIFT_SHORT = ["Off", "Lateral X/Y", "Micro-step ±20 µm", "Fine focus ±160 µm"];
-const SHIFT_EXPLAIN = [
-  "Moves only the lens focus group. Zero sensor-shift coil power.",
-  "Uses X/Y voice-coil sensor shift to steady low-light frames and nudge half a pixel across horizontal-only blinds and stripe aliasing.",
-  "Steps the sensor ±20 µm along the lens axis across two frames to read instant, backlash-free focus direction in phase-blind corners and 0%-phase cameras.",
-  "Drives the sensor ±160 µm along the lens axis for fast fine focus and micro-tracking while handing large macro/street jumps to the main lens motor (honest coil mJ billed).",
-];
-const PHASE_KIND_LABEL = {
-  contrast_only: "0% phase (contrast only)",
-  masked_1d: "phase",
-  dual_pixel: "dual-pixel phase",
-  quad_pd: "quad-phase",
+const OVERLAY_META = {
+  off: { short: "Off", legend: "" },
+  mask: {
+    short: "Mask",
+    legend: "Green = kept subject · Coral stripes = ignored foreground obstacle",
+  },
+  tracker: {
+    short: "Tracker",
+    legend: "Eye, face, and body priority frames with tracked identity and motion",
+  },
+  phase: {
+    short: "Phase & Shift",
+    legend: "Dashed frame = phase zone · Gold arc = borrowed depth · Bar = sensor shift",
+  },
+  peaking: {
+    short: "Peaking",
+    legend: "Bright cyan highlights trace edges currently in sharp optical focus",
+  },
+  curve: {
+    short: "Curve",
+    legend: "Focus confidence from close-up to infinity (line = current focus)",
+  },
 };
-const SHOOT_SHORT = ["Single-shot", "Continuous", "Full-press snap"];
-const BAT_SHORT = ["Zero-idle", "Raise-to-shoot", "Pre-track", "Always-on"];
 
-const $ = (id) => document.getElementById(id);
+const MODE_NAMES = ["Single", "Continuous", "Snap"];
 
+const TARGET_NAMES = [
+  "Focus area",
+  "Left eye",
+  "Right eye",
+  "Face",
+  "Head",
+  "Person",
+  "Tapped point",
+];
+
+const SOURCE_NAMES = [
+  "subject-masked phase",
+  "repeating-pattern probe",
+  "borrowed body phase",
+  "masked contrast peak",
+  "masked defocus step",
+  "reframe distance memory",
+  "subject size estimate",
+  "no clear signal",
+];
+
+const SHIFT_PROV_NAMES = [
+  "Off",
+  "Built-in shift",
+  "Experimental shift",
+  "Simulated stage",
+  "Disabled",
+];
+
+const SHIFT_MODE_NAMES = [
+  "Off (motor only)",
+  "Lateral shake cancel",
+  "Micro-dither (±20 µm)",
+  "3-axis vernier (±160 µm)",
+];
+
+// Exact 1:1 plain-English labels for all 15 `WakeRestDecision` variants (`0..=14`).
+const WAKE_NAMES = [
+  "Zero-idle sleep",
+  "Quiet park wait",
+  "Parked at home",
+  "Park paused (motion)",
+  "Active half-press",
+  "Detecting camera lift",
+  "Lift pre-focus ready",
+  "Lift pre-focus set",
+  "Lift window slept",
+  "Pan sleep",
+  "Standby ready",
+  "Standby focus trim",
+  "Holding (tiny change)",
+  "Holding (power cap)",
+  "Holding (no signal)",
+];
+
+const LAYER_NAMES = [
+  "subject",
+  "distant background",
+  "glasses",
+  "chain fence",
+  "branches",
+  "window glare",
+  "passing pole",
+  "midground café",
+  "foreground table",
+];
+
+// ---- Application state ----
 const state = {
   wasm: null,
   mem: null,
-  ready: false,
   cameras: [],
   cameraIdx: 0,
   sceneIdx: 0,
   patternIdx: 0,
   obstacleBits: 0,
   presetA: 0,
-  presetB: 5,
-  bCustom: false,
-  shootingMode: 0,
-  batteryMode: 0,
-  apertureF: 2.8,
-  apertureCustom: false,
-  phaseAreaPct: 64,
-  phaseCustom: false,
-  motorScale: 1.0,
-  shiftCap: 0,
-  evOverride: null,
+  presetB: 6,
+  modeIdx: 0,
+  batteryIdx: 0,
+  apertureOverride: null,
+  lightOverride: null,
+  hwPhasePct: null,
+  hwMotorScale: 1.0,
+  hwShiftCap: 0,
+  overlay: "off",
+  viewMode: window.innerWidth > 1024 ? "dual" : "split",
+  userPickedView: false,
+  singleSide: "b",
+  splitRatio: 0.5,
+  playing: true,
   slowMo: false,
-  paused: false,
-  tool: "tap",
-  paneMode: "both",
   theme: "light",
+  openPopover: null,
+  drawerOpen: false,
+  activeTab: "compare",
+  loupeOpen: false,
+  panX: 0,
+  panY: 0,
+  tapPulseMs: -1e9,
+  lastTapTime: 0,
+  lastTapClient: [0, 0],
+  shutterHolding: false,
+  shutterDownMs: 0,
+  spaceHeld: false,
+  batchRunning: false,
+  batchAllScenes: false,
+  batchTotal: 100,
+  batchDone: 0,
+  batchSeed: DEFAULT_SEED_LO,
+  customMediaKind: null,
+  customSourceCanvas: null,
+  webcamStream: null,
+  prevRafMs: 0,
+  simAccumMs: 0,
+  frameCount: 0,
+  timeline: [],
+  toastTimer: 0,
   personHeadLoaded: false,
   maskHeadLoaded: false,
-  overlays: {
-    phase: true,
-    mask: true,
-    tracker: true,
-    shift: true,
-    peaking: false,
-    curve: true,
-  },
-  // Custom local photo or live webcam source (never uploaded anywhere).
-  customImage: null,
-  webcamStream: null,
-  webcamVideo: null,
-  webcamFeedCanvas: null,
-  webcamFeedCtx: null,
-  lastWebcamUploadMs: 0,
-  // Frame timing & timeline ring buffer.
-  lastRafMs: 0,
-  fpsEma: 60,
-  frameCounter: 0,
-  history: [],
-  maxHistory: 240,
-  curveA: [],
-  curveB: [],
-  lastData: null,
-  // Offscreen compositing planes for continuous per-layer optical DoF blur.
-  layerCanvas: null,
-  layerCtx: null,
-  grainCanvas: null,
-  grainCtx: null,
-  supportsFilterBlur: false,
-  smallBlurCanvas: null,
-  smallBlurCtx: null,
-  // Active drag state.
-  dragging: false,
-  dragStart: null,
-  panOrigin: [0, 0],
-  tapMarker: null,
-  lastBatchSeed: 20261227,
+  reducedMotion: window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false,
 };
 
-// =============================================================================
-// Initialization & WASM bridge
-// =============================================================================
+// ---- Reusable offscreen rendering buffers (zero per-frame DOM allocations) ----
+const sceneBufA = document.createElement("canvas");
+const sceneBufB = document.createElement("canvas");
+const layerBuf = document.createElement("canvas");
+const peakBuf = document.createElement("canvas");
+peakBuf.width = 240;
+peakBuf.height = 180;
+const peakOut = document.createElement("canvas");
+peakOut.width = 240;
+peakOut.height = 180;
+const peakCtx = peakBuf.getContext("2d", { willReadFrequently: true });
+const peakOutCtx = peakOut.getContext("2d");
+const peakImg = peakOutCtx.createImageData(240, 180);
+const resampleBuf = document.createElement("canvas");
+resampleBuf.width = LV_W;
+resampleBuf.height = LV_H;
+const resampleCtx = resampleBuf.getContext("2d", { willReadFrequently: true });
 
-function initOffscreenBuffers() {
-  state.layerCanvas = document.createElement("canvas");
-  state.layerCanvas.width = BASE_VF_W;
-  state.layerCanvas.height = BASE_VF_H;
-  state.layerCtx = state.layerCanvas.getContext("2d");
-
-  state.smallBlurCanvas = document.createElement("canvas");
-  state.smallBlurCanvas.width = 160;
-  state.smallBlurCanvas.height = 120;
-  state.smallBlurCtx = state.smallBlurCanvas.getContext("2d");
-
-  state.grainCanvas = document.createElement("canvas");
-  state.grainCanvas.width = 160;
-  state.grainCanvas.height = 120;
-  state.grainCtx = state.grainCanvas.getContext("2d");
-
-  state.webcamFeedCanvas = document.createElement("canvas");
-  state.webcamFeedCanvas.width = LV_W;
-  state.webcamFeedCanvas.height = LV_H;
-  state.webcamFeedCtx = state.webcamFeedCanvas.getContext("2d", { willReadFrequently: true });
-
-  // Feature-detect Canvas 2D `filter` blur support.
-  const probe = document.createElement("canvas").getContext("2d");
-  if (probe && "filter" in probe) {
-    probe.filter = "blur(2px)";
-    state.supportsFilterBlur = probe.filter === "blur(2px)";
+// Pre-baked organic monochrome sensor grain tile (128x128) for smooth low-light rendering.
+const grainTile = document.createElement("canvas");
+grainTile.width = 128;
+grainTile.height = 128;
+(function buildGrainTile() {
+  const gctx = grainTile.getContext("2d");
+  const img = gctx.createImageData(128, 128);
+  let s = 1374772973;
+  for (let i = 0; i < img.data.length; i += 4) {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    const v = (s >>> 24) & 255;
+    const delta = Math.abs(v - 128);
+    const hi = v > 128 ? 255 : 0;
+    img.data[i] = hi;
+    img.data[i + 1] = hi;
+    img.data[i + 2] = hi;
+    img.data[i + 3] = Math.min(255, Math.round(delta * 1.65));
   }
+  gctx.putImageData(img, 0, 0);
+})();
+
+const $ = (id) => document.getElementById(id);
+
+const dom = {
+  shell: $("app-shell"),
+  btnCamera: $("btn-camera"),
+  lblCamera: $("lbl-camera"),
+  btnScene: $("btn-scene"),
+  lblScene: $("lbl-scene"),
+  btnLab: $("btn-lab"),
+  btnExposure: $("btn-exposure"),
+  lblExposure: $("lbl-exposure"),
+  btnAuto: $("btn-auto"),
+  btnShutter: $("btn-shutter"),
+  btnOverlay: $("btn-overlay"),
+  lblOverlay: $("lbl-overlay"),
+  dualGrid: $("dual-grid"),
+  singleWrap: $("single-wrap"),
+  vfA: $("vf-a"),
+  vfB: $("vf-b"),
+  vfSplit: $("vf-split"),
+  legend: $("overlay-legend"),
+  flash: $("shutter-flash"),
+  toast: $("status-toast"),
+  scrim: $("scrim"),
+  popCamera: $("pop-camera"),
+  popScene: $("pop-scene"),
+  popExposure: $("pop-exposure"),
+  popOverlay: $("pop-overlay"),
+  camList: $("cam-list"),
+  hwPhase: $("hw-phase"),
+  valHwPhase: $("val-hw-phase"),
+  hwMotor: $("hw-motor"),
+  valHwMotor: $("val-hw-motor"),
+  hwShiftCap: $("hw-shift-cap"),
+  btnHwReset: $("btn-hw-reset"),
+  sceneList: $("scene-list"),
+  patternBlock: $("pattern-block"),
+  chipObsPole: $("chip-obs-pole"),
+  btnWhipPan: $("btn-whip-pan"),
+  btnSceneReset: $("btn-scene-reset"),
+  inputPhoto: $("input-photo"),
+  btnWebcam: $("btn-webcam"),
+  btnClearMedia: $("btn-clear-media"),
+  mediaStatus: $("media-status"),
+  dialAperture: $("dial-aperture"),
+  valAperture: $("val-aperture"),
+  apertureStops: $("aperture-stops"),
+  dialLight: $("dial-light"),
+  valLight: $("val-light"),
+  btnLightDefault: $("btn-light-default"),
+  drawer: $("lab-drawer"),
+  btnLabClose: $("btn-lab-close"),
+  singleSideRow: $("single-side-row"),
+  selPresetA: $("sel-preset-a"),
+  selPresetB: $("sel-preset-b"),
+  btnPlay: $("btn-play"),
+  btnSlowmo: $("btn-slowmo"),
+  btnResetAll: $("btn-reset-all"),
+  selMaskGrid: $("sel-mask-grid"),
+  selShiftMode: $("sel-shift-mode"),
+  lblShiftProv: $("lbl-shift-prov"),
+  selBattery: $("sel-battery"),
+  whyA: $("why-a"),
+  whyB: $("why-b"),
+  st1: $("st-1"),
+  st2: $("st-2"),
+  st3: $("st-3"),
+  st4: $("st-4"),
+  dofCanvas: $("dof-canvas"),
+  timelineCanvas: $("timeline-canvas"),
+  inspectTbody: $("inspect-tbody"),
+  btnBatchRun: $("btn-batch-run"),
+  btnBatchCancel: $("btn-batch-cancel"),
+  batchProgressWrap: $("batch-progress-wrap"),
+  batchProgress: $("batch-progress"),
+  batchProgressText: $("batch-progress-text"),
+  batchResults: $("batch-results"),
+  batchSummary: $("batch-summary"),
+  batchTbody: $("batch-tbody"),
+  weightsStatus: $("weights-status"),
+  inputPersonW: $("input-person-w"),
+  inputMaskW: $("input-mask-w"),
+  engineStatus: $("engine-status"),
+  loupeModal: $("loupe-modal"),
+  btnLoupeClose: $("btn-loupe-close"),
+  btnLoupeDone: $("btn-loupe-done"),
+  loupeSub: $("loupe-subtitle"),
+  loupeA: $("loupe-a"),
+  loupeB: $("loupe-b"),
+  loupeCapA: $("loupe-cap-a"),
+  loupeCapB: $("loupe-cap-b"),
+  webcamVideo: $("webcam-video"),
+};
+
+// ---- Engine views & JSON reader ----
+function telemView() {
+  const ptr = state.wasm.lab_telem_ptr();
+  const len = state.wasm.lab_telem_len();
+  return new Float32Array(state.mem.buffer, ptr, len);
 }
 
-async function instantiateLabWasm() {
-  const url = new URL("./gr_af_lab_wasm.wasm", import.meta.url);
-  const resp = await fetch(url);
-  if (!resp.ok) {
-    throw new Error(`Engine download failed (HTTP ${resp.status})`);
-  }
-  let instance;
-  if (
-    WebAssembly.instantiateStreaming &&
-    (resp.headers.get("content-type") || "").includes("application/wasm")
-  ) {
-    ({ instance } = await WebAssembly.instantiateStreaming(resp, {}));
-  } else {
-    const buf = await resp.arrayBuffer();
-    ({ instance } = await WebAssembly.instantiate(buf, {}));
-  }
-  state.wasm = instance.exports;
-  state.mem = instance.exports.memory;
-  state.wasm.lab_init(20261227, 7);
+function maskView() {
+  const ptr = state.wasm.lab_mask_ptr();
+  const len = state.wasm.lab_mask_len();
+  return new Uint8Array(state.mem.buffer, ptr, len);
 }
 
-async function tryLoadNeuralWeights() {
-  try {
-    const resp = await fetch(new URL("./person_head_nano_v1.q7", import.meta.url));
-    if (!resp.ok) return;
-    const bytes = new Uint8Array(await resp.arrayBuffer());
-    const cap = state.wasm.lab_upload_cap();
-    if (bytes.byteLength === 0 || bytes.byteLength > cap) return;
-    const ptr = state.wasm.lab_upload_ptr();
-    new Uint8Array(state.mem.buffer, ptr, bytes.byteLength).set(bytes);
-    state.personHeadLoaded = state.wasm.lab_load_person_head(bytes.byteLength) === 1;
-  } catch {
-    // Optional weight blob; classical tracker continues cleanly offline.
-  }
-}
-
-function readJsonFromWasm(byteLen) {
+function readJson(byteLen) {
   const ptr = state.wasm.lab_json_ptr();
-  const len = byteLen ?? state.wasm.lab_json_len();
-  const slice = new Uint8Array(state.mem.buffer, ptr, len);
-  return JSON.parse(new TextDecoder().decode(slice));
+  const bytes = new Uint8Array(state.mem.buffer, ptr, byteLen);
+  return JSON.parse(new TextDecoder().decode(bytes));
 }
 
-function loadCatalog() {
-  const len = state.wasm.lab_build_catalog();
-  const cat = readJsonFromWasm(len);
-  state.cameras = cat.cameras || [];
-  state.personHeadLoaded = Boolean(cat.personHeadLoaded);
-  state.maskHeadLoaded = Boolean(cat.maskHeadLoaded);
-
-  const sel = $("select-camera");
-  sel.textContent = "";
-  for (const cam of state.cameras) {
-    const opt = document.createElement("option");
-    opt.value = String(cam.index);
-    opt.textContent = cam.name;
-    sel.appendChild(opt);
-  }
-  sel.value = "0";
-  syncCameraControlsFromProfile(0);
-  updateModelStatusText();
+function readCurve(side) {
+  const n = state.wasm.lab_curve_copy(side);
+  if (!n) return [];
+  return readJson(n);
 }
 
-function updateModelStatusText() {
-  const el = $("model-status");
-  const det = state.personHeadLoaded
-    ? "PersonHead-Nano INT8 neural detector loaded (114 KB .q7)"
-    : "Built-in skin/face/edge detector active";
-  const gridText = ["16×16 (256-tile)", "8×8 (64-tile)", "4×4 (16-tile)"][
-    Number($("select-mask-grid").value) || 0
-  ];
-  el.textContent = `${gridText} subject/obstacle mask tracker · ${det} · 4-stage optical + sensor-shift engine (100% local).`;
+function uploadBytes(u8) {
+  const cap = state.wasm.lab_upload_cap();
+  if (u8.byteLength > cap) return false;
+  const ptr = state.wasm.lab_upload_ptr();
+  new Uint8Array(state.mem.buffer, ptr, u8.byteLength).set(u8);
+  return true;
 }
 
-function syncCameraControlsFromProfile(idx) {
-  const cam = state.cameras[idx];
-  if (!cam) return;
-  state.cameraIdx = idx;
-  state.apertureF = cam.minF;
-  state.apertureCustom = false;
-  state.phaseAreaPct = Math.round(cam.phaseAreaPct);
-  state.phaseCustom = false;
-  state.motorScale = 1.0;
-  state.shiftCap = 0;
-
-  const apSlider = $("slider-aperture");
-  apSlider.value = String(cam.minF.toFixed(1));
-  $("out-aperture").textContent = `f/${cam.minF.toFixed(1)}`;
-
-  $("slider-phase-area").value = String(state.phaseAreaPct);
-  $("out-phase-area").textContent = `${state.phaseAreaPct}%`;
-  $("slider-motor-speed").value = "1";
-  $("out-motor-speed").textContent = "1.00×";
-  $("select-shift-cap").value = "0";
-
-  updateCameraSpecNote();
-  updateHardwareBadge();
-  updateShiftNotes();
-}
-
-function updateCameraSpecNote() {
-  const cam = state.cameras[state.cameraIdx];
-  if (!cam) return;
-  const pdPct = state.phaseCustom ? state.phaseAreaPct : Math.round(cam.phaseAreaPct);
-  const pdTxt =
-    pdPct <= 0
-      ? "0% phase"
-      : `${pdPct}% ${PHASE_KIND_LABEL[cam.phaseKind] || "phase"}`;
-  const ibisTxt = cam.hasIbis ? "IBIS" : "no IBIS";
-  $("camera-spec-note").textContent = `${fmtFocal(cam.focalMm)} · f/${state.apertureF.toFixed(1)} · ${pdTxt} · ${ibisTxt}`;
-  $("battery-pack-note").textContent = `${cam.batteryName} · ${Math.round(cam.ratedShots)} rated`;
-}
-
-function updateHardwareBadge() {
-  const cam = state.cameras[state.cameraIdx];
-  const parts = [];
-  if (cam && state.apertureCustom && Math.abs(state.apertureF - cam.minF) > 0.05) {
-    parts.push(`f/${state.apertureF.toFixed(1)}`);
-  }
-  if (state.phaseCustom) parts.push(`${state.phaseAreaPct}% phase`);
-  if (Math.abs(state.motorScale - 1.0) > 0.02) parts.push(`${state.motorScale.toFixed(2)}× motor`);
-  if (state.shiftCap !== 0) {
-    parts.push(["auto", "X/Y IBIS", "what-if X/Y/Z", "shift off"][state.shiftCap]);
-  }
-  $("hw-override-badge").textContent = parts.length ? parts.join(" · ") : "Camera defaults";
-}
-
-function pushHardwareToWasm() {
-  if (!state.wasm) return;
-  state.wasm.lab_set_hardware(
-    state.apertureCustom ? state.apertureF : -1,
-    state.phaseCustom ? state.phaseAreaPct : -1,
-    state.motorScale,
-    state.shiftCap,
+function currentCam() {
+  return (
+    state.cameras[state.cameraIdx] || {
+      index: 0,
+      id: "ricoh_gr4",
+      vendor: "Ricoh",
+      name: "Ricoh GR IV",
+      lensName: "GR Lens 18.3mm f/2.8",
+      sensorFormat: "Crop sensor",
+      focalMm: 18.3,
+      equiv35Mm: 28,
+      minF: 2.8,
+      maxF: 16,
+      phaseAreaPct: 64,
+      phaseKind: "masked_1d",
+      hasIbis: true,
+      ibisMaxUm: 650,
+      ratedShots: 250,
+    }
   );
-  updateCameraSpecNote();
-  updateHardwareBadge();
-  updateShiftNotes();
-  sampleAndRender(true);
 }
 
-function updateShiftNotes() {
-  const mode = Number($("select-sensor-shift").value) || 0;
-  const cam = state.cameras[state.cameraIdx];
-  const hasIbis = cam ? cam.hasIbis : true;
-  $("shift-explain").textContent = SHIFT_EXPLAIN[mode] || SHIFT_EXPLAIN[0];
-  let note = "Lens only · 0 mJ coil";
-  if (state.shiftCap === 3 && mode > 0) {
-    note = "Locked off by hardware setting";
-  } else if (mode === 1) {
-    note = hasIbis || state.shiftCap === 1 ? "Built-in X/Y stabilizer" : "What-if hardware (no IBIS on body)";
-  } else if (mode === 2) {
-    note = hasIbis ? "±20 µm Z-step · experimental" : "±20 µm Z-step · what-if hardware";
-  } else if (mode === 3) {
-    note = hasIbis ? "±160 µm Z-trim · experimental" : "±160 µm Z-trim · what-if hardware";
+// ---- Plain-English formatters (zero sentinels, zero acronyms) ----
+function fmtDist(m) {
+  if (!Number.isFinite(m) || m <= 0) return "—";
+  if (m >= 35) return "∞";
+  if (m >= 10) return `${m.toFixed(1)} m`;
+  return `${m.toFixed(2)} m`;
+}
+
+function fmtF(f) {
+  if (!Number.isFinite(f) || f <= 0) return "f/2.8";
+  return f >= 10 ? `f/${Math.round(f)}` : `f/${f.toFixed(1)}`;
+}
+
+function fmtMs(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return "—";
+  return `${Math.round(ms)} ms`;
+}
+
+function fmtPct(p) {
+  if (!Number.isFinite(p) || p < 0) return "—";
+  return `${Math.round(Math.max(0, Math.min(100, p)))}%`;
+}
+
+function lightWord(ev) {
+  if (ev <= -2.6) return "Night";
+  if (ev <= 0.5) return "Dim bar";
+  if (ev <= 3.5) return "Dusk";
+  if (ev <= 7.0) return "Indoor";
+  if (ev <= 10.5) return "Overcast";
+  if (ev <= 13.6) return "Daylight";
+  return "Bright sun";
+}
+
+function fmtSignedLight(ev) {
+  const s = ev >= 0 ? `+${ev.toFixed(1)}` : ev.toFixed(1);
+  return `${lightWord(ev)} (${s})`;
+}
+
+function displayCameraName(name) {
+  return String(name || "")
+    .replace(/\bCDAF\b/g, "Contrast")
+    .replace(/\bAPS-C\b/g, "Crop")
+    .replace(/\bFF\b/g, "Full-Frame")
+    .replace(/\s+OIS\s+PZ\b/g, "")
+    .replace(/\s+R\s+WR\b/g, "")
+    .trim();
+}
+
+function displaySensorFormat(fmt) {
+  if (fmt === "APS-C") return "Crop sensor";
+  if (fmt === "Full-Frame") return "Full-frame";
+  if (fmt === "Micro Four Thirds") return "Four Thirds";
+  return fmt || "Sensor";
+}
+
+function shortCameraTitle(cam) {
+  const clean = displayCameraName(cam.name)
+    .replace(/^Reference\s+/i, "Ref ")
+    .replace(/\s+Full-Frame\b/i, "")
+    .replace(/\s*\([^)]*\)/g, "")
+    .replace(/\s+\+\s+.*$/, "")
+    .replace(/\s+Compact\s+Contrast$/i, " Contrast")
+    .replace(/\s+Dual-Pixel$/i, "")
+    .trim();
+  return `${clean} · ${Math.round(cam.equiv35Mm)}mm`;
+}
+
+function phaseDescription(cam) {
+  if (cam.phaseKind === "contrast_only" || cam.phaseAreaPct < 0.5) {
+    return "Contrast focus only";
   }
-  $("shift-spec-note").textContent = note;
-}
-
-// =============================================================================
-// Telemetry decoding
-// =============================================================================
-
-function readTelemetry() {
-  const tPtr = state.wasm.lab_telem_ptr();
-  const tLen = state.wasm.lab_telem_len();
-  const f = new Float32Array(state.mem.buffer, tPtr, tLen);
-  const mPtr = state.wasm.lab_mask_ptr();
-  const m = new Uint8Array(state.mem.buffer, mPtr, 1024);
-
-  const flags = Math.round(f[39]);
-  const global = {
-    timeMs: f[0],
-    apertureF: f[1],
-    ev: f[2],
-    phaseAreaPct: f[3],
-    pdafRect: [f[4], f[5], f[6], f[7]],
-    subjectM: f[8],
-    subjectZUm: f[9],
-    shoulderM: f[10],
-    midM: f[11],
-    bgM: f[12],
-    fenceM: f[13],
-    branchM: f[14],
-    glassesM: f[15],
-    glareM: f[16],
-    poleM: f[17],
-    subjectXy: [f[18], f[19]],
-    faceBox: [f[20], f[21], f[22], f[23]],
-    torsoBox: [f[24], f[25], f[26], f[27]],
-    poleX: f[28],
-    poleHalfW: f[29],
-    obstacleBits: Math.round(f[30]),
-    gyro: [f[31], f[32]],
-    panXy: [f[33], f[34]],
-    critHalfUm: f[35],
-    stdHalfUm: f[36],
-    ratedShots: f[37],
-    maxStrokeUm: Math.max(200, f[38]),
-    hasIbis: (flags & 1) !== 0,
-    hasPersonHead: (flags & 2) !== 0,
-    hasMaskHead: (flags & 4) !== 0,
-    whipPan: (flags & 8) !== 0,
-    unfocusable: (flags & 16) !== 0,
-  };
-
-  const a = decodeSys(f, GLOBAL_LEN, m.subarray(0, 256), m.subarray(256, 512));
-  const b = decodeSys(f, GLOBAL_LEN + SYS_LEN, m.subarray(512, 768), m.subarray(768, 1024));
-  return { g: global, a, b };
-}
-
-function decodeSys(f, o, subjMask, obsMask) {
-  const sflags = Math.round(f[o + 84]);
-  const anchors = [];
-  const ac = Math.min(2, Math.max(0, Math.round(f[o + 61])));
-  for (let i = 0; i < ac; i++) {
-    anchors.push({ x: f[o + 62 + i * 3], y: f[o + 63 + i * 3], conf: f[o + 64 + i * 3] });
+  if (cam.phaseKind === "dual_pixel") {
+    return `${Math.round(cam.phaseAreaPct)}% full-sensor phase`;
   }
-  const peaks = [];
-  for (let i = 0; i < 3; i++) {
-    const score = f[o + 87 + i * 3];
-    const role = Math.round(f[o + 88 + i * 3]);
-    if (role > 0 && score > 0.02) {
-      peaks.push({ zUm: f[o + 86 + i * 3], score, role });
+  if (cam.phaseKind === "quad_pd") {
+    return `${Math.round(cam.phaseAreaPct)}% cross-direction phase`;
+  }
+  return `${Math.round(cam.phaseAreaPct)}% phase zone`;
+}
+
+// ---- Exact lighting curve parity with sim/wasm/src/scene.rs ----
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function evToneGain(ev) {
+  const x = clamp((ev + 4.0) / 19.0, 0, 1);
+  return clamp(0.11 + 0.99 * Math.pow(x, 0.82), 0.11, 1.1);
+}
+
+function evNightBlend(ev) {
+  const t = clamp((4.5 - ev) / 7.5, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+function toneRgb(r, g, b, gain, night) {
+  const amb = clamp(1 - 0.32 * night, 0.62, 1);
+  const rn = clamp(1 - 0.22 * night, 0.7, 1) * amb;
+  const gn = clamp(1 - 0.1 * night, 0.82, 1) * amb;
+  const bn = clamp(1 + 0.18 * night, 1, 1.22) * amb;
+  return [
+    clamp(Math.round(r * gain * rn), 0, 255),
+    clamp(Math.round(g * gain * gn), 0, 255),
+    clamp(Math.round(b * gain * bn), 0, 255),
+  ];
+}
+
+function rgbCss(rgb, a = 1) {
+  return a >= 0.999
+    ? `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`
+    : `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a.toFixed(3)})`;
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * clamp(t, 0, 1);
+}
+
+// ---- Exact world plane rectangles matching sim/wasm/src/scene.rs ----
+function foregroundRect(kind, panX, panY, custom) {
+  if (custom || kind === 7) return null;
+  const px = panX * 1.15;
+  const py = panY * 1.15;
+  const b = kind === 1 ? [0.05, 0.72, 0.28, 0.99] : [0.04, 0.78, 0.25, 0.99];
+  return [b[0] + px, b[1] + py, b[2] + px, b[3] + py];
+}
+
+function midgroundRect(kind, panX, panY, custom) {
+  if (custom || kind === 7) return null;
+  const px = panX * 0.88;
+  const py = panY * 0.88;
+  const b =
+    kind === 2
+      ? [0.1, 0.42, 0.38, 0.84]
+      : kind === 6
+        ? [0.06, 0.44, 0.32, 0.86]
+        : [0.7, 0.4, 0.97, 0.84];
+  return [b[0] + px, b[1] + py, b[2] + px, b[3] + py];
+}
+
+function neonRect(kind, panX, panY, custom) {
+  if (custom || kind !== 6) return null;
+  const px = panX * 0.8;
+  const py = panY * 0.8;
+  return [0.68 + px, 0.16 + py, 0.86 + px, 0.3 + py];
+}
+
+// ---- Isotropic 4:3 viewfinder framing & per-plane optical blur helper ----
+const SCENE_ASPECT = 4 / 3;
+let activeSceneXf = null;
+
+function stageTransform(viewW, viewH, kind = 0) {
+  const vw = Math.max(1, viewW);
+  const vh = Math.max(1, viewH);
+  // Uniform isotropic 4:3 cover scale: zero aspect-ratio distortion on desktop dual/split,
+  // tablet, and portrait phone while filling 100% of the live viewfinder canvas.
+  const scale = Math.max(vw / SCENE_ASPECT, vh);
+  const sw = scale * SCENE_ASPECT;
+  const sh = scale;
+  const focusX = kind === 2 ? 0.68 : 0.5;
+  const focusY = kind === 2 ? 0.36 : 0.44;
+  const ox = clamp(vw * 0.5 - focusX * sw, vw - sw, 0);
+  const oy = clamp(vh * 0.5 - focusY * sh, vh - sh, 0);
+  return { vw, vh, sw, sh, ox, oy };
+}
+
+function cssFontPx(cssPx, dpr) {
+  // Guarantees every drawn canvas label renders at >= 12.0 CSS px on every DPR (1x, 1.5x, 2x, 3x).
+  const effDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return Math.max(12, Math.ceil(Math.max(12, cssPx) * effDpr));
+}
+
+function ensureSize(canvas, w, h) {
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+}
+
+function drawBlurredPlane(targetCtx, w, h, blurPx, drawFn) {
+  const xf = activeSceneXf || { vw: w, vh: h, sw: w, sh: h, ox: 0, oy: 0 };
+  const scale = xf.sw / 640;
+  const r = clamp((Number.isFinite(blurPx) ? blurPx : 0) * scale, 0, 26 * scale);
+  if (r < 0.35) {
+    targetCtx.save();
+    targetCtx.setTransform(1, 0, 0, 1, xf.ox, xf.oy);
+    targetCtx.filter = "none";
+    drawFn(targetCtx);
+    targetCtx.restore();
+    return;
+  }
+  const pad = Math.min(40, Math.ceil(r * 1.6));
+  const bw = Math.round(xf.vw) + pad * 2;
+  const bh = Math.round(xf.vh) + pad * 2;
+  ensureSize(layerBuf, bw, bh);
+  const lctx = layerBuf.getContext("2d");
+  lctx.setTransform(1, 0, 0, 1, 0, 0);
+  lctx.clearRect(0, 0, bw, bh);
+  lctx.setTransform(1, 0, 0, 1, xf.ox + pad, xf.oy + pad);
+  drawFn(lctx);
+  targetCtx.save();
+  targetCtx.setTransform(1, 0, 0, 1, 0, 0);
+  targetCtx.filter = `blur(${r.toFixed(2)}px)`;
+  targetCtx.drawImage(layerBuf, -pad, -pad);
+  targetCtx.restore();
+}
+
+// ---- Editorial viewfinder scene renderer (exact parity w/ sim/wasm/src/scene.rs) ----
+function renderOpticalScene(buf, viewW, viewH, t, sOff) {
+  ensureSize(buf, viewW, viewH);
+  const ctx = buf.getContext("2d");
+  const kind = Math.round(t[40]);
+  const xf = stageTransform(viewW, viewH, kind);
+  const w = xf.sw;
+  const h = xf.sh;
+  activeSceneXf = xf;
+  ctx.setTransform(1, 0, 0, 1, xf.ox, xf.oy);
+
+  const ev = t[2];
+  const gain = evToneGain(ev);
+  const night = evNightBlend(ev);
+  const subjBlur = t[sOff + 6];
+  const shldBlur = t[sOff + 7];
+  const midBlur = t[sOff + 8];
+  const bgBlur = t[sOff + 9];
+  const fenceBlur = t[sOff + 10];
+  const branchBlur = t[sOff + 11];
+  const glassBlur = t[sOff + 12];
+  const glareBlur = t[sOff + 13];
+  const poleBlur = t[sOff + 14];
+  const fgBlur = t[sOff + 104];
+
+  const pattern = Math.round(t[41]);
+  const obsBits = Math.round(t[30]);
+  const flags = Math.round(t[39]);
+  const custom = (flags & 64) !== 0 && state.customSourceCanvas !== null;
+  const panX = t[33];
+  const panY = t[34];
+
+  ctx.fillStyle = rgbCss(toneRgb(82, 92, 104, gain, night));
+  ctx.fillRect(0, 0, w, h);
+
+  if (custom) {
+    drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
+      const src = state.customSourceCanvas;
+      const srcAspect = src.width / Math.max(1, src.height);
+      const dstAspect = w / Math.max(1, h);
+      let dw = w;
+      let dh = h;
+      let dx = 0;
+      let dy = 0;
+      if (srcAspect > dstAspect) {
+        dw = h * srcAspect;
+        dx = 0.5 * (w - dw);
+      } else {
+        dh = w / srcAspect;
+        dy = 0.5 * (h - dh);
+      }
+      const pad = Math.ceil(w * 0.04);
+      c.drawImage(
+        src,
+        dx - pad + panX * w * 0.6,
+        dy - pad + panY * h * 0.6,
+        dw + pad * 2,
+        dh + pad * 2
+      );
+    });
+  } else if (kind === 7) {
+    drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
+      if (pattern === 0) {
+        const slats = 26;
+        const slatH = h / slats;
+        const shiftY = panY * h * 0.85;
+        for (let i = -2; i <= slats + 2; i++) {
+          const y0 = i * slatH + (shiftY % slatH);
+          const g = c.createLinearGradient(0, y0, 0, y0 + slatH);
+          g.addColorStop(0, rgbCss(toneRgb(234, 231, 224, gain, night)));
+          g.addColorStop(0.56, rgbCss(toneRgb(204, 200, 192, gain, night)));
+          g.addColorStop(0.62, rgbCss(toneRgb(62, 66, 74, gain, night)));
+          g.addColorStop(1, rgbCss(toneRgb(82, 86, 94, gain, night)));
+          c.fillStyle = g;
+          c.fillRect(-16, y0, w + 32, slatH + 1);
+        }
+      } else if (pattern === 1) {
+        const bars = 28;
+        const barW = w / bars;
+        const shiftX = panX * w * 0.85;
+        for (let i = -2; i <= bars + 2; i++) {
+          const x0 = i * barW + (shiftX % barW);
+          const g = c.createLinearGradient(x0, 0, x0 + barW, 0);
+          g.addColorStop(0, rgbCss(toneRgb(228, 223, 214, gain, night)));
+          g.addColorStop(0.48, rgbCss(toneRgb(198, 192, 182, gain, night)));
+          g.addColorStop(0.54, rgbCss(toneRgb(50, 54, 62, gain, night)));
+          g.addColorStop(1, rgbCss(toneRgb(74, 78, 86, gain, night)));
+          c.fillStyle = g;
+          c.fillRect(x0, -16, barW + 1, h + 32);
+        }
+      } else {
+        const g = c.createLinearGradient(0, 0, w, h);
+        g.addColorStop(0, rgbCss(toneRgb(176, 174, 169, gain, night)));
+        g.addColorStop(1, rgbCss(toneRgb(171, 169, 164, gain, night)));
+        c.fillStyle = g;
+        c.fillRect(-16, -16, w + 32, h + 32);
+      }
+    });
+  } else {
+    // 1. Distant sky, limestone street facades & cobblestone plane (bgBlur).
+    drawBlurredPlane(ctx, w, h, bgBlur, (c) => {
+      const bpx = panX * 0.8 * w;
+      const bpy = panY * 0.8 * h;
+      const pad = Math.ceil(Math.max(w, h) * 0.06);
+
+      const sky = c.createLinearGradient(0, -pad, 0, h * 0.34 + bpy);
+      const topR = Math.round(lerp(154, 24, night));
+      const topG = Math.round(lerp(184, 30, night));
+      const topB = Math.round(lerp(212, 48, night));
+      const botR = Math.round(lerp(202, 42, night));
+      const botG = Math.round(lerp(216, 48, night));
+      const botB = Math.round(lerp(230, 68, night));
+      sky.addColorStop(0, rgbCss(toneRgb(topR, topG, topB, gain, night * 0.5)));
+      sky.addColorStop(1, rgbCss(toneRgb(botR, botG, botB, gain, night * 0.5)));
+      c.fillStyle = sky;
+      c.fillRect(-pad, -pad, w + pad * 2, h * 0.85 + pad);
+
+      // Distant plaza facade across sky gap (x = 0.34..0.68, y = 0.21..0.82).
+      const cx0 = 0.34 * w + bpx;
+      const cy0 = 0.21 * h + bpy;
+      const cw = 0.34 * w;
+      const ch = 0.62 * h;
+      c.fillStyle = rgbCss(toneRgb(152, 148, 141, gain, night));
+      c.fillRect(cx0, cy0, cw, ch);
+      c.fillStyle = rgbCss(toneRgb(126, 123, 118, gain, night));
+      c.fillRect(cx0, cy0, cw, Math.max(2, h * 0.01));
+      c.fillRect(cx0, cy0 + ch * 0.34, cw, Math.max(1.5, h * 0.006));
+      for (let row = 0; row < 3; row++) {
+        for (let col = 0; col < 4; col++) {
+          const wx = cx0 + (0.09 + col * 0.22) * cw;
+          const wy = cy0 + (0.1 + row * 0.27) * ch;
+          const ww = cw * 0.12;
+          const wh = ch * 0.17;
+          const warmLit = night > 0.35 && (row + col) % 2 === 0;
+          c.fillStyle = warmLit
+            ? rgbCss([
+                clamp(Math.round(lerp(96, 224, night) * clamp(gain + 0.35 * night, 0.2, 1)), 0, 255),
+                clamp(Math.round(lerp(104, 174, night) * clamp(gain + 0.32 * night, 0.2, 1)), 0, 255),
+                clamp(Math.round(lerp(114, 108, night) * clamp(gain + 0.25 * night, 0.2, 1)), 0, 255),
+              ])
+            : rgbCss(toneRgb(92, 102, 112, gain, night));
+          c.fillRect(wx, wy, ww, wh);
+        }
+      }
+
+      const drawWing = (x0, x1, baseRgb) => {
+        const ww = x1 - x0;
+        const wy = -pad;
+        const wh = 0.82 * h + bpy + pad;
+        c.fillStyle = rgbCss(toneRgb(baseRgb[0], baseRgb[1], baseRgb[2], gain, night));
+        c.fillRect(x0, wy, ww, wh);
+        c.fillStyle = rgbCss(
+          toneRgb(baseRgb[0] - 22, baseRgb[1] - 20, baseRgb[2] - 18, gain, night)
+        );
+        for (const fy of [0.18, 0.38, 0.58]) {
+          c.fillRect(x0, fy * h + bpy, ww, Math.max(2, h * 0.008));
+        }
+        for (let r = 0; r < 4; r++) {
+          for (let k = 0; k < 3; k++) {
+            const rx = x0 + (0.12 + k * 0.28) * ww;
+            const ry = (0.05 + r * 0.19) * h + bpy;
+            const rw = ww * 0.17;
+            const rh = h * 0.115;
+            const lit = night > 0.42 && (r * 3 + k) % 4 === 1;
+            c.fillStyle = lit
+              ? rgbCss([
+                  clamp(Math.round(218 * clamp(gain + 0.36 * night, 0.25, 0.95)), 0, 255),
+                  clamp(Math.round(166 * clamp(gain + 0.32 * night, 0.22, 0.9)), 0, 255),
+                  clamp(Math.round(98 * clamp(gain + 0.24 * night, 0.18, 0.85)), 0, 255),
+                ])
+              : rgbCss(toneRgb(82, 93, 105, gain, night));
+            c.fillRect(rx, ry, rw, rh);
+            c.strokeStyle = rgbCss(toneRgb(166, 162, 155, gain, night), 0.7);
+            c.lineWidth = Math.max(1, w * 0.0016);
+            c.strokeRect(rx, ry, rw, rh);
+          }
+        }
+      };
+      drawWing(-pad, 0.35 * w + bpx, [132, 138, 145]);
+      drawWing(0.67 * w + bpx, w + pad, [126, 133, 141]);
+
+      const py0 = 0.82 * h + bpy;
+      const road = c.createLinearGradient(0, py0, 0, h + pad);
+      road.addColorStop(0, rgbCss(toneRgb(126, 123, 118, gain, night)));
+      road.addColorStop(1, rgbCss(toneRgb(92, 90, 87, gain, night)));
+      c.fillStyle = road;
+      c.fillRect(-pad, py0, w + pad * 2, h - py0 + pad);
+      c.fillStyle = rgbCss(toneRgb(154, 150, 143, gain, night), 0.55);
+      c.fillRect(-pad, py0, w + pad * 2, Math.max(2, h * 0.006));
+
+      // DimBarAndNight ONLY (kind === 6): warm backlit bistro sign & evening streetlamp bokeh.
+      const nr = neonRect(kind, panX, panY, false);
+      if (nr) {
+        const nx = nr[0] * w;
+        const ny = nr[1] * h;
+        const nw = (nr[2] - nr[0]) * w;
+        const nh = (nr[3] - nr[1]) * h;
+        c.fillStyle = "rgba(255, 148, 86, 0.24)";
+        c.beginPath();
+        c.roundRect(nx - nw * 0.12, ny - nh * 0.18, nw * 1.24, nh * 1.36, nh * 0.25);
+        c.fill();
+        c.fillStyle = "rgb(46, 26, 30)";
+        c.beginPath();
+        c.roundRect(nx, ny, nw, nh, nh * 0.14);
+        c.fill();
+        c.strokeStyle = "rgb(252, 178, 108)";
+        c.lineWidth = Math.max(2, w * 0.0036);
+        c.stroke();
+        c.fillStyle = "rgb(255, 214, 156)";
+        c.fillRect(nx + nw * 0.14, ny + nh * 0.34, nw * 0.72, Math.max(2, nh * 0.11));
+        c.fillStyle = "rgb(246, 128, 112)";
+        c.fillRect(nx + nw * 0.24, ny + nh * 0.58, nw * 0.52, Math.max(2, nh * 0.09));
+
+        for (const [lx, ly, lr, col] of [
+          [0.2, 0.28, 0.015, "rgba(255, 206, 138, 0.78)"],
+          [0.42, 0.26, 0.012, "rgba(255, 184, 112, 0.65)"],
+          [0.88, 0.44, 0.016, "rgba(255, 196, 128, 0.72)"],
+        ]) {
+          c.fillStyle = col;
+          c.beginPath();
+          c.arc(lx * w + bpx, ly * h + bpy, lr * Math.min(w, h), 0, Math.PI * 2);
+          c.fill();
+        }
+      }
+    });
+
+    // 2. Midground café storefront & spruce-green striped awning (midBlur).
+    const mg = midgroundRect(kind, panX, panY, false);
+    if (mg) {
+      drawBlurredPlane(ctx, w, h, midBlur, (c) => {
+        const mx = mg[0] * w;
+        const my = mg[1] * h;
+        const mw = (mg[2] - mg[0]) * w;
+        const mh = (mg[3] - mg[1]) * h;
+        const awnH = mh * 0.22;
+
+        c.fillStyle = rgbCss(toneRgb(92, 84, 76, gain, night));
+        c.fillRect(mx, my + awnH, mw, mh - awnH);
+
+        const wx = mx + mw * 0.08;
+        const wy = my + awnH + mh * 0.08;
+        const ww = mw * 0.84;
+        const wh = mh * 0.56;
+        const wg = c.createLinearGradient(wx, wy, wx, wy + wh);
+        if (night > 0.45) {
+          const k = clamp(gain + 0.3 * night, 0.24, 0.9);
+          wg.addColorStop(
+            0,
+            `rgb(${Math.round(176 * k)},${Math.round(134 * k)},${Math.round(88 * k)})`
+          );
+          wg.addColorStop(
+            1,
+            `rgb(${Math.round(112 * k)},${Math.round(82 * k)},${Math.round(56 * k)})`
+          );
+        } else {
+          wg.addColorStop(0, rgbCss(toneRgb(166, 152, 132, gain, night)));
+          wg.addColorStop(1, rgbCss(toneRgb(118, 108, 94, gain, night)));
+        }
+        c.fillStyle = wg;
+        c.fillRect(wx, wy, ww, wh);
+        c.strokeStyle = rgbCss(toneRgb(214, 206, 192, gain, night));
+        c.lineWidth = Math.max(1.5, w * 0.0024);
+        c.strokeRect(wx, wy, ww, wh);
+        c.beginPath();
+        c.moveTo(wx + ww * 0.5, wy);
+        c.lineTo(wx + ww * 0.5, wy + wh);
+        c.moveTo(wx, wy + wh * 0.48);
+        c.lineTo(wx + ww, wy + wh * 0.48);
+        c.stroke();
+
+        const stripes = 8;
+        const sw = mw / stripes;
+        for (let i = 0; i < stripes; i++) {
+          c.fillStyle =
+            i % 2 === 0
+              ? rgbCss(toneRgb(54, 106, 86, gain, night))
+              : rgbCss(toneRgb(226, 218, 200, gain, night));
+          c.fillRect(mx + i * sw, my, sw + 0.8, awnH);
+        }
+        c.fillStyle = rgbCss(toneRgb(38, 76, 62, gain, night));
+        c.fillRect(mx, my + awnH - Math.max(2, awnH * 0.14), mw, Math.max(2, awnH * 0.14));
+      });
+    }
+
+    // 3. Portrait subject: (3a) wool coat/shoulders (shldBlur), (3b) sculpted head & iris (subjBlur).
+    //    Use isotropic horizontal scale on tall portrait canvases so face proportions stay natural
+    //    while eye & box centers remain 100% locked to exact engine telemetry coordinates.
+    const fx = t[20] * w;
+    const fy = t[21] * h;
+    const fw = t[22] * w;
+    const fh = t[23] * h;
+    const fcx = fx + 0.5 * fw;
+    const fcy = fy + 0.5 * fh;
+
+    const tx = t[24] * w;
+    const ty = t[25] * h;
+    const tw = t[26] * w;
+    // Exact 1:1 parity with `scene.rs` `torso_box` (zero visual/depth discrepancy or stretched hem).
+    const th = t[27] * h;
+    const tcx = tx + 0.5 * tw;
+
+    const subjGain = clamp(gain + 0.13 * night, 0.24, 1.1);
+    const coatGain = clamp(gain * (1 - 0.3 * night), 0.11, 1.08);
+    const sc = (r, g, b, k = subjGain) =>
+      `rgb(${clamp(Math.round(r * k), 0, 255)},${clamp(Math.round(g * k), 0, 255)},${clamp(Math.round(b * k), 0, 255)})`;
+
+    drawBlurredPlane(ctx, w, h, shldBlur, (c) => {
+      const neckW = Math.max(fw * 0.34, fh * 0.22);
+      const neckTop = fy + fh * 0.82;
+      const neckBot = ty + th * 0.16;
+      const neckGrad = c.createLinearGradient(0, neckTop, 0, neckBot);
+      neckGrad.addColorStop(0, sc(170, 128, 100, gain));
+      neckGrad.addColorStop(1, sc(192, 146, 116, gain));
+      c.beginPath();
+      c.moveTo(fcx - neckW * 0.5, neckTop);
+      c.lineTo(fcx + neckW * 0.5, neckTop);
+      c.lineTo(tcx + neckW * 0.58, neckBot);
+      c.lineTo(tcx - neckW * 0.58, neckBot);
+      c.closePath();
+      c.fillStyle = neckGrad;
+      c.fill();
+
+      // Tailored deep navy-charcoal wool coat with subtle warm camel scarf collar (exact parity w/ scene.rs).
+      const rc = Math.round(lerp(48, 44, night * 0.5));
+      const gc = Math.round(lerp(60, 56, night * 0.5));
+      const bc = Math.round(lerp(78, 74, night * 0.5));
+      const cg = c.createLinearGradient(tx, ty, tx + tw, ty + th);
+      cg.addColorStop(0, sc(rc + 16, gc + 16, bc + 18, coatGain));
+      cg.addColorStop(0.55, sc(rc, gc, bc, coatGain));
+      cg.addColorStop(1, sc(rc - 14, gc - 16, bc - 18, coatGain));
+      c.beginPath();
+      c.moveTo(tx, ty + th);
+      c.quadraticCurveTo(tx + tw * 0.02, ty + th * 0.12, tcx - neckW * 0.55, ty);
+      c.lineTo(tcx + neckW * 0.55, ty);
+      c.quadraticCurveTo(tx + tw * 0.98, ty + th * 0.12, tx + tw, ty + th);
+      c.closePath();
+      c.fillStyle = cg;
+      c.fill();
+
+      c.save();
+      c.clip();
+      c.strokeStyle = sc(rc - 18, gc - 20, bc - 22, coatGain);
+      c.lineWidth = Math.max(1.2, w * 0.002);
+      c.beginPath();
+      c.moveTo(tcx - neckW * 0.52, ty);
+      c.lineTo(tcx, ty + th * 0.44);
+      c.lineTo(tcx + neckW * 0.52, ty);
+      c.moveTo(tcx, ty + th * 0.44);
+      c.lineTo(tcx, ty + th);
+      c.stroke();
+      c.strokeStyle = `rgba(255,245,235,${(0.065 * clamp(gain, 0.3, 1)).toFixed(3)})`;
+      c.lineWidth = 1;
+      const step = Math.max(5, Math.round(tw * 0.045));
+      for (let x = tx; x < tx + tw; x += step) {
+        c.beginPath();
+        c.moveTo(x, ty);
+        c.lineTo(x - th * 0.12, ty + th);
+        c.stroke();
+      }
+      c.restore();
+
+      // Warm tan collar band directly under jawline (centered on head, matching scene.rs:892-893).
+      const collarCx = fx + fw * 0.5;
+      const sr = Math.round(lerp(148, 86, night * 0.5));
+      const sg = Math.round(lerp(108, 76, night * 0.5));
+      const sb = Math.round(lerp(82, 74, night * 0.5));
+      c.fillStyle = sc(sr, sg, sb, coatGain);
+      c.beginPath();
+      c.moveTo(collarCx - neckW * 0.6, ty + 1);
+      c.quadraticCurveTo(
+        collarCx,
+        ty + Math.min(th * 0.22, h * 0.036),
+        collarCx + neckW * 0.6,
+        ty + 1
+      );
+      c.lineTo(collarCx + neckW * 0.46, ty);
+      c.lineTo(collarCx - neckW * 0.46, ty);
+      c.closePath();
+      c.fill();
+    });
+
+    drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
+      // Natural human head aspect ratio (~0.76 width/height) across both landscape & phone portrait.
+      const ry = fh * 0.48;
+      const rx = clamp(fw * 0.5, ry * 0.68, ry * 0.84);
+
+      c.fillStyle = sc(44, 34, 28);
+      c.beginPath();
+      c.ellipse(fcx, fcy - ry * 0.08, rx * 1.08, ry * 1.04, 0, Math.PI * 0.92, Math.PI * 2.08);
+      c.fill();
+
+      const fg = c.createRadialGradient(
+        fcx - rx * 0.24,
+        fcy - ry * 0.14,
+        rx * 0.12,
+        fcx,
+        fcy,
+        Math.max(rx, ry) * 1.12
+      );
+      fg.addColorStop(0, sc(232, 184, 150));
+      fg.addColorStop(0.62, sc(214, 164, 130));
+      fg.addColorStop(1, sc(178, 132, 102));
+      c.fillStyle = fg;
+      c.beginPath();
+      c.ellipse(fcx, fcy + ry * 0.02, rx * 0.94, ry * 0.95, 0, 0, Math.PI * 2);
+      c.fill();
+
+      // Natural crown & side hair with crisp fine strand detail.
+      c.fillStyle = sc(48, 37, 30);
+      c.beginPath();
+      c.ellipse(fcx, fcy - ry * 0.56, rx * 1.01, ry * 0.5, 0, Math.PI, Math.PI * 2);
+      c.quadraticCurveTo(fcx + rx * 0.86, fcy - ry * 0.28, fcx + rx * 0.93, fcy - ry * 0.08);
+      c.quadraticCurveTo(fcx + rx * 0.42, fcy - ry * 0.52, fcx - rx * 0.12, fcy - ry * 0.5);
+      c.quadraticCurveTo(fcx - rx * 0.62, fcy - ry * 0.48, fcx - rx * 0.94, fcy - ry * 0.1);
+      c.closePath();
+      c.fill();
+
+      c.strokeStyle = sc(88, 68, 54);
+      c.lineWidth = Math.max(1, rx * 0.024);
+      for (let k = -3; k <= 3; k++) {
+        c.beginPath();
+        c.arc(fcx + k * rx * 0.11, fcy - ry * 0.44, rx * 0.42, Math.PI * 1.15, Math.PI * 1.78);
+        c.stroke();
+      }
+
+      const eyeY = fy + fh * 0.45;
+      const eyeRx = Math.max(3.2, rx * 0.195);
+      const eyeRy = Math.max(2.1, eyeRx * 0.52);
+      const irisR = Math.max(1.9, eyeRy * 0.92);
+
+      for (const sgn of [-1, 1]) {
+        const ex = fcx + sgn * rx * 0.35;
+
+        c.strokeStyle = sc(56, 42, 34);
+        c.lineWidth = Math.max(1.6, ry * 0.044);
+        c.lineCap = "round";
+        c.beginPath();
+        c.moveTo(ex - eyeRx * 1.05, eyeY - eyeRy * 2.05);
+        c.quadraticCurveTo(ex, eyeY - eyeRy * 2.7, ex + eyeRx * 1.08, eyeY - eyeRy * 1.95);
+        c.stroke();
+
+        c.fillStyle = sc(242, 238, 234);
+        c.beginPath();
+        c.moveTo(ex - eyeRx, eyeY);
+        c.quadraticCurveTo(ex, eyeY - eyeRy * 1.32, ex + eyeRx, eyeY);
+        c.quadraticCurveTo(ex, eyeY + eyeRy * 1.12, ex - eyeRx, eyeY);
+        c.closePath();
+        c.fill();
+
+        c.save();
+        c.clip();
+        c.fillStyle = sc(96, 68, 46);
+        c.beginPath();
+        c.arc(ex, eyeY, irisR, 0, Math.PI * 2);
+        c.fill();
+        c.strokeStyle = sc(38, 28, 22);
+        c.lineWidth = Math.max(0.9, irisR * 0.22);
+        c.stroke();
+        c.fillStyle = sc(18, 16, 16);
+        c.beginPath();
+        c.arc(ex, eyeY, irisR * 0.5, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = sc(252, 250, 246);
+        c.beginPath();
+        c.arc(
+          ex - irisR * 0.3,
+          eyeY - irisR * 0.28,
+          Math.max(0.9, irisR * 0.24),
+          0,
+          Math.PI * 2
+        );
+        c.fill();
+        c.restore();
+
+        c.strokeStyle = sc(34, 26, 22);
+        c.lineWidth = Math.max(1.3, ry * 0.032);
+        c.beginPath();
+        c.moveTo(ex - eyeRx * 1.04, eyeY + eyeRy * 0.05);
+        c.quadraticCurveTo(ex, eyeY - eyeRy * 1.34, ex + eyeRx * 1.04, eyeY + eyeRy * 0.05);
+        c.stroke();
+      }
+
+      c.strokeStyle = sc(168, 122, 94);
+      c.lineWidth = Math.max(1.1, rx * 0.03);
+      c.beginPath();
+      c.moveTo(fcx + rx * 0.02, eyeY + eyeRy * 0.8);
+      c.lineTo(fcx + rx * 0.05, fy + fh * 0.62);
+      c.quadraticCurveTo(fcx, fy + fh * 0.655, fcx - rx * 0.06, fy + fh * 0.63);
+      c.stroke();
+
+      const my = fy + fh * 0.755;
+      const mw = rx * 0.3;
+      c.fillStyle = sc(174, 108, 96);
+      c.beginPath();
+      c.moveTo(fcx - mw, my);
+      c.quadraticCurveTo(fcx, my - ry * 0.06, fcx + mw, my);
+      c.quadraticCurveTo(fcx, my + ry * 0.085, fcx - mw, my);
+      c.closePath();
+      c.fill();
+    });
+
+    // 4. Near-foreground café bistro table & ceramic espresso cup (fgBlur).
+    const fg = foregroundRect(kind, panX, panY, false);
+    if (fg) {
+      drawBlurredPlane(ctx, w, h, fgBlur, (c) => {
+        const rx = fg[0] * w;
+        const ry = fg[1] * h;
+        const rw = (fg[2] - fg[0]) * w;
+        const rh = (fg[3] - fg[1]) * h;
+        const ty0 = ry + rh * 0.44;
+        c.fillStyle = rgbCss(toneRgb(166, 134, 100, gain, night));
+        c.beginPath();
+        c.roundRect(rx, ty0, rw, rh * 0.64, Math.max(4, rw * 0.06));
+        c.fill();
+        c.fillStyle = rgbCss(toneRgb(118, 88, 60, gain, night));
+        c.fillRect(rx, ty0 + rh * 0.12, rw, Math.max(2, rh * 0.05));
+
+        const cx = rx + rw * 0.5;
+        const cupW = rw * 0.34;
+        const cupH = rh * 0.42;
+        const cupY = ry + rh * 0.08;
+        c.fillStyle = rgbCss(toneRgb(226, 220, 208, gain, night));
+        c.beginPath();
+        c.ellipse(cx, ty0 + rh * 0.03, cupW * 0.82, Math.max(3, rh * 0.08), 0, 0, Math.PI * 2);
+        c.fill();
+        c.fillStyle = rgbCss(toneRgb(240, 234, 222, gain, night));
+        c.beginPath();
+        c.roundRect(cx - cupW * 0.5, cupY, cupW, cupH, [2, 2, cupW * 0.32, cupW * 0.32]);
+        c.fill();
+        c.strokeStyle = rgbCss(toneRgb(232, 225, 212, gain, night));
+        c.lineWidth = Math.max(2, cupW * 0.1);
+        c.beginPath();
+        c.arc(cx + cupW * 0.5, cupY + cupH * 0.46, cupW * 0.2, -Math.PI * 0.45, Math.PI * 0.45);
+        c.stroke();
+        c.fillStyle = rgbCss(toneRgb(62, 42, 30, gain, night));
+        c.beginPath();
+        c.ellipse(cx, cupY + 2, cupW * 0.44, Math.max(2, rh * 0.045), 0, 0, Math.PI * 2);
+        c.fill();
+      });
     }
   }
-  const zonePhase = [];
-  for (let i = 0; i < 9; i++) {
-    zonePhase.push(f[o + 95 + i]);
+
+  // 5. Foreground obstacles — exact bitmask parity with scene.rs:
+  //    1 = Glasses, 2 = Chain Fence, 4 = Branches, 8 = Window Glare, 16 = Passing Pole.
+  if ((obsBits & 1) !== 0 && !custom && kind !== 7) {
+    drawBlurredPlane(ctx, w, h, glassBlur, (c) => {
+      const fx = t[20] * w;
+      const fy = t[21] * h;
+      const fw = t[22] * w;
+      const fh = t[23] * h;
+      const fcx = fx + 0.5 * fw;
+      const ry = fh * 0.48;
+      const rx = clamp(fw * 0.5, ry * 0.68, ry * 0.84);
+      const ey = fy + fh * 0.45;
+      const lx = fcx - rx * 0.36;
+      const rxx = fcx + rx * 0.36;
+      const lr = Math.max(5, rx * 0.3);
+      const lh = Math.max(4, lr * 0.72);
+      c.strokeStyle = rgbCss(toneRgb(38, 34, 32, gain, night));
+      c.lineWidth = Math.max(1.8, rx * 0.045);
+      for (const gx of [lx, rxx]) {
+        c.fillStyle = "rgba(220, 236, 248, 0.16)";
+        c.beginPath();
+        c.roundRect(gx - lr, ey - lh, lr * 2, lh * 2, lh * 0.65);
+        c.fill();
+        c.stroke();
+        c.save();
+        c.strokeStyle = "rgba(255, 255, 255, 0.48)";
+        c.lineWidth = Math.max(1.2, rx * 0.028);
+        c.beginPath();
+        c.moveTo(gx - lr * 0.55, ey - lh * 0.55);
+        c.lineTo(gx - lr * 0.05, ey + lh * 0.45);
+        c.stroke();
+        c.restore();
+      }
+      c.beginPath();
+      c.moveTo(lx + lr, ey - lh * 0.12);
+      c.quadraticCurveTo(fcx, ey - lh * 0.45, rxx - lr, ey - lh * 0.12);
+      c.stroke();
+    });
   }
-  return {
-    focusM: f[o + 0],
-    effZUm: f[o + 1],
-    lensZUm: f[o + 2],
-    sharpPct: f[o + 3],
-    cocUm: f[o + 4],
-    cocSensorPx: f[o + 5],
-    blurEye: f[o + 6],
-    blurShoulder: f[o + 7],
-    blurMid: f[o + 8],
-    blurBg: f[o + 9],
-    blurFence: f[o + 10],
-    blurBranch: f[o + 11],
-    blurGlasses: f[o + 12],
-    blurGlare: f[o + 13],
-    blurPole: f[o + 14],
-    dofNearM: f[o + 15],
-    dofFarM: f[o + 16],
-    hyperfocalM: f[o + 17],
-    badge: Math.round(f[o + 18]),
-    lockMs: f[o + 19],
-    shiftZUm: f[o + 20],
-    shiftZLimUm: f[o + 21],
-    shiftXUm: f[o + 22],
-    shiftYUm: f[o + 23],
-    shiftXyLimUm: f[o + 24],
-    shiftPowerMw: f[o + 25],
-    shiftMode: Math.round(f[o + 26]),
-    shiftProv: Math.round(f[o + 27]),
-    coarseHandoffs: Math.round(f[o + 28]),
-    lensMj: f[o + 29],
-    cpuMj: f[o + 30],
-    coilMj: f[o + 31],
-    idleMj: f[o + 32],
-    totalMj: f[o + 33],
-    estShots: f[o + 34],
-    reversals: Math.round(f[o + 35]),
-    roi: [f[o + 36], f[o + 37], f[o + 38], f[o + 39]],
-    trackBox: [f[o + 40], f[o + 41], f[o + 42], f[o + 43]],
-    personBox: [f[o + 44], f[o + 45], f[o + 46], f[o + 47]],
-    trackId: Math.round(f[o + 48]),
-    trackState: Math.round(f[o + 49]),
-    targetKind: Math.round(f[o + 50]),
-    detConf: f[o + 51],
-    appSim: f[o + 52],
-    velXy: [f[o + 53], f[o + 54]],
-    occludedMs: f[o + 55],
-    sizeEstM: f[o + 56],
-    sizeSigmaM: f[o + 57],
-    maskSubjFrac: f[o + 58],
-    maskObsFrac: f[o + 59],
-    maskSide: Math.max(4, Math.round(f[o + 60])),
-    anchors,
-    wakeCode: Math.round(f[o + 68]),
-    fusionCode: Math.round(f[o + 69]),
-    afcCode: Math.round(f[o + 70]),
-    reasonCode: Math.round(f[o + 71]),
-    lockConfPct: f[o + 72],
-    cpuMs: f[o + 73],
-    stackK: Math.round(f[o + 74]),
-    stackN: Math.round(f[o + 75]),
-    iso: Math.round(f[o + 76]),
-    expMs: f[o + 77],
-    fps: f[o + 78],
-    snrDb: f[o + 79],
-    beliefZUm: f[o + 80],
-    beliefSigmaUm: f[o + 81],
-    secondPeakMass: f[o + 82],
-    roiPdafPct: f[o + 83],
-    isCeiling: (sflags & 1) !== 0,
-    hunted: (sflags & 2) !== 0,
-    wrongFirst: (sflags & 4) !== 0,
-    ibisActive: (sflags & 8) !== 0,
-    safetyViol: Math.round(f[o + 85]),
-    peaks,
-    zonePhase,
-    subjMask,
-    obsMask,
-  };
-}
 
-function refreshCurves() {
-  if (!state.wasm || !state.overlays.curve) return;
-  const la = state.wasm.lab_curve_copy(0);
-  state.curveA = readJsonFromWasm(la);
-  const lb = state.wasm.lab_curve_copy(1);
-  state.curveB = readJsonFromWasm(lb);
-}
-
-// =============================================================================
-// Responsive DPR canvas sizing (ResizeObserver)
-// =============================================================================
-
-const canvasSizes = new WeakMap();
-
-function fitCanvas(canvas, minH = 40) {
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  const rect = canvas.getBoundingClientRect();
-  const cssW = Math.max(80, Math.round(rect.width || canvas.width));
-  const cssH = Math.max(minH, Math.round(rect.height || canvas.height));
-  const pw = Math.round(cssW * dpr);
-  const ph = Math.round(cssH * dpr);
-  if (canvas.width !== pw || canvas.height !== ph) {
-    canvas.width = pw;
-    canvas.height = ph;
+  if ((obsBits & 4) !== 0) {
+    drawBlurredPlane(ctx, w, h, branchBlur, (c) => {
+      const bx = panX * 1.15 * w;
+      const by = panY * 1.15 * h;
+      c.strokeStyle = rgbCss(toneRgb(54, 68, 46, gain, night));
+      c.lineWidth = Math.max(3, w * 0.006);
+      c.lineCap = "round";
+      c.beginPath();
+      c.moveTo(-20 + bx, h * 0.14 + by);
+      c.quadraticCurveTo(w * 0.24 + bx, h * 0.24 + by, w * 0.46 + bx, h * 0.19 + by);
+      c.moveTo(w + 20 + bx, h * 0.1 + by);
+      c.quadraticCurveTo(w * 0.78 + bx, h * 0.22 + by, w * 0.58 + bx, h * 0.17 + by);
+      c.stroke();
+      c.fillStyle = rgbCss(toneRgb(66, 94, 56, gain, night));
+      for (const [lx, ly, ang] of [
+        [0.14, 0.19, 0.4],
+        [0.24, 0.22, -0.3],
+        [0.35, 0.21, 0.35],
+        [0.43, 0.19, -0.2],
+        [0.64, 0.18, 0.3],
+        [0.74, 0.2, -0.4],
+        [0.86, 0.16, 0.25],
+      ]) {
+        c.save();
+        c.translate(lx * w + bx, ly * h + by);
+        c.rotate(ang);
+        c.beginPath();
+        c.ellipse(0, 0, w * 0.028, h * 0.013, 0, 0, Math.PI * 2);
+        c.fill();
+        c.restore();
+      }
+    });
   }
-  canvasSizes.set(canvas, { w: cssW, h: cssH, dpr });
-  return { w: cssW, h: cssH, dpr };
+
+  if ((obsBits & 2) !== 0) {
+    drawBlurredPlane(ctx, w, h, fenceBlur, (c) => {
+      const fxShift = panX * 1.35 * w;
+      const fyShift = panY * 1.35 * h;
+      const pitch = Math.max(26, w * 0.082);
+      c.strokeStyle = rgbCss(toneRgb(186, 192, 198, gain, night), 0.78);
+      c.lineWidth = Math.max(1.6, w * 0.003);
+      c.beginPath();
+      for (let x = -h - pitch; x < w + h + pitch; x += pitch) {
+        const xs = x + (fxShift % pitch);
+        c.moveTo(xs, -12 + (fyShift % pitch));
+        c.lineTo(xs + h * 0.82, h + 12 + (fyShift % pitch));
+        c.moveTo(xs + h * 0.82, -12 + (fyShift % pitch));
+        c.lineTo(xs, h + 12 + (fyShift % pitch));
+      }
+      c.stroke();
+    });
+  }
+
+  if ((obsBits & 8) !== 0) {
+    drawBlurredPlane(ctx, w, h, glareBlur, (c) => {
+      const gx = panX * 1.1 * w;
+      const g = c.createLinearGradient(w * 0.34 + gx, 0, w * 0.62 + gx, h * 0.4);
+      g.addColorStop(0, "rgba(255, 252, 240, 0)");
+      g.addColorStop(
+        0.45,
+        `rgba(255, 250, 234, ${(0.42 * clamp(gain + 0.2, 0.3, 1)).toFixed(3)})`
+      );
+      g.addColorStop(
+        0.58,
+        `rgba(255, 253, 245, ${(0.56 * clamp(gain + 0.2, 0.3, 1)).toFixed(3)})`
+      );
+      g.addColorStop(1, "rgba(255, 252, 240, 0)");
+      c.fillStyle = g;
+      c.fillRect(0, 0, w, h);
+    });
+  }
+
+  if ((obsBits & 16) !== 0 && t[29] > 0.001) {
+    const px = t[28] * w;
+    const phw = t[29] * w;
+    if (px + phw > -20 && px - phw < w + 20) {
+      drawBlurredPlane(ctx, w, h, poleBlur, (c) => {
+        const pg = c.createLinearGradient(px - phw, 0, px + phw, 0);
+        pg.addColorStop(0, rgbCss(toneRgb(48, 52, 58, gain, night)));
+        pg.addColorStop(0.35, rgbCss(toneRgb(92, 98, 106, gain, night)));
+        pg.addColorStop(1, rgbCss(toneRgb(38, 42, 48, gain, night)));
+        c.fillStyle = pg;
+        c.fillRect(px - phw, -16, phw * 2, h + 32);
+      });
+    }
+  }
+
+  // 6. Continuous bright-sun lift (ev > 13), low-light sensor grain (ev < 5.5), & optical vignette
+  //    in viewport coordinates.
+  activeSceneXf = null;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  if (ev > 13.0) {
+    const lift = clamp((ev - 13.0) / 8.5, 0, 0.22);
+    ctx.fillStyle = `rgba(255, 252, 244, ${lift.toFixed(3)})`;
+    ctx.fillRect(0, 0, viewW, viewH);
+  }
+  if (ev < 5.5) {
+    const noiseAlpha = clamp(((5.5 - ev) / 9.5) * 0.24, 0, 0.26);
+    ctx.save();
+    ctx.globalAlpha = noiseAlpha;
+    const ox = (state.frameCount * 37) & 127;
+    const oy = (state.frameCount * 53) & 127;
+    const pat = ctx.createPattern(grainTile, "repeat");
+    if (pat) {
+      ctx.translate(-ox, -oy);
+      ctx.fillStyle = pat;
+      ctx.fillRect(ox, oy, viewW, viewH);
+    }
+    ctx.restore();
+  }
+
+  // Subtle natural optical vignette.
+  const vig = ctx.createRadialGradient(
+    viewW * 0.5,
+    viewH * 0.5,
+    Math.min(viewW, viewH) * 0.36,
+    viewW * 0.5,
+    viewH * 0.5,
+    Math.max(viewW, viewH) * 0.76
+  );
+  vig.addColorStop(0, "rgba(0,0,0,0)");
+  vig.addColorStop(1, "rgba(0,0,0,0.22)");
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, viewW, viewH);
 }
 
-function setupResizeObserver() {
-  if (typeof ResizeObserver === "undefined") return;
-  const ro = new ResizeObserver(() => {
-    if (state.lastData) renderAll(state.lastData);
-  });
-  for (const id of ["canvas-a", "canvas-b", "dof-a", "dof-b", "canvas-timeline", "canvas-energy"]) {
-    const el = $(id);
-    if (el) ro.observe(el);
+// ---- Status badge palette & plain-English text ----
+function badgeInfo(t, sOff) {
+  const code = Math.round(t[sOff + 18]);
+  const lockMs = t[sOff + 19];
+  const flags = Math.round(t[39]);
+  const afLocked = (flags & 32) !== 0;
+  const ev = t[2];
+
+  if (afLocked && code === 2) {
+    return { word: "Locked", color: "#3ad084", stroke: "#34d07f", dashed: false, time: fmtMs(lockMs) };
+  }
+  switch (code) {
+    case 0:
+      return { word: "Ready", color: "#e6e2d8", stroke: "#f2efe8", dashed: false, time: "" };
+    case 1:
+      return { word: "Focusing", color: "#f2efe8", stroke: "#ffffff", dashed: false, time: "" };
+    case 2:
+      return { word: "Sharp", color: "#3ad084", stroke: "#34d07f", dashed: false, time: fmtMs(lockMs) };
+    case 3:
+      return { word: "Missed", color: "#ff7268", stroke: "#ff6459", dashed: true, time: fmtMs(lockMs) };
+    case 4:
+      return {
+        word: ev <= -3.2 ? "Too dark" : "No texture",
+        color: "#f5b449",
+        stroke: "#f5b449",
+        dashed: true,
+        time: "",
+      };
+    case 5:
+      if ((flags & 16) !== 0 && state.modeIdx !== 2) {
+        return {
+          word: ev <= -3.2 ? "Too dark" : "No texture",
+          color: "#f5b449",
+          stroke: "#f5b449",
+          dashed: true,
+          time: "",
+        };
+      }
+      return { word: "Snap", color: "#f5b449", stroke: "#f5b449", dashed: false, time: fmtMs(lockMs) };
+    case 6:
+      return { word: "Holding", color: "#5fd3ff", stroke: "#5fd3ff", dashed: false, time: "" };
+    default:
+      return { word: "Ready", color: "#e6e2d8", stroke: "#f2efe8", dashed: false, time: "" };
   }
 }
 
-// =============================================================================
-// Multi-plane Optical Depth-of-Field Viewfinder Renderer + Debug X-Ray Overlays
-// =============================================================================
+// ---- Collision-safe label placement (never covers face box, top pill, or canvas edges) ----
+function rectsOverlap(a, b) {
+  return a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+}
 
-function drawBlurredPlane(dstCtx, w, h, blurPx, drawFn) {
-  const r = Math.max(0, Math.min(22, blurPx));
-  if (r < 0.35) {
-    dstCtx.save();
-    dstCtx.scale(w / BASE_VF_W, h / BASE_VF_H);
-    drawFn(dstCtx);
-    dstCtx.restore();
+function drawSafeTag(
+  ctx,
+  w,
+  h,
+  dpr,
+  anchorRect,
+  faceRect,
+  text,
+  accentColor,
+  clipRange = null
+) {
+  const ui = Math.max(1, dpr);
+  const fontPx = cssFontPx(12, ui);
+  const leftBound = clipRange ? clipRange[0] : 0;
+  const rightBound = clipRange ? clipRange[1] : w;
+  const availW = Math.max(40, rightBound - leftBound - Math.round(14 * ui));
+  ctx.save();
+  ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  const padX = Math.round(8 * ui);
+  const bh = Math.round(24 * ui);
+  let label = text;
+  if (Math.ceil(ctx.measureText(label).width) + padX * 2 > availW) {
+    label = label
+      .replace(/^Subject kept /, "Kept ")
+      .replace(/^Subject (\d+%) · Ignored (\d+%)$/, "Kept $1 · Cut $2")
+      .replace(/ · (\d+%) match$/, " · $1");
+  }
+  const bw = Math.min(availW, Math.ceil(ctx.measureText(label).width) + padX * 2);
+  if (Math.ceil(ctx.measureText(label).width) + padX * 2 > availW + 2) {
+    ctx.restore();
+    return;
+  }
+  const minX = leftBound + Math.round(7 * ui);
+  const maxX = Math.max(minX, rightBound - Math.round(7 * ui) - bw);
+  const minY = Math.round(44 * ui);
+  const maxY = h - Math.round(52 * ui) - bh;
+
+  const prefX = clamp(anchorRect[0], minX, maxX);
+  const candidates = [
+    [prefX, anchorRect[1] - bh - 6],
+    [prefX, anchorRect[3] + 6],
+    [anchorRect[2] + 6, clamp(anchorRect[1], minY, maxY)],
+    [anchorRect[0] - bw - 6, clamp(anchorRect[1], minY, maxY)],
+    [minX, maxY],
+    [maxX, maxY],
+  ];
+
+  let chosen = [clamp(prefX, minX, maxX), clamp(maxY, minY, Math.max(minY, maxY))];
+  for (const [cx, cy] of candidates) {
+    if (cx < minX || cx > maxX || cy < minY || cy > maxY) continue;
+    const box = [cx, cy, cx + bw, cy + bh];
+    if (!faceRect || !rectsOverlap(box, faceRect)) {
+      chosen = [cx, cy];
+      break;
+    }
+  }
+
+  ctx.fillStyle = "rgba(18, 17, 15, 0.86)";
+  ctx.beginPath();
+  ctx.roundRect(chosen[0], chosen[1], bw, bh, bh * 0.5);
+  ctx.fill();
+  ctx.strokeStyle = accentColor || "rgba(247, 245, 240, 0.45)";
+  ctx.lineWidth = Math.max(1, dpr);
+  ctx.stroke();
+
+  ctx.fillStyle = "#f7f5f0";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, chosen[0] + padX, chosen[1] + bh * 0.5 + 0.5);
+  ctx.restore();
+}
+
+// ---- Camera reticle (Leica / Ricoh corner brackets + tap target pin) ----
+function drawCameraReticle(ctx, w, h, realDpr, t, sOff, binfo) {
+  const dpr = Math.max(1, realDpr);
+  const xf = stageTransform(w, h, Math.round(t[40]));
+  const kindCode = Math.round(t[sOff + 50]);
+  const useTrack = t[sOff + 42] > 0.015 && t[sOff + 43] > 0.015;
+  let bx = xf.ox + (useTrack ? t[sOff + 40] : t[sOff + 36]) * xf.sw;
+  let by = xf.oy + (useTrack ? t[sOff + 41] : t[sOff + 37]) * xf.sh;
+  let bw = (useTrack ? t[sOff + 42] : t[sOff + 38]) * xf.sw;
+  let bh = (useTrack ? t[sOff + 43] : t[sOff + 39]) * xf.sh;
+
+  const minSide = Math.max(26, Math.round(30 * dpr));
+  if (bw < minSide) {
+    bx -= 0.5 * (minSide - bw);
+    bw = minSide;
+  }
+  if (bh < minSide) {
+    by -= 0.5 * (minSide - bh);
+    bh = minSide;
+  }
+  bx = clamp(bx, 6, w - bw - 6);
+  by = clamp(by, 6, h - bh - 6);
+
+  if (!state.reducedMotion) {
+    const age = performance.now() - state.tapPulseMs;
+    if (age >= 0 && age < 180) {
+      const k = 1 + 0.14 * (1 - age / 180);
+      const cx = bx + 0.5 * bw;
+      const cy = by + 0.5 * bh;
+      bw *= k;
+      bh *= k;
+      bx = cx - 0.5 * bw;
+      by = cy - 0.5 * bh;
+    }
+  }
+
+  const corner = clamp(Math.min(bw, bh) * 0.26, 7 * dpr, 16 * dpr);
+
+  ctx.save();
+  if (binfo.dashed) {
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+    ctx.lineWidth = Math.max(2.6, 2.8 * dpr);
+    ctx.setLineDash([5 * dpr, 4 * dpr]);
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.strokeStyle = binfo.stroke;
+    ctx.lineWidth = Math.max(1.5, 1.7 * dpr);
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.setLineDash([]);
+  } else {
+    const strokeCorners = (color, lw) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lw;
+      ctx.lineCap = "square";
+      ctx.beginPath();
+      ctx.moveTo(bx, by + corner);
+      ctx.lineTo(bx, by);
+      ctx.lineTo(bx + corner, by);
+      ctx.moveTo(bx + bw - corner, by);
+      ctx.lineTo(bx + bw, by);
+      ctx.lineTo(bx + bw, by + corner);
+      ctx.moveTo(bx + bw, by + bh - corner);
+      ctx.lineTo(bx + bw, by + bh);
+      ctx.lineTo(bx + bw - corner, by + bh);
+      ctx.moveTo(bx + corner, by + bh);
+      ctx.lineTo(bx, by + bh);
+      ctx.lineTo(bx, by + bh - corner);
+      ctx.stroke();
+    };
+    strokeCorners("rgba(0, 0, 0, 0.62)", Math.max(3.2, 3.4 * dpr));
+    strokeCorners(binfo.stroke, Math.max(1.8, 2.0 * dpr));
+
+    if (kindCode === 1 || kindCode === 2) {
+      const cx = bx + 0.5 * bw;
+      const cy = by + 0.5 * bh;
+      const arm = Math.max(3, 3.5 * dpr);
+      ctx.strokeStyle = binfo.stroke;
+      ctx.lineWidth = Math.max(1.2, 1.3 * dpr);
+      ctx.beginPath();
+      ctx.moveTo(cx - arm, cy);
+      ctx.lineTo(cx + arm, cy);
+      ctx.moveTo(cx, cy - arm);
+      ctx.lineTo(cx, cy + arm);
+      ctx.stroke();
+    }
+  }
+
+  if (t[42] > 0.5) {
+    const tx = clamp(xf.ox + t[43] * xf.sw, 10 * dpr, w - 10 * dpr);
+    const ty = clamp(xf.oy + t[44] * xf.sh, 10 * dpr, h - 10 * dpr);
+    const pr = Math.max(5, 5.5 * dpr);
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.65)";
+    ctx.lineWidth = Math.max(2.8, 3.0 * dpr);
+    ctx.beginPath();
+    ctx.arc(tx, ty, pr, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = Math.max(1.4, 1.6 * dpr);
+    ctx.beginPath();
+    ctx.arc(tx, ty, pr, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = binfo.stroke;
+    ctx.beginPath();
+    ctx.arc(tx, ty, Math.max(2, 2.2 * dpr), 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// ---- 5 Mutually Exclusive Self-Explanatory Overlay Lenses ----
+function drawActiveOverlay(ctx, sceneBuf, w, h, realDpr, t, sOff, side, clipRange = null) {
+  if (state.overlay === "off") return;
+  const dpr = Math.max(1, realDpr);
+  const kind = Math.round(t[40]);
+  const xf = stageTransform(w, h, kind);
+  const custom = (Math.round(t[39]) & 64) !== 0;
+  const faceRect =
+    !custom && kind !== 7
+      ? [
+          xf.ox + t[20] * xf.sw,
+          xf.oy + t[21] * xf.sh,
+          xf.ox + (t[20] + t[22]) * xf.sw,
+          xf.oy + (t[21] + t[23]) * xf.sh,
+        ]
+      : null;
+
+  const rx = xf.ox + t[sOff + 36] * xf.sw;
+  const ry = xf.oy + t[sOff + 37] * xf.sh;
+  const rw = t[sOff + 38] * xf.sw;
+  const rh = t[sOff + 39] * xf.sh;
+  const roiRect = [rx, ry, rx + rw, ry + rh];
+
+  if (state.overlay === "mask") {
+    const masks = maskView();
+    const subjOff = side === 0 ? 0 : 512;
+    const obsOff = side === 0 ? 256 : 768;
+    const cw = rw / 16;
+    const ch = rh / 16;
+    ctx.save();
+    for (let r = 0; r < 16; r++) {
+      for (let c = 0; c < 16; c++) {
+        const i = r * 16 + c;
+        const sw = masks[subjOff + i] / 255;
+        const ow = masks[obsOff + i] / 255;
+        const x = rx + c * cw;
+        const y = ry + r * ch;
+        if (ow > 0.62 && ow > sw * 1.15) {
+          ctx.fillStyle = `rgba(244, 92, 76, ${(0.16 + 0.36 * ow).toFixed(3)})`;
+          ctx.fillRect(x, y, cw + 0.4, ch + 0.4);
+          ctx.strokeStyle = `rgba(255, 214, 204, ${(0.52 * ow).toFixed(3)})`;
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x, y + ch);
+          ctx.lineTo(x + cw, y);
+          ctx.stroke();
+        } else if (sw > 0.2) {
+          ctx.fillStyle = `rgba(46, 208, 126, ${(0.14 + 0.34 * sw).toFixed(3)})`;
+          ctx.fillRect(x, y, cw + 0.4, ch + 0.4);
+        }
+      }
+    }
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.72)";
+    ctx.lineWidth = Math.max(1.2, dpr);
+    ctx.strokeRect(rx, ry, rw, rh);
+    ctx.restore();
+
+    const kept = Math.round(clamp(t[sOff + 58], 0, 1) * 100);
+    const ign = Math.round(clamp(t[sOff + 59], 0, 1) * 100);
+    const summary = ign > 1 ? `Subject ${kept}% · Ignored ${ign}%` : `Subject kept ${kept}%`;
+    drawSafeTag(ctx, w, h, dpr, roiRect, faceRect, summary, "#3ad084", clipRange);
     return;
   }
 
-  const lctx = state.layerCtx;
-  lctx.setTransform(1, 0, 0, 1, 0, 0);
-  lctx.clearRect(0, 0, BASE_VF_W, BASE_VF_H);
-  drawFn(lctx);
-
-  dstCtx.save();
-  if (state.supportsFilterBlur) {
-    const scaledR = (r * (w / BASE_VF_W)).toFixed(2);
-    dstCtx.filter = `blur(${scaledR}px)`;
-    dstCtx.drawImage(state.layerCanvas, 0, 0, w, h);
-    dstCtx.filter = "none";
-  } else {
-    // Fallback multi-scale box-bilinear blur.
-    const factor = Math.max(0.08, 1 / (1 + r * 0.45));
-    const sw = Math.max(24, Math.round(160 * factor));
-    const sh = Math.max(18, Math.round(120 * factor));
-    state.smallBlurCtx.clearRect(0, 0, sw, sh);
-    state.smallBlurCtx.drawImage(state.layerCanvas, 0, 0, sw, sh);
-    dstCtx.imageSmoothingEnabled = true;
-    dstCtx.drawImage(state.smallBlurCanvas, 0, 0, sw, sh, 0, 0, w, h);
-  }
-  dstCtx.restore();
-}
-
-function renderViewfinder(canvas, g, sys, curve, sideIdx, includeOverlays = true) {
-  const { w, h, dpr } = fitCanvas(canvas, 120);
-  const ctx = canvas.getContext("2d");
-  ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-
-  const isNight = g.ev < 2.2;
-  const isPattern = state.sceneIdx === 7 && !getActiveCustomSource();
-  const isMacro = state.sceneIdx === 1 && g.subjectM < 0.45 && !getActiveCustomSource();
-  const customSrc = getActiveCustomSource();
-
-  // Subtle hand-shake offset in dim light, visibly calmed when Lateral IBIS is active!
-  const shakeGain = sys.ibisActive ? 0.16 : 1.0;
-  const shakeScale = g.ev < 3 ? 4.5 : 1.4;
-  const shakeX = clamp(g.gyro[0] * shakeScale * shakeGain, -10, 10);
-  const shakeY = clamp(g.gyro[1] * shakeScale * shakeGain, -8, 8);
-  const panShiftX = -g.panXy[0] * 180 + shakeX;
-  const panShiftY = -g.panXy[1] * 120 + shakeY;
-
-  // --- Plane 1: Far background (`bgM`, blurred by `sys.blurBg`) ---
-  drawBlurredPlane(ctx, w, h, sys.blurBg, (c) => {
-    if (customSrc) {
-      drawCoverSource(c, customSrc, BASE_VF_W, BASE_VF_H, panShiftX * 0.25, panShiftY * 0.25);
-    } else if (isNight) {
-      drawNightBackground(c, panShiftX, panShiftY, sys.blurBg);
-    } else if (isPattern) {
-      drawPatternBackground(c);
-    } else {
-      drawDaylightStreetBackground(c, panShiftX, panShiftY, isMacro);
-    }
-  });
-
-  // --- Plane 2: Midground architecture (`midM`, blurred by `sys.blurMid`) ---
-  if (!customSrc && !isPattern) {
-    drawBlurredPlane(ctx, w, h, sys.blurMid, (c) => {
-      drawMidgroundStreet(c, panShiftX * 0.65, panShiftY * 0.65, isNight, isMacro);
-    });
-  }
-
-  // --- Plane 3: Subject torso / shoulder (`shoulderM`, blurred by `sys.blurShoulder`) ---
-  if (customSrc) {
-    // Render mid-torso region of the user's photo/webcam at shoulder depth blur.
-    drawBlurredPlane(ctx, w, h, sys.blurShoulder, (c) => {
-      const tb = g.torsoBox;
-      c.save();
-      roundedRectPath(
-        c,
-        tb[0] * BASE_VF_W,
-        tb[1] * BASE_VF_H,
-        tb[2] * BASE_VF_W,
-        tb[3] * BASE_VF_H,
-        28,
-      );
-      c.clip();
-      drawCoverSource(c, customSrc, BASE_VF_W, BASE_VF_H, shakeX * 0.3, shakeY * 0.3);
-      c.restore();
-    });
-  } else if (!isPattern && !isMacro) {
-    drawBlurredPlane(ctx, w, h, sys.blurShoulder, (c) => {
-      drawSubjectTorso(c, g, isNight, shakeX, shakeY);
-    });
-  }
-
-  // --- Plane 4: Primary subject plane — eye/face, macro object, pattern panel, or custom subject ---
-  drawBlurredPlane(ctx, w, h, sys.blurEye, (c) => {
-    if (customSrc) {
-      const sx = g.subjectXy[0] * BASE_VF_W;
-      const sy = g.subjectXy[1] * BASE_VF_H;
-      c.save();
-      c.beginPath();
-      c.ellipse(sx, sy, BASE_VF_W * 0.21, BASE_VF_H * 0.24, 0, 0, Math.PI * 2);
-      c.clip();
-      drawCoverSource(c, customSrc, BASE_VF_W, BASE_VF_H, shakeX * 0.3, shakeY * 0.3);
-      c.restore();
-    } else if (isPattern) {
-      drawPatternSubject(c, state.patternIdx, shakeX, shakeY);
-    } else if (isMacro) {
-      drawMacroSubject(c, g, shakeX, shakeY);
-    } else {
-      drawSubjectHeadAndEyes(c, g, isNight, shakeX, shakeY);
-    }
-  });
-
-  // --- Plane 5: Foreground obstacles, each at its own exact optical CoC blur! ---
-  const obs = g.obstacleBits;
-  if ((obs & 4) !== 0 && !isPattern) {
-    drawBlurredPlane(ctx, w, h, sys.blurGlasses, (c) => drawGlassesObstacle(c, g, shakeX, shakeY));
-  }
-  if ((obs & 2) !== 0) {
-    drawBlurredPlane(ctx, w, h, sys.blurBranch, (c) => drawBranchesObstacle(c, panShiftX * 0.9));
-  }
-  if ((obs & 1) !== 0) {
-    drawBlurredPlane(ctx, w, h, sys.blurFence, (c) => drawFenceObstacle(c, panShiftX * 0.85, isNight));
-  }
-  if ((obs & 8) !== 0) {
-    drawBlurredPlane(ctx, w, h, sys.blurGlare, (c) => drawGlareObstacle(c, panShiftX * 0.5));
-  }
-  if ((obs & 16) !== 0 && g.poleX > -0.15 && g.poleX < 1.15) {
-    drawBlurredPlane(ctx, w, h, sys.blurPole, (c) => drawPassingPole(c, g, isNight));
-  }
-
-  // --- EV exposure curve + deterministic identical-stimulus ISO photon/read grain ---
-  drawEvExposureAndGrain(ctx, w, h, g, sys);
-
-  // --- Optional Focus Peaking (highlights crisp edges inside the active DoF band) ---
-  if (includeOverlays && state.overlays.peaking) {
-    drawFocusPeaking(ctx, w, h, g, sys, isPattern, isMacro, Boolean(customSrc));
-  }
-
-  // --- Toggleable Model & AF X-Ray Debug Overlays ---
-  if (includeOverlays) {
-    if (state.overlays.phase) drawPhaseZoneOverlay(ctx, w, h, g, sys);
-    if (state.overlays.mask) drawMaskHeatmapOverlay(ctx, w, h, sys);
-    if (state.overlays.shift) drawBorrowAndShiftOverlay(ctx, w, h, g, sys);
-    if (state.overlays.tracker) drawTrackerXrayOverlay(ctx, w, h, g, sys, sideIdx);
-    if (state.overlays.curve) drawFocusCurveOverlay(ctx, w, h, g, sys, curve);
-    drawEvCornerHud(ctx, w, h, g, sys);
-  }
-
-  ctx.restore();
-}
-
-function getActiveCustomSource() {
-  if (state.webcamVideo && state.webcamVideo.readyState >= 2) return state.webcamVideo;
-  if (state.customImage) return state.customImage;
-  return null;
-}
-
-function drawCoverSource(c, src, dstW, dstH, ox, oy) {
-  const sw = src.videoWidth || src.naturalWidth || src.width || dstW;
-  const sh = src.videoHeight || src.naturalHeight || src.height || dstH;
-  const scale = Math.max(dstW / sw, dstH / sh) * 1.04;
-  const dw = sw * scale;
-  const dh = sh * scale;
-  const dx = (dstW - dw) * 0.5 + ox;
-  const dy = (dstH - dh) * 0.5 + oy;
-  c.drawImage(src, dx, dy, dw, dh);
-}
-
-function drawDaylightStreetBackground(c, ox, oy, isMacro) {
-  // Warm editorial Tokyo morning sky + sunlit stone/brick facades + soft foliage bokeh.
-  const sky = c.createLinearGradient(0, 0, 0, BASE_VF_H);
-  sky.addColorStop(0, isMacro ? "#dfd6c7" : "#cfdbe4");
-  sky.addColorStop(0.52, "#e5ddd0");
-  sky.addColorStop(0.56, "#9c9488");
-  sky.addColorStop(1, "#6f695f");
-  c.fillStyle = sky;
-  c.fillRect(0, 0, BASE_VF_W, BASE_VF_H);
-
-  // Far facades with crisp window grids (gives an unmistakable visual DoF gauge!).
-  const bx = ox * 0.35;
-  const buildings = [
-    { x: -30, y: 42, w: 175, h: 245, col: "#c9bfb0", win: "#6c7680" },
-    { x: 155, y: 24, w: 165, h: 262, col: "#b8aea0", win: "#5b646d" },
-    { x: 332, y: 58, w: 155, h: 228, col: "#cfc4b4", win: "#727b83" },
-    { x: 496, y: 30, w: 185, h: 258, col: "#bcb1a1", win: "#5c646b" },
-  ];
-  for (const b of buildings) {
-    c.fillStyle = b.col;
-    c.fillRect(b.x + bx, b.y + oy * 0.2, b.w, b.h);
-    c.fillStyle = b.win;
-    for (let wy = b.y + 18; wy < b.y + b.h - 26; wy += 32) {
-      for (let wx = b.x + 16; wx < b.x + b.w - 22; wx += 30) {
-        c.fillRect(wx + bx, wy + oy * 0.2, 16, 20);
-      }
-    }
-  }
-
-  // Sunlit foliage & distant warm café glow circles (bloom into bokeh discs at wide aperture).
-  const lights = [
-    [118, 128, 22, "rgba(116, 146, 98, 0.72)"],
-    [152, 114, 18, "rgba(148, 176, 118, 0.65)"],
-    [470, 134, 26, "rgba(112, 142, 95, 0.72)"],
-    [515, 118, 20, "rgba(235, 220, 180, 0.62)"],
-    [262, 188, 12, "rgba(248, 214, 152, 0.78)"],
-    [575, 198, 14, "rgba(248, 206, 138, 0.72)"],
-  ];
-  for (const [lx, ly, lr, col] of lights) {
-    c.fillStyle = col;
-    c.beginPath();
-    c.arc(lx + bx, ly + oy * 0.2, lr, 0, Math.PI * 2);
-    c.fill();
-  }
-}
-
-function drawNightBackground(c, ox, oy, blurBg) {
-  const g = c.createLinearGradient(0, 0, 0, BASE_VF_H);
-  g.addColorStop(0, "#10131c");
-  g.addColorStop(0.58, "#181922");
-  g.addColorStop(1, "#1e1a18");
-  c.fillStyle = g;
-  c.fillRect(0, 0, BASE_VF_W, BASE_VF_H);
-
-  // Dark street building silhouettes.
-  const bx = ox * 0.35;
-  c.fillStyle = "#14161f";
-  c.fillRect(10 + bx, 40, 180, 250);
-  c.fillRect(420 + bx, 25, 210, 265);
-
-  // Warm bar lanterns & distant neon bokeh orbs whose physical disc grows with CoC.
-  const rBoost = 1 + Math.min(1.1, blurBg * 0.06);
-  const orbs = [
-    [92, 132, 16, "rgba(252, 184, 88, 0.85)"],
-    [138, 156, 12, "rgba(244, 112, 72, 0.78)"],
-    [206, 118, 19, "rgba(255, 210, 128, 0.72)"],
-    [452, 122, 18, "rgba(252, 174, 82, 0.85)"],
-    [514, 152, 15, "rgba(116, 186, 232, 0.70)"],
-    [568, 112, 20, "rgba(245, 118, 86, 0.78)"],
-    [352, 168, 11, "rgba(255, 222, 152, 0.68)"],
-    [68, 232, 10, "rgba(255, 198, 118, 0.65)"],
-  ];
-  for (const [lx, ly, lr, col] of orbs) {
-    c.fillStyle = col;
-    c.beginPath();
-    c.arc(lx + bx, ly + oy * 0.2, lr * rBoost, 0, Math.PI * 2);
-    c.fill();
-  }
-}
-
-function drawPatternBackground(c) {
-  c.fillStyle = "#cfc9be";
-  c.fillRect(0, 0, BASE_VF_W, BASE_VF_H);
-  c.fillStyle = "#bab3a6";
-  c.fillRect(0, 350, BASE_VF_W, 130);
-}
-
-function drawMidgroundStreet(c, ox, oy, isNight, isMacro) {
-  // Architectural café storefront pillar, warm sign band, and pavement perspective lines.
-  c.fillStyle = isNight ? "#272320" : "#8b7d6b";
-  c.fillRect(48 + ox, 168 + oy, 118, 148);
-  c.fillStyle = isNight ? "#d9924c" : "#b85534";
-  c.fillRect(44 + ox, 162 + oy, 126, 22);
-  c.fillStyle = isNight ? "rgba(255, 214, 148, 0.55)" : "rgba(244, 236, 220, 0.82)";
-  c.fillRect(62 + ox, 198 + oy, 88, 76);
-
-  // Right-side crosswalk stripes & slim street bollard.
-  c.fillStyle = isNight ? "rgba(210, 205, 196, 0.16)" : "rgba(244, 240, 232, 0.55)";
-  for (let i = 0; i < 4; i++) {
-    c.fillRect(420 + ox, 326 + i * 28 + oy, 168, 13);
-  }
-  if (isMacro) {
-    // Café table edge under the close-up object.
-    c.fillStyle = "#6c533d";
-    c.fillRect(0, 356 + oy, BASE_VF_W, 124);
-  }
-}
-
-function drawSubjectTorso(c, g, isNight, ox, oy) {
-  const tb = g.torsoBox;
-  const x = tb[0] * BASE_VF_W + ox;
-  const y = tb[1] * BASE_VF_H + oy;
-  const w = Math.max(56, tb[2] * BASE_VF_W);
-  const h = Math.max(70, tb[3] * BASE_VF_H);
-  const cx = x + w * 0.5;
-
-  // Tailored charcoal/olive street jacket with crisp woven herringbone texture (shows shoulder DoF!).
-  c.save();
-  c.beginPath();
-  c.moveTo(x - w * 0.08, y + h);
-  c.quadraticCurveTo(x - w * 0.04, y + h * 0.12, cx - w * 0.18, y + 4);
-  c.lineTo(cx + w * 0.18, y + 4);
-  c.quadraticCurveTo(x + w * 1.04, y + h * 0.12, x + w * 1.08, y + h);
-  c.closePath();
-  c.fillStyle = isNight ? "#2f3842" : "#343b42";
-  c.fill();
-  c.clip();
-
-  // Fine herringbone weave + inner ivory shirt + lapel seams (makes shoulder blur unmistakable).
-  c.strokeStyle = isNight ? "rgba(180, 195, 210, 0.16)" : "rgba(225, 230, 235, 0.2)";
-  c.lineWidth = 1.2;
-  for (let sy = y + 6; sy < y + h; sy += 7) {
-    c.beginPath();
-    c.moveTo(x - 10, sy);
-    c.lineTo(x + w + 10, sy + 4);
-    c.stroke();
-  }
-  c.fillStyle = isNight ? "#cfc6b8" : "#efeae0";
-  c.beginPath();
-  c.moveTo(cx - w * 0.13, y + 2);
-  c.lineTo(cx + w * 0.13, y + 2);
-  c.lineTo(cx, y + h * 0.56);
-  c.closePath();
-  c.fill();
-
-  c.strokeStyle = "#1d2227";
-  c.lineWidth = 2.2;
-  c.beginPath();
-  c.moveTo(cx - w * 0.19, y + 4);
-  c.lineTo(cx, y + h * 0.58);
-  c.lineTo(cx + w * 0.19, y + 4);
-  c.stroke();
-  c.restore();
-}
-
-function drawSubjectHeadAndEyes(c, g, isNight, ox, oy) {
-  const fb = g.faceBox;
-  const fw = Math.max(44, fb[2] * BASE_VF_W);
-  const fh = Math.max(54, fb[3] * BASE_VF_H);
-  const cx = (fb[0] + fb[2] * 0.5) * BASE_VF_W + ox;
-  const cy = (fb[1] + fb[3] * 0.52) * BASE_VF_H + oy;
-  const rx = fw * 0.48;
-  const ry = fh * 0.54;
-
-  // Neck.
-  c.fillStyle = isNight ? "#b88a68" : "#d0a17d";
-  c.fillRect(cx - rx * 0.34, cy + ry * 0.72, rx * 0.68, ry * 0.58);
-
-  // Back hair silhouette.
-  c.fillStyle = "#231d19";
-  c.beginPath();
-  c.ellipse(cx, cy - ry * 0.14, rx * 1.13, ry * 1.08, 0, 0, Math.PI * 2);
-  c.fill();
-
-  // Warm sculpted face oval.
-  const skin = c.createRadialGradient(cx - rx * 0.22, cy - ry * 0.2, rx * 0.1, cx, cy, ry * 1.15);
-  skin.addColorStop(0, isNight ? "#e0b38f" : "#f2cbb0");
-  skin.addColorStop(0.7, isNight ? "#c59472" : "#dfb190");
-  skin.addColorStop(1, isNight ? "#9f7254" : "#bf8f6e");
-  c.fillStyle = skin;
-  c.beginPath();
-  c.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-  c.fill();
-
-  // Crisp hair strands across crown/brow (high-frequency optical sharpness cue!).
-  c.fillStyle = "#251e1a";
-  c.beginPath();
-  c.ellipse(cx, cy - ry * 0.68, rx * 1.04, ry * 0.48, 0, Math.PI, Math.PI * 2);
-  c.fill();
-  c.strokeStyle = "#3c312a";
-  c.lineWidth = 1.3;
-  for (let i = -7; i <= 7; i++) {
-    c.beginPath();
-    c.moveTo(cx + i * (rx * 0.11), cy - ry * 1.05);
-    c.quadraticCurveTo(cx + i * (rx * 0.12) - 4, cy - ry * 0.72, cx + i * (rx * 0.13), cy - ry * 0.48);
-    c.stroke();
-  }
-
-  // Eyebrows & dual detailed eyes with dark limbal ring, warm iris spokes & bright catchlight.
-  const eyeY = cy - ry * 0.12;
-  const eyeDx = rx * 0.38;
-  const eyeW = Math.max(7.5, rx * 0.24);
-  const eyeH = Math.max(4.4, ry * 0.115);
-
-  for (const dir of [-1, 1]) {
-    const ex = cx + dir * eyeDx;
-    // Eyebrow.
-    c.strokeStyle = "#2a211c";
-    c.lineWidth = Math.max(2.1, ry * 0.055);
-    c.lineCap = "round";
-    c.beginPath();
-    c.moveTo(ex - eyeW * 1.05, eyeY - eyeH * 1.75);
-    c.quadraticCurveTo(ex, eyeY - eyeH * 2.35, ex + eyeW * 1.05, eyeY - eyeH * 1.65);
-    c.stroke();
-
-    // Sclera.
-    c.fillStyle = "#f7f4ef";
-    c.beginPath();
-    c.ellipse(ex, eyeY, eyeW, eyeH, 0, 0, Math.PI * 2);
-    c.fill();
-
-    // Iris + fine radial texture + pupil + specular catchlight.
-    const ir = eyeH * 0.92;
-    c.fillStyle = "#5c3f28";
-    c.beginPath();
-    c.arc(ex, eyeY, ir, 0, Math.PI * 2);
-    c.fill();
-    c.strokeStyle = "#8d6846";
-    c.lineWidth = 0.85;
-    for (let a = 0; a < 6; a++) {
-      const ang = (a * Math.PI) / 3;
-      c.beginPath();
-      c.moveTo(ex + Math.cos(ang) * ir * 0.35, eyeY + Math.sin(ang) * ir * 0.35);
-      c.lineTo(ex + Math.cos(ang) * ir * 0.88, eyeY + Math.sin(ang) * ir * 0.88);
-      c.stroke();
-    }
-    c.strokeStyle = "#1c1510";
-    c.lineWidth = 1.1;
-    c.beginPath();
-    c.arc(ex, eyeY, ir, 0, Math.PI * 2);
-    c.stroke();
-
-    c.fillStyle = "#110e0c";
-    c.beginPath();
-    c.arc(ex, eyeY, ir * 0.46, 0, Math.PI * 2);
-    c.fill();
-
-    c.fillStyle = "#ffffff";
-    c.beginPath();
-    c.arc(ex - ir * 0.32, eyeY - ir * 0.32, Math.max(1.3, ir * 0.26), 0, Math.PI * 2);
-    c.fill();
-
-    // Upper lash line.
-    c.strokeStyle = "#1b1512";
-    c.lineWidth = 1.6;
-    c.beginPath();
-    c.ellipse(ex, eyeY, eyeW * 1.02, eyeH * 1.0, 0, Math.PI * 1.06, Math.PI * 1.94);
-    c.stroke();
-  }
-
-  // Nose bridge & natural lips.
-  c.strokeStyle = "rgba(110, 72, 50, 0.55)";
-  c.lineWidth = 1.5;
-  c.beginPath();
-  c.moveTo(cx - 1, eyeY + eyeH * 0.7);
-  c.lineTo(cx - rx * 0.06, cy + ry * 0.24);
-  c.lineTo(cx + rx * 0.08, cy + ry * 0.27);
-  c.stroke();
-
-  c.strokeStyle = isNight ? "#9e5c52" : "#b56b5f";
-  c.lineWidth = Math.max(2.2, ry * 0.06);
-  c.beginPath();
-  c.moveTo(cx - rx * 0.26, cy + ry * 0.52);
-  c.quadraticCurveTo(cx, cy + ry * 0.59, cx + rx * 0.26, cy + ry * 0.52);
-  c.stroke();
-}
-
-function drawMacroSubject(c, g, ox, oy) {
-  // Precision mechanical watch / rangefinder dial at 12 cm macro — fine minute ticks show micro-DoF!
-  const cx = g.subjectXy[0] * BASE_VF_W + ox;
-  const cy = g.subjectXy[1] * BASE_VF_H + oy;
-  const r = 92;
-
-  c.fillStyle = "#46433e";
-  c.beginPath();
-  c.arc(cx, cy, r + 11, 0, Math.PI * 2);
-  c.fill();
-
-  c.fillStyle = "#f6f2e9";
-  c.beginPath();
-  c.arc(cx, cy, r, 0, Math.PI * 2);
-  c.fill();
-
-  c.strokeStyle = "#1b1917";
-  for (let i = 0; i < 60; i++) {
-    const a = (i / 60) * Math.PI * 2 - Math.PI / 2;
-    const major = i % 5 === 0;
-    c.lineWidth = major ? 2.4 : 1.1;
-    const r0 = major ? r - 16 : r - 9;
-    c.beginPath();
-    c.moveTo(cx + Math.cos(a) * r0, cy + Math.sin(a) * r0);
-    c.lineTo(cx + Math.cos(a) * (r - 3), cy + Math.sin(a) * (r - 3));
-    c.stroke();
-  }
-
-  c.fillStyle = "#1b1917";
-  c.font = "700 13px ui-monospace, monospace";
-  c.textAlign = "center";
-  c.fillText("GR · 28mm", cx, cy - 26);
-  c.font = "500 10px ui-monospace, monospace";
-  c.fillText("MACRO 0.12m", cx, cy + 36);
-
-  // Watch hands + vermilion sweep second hand.
-  c.strokeStyle = "#171614";
-  c.lineWidth = 3.6;
-  c.lineCap = "round";
-  c.beginPath();
-  c.moveTo(cx, cy);
-  c.lineTo(cx - 34, cy - 38);
-  c.stroke();
-  c.lineWidth = 2.6;
-  c.beginPath();
-  c.moveTo(cx, cy);
-  c.lineTo(cx + 52, cy - 30);
-  c.stroke();
-  c.strokeStyle = "#c83e18";
-  c.lineWidth = 1.6;
-  c.beginPath();
-  c.moveTo(cx - 14, cy + 16);
-  c.lineTo(cx + 42, cy - 54);
-  c.stroke();
-}
-
-function drawPatternSubject(c, patternIdx, ox, oy) {
-  const x = 96 + ox;
-  const y = 52 + oy;
-  const w = 448;
-  const h = 376;
-  c.fillStyle = "#f2eee6";
-  c.fillRect(x, y, w, h);
-  c.strokeStyle = "#7c756b";
-  c.lineWidth = 3;
-  c.strokeRect(x, y, w, h);
-
-  if (patternIdx === 0) {
-    // Strictly horizontal Venetian blinds (zero vertical edges!).
-    for (let py = y + 10; py < y + h - 8; py += 16) {
-      c.fillStyle = "#2b2825";
-      c.fillRect(x + 4, py, w - 8, 7);
-      c.fillStyle = "#d9d2c5";
-      c.fillRect(x + 4, py + 7, w - 8, 3);
-    }
-  } else if (patternIdx === 1) {
-    // High-contrast periodic vertical stripes (triggers repeating-pattern phase aliasing!).
-    for (let px = x + 10; px < x + w - 8; px += 18) {
-      c.fillStyle = "#201e1c";
-      c.fillRect(px, y + 4, 9, h - 8);
-    }
-  } else {
-    // Smooth featureless plaster wall (honest no-lock verification).
-    c.fillStyle = "#eae5dc";
-    c.fillRect(x + 4, y + 4, w - 8, h - 8);
-  }
-}
-
-function drawGlassesObstacle(c, g, ox, oy) {
-  const fb = g.faceBox;
-  const fw = Math.max(44, fb[2] * BASE_VF_W);
-  const fh = Math.max(54, fb[3] * BASE_VF_H);
-  const cx = (fb[0] + fb[2] * 0.5) * BASE_VF_W + ox;
-  const eyeY = (fb[1] + fb[3] * 0.52) * BASE_VF_H + oy - fh * 0.54 * 0.12;
-  const dx = fw * 0.48 * 0.39;
-  const rw = Math.max(12, fw * 0.19);
-  const rh = Math.max(9, fh * 0.13);
-
-  c.strokeStyle = "#1f1b17";
-  c.lineWidth = 2.8;
-  for (const dir of [-1, 1]) {
-    const gx = cx + dir * dx;
-    c.beginPath();
-    roundedRectPath(c, gx - rw, eyeY - rh, rw * 2, rh * 2, 6);
-    c.stroke();
-    // Bright specular reflection across eyeglass lens.
-    c.strokeStyle = "rgba(255, 255, 255, 0.72)";
-    c.lineWidth = 2.0;
-    c.beginPath();
-    c.moveTo(gx - rw * 0.55, eyeY - rh * 0.65);
-    c.lineTo(gx + rw * 0.25, eyeY + rh * 0.65);
-    c.stroke();
-    c.strokeStyle = "#1f1b17";
-    c.lineWidth = 2.8;
-  }
-  c.beginPath();
-  c.moveTo(cx - dx + rw, eyeY - 1);
-  c.lineTo(cx + dx - rw, eyeY - 1);
-  c.stroke();
-}
-
-function drawBranchesObstacle(c, ox) {
-  c.strokeStyle = "#3a2e22";
-  c.lineWidth = 5.5;
-  c.lineCap = "round";
-  c.beginPath();
-  c.moveTo(-20 + ox * 0.3, 34);
-  c.quadraticCurveTo(175 + ox * 0.3, 88, 315 + ox * 0.3, 134);
-  c.moveTo(660 + ox * 0.3, 28);
-  c.quadraticCurveTo(495 + ox * 0.3, 96, 378 + ox * 0.3, 148);
-  c.stroke();
-
-  c.fillStyle = "#4d663c";
-  const leaves = [
-    [120, 74, -0.4],
-    [186, 98, 0.5],
-    [252, 118, -0.3],
-    [304, 136, 0.4],
-    [522, 82, 0.4],
-    [454, 112, -0.5],
-    [396, 140, 0.3],
-  ];
-  for (const [lx, ly, rot] of leaves) {
-    c.save();
-    c.translate(lx + ox * 0.3, ly);
-    c.rotate(rot);
-    c.beginPath();
-    c.ellipse(0, 0, 19, 8, 0, 0, Math.PI * 2);
-    c.fill();
-    c.restore();
-  }
-}
-
-function drawFenceObstacle(c, ox, isNight) {
-  // Bright galvanized diamond chain-link mesh across the foreground.
-  c.save();
-  c.strokeStyle = isNight ? "rgba(205, 212, 220, 0.58)" : "rgba(218, 222, 226, 0.72)";
-  c.lineWidth = 2.1;
-  const step = 62;
-  const shift = ((ox * 0.5) % step + step) % step;
-  for (let x = -BASE_VF_H - step + shift; x < BASE_VF_W + BASE_VF_H; x += step) {
-    c.beginPath();
-    c.moveTo(x, 0);
-    c.lineTo(x + BASE_VF_H * 0.82, BASE_VF_H);
-    c.stroke();
-    c.beginPath();
-    c.moveTo(x + BASE_VF_H * 0.82, 0);
-    c.lineTo(x, BASE_VF_H);
-    c.stroke();
-  }
-  c.restore();
-}
-
-function drawGlareObstacle(c, ox) {
-  c.save();
-  const grad = c.createLinearGradient(80 + ox, 0, 440 + ox, BASE_VF_H);
-  grad.addColorStop(0, "rgba(255, 252, 240, 0)");
-  grad.addColorStop(0.36, "rgba(255, 252, 240, 0.30)");
-  grad.addColorStop(0.44, "rgba(255, 255, 255, 0.46)");
-  grad.addColorStop(0.52, "rgba(255, 252, 240, 0.14)");
-  grad.addColorStop(1, "rgba(255, 252, 240, 0)");
-  c.fillStyle = grad;
-  c.fillRect(0, 0, BASE_VF_W, BASE_VF_H);
-  c.restore();
-}
-
-function drawPassingPole(c, g, isNight) {
-  const px = (g.poleX - g.poleHalfW) * BASE_VF_W;
-  const pw = Math.max(18, g.poleHalfW * 2 * BASE_VF_W);
-  const grad = c.createLinearGradient(px, 0, px + pw, 0);
-  grad.addColorStop(0, isNight ? "#24272c" : "#3f464d");
-  grad.addColorStop(0.35, isNight ? "#49505a" : "#77818a");
-  grad.addColorStop(1, isNight ? "#1c1f24" : "#31363c");
-  c.fillStyle = grad;
-  c.fillRect(px, 0, pw, BASE_VF_H);
-  // Crisp maintenance band on the pole (obvious sharpness tell if AF snaps to pole!).
-  c.fillStyle = "#e2b24a";
-  c.fillRect(px + 2, 178, pw - 4, 20);
-  c.fillStyle = "#1d1c1a";
-  c.fillRect(px + 2, 186, pw - 4, 4);
-}
-
-function drawEvExposureAndGrain(ctx, w, h, g, sys) {
-  // Tone shift for extreme low EV (`-4..+5`) and bright sun (`+14..+15`).
-  if (g.ev < 5.0) {
-    const darkness = clamp((5.0 - g.ev) / 14.5, 0, 0.62);
-    ctx.fillStyle = `rgba(8, 9, 14, ${darkness.toFixed(3)})`;
-    ctx.fillRect(0, 0, w, h);
-  } else if (g.ev > 13.5) {
-    const lift = clamp((g.ev - 13.5) * 0.045, 0, 0.09);
-    ctx.fillStyle = `rgba(255, 252, 242, ${lift.toFixed(3)})`;
-    ctx.fillRect(0, 0, w, h);
-  }
-
-  // Deterministic photon + read noise grain (identical seed for A and B on every frame!).
-  const noiseAmp = clamp((8.5 - g.ev) * 5.2, 0, 62) * (sys.stackN > 1 ? 0.82 : 1.0);
-  if (noiseAmp < 3.5) return;
-
-  const gw = state.grainCanvas.width;
-  const gh = state.grainCanvas.height;
-  // Refresh grain buffer once per animation frame (shared across both A & B).
-  if (state.grainCanvas._stamp !== state.frameCounter) {
-    const img = state.grainCtx.createImageData(gw, gh);
-    const d = img.data;
-    let s = (Math.imul(state.frameCounter + 1, 2654435761) ^ 1367130551) >>> 0;
-    const alpha = Math.min(115, Math.round(noiseAmp * 1.55));
-    for (let i = 0; i < d.length; i += 4) {
-      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-      const v = (s >>> 24) & 0xff;
-      d[i] = v;
-      d[i + 1] = v;
-      d[i + 2] = Math.min(255, v + 10);
-      d[i + 3] = alpha;
-    }
-    state.grainCtx.putImageData(img, 0, 0);
-    state.grainCanvas._stamp = state.frameCounter;
-  }
-  ctx.save();
-  ctx.globalCompositeOperation = "overlay";
-  ctx.drawImage(state.grainCanvas, 0, 0, w, h);
-  ctx.restore();
-}
-
-function drawFocusPeaking(ctx, w, h, g, sys, isPattern, isMacro, isCustom) {
-  // Highlights crisp edges on whichever depth planes fall inside the current optical DoF!
-  const sx = w / BASE_VF_W;
-  const sy = h / BASE_VF_H;
-  const peakColor = "rgba(80, 255, 190, 0.92)";
-  ctx.save();
-  ctx.scale(sx, sy);
-  ctx.strokeStyle = peakColor;
-  ctx.lineWidth = 2.0;
-
-  if (sys.blurEye <= 1.55) {
-    if (isCustom) {
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.ellipse(g.subjectXy[0] * BASE_VF_W, g.subjectXy[1] * BASE_VF_H, 86, 76, 0, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    } else if (isMacro) {
-      ctx.beginPath();
-      ctx.arc(g.subjectXy[0] * BASE_VF_W, g.subjectXy[1] * BASE_VF_H, 92, 0, Math.PI * 2);
-      ctx.stroke();
-    } else if (isPattern && state.patternIdx !== 2) {
-      if (state.patternIdx === 0) {
-        for (let py = 62; py < 410; py += 32) {
-          ctx.beginPath();
-          ctx.moveTo(104, py);
-          ctx.lineTo(536, py);
-          ctx.stroke();
-        }
-      } else {
-        for (let px = 106; px < 536; px += 36) {
-          ctx.beginPath();
-          ctx.moveTo(px, 58);
-          ctx.lineTo(px, 420);
-          ctx.stroke();
-        }
-      }
-    } else if (!isPattern) {
-      const fb = g.faceBox;
-      const cx = (fb[0] + fb[2] * 0.5) * BASE_VF_W;
-      const cy = (fb[1] + fb[3] * 0.52) * BASE_VF_H;
-      const rx = Math.max(44, fb[2] * BASE_VF_W) * 0.48;
-      const ry = Math.max(54, fb[3] * BASE_VF_H) * 0.54;
-      ctx.beginPath();
-      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
-      ctx.stroke();
-      for (const dir of [-1, 1]) {
-        ctx.beginPath();
-        ctx.ellipse(cx + dir * rx * 0.38, cy - ry * 0.12, rx * 0.24, ry * 0.12, 0, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-    }
-  }
-  if (sys.blurShoulder <= 1.55 && !isPattern && !isMacro) {
-    const tb = g.torsoBox;
-    ctx.strokeRect(tb[0] * BASE_VF_W + 6, tb[1] * BASE_VF_H + 6, tb[2] * BASE_VF_W - 12, tb[3] * BASE_VF_H - 10);
-  }
-  if ((g.obstacleBits & 1) !== 0 && sys.blurFence <= 1.55) {
-    for (let x = -240; x < BASE_VF_W + 240; x += 124) {
-      ctx.beginPath();
-      ctx.moveTo(x, 0);
-      ctx.lineTo(x + BASE_VF_H * 0.82, BASE_VF_H);
-      ctx.stroke();
-    }
-  }
-  if ((g.obstacleBits & 16) !== 0 && sys.blurPole <= 1.55) {
-    const px = (g.poleX - g.poleHalfW) * BASE_VF_W;
-    const pw = Math.max(18, g.poleHalfW * 2 * BASE_VF_W);
-    ctx.strokeRect(px, 2, pw, BASE_VF_H - 4);
-  }
-  if (sys.blurBg <= 1.55 && !isPattern && !isCustom) {
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(0, 58);
-    ctx.lineTo(BASE_VF_W, 58);
-    ctx.stroke();
-    ctx.setLineDash([]);
-  }
-  ctx.restore();
-}
-
-function drawPhaseZoneOverlay(ctx, w, h, g, sys) {
-  const compact = w < 380;
-  ctx.save();
-  if (g.phaseAreaPct >= 0.5) {
-    const [rx, ry, rw, rh] = g.pdafRect;
-    const x = rx * w;
-    const y = ry * h;
-    const pw = rw * w;
-    const ph = rh * h;
-    ctx.strokeStyle = "rgba(250, 232, 168, 0.72)";
-    ctx.lineWidth = 1.25;
-    ctx.setLineDash([5, 4]);
-    ctx.strokeRect(x, y, pw, ph);
-    ctx.setLineDash([]);
-
-    drawHudTag(
-      ctx,
-      Math.max(8, x + 5),
-      Math.max(8, y + 5),
-      `Phase ${Math.round(g.phaseAreaPct)}%`,
-      "rgba(18, 17, 15, 0.64)",
-      "rgba(252, 238, 184, 0.95)",
-      compact,
-    );
-
-    // Subtle 3x3 per-zone signed phase defocus dots/numbers inside active ROI.
-    if (!compact) {
-      const [ax, ay, aw, ah] = sys.roi;
-      ctx.font = "600 9px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      for (let zr = 0; zr < 3; zr++) {
-        for (let zc = 0; zc < 3; zc++) {
-          const val = sys.zonePhase[zr * 3 + zc];
-          if (!Number.isFinite(val)) continue;
-          const zx = (ax + ((zc + 0.5) / 3) * aw) * w;
-          const zy = (ay + ((zr + 0.5) / 3) * ah) * h;
-          ctx.fillStyle =
-            Math.abs(val) < 18
-              ? "rgba(88, 232, 160, 0.85)"
-              : val > 0
-                ? "rgba(255, 206, 112, 0.85)"
-                : "rgba(130, 198, 255, 0.85)";
-          const sign = val >= 0 ? "+" : "";
-          ctx.fillText(`${sign}${Math.round(val)}`, zx, zy);
-        }
-      }
-    }
-  } else {
-    drawHudTag(
-      ctx,
-      8,
-      8,
-      "Phase 0% · contrast only",
-      "rgba(18, 17, 15, 0.68)",
-      "rgba(232, 226, 214, 0.92)",
-      compact,
-    );
-  }
-  ctx.restore();
-}
-
-function drawMaskHeatmapOverlay(ctx, w, h, sys) {
-  if (sys.trackId === 0 && sys.maskObsFrac < 0.01 && sys.maskSubjFrac > 0.95) {
-    // Untracked stock/whole-ROI system: show subtle active-zone outline only.
-    const [rx, ry, rw, rh] = sys.roi;
+  if (state.overlay === "tracker") {
     ctx.save();
-    ctx.strokeStyle = "rgba(240, 130, 96, 0.72)";
-    ctx.lineWidth = 1.5;
-    ctx.strokeRect(rx * w, ry * h, rw * w, rh * h);
+    if (t[sOff + 46] > 0.02 && t[sOff + 47] > 0.02 && t[sOff + 46] < 0.84 && t[sOff + 47] < 0.88) {
+      const px = xf.ox + t[sOff + 44] * xf.sw;
+      const py = xf.oy + t[sOff + 45] * xf.sh;
+      const pw = t[sOff + 46] * xf.sw;
+      const ph = t[sOff + 47] * xf.sh;
+      ctx.strokeStyle = "rgba(125, 184, 255, 0.85)";
+      ctx.lineWidth = Math.max(1.4, 1.5 * dpr);
+      ctx.setLineDash([6 * dpr, 4 * dpr]);
+      ctx.strokeRect(px, py, pw, ph);
+      ctx.setLineDash([]);
+    }
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
+    ctx.lineWidth = Math.max(1.1, dpr);
+    ctx.strokeRect(rx, ry, rw, rh);
+
+    const vx = t[sOff + 53];
+    const vy = t[sOff + 54];
+    if (Math.hypot(vx, vy) > 0.04) {
+      const cx = xf.ox + (t[sOff + 40] + 0.5 * t[sOff + 42]) * xf.sw;
+      const cy = xf.oy + (t[sOff + 41] + 0.5 * t[sOff + 43]) * xf.sh;
+      const ex = clamp(cx + vx * xf.sw * 0.22, 14 * dpr, w - 14 * dpr);
+      const ey = clamp(cy + vy * xf.sh * 0.22, 42 * dpr, h - 38 * dpr);
+      ctx.strokeStyle = "#ffd166";
+      ctx.lineWidth = Math.max(2, 2.2 * dpr);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      const ang = Math.atan2(ey - cy, ex - cx);
+      const head = 7 * dpr;
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - head * Math.cos(ang - 0.5), ey - head * Math.sin(ang - 0.5));
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - head * Math.cos(ang + 0.5), ey - head * Math.sin(ang + 0.5));
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    const tid = Math.round(t[sOff + 48]);
+    const tkind = TARGET_NAMES[Math.round(t[sOff + 50])] || "Focus area";
+    const conf = Math.round(clamp(t[sOff + 51], 0, 1) * 100);
+    const label = tid > 0 ? `${tkind} #${tid} · ${conf}% match` : "Fixed focus area";
+    drawSafeTag(ctx, w, h, dpr, roiRect, faceRect, label, "#7db8ff", clipRange);
+    return;
+  }
+
+  if (state.overlay === "phase") {
+    ctx.save();
+    const pdPct = t[3];
+    if (pdPct > 0.5 && t[6] > 0.01 && t[7] > 0.01) {
+      const px = clamp(xf.ox + t[4] * xf.sw, 4 * dpr, w - 4 * dpr);
+      const py = clamp(xf.oy + t[5] * xf.sh, 4 * dpr, h - 4 * dpr);
+      const px1 = clamp(xf.ox + (t[4] + t[6]) * xf.sw, px, w - 4 * dpr);
+      const py1 = clamp(xf.oy + (t[5] + t[7]) * xf.sh, py, h - 4 * dpr);
+      const pw = px1 - px;
+      const ph = py1 - py;
+      ctx.strokeStyle = "rgba(255, 224, 138, 0.82)";
+      ctx.lineWidth = Math.max(1.4, 1.5 * dpr);
+      ctx.setLineDash([7 * dpr, 5 * dpr]);
+      ctx.strokeRect(px, py, pw, ph);
+      ctx.setLineDash([]);
+    }
+
+    for (let zr = 0; zr < 3; zr++) {
+      for (let zc = 0; zc < 3; zc++) {
+        const def = t[sOff + 95 + zr * 3 + zc];
+        if (!Number.isFinite(def)) continue;
+        const zx = rx + ((zc + 0.5) / 3) * rw;
+        const zy = ry + ((zr + 0.5) / 3) * rh;
+        const inTune = Math.abs(def) <= Math.max(10, t[35]);
+        ctx.fillStyle = inTune ? "#3ad084" : def > 0 ? "#ffd166" : "#7db8ff";
+        ctx.beginPath();
+        ctx.arc(zx, zy, Math.max(2.6, 3.0 * dpr), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    const anchors = Math.min(2, Math.round(t[sOff + 61]));
+    const rcx = rx + 0.5 * rw;
+    const rcy = ry + 0.5 * rh;
+    for (let i = 0; i < anchors; i++) {
+      const ax = xf.ox + t[sOff + 62 + i * 3] * xf.sw;
+      const ay = xf.oy + t[sOff + 63 + i * 3] * xf.sh;
+      ctx.strokeStyle = "#ffd166";
+      ctx.lineWidth = Math.max(2, 2.2 * dpr);
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.quadraticCurveTo(0.5 * (ax + rcx), Math.min(ay, rcy) - 24 * dpr, rcx, rcy);
+      ctx.stroke();
+      ctx.fillStyle = "#ffd166";
+      ctx.beginPath();
+      ctx.arc(ax, ay, Math.max(4, 4.5 * dpr), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const zShift = t[sOff + 20];
+    const zLim = t[sOff + 21];
+    const xyMag = Math.hypot(t[sOff + 22], t[sOff + 23]);
+    const activeShift = Math.round(t[sOff + 26]);
+    const gw = Math.min(w - Math.round(20 * dpr), Math.round(212 * dpr));
+    const gh = Math.round(44 * dpr);
+    const gx = Math.round(10 * dpr);
+    const gy = h - gh - Math.round(52 * dpr);
+    ctx.fillStyle = "rgba(18, 17, 15, 0.86)";
+    ctx.beginPath();
+    ctx.roundRect(gx, gy, gw, gh, 8 * dpr);
+    ctx.fill();
+    ctx.strokeStyle = "rgba(255, 209, 102, 0.55)";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    const fontPx = cssFontPx(12, dpr);
+    ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.fillStyle = "#f7f5f0";
+    let shiftLine = "Sensor shift: off";
+    if (activeShift === 1) {
+      shiftLine = `Shake cancel ${xyMag.toFixed(0)} µm`;
+    } else if (activeShift >= 2) {
+      const zr = Math.round(zShift) || 0;
+      shiftLine = `Depth shift ${zr > 0 ? "+" : ""}${zr} / ±${Math.round(zLim)} µm`;
+    }
+    ctx.fillText(shiftLine, gx + 9 * dpr, gy + 16 * dpr);
+
+    const bx = gx + 9 * dpr;
+    const by = gy + 26 * dpr;
+    const bw = gw - 18 * dpr;
+    const bh = Math.max(5, 6 * dpr);
+    ctx.fillStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, bh * 0.5);
+    ctx.fill();
+    const mid = bx + bw * 0.5;
+    if (zLim > 0.5) {
+      const frac = clamp(zShift / zLim, -1, 1);
+      const fillW = Math.abs(frac) * bw * 0.48;
+      ctx.fillStyle = "#ffd166";
+      ctx.fillRect(frac >= 0 ? mid : mid - fillW, by, Math.max(2, fillW), bh);
+    } else if (activeShift === 1 && t[sOff + 24] > 0.5) {
+      const frac = clamp(xyMag / Math.min(200, t[sOff + 24]), 0, 1);
+      ctx.fillStyle = "#5fd3ff";
+      ctx.fillRect(bx, by, Math.max(2, frac * bw), bh);
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(mid - 0.75, by - 1, 1.5, bh + 2);
     ctx.restore();
     return;
   }
 
-  const [rx, ry, rw, rh] = sys.roi;
-  const x0 = rx * w;
-  const y0 = ry * h;
-  const cw = (rw * w) / 16;
-  const ch = (rh * h) / 16;
-
-  ctx.save();
-  for (let r = 0; r < 16; r++) {
-    for (let c = 0; c < 16; c++) {
-      const i = r * 16 + c;
-      const sw = sys.subjMask[i] / 255;
-      const ow = sys.obsMask[i] / 255;
-      if (sw >= 0.34 && sw >= ow * 0.92) {
-        const a = Math.min(0.42, 0.12 + sw * 0.28);
-        ctx.fillStyle = `rgba(46, 212, 138, ${a.toFixed(2)})`;
-        ctx.fillRect(x0 + c * cw, y0 + r * ch, cw - 0.5, ch - 0.5);
-      } else if (ow > 0.52 && ow > sw) {
-        const a = Math.min(0.36, 0.10 + ow * 0.24);
-        ctx.fillStyle = `rgba(242, 92, 76, ${a.toFixed(2)})`;
-        ctx.fillRect(x0 + c * cw, y0 + r * ch, cw - 0.5, ch - 0.5);
+  if (state.overlay === "peaking") {
+    const pw = peakBuf.width;
+    const ph = peakBuf.height;
+    peakCtx.drawImage(sceneBuf, 0, 0, pw, ph);
+    const src = peakCtx.getImageData(0, 0, pw, ph).data;
+    const dst = peakImg.data;
+    dst.fill(0);
+    const ev = t[2];
+    const thresh = ev < 1 ? 58 : 76;
+    for (let y = 2; y < ph - 2; y++) {
+      const row = y * pw;
+      for (let x = 2; x < pw - 2; x++) {
+        const idx = row + x;
+        const iL = (idx - 1) * 4;
+        const iR = (idx + 1) * 4;
+        const iU = (idx - pw) * 4;
+        const iD = (idx + pw) * 4;
+        const lL = src[iL] * 0.3 + src[iL + 1] * 0.59 + src[iL + 2] * 0.11;
+        const lR = src[iR] * 0.3 + src[iR + 1] * 0.59 + src[iR + 2] * 0.11;
+        const lU = src[iU] * 0.3 + src[iU + 1] * 0.59 + src[iU + 2] * 0.11;
+        const lD = src[iD] * 0.3 + src[iD + 1] * 0.59 + src[iD + 2] * 0.11;
+        const grad = Math.abs(lR - lL) + Math.abs(lD - lU);
+        if (grad >= thresh) {
+          const o = idx * 4;
+          dst[o] = 56;
+          dst[o + 1] = 246;
+          dst[o + 2] = 224;
+          dst[o + 3] = clamp(Math.round((grad - thresh) * 3.4 + 120), 0, 245);
+        }
       }
     }
-  }
-  // Subtle grid border around the masked ROI.
-  ctx.strokeStyle = "rgba(46, 212, 138, 0.55)";
-  ctx.lineWidth = 1.0;
-  ctx.strokeRect(x0, y0, rw * w, rh * h);
-  ctx.restore();
-}
-
-function drawTrackerXrayOverlay(ctx, w, h, g, sys, sideIdx) {
-  const compact = w < 380;
-  ctx.save();
-
-  // Secondary outer Person box if distinct from primary Eye/Face box.
-  if (sys.personBox[2] > 0.02 && sys.personBox[3] > 0.02 && sys.trackId > 0) {
-    const [px, py, pw, ph] = sys.personBox;
-    ctx.strokeStyle = "rgba(125, 210, 255, 0.62)";
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([3, 3]);
-    ctx.strokeRect(px * w, py * h, pw * w, ph * h);
-    ctx.setLineDash([]);
+    peakOutCtx.putImageData(peakImg, 0, 0);
+    ctx.save();
+    ctx.drawImage(peakOut, 0, 0, w, h);
+    ctx.restore();
+    return;
   }
 
-  // Primary focus / sticky subject box.
-  const box = sys.trackId > 0 && sys.trackBox[2] > 0.01 ? sys.trackBox : sys.roi;
-  const bx = box[0] * w;
-  const by = box[1] * h;
-  const bw = box[2] * w;
-  const bh = box[3] * h;
+  if (state.overlay === "curve") {
+    const cam = currentCam();
+    const fMm = Math.max(4, cam.focalMm || 18.3);
+    const zToDist = (zUm) => {
+      if (!Number.isFinite(zUm) || zUm <= 1.5) return 40;
+      return clamp((fMm * fMm) / zUm + fMm * 1e-3, 0.12, 40);
+    };
+    const dMin = 0.15;
+    const dMax = 40;
+    const logSpan = Math.log(dMax / dMin);
+    const dToU = (d) => clamp(Math.log(clamp(d, dMin, dMax) / dMin) / logSpan, 0, 1);
 
-  const isCoasting = sys.trackState === 2;
-  const boxCol =
-    sys.badge === 2
-      ? "#39e091"
-      : sys.badge === 3
-        ? "#f4685a"
-        : isCoasting
-          ? "#f7c258"
-          : sideIdx === 0
-            ? "#f09070"
-            : "#74e3b0";
+    const cw = Math.min(w - Math.round(20 * dpr), Math.round(236 * dpr));
+    const ch = Math.round(96 * dpr);
+    const cx = w - cw - Math.round(10 * dpr);
+    const cy = h - ch - Math.round(52 * dpr);
+    const px0 = cx + 12 * dpr;
+    const pw = cw - 24 * dpr;
+    const py0 = cy + 14 * dpr;
+    const ph = ch - 34 * dpr;
 
-  ctx.strokeStyle = boxCol;
-  ctx.lineWidth = 2.0;
-  if (isCoasting) ctx.setLineDash([5, 3]);
-  drawCornerFrame(ctx, bx, by, bw, bh, isCoasting);
-  ctx.setLineDash([]);
-
-  // Predicted motion vector arrow when subject is moving.
-  const vx = sys.velXy[0];
-  const vy = sys.velXy[1];
-  if (Math.hypot(vx, vy) > 0.015 && sys.trackId > 0) {
-    const cx = bx + bw * 0.5;
-    const cy = by + bh * 0.5;
-    const ex = clamp(cx + vx * w * 0.35, 10, w - 10);
-    const ey = clamp(cy + vy * h * 0.35, 10, h - 10);
-    drawArrow(ctx, cx, cy, ex, ey, "#78d4ff");
-  }
-
-  // Compact box label directly above (or below if near top edge).
-  let tag = "";
-  if (sys.trackId > 0) {
-    const kind = TARGET_LABELS[sys.targetKind] || "Subject";
-    if (isCoasting) {
-      tag = `#${sys.trackId} ${kind} · coast ${Math.round(sys.occludedMs)}ms`;
-    } else if (compact) {
-      tag = `#${sys.trackId} ${kind} ${Math.round(sys.appSim * 100)}%`;
-    } else {
-      const sz = sys.sizeEstM > 0.05 ? ` · ~${fmtDist(sys.sizeEstM)}` : "";
-      tag = `#${sys.trackId} ${kind} · id ${Math.round(sys.appSim * 100)}%${sz}`;
-    }
-  } else {
-    tag = sys.badge === 2 ? "Zone lock" : sys.badge === 3 ? "Wrong-plane lock" : "Auto zone";
-  }
-  const tagY = by > 28 ? by - 19 : Math.min(h - 24, by + bh + 4);
-  drawHudTag(
-    ctx,
-    clamp(bx, 6, Math.max(6, w - 185)),
-    tagY,
-    tag,
-    "rgba(16, 15, 14, 0.76)",
-    boxCol,
-    compact,
-  );
-
-  // Mask coverage + gyro whip-pan micro-chip at top-right.
-  const topRightParts = [];
-  if (sys.trackId > 0) {
-    topRightParts.push(
-      `${sys.maskSide}×${sys.maskSide} S:${Math.round(sys.maskSubjFrac * 100)}%${
-        sys.maskObsFrac > 0.02 ? ` X:${Math.round(sys.maskObsFrac * 100)}%` : ""
-      }`,
-    );
-  }
-  if (g.whipPan) {
-    topRightParts.push("WHIP-PAN");
-  } else if (Math.hypot(g.gyro[0], g.gyro[1]) > 0.55 && !compact) {
-    topRightParts.push(`Gyro ${Math.hypot(g.gyro[0], g.gyro[1]).toFixed(1)} rad/s`);
-  }
-  if (topRightParts.length) {
-    drawHudTagRight(
-      ctx,
-      w - 8,
-      8,
-      topRightParts.join(" · "),
-      g.whipPan ? "rgba(155, 35, 25, 0.86)" : "rgba(16, 15, 14, 0.70)",
-      "#f5f2eb",
-      compact,
-    );
-  }
-  ctx.restore();
-}
-
-function drawBorrowAndShiftOverlay(ctx, w, h, g, sys) {
-  const compact = w < 380;
-  ctx.save();
-
-  // Cross-zone borrowed inner-phase link(s) from subject box to connected body anchor inside PDAF.
-  if (sys.anchors.length > 0) {
-    const sx = (sys.roi[0] + sys.roi[2] * 0.5) * w;
-    const sy = (sys.roi[1] + sys.roi[3] * 0.5) * h;
-    for (let i = 0; i < sys.anchors.length; i++) {
-      const a = sys.anchors[i];
-      const ax = a.x * w;
-      const ay = a.y * h;
-      ctx.strokeStyle = "rgba(104, 222, 255, 0.92)";
-      ctx.lineWidth = 1.9;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(ax, ay);
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      ctx.fillStyle = "#68deff";
-      ctx.beginPath();
-      ctx.arc(ax, ay, 4.5, 0, Math.PI * 2);
-      ctx.fill();
-      if (i === 0) {
-        drawHudTag(
-          ctx,
-          clamp(ax + 7, 8, w - 135),
-          clamp(ay - 9, 28, h - 54),
-          `Borrow ${Math.round(a.conf * 100)}%`,
-          "rgba(14, 24, 34, 0.82)",
-          "#86e5ff",
-          compact,
-        );
-      }
-    }
-  }
-
-  // Dark multi-frame stacking badge (`Stack k/4`) in low light.
-  if (sys.stackN > 1) {
-    drawHudTag(
-      ctx,
-      8,
-      h - (sys.shiftMode > 0 ? 58 : 26),
-      `Dark stack ${sys.stackK}/${sys.stackN}`,
-      "rgba(24, 28, 44, 0.82)",
-      "#b7d8ff",
-      compact,
-    );
-  }
-
-  // Live Sensor-Shift Gauge (bottom-left): lateral X/Y + axial ±µm bar vs physical stroke limit.
-  if (sys.shiftMode > 0) {
-    const gw = compact ? 138 : 172;
-    const gh = 30;
-    const gx = 8;
-    const gy = h - gh - 8;
-    ctx.fillStyle = "rgba(16, 15, 14, 0.78)";
-    roundedRectPath(ctx, gx, gy, gw, gh, 5);
+    ctx.save();
+    ctx.fillStyle = "rgba(18, 17, 15, 0.88)";
+    ctx.beginPath();
+    ctx.roundRect(cx, cy, cw, ch, 10 * dpr);
     ctx.fill();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
+    ctx.strokeStyle = "rgba(247, 245, 240, 0.38)";
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    ctx.font = `600 ${compact ? 9 : 10}px ui-monospace, monospace`;
-    ctx.fillStyle = "#f3f0ea";
-    ctx.textAlign = "left";
-    if (sys.shiftMode === 1) {
-      ctx.fillText(
-        `X/Y ${sys.shiftXUm >= 0 ? "+" : ""}${sys.shiftXUm.toFixed(1)}, ${sys.shiftYUm.toFixed(1)} µm`,
-        gx + 6,
-        gy + 12,
-      );
-      const frac =
-        sys.shiftXyLimUm > 0
-          ? clamp(Math.hypot(sys.shiftXUm, sys.shiftYUm) / Math.min(40, sys.shiftXyLimUm), 0, 1)
-          : 0;
-      ctx.fillStyle = "rgba(255,255,255,0.16)";
-      ctx.fillRect(gx + 6, gy + 18, gw - 12, 5);
-      ctx.fillStyle = "#56d89a";
-      ctx.fillRect(gx + 6, gy + 18, (gw - 12) * frac, 5);
-    } else {
-      const lim = Math.max(1, sys.shiftZLimUm);
-      const sign = sys.shiftZUm >= 0 ? "+" : "";
-      const ho = sys.coarseHandoffs > 0 && !compact ? ` · H:${sys.coarseHandoffs}` : "";
-      ctx.fillText(`Z ${sign}${sys.shiftZUm.toFixed(0)}/±${lim.toFixed(0)}µm${ho}`, gx + 6, gy + 12);
-      // Centered bipolar axial stroke gauge.
-      const bx = gx + 6;
-      const bw = gw - 12;
-      const mid = bx + bw * 0.5;
-      ctx.fillStyle = "rgba(255,255,255,0.16)";
-      ctx.fillRect(bx, gy + 18, bw, 5);
-      const norm = clamp(sys.shiftZUm / lim, -1, 1);
-      const nearLimit = Math.abs(norm) > 0.85;
-      ctx.fillStyle = nearLimit ? "#f3b34c" : "#68deff";
-      if (norm >= 0) {
-        ctx.fillRect(mid, gy + 18, bw * 0.5 * norm, 5);
-      } else {
-        ctx.fillRect(mid + bw * 0.5 * norm, gy + 18, -bw * 0.5 * norm, 5);
+    const uNear = dToU(t[sOff + 15]);
+    const uFar = dToU(Math.min(dMax, t[sOff + 16]));
+    ctx.fillStyle = "rgba(58, 208, 132, 0.2)";
+    ctx.fillRect(px0 + uNear * pw, py0, Math.max(2, (uFar - uNear) * pw), ph);
+
+    const centerZ = t[sOff + 80] > 0.5 ? t[sOff + 80] : t[sOff + 1];
+    const sigZ = Math.max(22, t[sOff + 81] > 4 ? t[sOff + 81] * 1.6 : t[36] * 1.8);
+    const secMass = clamp(t[sOff + 82], 0, 0.85);
+    // Subtle translucent area fill under the focus curve + crisp stroke.
+    const curvePts = [];
+    const N = 64;
+    for (let i = 0; i <= N; i++) {
+      const u = i / N;
+      const d = dMin * Math.exp(u * logSpan);
+      const z = (fMm * fMm) / Math.max(0.02, d - fMm * 1e-3);
+      let val = Math.exp(-0.5 * Math.pow((z - centerZ) / sigZ, 2));
+      if (secMass > 0.05 && t[sOff + 89] > 0.5) {
+        val = Math.max(
+          val,
+          secMass * Math.exp(-0.5 * Math.pow((z - t[sOff + 89]) / (sigZ * 1.05), 2))
+        );
       }
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(mid - 0.5, gy + 17, 1, 7);
+      curvePts.push([px0 + u * pw, py0 + ph - clamp(val, 0, 1) * (ph - 5)]);
     }
+    ctx.fillStyle = side === 1 ? "rgba(109, 166, 255, 0.22)" : "rgba(216, 211, 201, 0.18)";
+    ctx.beginPath();
+    ctx.moveTo(px0, py0 + ph);
+    for (const [gx, gy] of curvePts) ctx.lineTo(gx, gy);
+    ctx.lineTo(px0 + pw, py0 + ph);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = side === 1 ? "#7db4ff" : "#e2ddd3";
+    ctx.lineWidth = Math.max(1.8, 2.0 * dpr);
+    ctx.beginPath();
+    curvePts.forEach(([gx, gy], i) => (i === 0 ? ctx.moveTo(gx, gy) : ctx.lineTo(gx, gy)));
+    ctx.stroke();
+
+    const pts = readCurve(side);
+    if (pts.length > 0) {
+      let maxFv = 1e-3;
+      for (const p of pts) if (p[1] > maxFv) maxFv = p[1];
+      ctx.fillStyle = "#ffd166";
+      for (const [z, fv] of pts) {
+        const u = dToU(zToDist(z));
+        const gy = py0 + ph - clamp(fv / maxFv, 0, 1) * (ph - 6);
+        ctx.beginPath();
+        ctx.arc(px0 + u * pw, gy, Math.max(2.2, 2.5 * dpr), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    const uFoc = dToU(t[sOff]);
+    ctx.strokeStyle = "#3ad084";
+    ctx.lineWidth = Math.max(1.6, 1.8 * dpr);
+    ctx.beginPath();
+    ctx.moveTo(px0 + uFoc * pw, py0);
+    ctx.lineTo(px0 + uFoc * pw, py0 + ph);
+    ctx.stroke();
+
+    ctx.strokeStyle = "rgba(255,255,255,0.28)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(px0, py0 + ph);
+    ctx.lineTo(px0 + pw, py0 + ph);
+    ctx.stroke();
+
+    const tickPx = cssFontPx(12, dpr);
+    ctx.font = `500 ${tickPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+    ctx.fillStyle = "rgba(247, 245, 240, 0.88)";
+    ctx.textAlign = "center";
+    for (const [d, lbl] of [
+      [0.2, "0.2m"],
+      [0.8, "0.8m"],
+      [3.0, "3m"],
+      [40, "∞"],
+    ]) {
+      ctx.fillText(lbl, px0 + dToU(d) * pw, py0 + ph + 14 * dpr);
+    }
+    ctx.restore();
   }
-  ctx.restore();
 }
 
-function drawFocusCurveOverlay(ctx, w, h, g, sys, curve) {
-  const compact = w < 380;
-  const pw = compact ? 124 : 162;
-  const ph = compact ? 54 : 66;
-  const px = w - pw - 8;
-  const py = h - ph - 8;
-  const maxZ = Math.max(250, g.maxStrokeUm * 0.55, sys.effZUm * 1.25, g.subjectZUm * 1.25);
-  const xOf = (z) => px + 6 + clamp(z / maxZ, 0, 1) * (pw - 12);
-  const yOf = (v) => py + ph - 12 - clamp(v, 0, 1) * (ph - 26);
+// ---- Minimal high-contrast outer-corner status pill (never touches subject face) ----
+function drawCornerHud(ctx, w, h, realDpr, t, sOff, side, alignRight, compact) {
+  const dpr = Math.max(1, realDpr);
+  const binfo = badgeInfo(t, sOff);
+  const presetName = PRESET_SHORT[side === 0 ? state.presetA : state.presetB] || "Custom";
+  const prefix = compact ? (side === 0 ? "A" : "B") : `${side === 0 ? "A" : "B"} · ${presetName}`;
+  const dist = fmtDist(t[sOff]);
+  const timePart = !compact && binfo.time ? ` ${binfo.time}` : "";
+  const label = `${prefix}  ${binfo.word}${timePart} · ${dist}`;
 
   ctx.save();
-  ctx.fillStyle = "rgba(15, 14, 13, 0.78)";
-  roundedRectPath(ctx, px, py, pw, ph, 6);
+  const fontPx = cssFontPx(compact ? 12 : 12.5, dpr);
+  ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  const dotR = Math.max(3.8, 4.2 * dpr);
+  const padX = Math.round(10 * dpr);
+  const ph = Math.round(28 * dpr);
+  const textW = Math.ceil(ctx.measureText(label).width);
+  const inset = Math.round(8 * dpr);
+  const pw = Math.min(w - inset * 2, padX * 2 + dotR * 2 + Math.round(7 * dpr) + textW);
+  const px = alignRight ? w - pw - inset : inset;
+  const py = inset;
+
+  ctx.fillStyle = "rgba(18, 17, 15, 0.84)";
+  ctx.beginPath();
+  ctx.roundRect(px, py, pw, ph, ph * 0.5);
   ctx.fill();
-  ctx.strokeStyle = "rgba(255, 255, 255, 0.16)";
-  ctx.lineWidth = 1;
+  ctx.strokeStyle = "rgba(247, 245, 240, 0.34)";
+  ctx.lineWidth = Math.max(1, dpr * 0.75);
   ctx.stroke();
 
-  // Distance belief ± 1σ uncertainty band.
-  const bx0 = xOf(sys.beliefZUm - sys.beliefSigmaUm);
-  const bx1 = xOf(sys.beliefZUm + sys.beliefSigmaUm);
-  ctx.fillStyle = "rgba(76, 212, 152, 0.20)";
-  ctx.fillRect(bx0, py + 13, Math.max(2, bx1 - bx0), ph - 24);
-
-  // Sampled contrast sharpness curve from WASM.
-  if (Array.isArray(curve) && curve.length >= 2) {
-    let maxFv = 0.05;
-    for (const pt of curve) if (pt[1] > maxFv) maxFv = pt[1];
-    ctx.strokeStyle = "rgba(242, 236, 224, 0.85)";
-    ctx.lineWidth = 1.35;
-    ctx.beginPath();
-    curve.forEach((pt, idx) => {
-      const cx = xOf(pt[0]);
-      const cy = yOf(pt[1] / (maxFv * 1.08));
-      if (idx === 0) ctx.moveTo(cx, cy);
-      else ctx.lineTo(cx, cy);
-    });
-    ctx.stroke();
-  }
-
-  // Multi-peak phase candidates: chosen (emerald dot) vs rejected fence/stripe alias (coral X).
-  for (const pk of sys.peaks) {
-    const kx = xOf(pk.zUm);
-    const ky = yOf(clamp(pk.score, 0.15, 0.95));
-    if (pk.role === 1) {
-      ctx.fillStyle = "#3ce092";
-      ctx.beginPath();
-      ctx.arc(kx, ky, 3.3, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.strokeStyle = "#f47264";
-      ctx.lineWidth = 1.5;
-      ctx.beginPath();
-      ctx.moveTo(kx - 3, ky - 3);
-      ctx.lineTo(kx + 3, ky + 3);
-      ctx.moveTo(kx + 3, ky - 3);
-      ctx.lineTo(kx - 3, ky + 3);
-      ctx.stroke();
-    }
-  }
-
-  // Current effective focus needle.
-  const fx = xOf(sys.effZUm);
-  ctx.strokeStyle = "#f6d36b";
-  ctx.lineWidth = 1.3;
+  ctx.fillStyle = binfo.color;
   ctx.beginPath();
-  ctx.moveTo(fx, py + 13);
-  ctx.lineTo(fx, py + ph - 11);
-  ctx.stroke();
+  ctx.arc(px + padX + dotR, py + ph * 0.5, dotR, 0, Math.PI * 2);
+  ctx.fill();
 
-  ctx.font = `600 ${compact ? 8 : 9}px ui-monospace, monospace`;
-  ctx.fillStyle = "rgba(242, 238, 230, 0.88)";
-  ctx.textAlign = "left";
-  ctx.fillText(
-    sys.peaks.length > 1 ? `Peaks (${sys.peaks.length}) · ±${Math.round(sys.beliefSigmaUm)}µm` : `Focus curve · ±${Math.round(sys.beliefSigmaUm)}µm`,
-    px + 6,
-    py + 10,
-  );
-  ctx.fillStyle = "rgba(200, 195, 186, 0.72)";
-  ctx.fillText("∞", px + 6, py + ph - 3);
-  ctx.textAlign = "right";
-  ctx.fillText("near", px + pw - 6, py + ph - 3);
+  ctx.fillStyle = "#f7f5f0";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, px + padX + dotR * 2 + Math.round(7 * dpr), py + ph * 0.5 + 0.5);
   ctx.restore();
 }
 
-function drawEvCornerHud(ctx, w, h, g, sys) {
-  if (w < 380) return;
-  const evSign = g.ev >= 0 ? "+" : "";
-  const shutter =
-    sys.expMs >= 95
-      ? `${(sys.expMs / 1000).toFixed(1)}s`
-      : `1/${Math.max(10, Math.round(1000 / Math.max(0.25, sys.expMs)))}`;
-  const txt = `f/${g.apertureF.toFixed(1)} · EV ${evSign}${g.ev.toFixed(1)} · ISO ${sys.iso} · ${shutter}`;
-  drawHudTagRight(
-    ctx,
-    w - 8,
-    state.overlays.tracker && (sys.trackId > 0 || g.whipPan) ? 28 : 8,
-    txt,
-    "rgba(16, 15, 14, 0.62)",
-    "rgba(238, 234, 226, 0.90)",
-    true,
+// ---- Uniform isotropic canvas backing-store sizing & dual/split/single compositor ----
+function syncCanvasSize(canvas, maxDim = 1280) {
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(1, rect.width);
+  const cssH = Math.max(1, rect.height);
+  const rawDpr = Math.min(Math.max(1, window.devicePixelRatio || 1), 2);
+  // Single uniform scale factor for both axes (dprX === dprY; zero anisotropic clamping).
+  const scale = Math.min(rawDpr, maxDim / Math.max(cssW, cssH));
+  const w = Math.max(2, Math.round(cssW * scale));
+  const h = Math.max(2, Math.round(cssH * scale));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const dpr = w / cssW;
+  return { w, h, cssW, cssH, dpr };
+}
+
+function renderOnePane(canvas, sceneBuf, t, sOff, side, alignRight = false, compact = false) {
+  const { w, h, cssW, dpr } = syncCanvasSize(canvas);
+  renderOpticalScene(sceneBuf, w, h, t, sOff);
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(sceneBuf, 0, 0);
+  drawActiveOverlay(ctx, sceneBuf, w, h, dpr, t, sOff, side);
+  drawCameraReticle(ctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
+  drawCornerHud(ctx, w, h, dpr, t, sOff, side, alignRight, compact || cssW < 420);
+}
+
+function renderSplitCanvas(canvas, t) {
+  const { w, h, cssW, dpr } = syncCanvasSize(canvas);
+  const aOff = TELEM_GLOBAL;
+  const bOff = TELEM_GLOBAL + TELEM_SYS;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  if (state.viewMode === "single") {
+    const side = state.singleSide === "a" ? 0 : 1;
+    const sOff = side === 0 ? aOff : bOff;
+    const buf = side === 0 ? sceneBufA : sceneBufB;
+    renderOpticalScene(buf, w, h, t, sOff);
+    ctx.drawImage(buf, 0, 0);
+    drawActiveOverlay(ctx, buf, w, h, dpr, t, sOff, side);
+    drawCameraReticle(ctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
+    drawCornerHud(ctx, w, h, dpr, t, sOff, side, false, cssW < 420);
+    return;
+  }
+
+  renderOpticalScene(sceneBufA, w, h, t, aOff);
+  renderOpticalScene(sceneBufB, w, h, t, bOff);
+  const splitX = Math.round(clamp(state.splitRatio, 0.1, 0.9) * w);
+  const compact = cssW < 540;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 0, splitX, h);
+  ctx.clip();
+  ctx.drawImage(sceneBufA, 0, 0);
+  drawActiveOverlay(ctx, sceneBufA, w, h, dpr, t, aOff, 0, [0, splitX]);
+  drawCameraReticle(ctx, w, h, dpr, t, aOff, badgeInfo(t, aOff));
+  ctx.restore();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(splitX, 0, w - splitX, h);
+  ctx.clip();
+  ctx.drawImage(sceneBufB, 0, 0);
+  drawActiveOverlay(ctx, sceneBufB, w, h, dpr, t, bOff, 1, [splitX, w]);
+  drawCameraReticle(ctx, w, h, dpr, t, bOff, badgeInfo(t, bOff));
+  ctx.restore();
+
+  drawCornerHud(ctx, w, h, dpr, t, aOff, 0, false, compact);
+  drawCornerHud(ctx, w, h, dpr, t, bOff, 1, true, compact);
+
+  // Split curtain line + 48 px tactile handle.
+  const handleY = Math.round(h * 0.54);
+  const handleR = Math.round(24 * dpr);
+  ctx.save();
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.5)";
+  ctx.lineWidth = Math.max(3, 3 * dpr);
+  ctx.beginPath();
+  ctx.moveTo(splitX, 0);
+  ctx.lineTo(splitX, h);
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.92)";
+  ctx.lineWidth = Math.max(1.5, 1.6 * dpr);
+  ctx.beginPath();
+  ctx.moveTo(splitX, 0);
+  ctx.lineTo(splitX, h);
+  ctx.stroke();
+
+  ctx.fillStyle = "rgba(22, 21, 19, 0.9)";
+  ctx.beginPath();
+  ctx.arc(splitX, handleY, handleR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = Math.max(1.8, 1.8 * dpr);
+  ctx.stroke();
+
+  const ch = 5.5 * dpr;
+  const off = 6 * dpr;
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = Math.max(1.8, 1.9 * dpr);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(splitX - off + ch * 0.5, handleY - ch);
+  ctx.lineTo(splitX - off - ch * 0.5, handleY);
+  ctx.lineTo(splitX - off + ch * 0.5, handleY + ch);
+  ctx.moveTo(splitX + off - ch * 0.5, handleY - ch);
+  ctx.lineTo(splitX + off + ch * 0.5, handleY);
+  ctx.lineTo(splitX + off - ch * 0.5, handleY + ch);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function renderViewfinders() {
+  if (!state.wasm) return;
+  const t = telemView();
+  if (state.viewMode === "dual") {
+    renderOnePane(dom.vfA, sceneBufA, t, TELEM_GLOBAL, 0, false, false);
+    renderOnePane(dom.vfB, sceneBufB, t, TELEM_GLOBAL + TELEM_SYS, 1, false, false);
+  } else {
+    renderSplitCanvas(dom.vfSplit, t);
+  }
+  syncLiveReadouts(t);
+  if (state.drawerOpen && state.activeTab === "inspect") {
+    renderInspectTab(t);
+  }
+}
+
+// ---- Sync concise top/bottom pill labels & live readouts ----
+function syncLiveReadouts(t) {
+  const cam = currentCam();
+  const ap = t[1];
+  const ev = t[2];
+  const tapActive = t[42] > 0.5;
+  const afLocked = (Math.round(t[39]) & 32) !== 0;
+  const phone = window.innerWidth <= 600;
+
+  dom.lblCamera.textContent = shortCameraTitle(cam);
+  dom.lblScene.textContent =
+    state.customMediaKind === "photo"
+      ? "Your Photo"
+      : state.customMediaKind === "webcam"
+        ? "Live Camera"
+        : SCENES[state.sceneIdx].short;
+
+  const modeWord = MODE_NAMES[state.modeIdx];
+  dom.lblExposure.textContent = phone
+    ? tapActive || afLocked
+      ? fmtF(ap)
+      : `${fmtF(ap)} · ${modeWord}`
+    : `${fmtF(ap)} · ${lightWord(ev)} · ${modeWord}`;
+
+  const ovShort = OVERLAY_META[state.overlay].short;
+  dom.lblOverlay.textContent = phone
+    ? state.overlay === "off"
+      ? "Overlay"
+      : ovShort
+    : `Overlay: ${ovShort}`;
+
+  dom.btnAuto.hidden = !(tapActive || afLocked);
+
+  if (OVERLAY_META[state.overlay].legend) {
+    dom.legend.textContent = OVERLAY_META[state.overlay].legend;
+    dom.legend.hidden = false;
+  } else {
+    dom.legend.hidden = true;
+  }
+
+  const bOff = TELEM_GLOBAL + TELEM_SYS;
+  const prov = Math.round(t[bOff + 27]);
+  dom.lblShiftProv.textContent = SHIFT_PROV_NAMES[prov] || "Off";
+
+  if (state.openPopover === "exposure") {
+    const nearM = fmtDist(t[bOff + 15]);
+    const farM = fmtDist(t[bOff + 16]);
+    dom.valAperture.textContent = `${fmtF(ap)} · Sharp ${nearM}–${farM}`;
+    dom.valLight.textContent = fmtSignedLight(ev);
+    if (document.activeElement !== dom.dialLight) {
+      dom.dialLight.value = String(Math.round(ev * 2) / 2);
+    }
+    if (document.activeElement !== dom.dialAperture) {
+      dom.dialAperture.value = Math.log2(Math.max(1.0, ap)).toFixed(3);
+    }
+    for (const btn of dom.apertureStops.querySelectorAll("[data-fstop]")) {
+      const fv = Number(btn.dataset.fstop);
+      btn.setAttribute("aria-pressed", String(Math.abs(fv - ap) < 0.08));
+    }
+    for (const btn of dom.popExposure.querySelectorAll("[data-light]")) {
+      const lv = btn.dataset.light;
+      const active =
+        lv === "scene"
+          ? state.lightOverride === null
+          : state.lightOverride !== null && Math.abs(Number(lv) - ev) < 0.35;
+      btn.classList.toggle("is-active", active);
+    }
+  }
+}
+
+// ---- Plain-English Inspect tab ----
+function describeWhy(t, sOff) {
+  const binfo = badgeInfo(t, sOff);
+  const focus = fmtDist(t[sOff]);
+  const targetM = fmtDist(t[45]);
+  const targetLayer = LAYER_NAMES[Math.round(t[46])] || "target";
+  const src = SOURCE_NAMES[Math.round(t[sOff + 69])] || "optical focus";
+  const tkind = TARGET_NAMES[Math.round(t[sOff + 50])] || "focus area";
+  const ign = Math.round(clamp(t[sOff + 59], 0, 1) * 100);
+  const lockMs = t[sOff + 19];
+  const code = Math.round(t[sOff + 18]);
+
+  if (code === 2) {
+    const timeStr = lockMs >= 0 ? ` in ${Math.round(lockMs)} ms` : "";
+    const ignStr = ign >= 5 ? `, ignoring ${ign}% foreground clutter` : "";
+    return `Locked sharply on ${tkind.toLowerCase()} at ${focus}${timeStr} using ${src}${ignStr}.`;
+  }
+  if (code === 3) {
+    return `False green lock at ${focus} while the ${targetLayer} sits at ${targetM} (${fmtPct(t[sOff + 3])} sharp).`;
+  }
+  const unfocusable = (Math.round(t[39]) & 16) !== 0;
+  if (code === 4 || (code === 5 && unfocusable && state.modeIdx !== 2)) {
+    return t[2] <= -3.2
+      ? `Honest refusal: scene is too dark to confirm sharp focus (held at ${focus}).`
+      : `Honest refusal: surface lacks enough detail to confirm focus (no false green lock).`;
+  }
+  if (code === 5) {
+    return `Instant snap focus at ${focus} (${fmtPct(t[sOff + 3])} sharp on ${targetLayer}).`;
+  }
+  if (code === 6) {
+    return `Holding subject trajectory at ${focus} while foreground pole passes across view.`;
+  }
+  if (code === 1) {
+    return `Focusing toward ${targetLayer} (currently ${focus}) via ${src}.`;
+  }
+  return `${binfo.word} at ${focus}. Hold the shutter or tap anywhere to focus.`;
+}
+
+function renderInspectTab(t) {
+  const aOff = TELEM_GLOBAL;
+  const bOff = TELEM_GLOBAL + TELEM_SYS;
+
+  dom.whyA.textContent = describeWhy(t, aOff);
+  dom.whyB.textContent = describeWhy(t, bOff);
+
+  const wake = WAKE_NAMES[Math.round(t[bOff + 68])] || "Active";
+  const rate = Math.round(Math.max(1, t[bOff + 78] || 60));
+  const stackN = Math.round(t[bOff + 75]);
+  dom.st1.textContent =
+    stackN > 1 ? `${wake} · ${rate}/s · ${stackN}-frame stack` : `${wake} · ${rate} frames/s`;
+
+  const tid = Math.round(t[bOff + 48]);
+  const tkind = TARGET_NAMES[Math.round(t[bOff + 50])] || "Focus area";
+  const grid = Math.round(t[bOff + 60]) || 16;
+  const ign = Math.round(clamp(t[bOff + 59], 0, 1) * 100);
+  dom.st2.textContent =
+    tid > 0
+      ? `${tkind} #${tid} · ${grid}×${grid} mask${ign > 1 ? ` (${ign}% ignored)` : ""}`
+      : `Fixed area · ${grid}×${grid} grid`;
+
+  const src = SOURCE_NAMES[Math.round(t[bOff + 69])] || "optical focus";
+  const conf = Math.round(clamp(t[bOff + 72], 0, 100));
+  dom.st3.textContent = `${src[0].toUpperCase()}${src.slice(1)} · ${conf}%`;
+
+  const shiftMode = Math.round(t[bOff + 26]);
+  const zRound = Math.round(t[bOff + 20]) || 0;
+  dom.st4.textContent =
+    shiftMode >= 2
+      ? `Lens · ${zRound >= 0 ? "+" : "−"}${Math.abs(zRound)} µm sensor trim`
+      : shiftMode === 1
+        ? `Lens + ${Math.round(Math.hypot(t[bOff + 22], t[bOff + 23]))} µm shake cancel`
+        : "Backlash-free lens drive";
+
+  renderDofRuler(t, aOff, bOff);
+  renderTimelineChart();
+
+  const fmtShiftCell = (off) => {
+    const m = Math.round(t[off + 26]);
+    if (m >= 2) {
+      const r = Math.round(t[off + 20]) || 0;
+      return `${r > 0 ? "+" : ""}${r} µm`;
+    }
+    if (m === 1) return `${Math.round(Math.hypot(t[off + 22], t[off + 23]))} µm lateral`;
+    return "0 µm";
+  };
+
+  const rows = [
+    ["Focused distance", fmtDist(t[aOff]), fmtDist(t[bOff]), 0],
+    ["Target distance", fmtDist(t[45]), fmtDist(t[45]), 0],
+    [
+      "Target sharpness",
+      fmtPct(t[aOff + 3]),
+      fmtPct(t[bOff + 3]),
+      t[bOff + 3] > t[aOff + 3] + 1 ? 1 : t[aOff + 3] > t[bOff + 3] + 1 ? -1 : 0,
+    ],
+    [
+      "Blur circle",
+      `${t[aOff + 4].toFixed(1)} µm`,
+      `${t[bOff + 4].toFixed(1)} µm`,
+      t[bOff + 4] + 0.5 < t[aOff + 4] ? 1 : t[aOff + 4] + 0.5 < t[bOff + 4] ? -1 : 0,
+    ],
+    [
+      "Sharp depth zone",
+      `${fmtDist(t[aOff + 15])}–${fmtDist(t[aOff + 16])}`,
+      `${fmtDist(t[bOff + 15])}–${fmtDist(t[bOff + 16])}`,
+      0,
+    ],
+    [
+      "Lock time",
+      fmtMs(t[aOff + 19]),
+      fmtMs(t[bOff + 19]),
+      t[aOff + 19] >= 0 && t[bOff + 19] >= 0 && t[bOff + 19] + 2 < t[aOff + 19] ? 1 : 0,
+    ],
+    [
+      "Visible hunting",
+      (Math.round(t[aOff + 84]) & 2) !== 0 ? "Yes" : "None",
+      (Math.round(t[bOff + 84]) & 2) !== 0 ? "Yes" : "None",
+      0,
+    ],
+    ["Sensor shift", fmtShiftCell(aOff), fmtShiftCell(bOff), 0],
+    ["Energy used", `${t[aOff + 33].toFixed(1)} mJ`, `${t[bOff + 33].toFixed(1)} mJ`, 0],
+    ["Shots per charge", `${Math.round(t[aOff + 34])}`, `${Math.round(t[bOff + 34])}`, 0],
+    [
+      "Exposure & sensitivity",
+      `${t[aOff + 77].toFixed(0)} ms · ${Math.round(t[aOff + 76] || 100)}`,
+      `${t[bOff + 77].toFixed(0)} ms · ${Math.round(t[bOff + 76] || 100)}`,
+      0,
+    ],
+    ["Safety issues", `${Math.round(t[aOff + 85])}`, `${Math.round(t[bOff + 85])}`, 0],
+  ];
+
+  dom.inspectTbody.replaceChildren(
+    ...rows.map(([name, va, vb, win]) => {
+      const tr = document.createElement("tr");
+      const td0 = document.createElement("td");
+      td0.textContent = name;
+      const td1 = document.createElement("td");
+      td1.textContent = va;
+      if (win < 0) td1.className = "is-win";
+      const td2 = document.createElement("td");
+      td2.textContent = vb;
+      if (win > 0) td2.className = "is-win";
+      tr.append(td0, td1, td2);
+      return tr;
+    })
   );
 }
 
-// =============================================================================
-// Optical Depth-of-Field Distance Scale, Timeline, & Energy Breakdown Canvases
-// =============================================================================
-
-const DOF_MIN_M = 0.08;
-const DOF_MAX_M = 30.0;
-
-function distToNorm(m) {
-  if (!Number.isFinite(m) || m >= DOF_MAX_M) return 1;
-  const c = Math.max(DOF_MIN_M, m);
-  return Math.log(c / DOF_MIN_M) / Math.log(DOF_MAX_M / DOF_MIN_M);
+function chartPalette() {
+  const dark = state.theme === "dark";
+  return {
+    bg: dark ? "#252420" : "#ebe8e1",
+    ink: dark ? "#f3f1ec" : "#171614",
+    muted: dark ? "#c2bdb3" : "#4a4741",
+    grid: dark ? "rgba(255,255,255,0.14)" : "rgba(0,0,0,0.12)",
+    a: dark ? "#b8b2a6" : "#6c675e",
+    b: dark ? "#6da6ff" : "#1858c8",
+    bBand: dark ? "rgba(109,166,255,0.28)" : "rgba(24,88,200,0.22)",
+    aBand: dark ? "rgba(184,178,166,0.24)" : "rgba(108,103,94,0.2)",
+    ok: dark ? "#3ad084" : "#0d7344",
+    shift: dark ? "#f5b449" : "#9a5b00",
+  };
 }
 
-function renderDofScale(canvas, g, sys, sideIdx) {
-  const { w, h, dpr } = fitCanvas(canvas, 36);
-  const ctx = canvas.getContext("2d");
-  const pal = themePalette();
-  ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
+function renderDofRuler(t, aOff, bOff) {
+  const c = dom.dofCanvas;
+  const { w, h, dpr } = syncCanvasSize(c, 1024);
+  if (w < 20 || h < 20) return;
+  const ctx = c.getContext("2d");
+  const pal = chartPalette();
+  const dMin = 0.15;
+  const dMax = 40;
+  const span = Math.log(dMax / dMin);
+  const xLeft = Math.round(30 * dpr);
+  const xRight = w - Math.round(14 * dpr);
+  const xOf = (d) =>
+    xLeft + clamp(Math.log(clamp(d, dMin, dMax) / dMin) / span, 0, 1) * Math.max(10, xRight - xLeft);
 
-  const pad = 14;
-  const rw = w - pad * 2;
-  const xOf = (m) => pad + distToNorm(m) * rw;
-  const trackY = 17;
+  ctx.fillStyle = pal.bg;
+  ctx.fillRect(0, 0, w, h);
 
-  // In-focus optical Depth-of-Field band (near..far).
-  const nx = xOf(sys.dofNearM);
-  const fx = xOf(sys.dofFarM);
-  ctx.fillStyle = sideIdx === 0 ? pal.dofBandA : pal.dofBandB;
-  ctx.fillRect(nx, 5, Math.max(3, fx - nx), 20);
-  ctx.strokeStyle = sideIdx === 0 ? pal.accent : pal.ok;
-  ctx.lineWidth = 1;
-  ctx.strokeRect(nx, 5, Math.max(3, fx - nx), 20);
-
-  // Baseline & distance ticks.
-  ctx.strokeStyle = pal.border;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(pad, trackY);
-  ctx.lineTo(w - pad, trackY);
-  ctx.stroke();
-
-  const ticks = w < 380 ? [0.1, 0.5, 2, 10, 30] : [0.1, 0.25, 0.5, 1, 2, 5, 10, 30];
-  ctx.font = "500 9.5px ui-monospace, monospace";
-  ctx.fillStyle = pal.muted;
-  ctx.textAlign = "center";
-  for (const tm of ticks) {
-    const tx = xOf(tm);
+  const yA = Math.round(h * 0.24);
+  const yB = Math.round(h * 0.56);
+  const bandH = Math.max(10, Math.round(12 * dpr));
+  ctx.font = `600 ${cssFontPx(12.5, dpr)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  const drawTrack = (y, label, sOff, bandCol, lineCol) => {
+    ctx.fillStyle = pal.muted;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, Math.round(8 * dpr), y);
+    ctx.strokeStyle = pal.grid;
+    ctx.lineWidth = Math.max(1, dpr);
     ctx.beginPath();
-    ctx.moveTo(tx, trackY - 3);
-    ctx.lineTo(tx, trackY + 3);
+    ctx.moveTo(xLeft, y);
+    ctx.lineTo(xRight, y);
     ctx.stroke();
-    ctx.fillText(tm >= 30 ? "∞" : tm < 1 ? `${tm}m` : `${tm}m`, tx, h - 4);
-  }
 
-  // Hyperfocal `H` marker.
-  if (sys.hyperfocalM < DOF_MAX_M) {
-    const hx = xOf(sys.hyperfocalM);
-    ctx.fillStyle = pal.info;
-    ctx.fillRect(hx - 0.75, 6, 1.5, 18);
-    ctx.font = "700 8.5px ui-monospace, monospace";
-    ctx.fillText("H", hx, 12);
-  }
-
-  // Foreground obstacle marker (if active).
-  const obsDist = activeObstacleDistance(g);
-  if (obsDist !== null) {
-    const ox = xOf(obsDist);
-    ctx.fillStyle = pal.err;
+    const x0 = xOf(t[sOff + 15]);
+    const x1 = xOf(Math.min(dMax, t[sOff + 16]));
+    ctx.fillStyle = bandCol;
     ctx.beginPath();
-    ctx.moveTo(ox, trackY - 5);
-    ctx.lineTo(ox + 4, trackY);
-    ctx.lineTo(ox, trackY + 5);
-    ctx.lineTo(ox - 4, trackY);
+    ctx.roundRect(x0, y - bandH * 0.5, Math.max(3 * dpr, x1 - x0), bandH, 3 * dpr);
+    ctx.fill();
+
+    const xh = xOf(Math.min(dMax, t[sOff + 17]));
+    ctx.strokeStyle = pal.muted;
+    ctx.lineWidth = Math.max(1, dpr);
+    ctx.beginPath();
+    ctx.moveTo(xh, y - 4.5 * dpr);
+    ctx.lineTo(xh, y + 4.5 * dpr);
+    ctx.stroke();
+
+    const xFocus = xOf(t[sOff]);
+    ctx.strokeStyle = lineCol;
+    ctx.lineWidth = Math.max(2, 2.2 * dpr);
+    ctx.beginPath();
+    ctx.moveTo(xFocus, y - 8 * dpr);
+    ctx.lineTo(xFocus, y + 8 * dpr);
+    ctx.stroke();
+  };
+
+  drawTrack(yA, "A", aOff, pal.aBand, pal.a);
+  drawTrack(yB, "B", bOff, pal.bBand, pal.b);
+
+  const xt = xOf(t[45]);
+  const dr = Math.max(4, 4.5 * dpr);
+  ctx.fillStyle = pal.ok;
+  for (const y of [yA, yB]) {
+    ctx.beginPath();
+    ctx.moveTo(xt, y - dr);
+    ctx.lineTo(xt + dr * 0.9, y);
+    ctx.lineTo(xt, y + dr);
+    ctx.lineTo(xt - dr * 0.9, y);
     ctx.closePath();
     ctx.fill();
   }
 
-  // True subject distance ring.
-  const sx = xOf(g.subjectM);
-  ctx.strokeStyle = pal.ink;
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  ctx.arc(sx, trackY, 4.5, 0, Math.PI * 2);
-  ctx.stroke();
-
-  // Active focused distance needle.
-  const cx = xOf(sys.focusM);
-  ctx.fillStyle = sideIdx === 0 ? pal.accent : pal.ok;
-  ctx.beginPath();
-  ctx.moveTo(cx, 3);
-  ctx.lineTo(cx + 4.5, 9);
-  ctx.lineTo(cx - 4.5, 9);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillRect(cx - 1, 8, 2, 17);
-
-  ctx.restore();
+  ctx.font = `500 ${cssFontPx(12, dpr)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.fillStyle = pal.muted;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "bottom";
+  for (const [d, lbl] of [
+    [0.2, "0.2m"],
+    [0.6, "0.6m"],
+    [2.0, "2m"],
+    [8.0, "8m"],
+    [40, "∞"],
+  ]) {
+    ctx.fillText(lbl, xOf(d), h - Math.round(3 * dpr));
+  }
 }
 
-function renderTimeline() {
-  const canvas = $("canvas-timeline");
-  const { w, h, dpr } = fitCanvas(canvas, 130);
-  const ctx = canvas.getContext("2d");
-  const pal = themePalette();
-  ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
+function recordTimelineSample(t) {
+  const aOff = TELEM_GLOBAL;
+  const bOff = TELEM_GLOBAL + TELEM_SYS;
+  state.timeline.push({
+    target: clamp(t[45], 0.15, 40),
+    a: clamp(t[aOff], 0.15, 40),
+    b: clamp(t[bOff], 0.15, 40),
+    shift: clamp(t[bOff + 20], -160, 160),
+  });
+  if (state.timeline.length > TIMELINE_CAP) state.timeline.shift();
+}
 
-  const hist = state.history;
-  if (hist.length < 2) {
+function renderTimelineChart() {
+  const c = dom.timelineCanvas;
+  const { w, h, dpr } = syncCanvasSize(c, 1024);
+  if (w < 20 || h < 20) return;
+  const ctx = c.getContext("2d");
+  const pal = chartPalette();
+  ctx.fillStyle = pal.bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const pts = state.timeline;
+  if (pts.length < 2) return;
+  const x0 = Math.round(42 * dpr);
+  const pw = Math.max(10, w - x0 - Math.round(10 * dpr));
+  const y0 = Math.round(10 * dpr);
+  const ph = Math.max(10, h - Math.round(20 * dpr));
+  const dMin = 0.2;
+  const dMax = 25;
+  const span = Math.log(dMax / dMin);
+  const yOf = (d) => y0 + ph - clamp(Math.log(clamp(d, dMin, dMax) / dMin) / span, 0, 1) * ph;
+
+  ctx.strokeStyle = pal.grid;
+  ctx.lineWidth = Math.max(1, dpr * 0.85);
+  ctx.font = `500 ${cssFontPx(12, dpr)}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.fillStyle = pal.muted;
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  for (const [d, lbl] of [
+    [0.4, "0.4m"],
+    [2.0, "2m"],
+    [10, "10m"],
+  ]) {
+    const gy = yOf(d);
+    ctx.beginPath();
+    ctx.moveTo(x0, gy);
+    ctx.lineTo(x0 + pw, gy);
+    ctx.stroke();
+    ctx.fillText(lbl, x0 - Math.round(6 * dpr), gy);
+  }
+
+  const plot = (key, color, lw, dash = []) => {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw * dpr;
+    ctx.setLineDash(dash.map((v) => v * dpr));
+    ctx.beginPath();
+    for (let i = 0; i < pts.length; i++) {
+      const gx = x0 + (i / (TIMELINE_CAP - 1)) * pw;
+      const gy = yOf(pts[i][key]);
+      if (i === 0) ctx.moveTo(gx, gy);
+      else ctx.lineTo(gx, gy);
+    }
+    ctx.stroke();
     ctx.restore();
+  };
+
+  plot("target", pal.ok, 1.5, [5, 4]);
+  plot("a", pal.a, 1.7);
+  plot("b", pal.b, 2.1);
+
+  ctx.strokeStyle = pal.shift;
+  ctx.lineWidth = 1.4 * dpr;
+  ctx.beginPath();
+  for (let i = 0; i < pts.length; i++) {
+    const gx = x0 + (i / (TIMELINE_CAP - 1)) * pw;
+    const gy = y0 + ph - 10 * dpr - (pts[i].shift / 160) * 9 * dpr;
+    if (i === 0) ctx.moveTo(gx, gy);
+    else ctx.lineTo(gx, gy);
+  }
+  ctx.stroke();
+}
+
+// ---- Camera & Scene lists, popovers, drawer, and modals ----
+function buildCameraList() {
+  dom.camList.replaceChildren();
+  const groups = new Map();
+  for (const cam of state.cameras) {
+    const v = cam.vendor || "Cameras";
+    if (!groups.has(v)) groups.set(v, []);
+    groups.get(v).push(cam);
+  }
+  for (const [vendor, list] of groups.entries()) {
+    const heading = document.createElement("div");
+    heading.className = "vendor-heading";
+    heading.textContent = vendor;
+    dom.camList.append(heading);
+    for (const cam of list) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cam-item";
+      btn.setAttribute("role", "option");
+      btn.dataset.camIdx = String(cam.index);
+      btn.setAttribute("aria-selected", String(cam.index === state.cameraIdx));
+
+      const top = document.createElement("div");
+      top.className = "item-top";
+      const nm = document.createElement("span");
+      nm.className = "item-name";
+      nm.textContent = displayCameraName(cam.name);
+      const eq = document.createElement("span");
+      eq.className = "item-badge";
+      eq.textContent = `${Math.round(cam.equiv35Mm)} mm · ${fmtF(cam.minF)}`;
+      top.append(nm, eq);
+
+      const sub = document.createElement("span");
+      sub.className = "item-sub";
+      const stab = cam.hasIbis ? "Built-in sensor shift" : "Fixed sensor";
+      sub.textContent = `${displaySensorFormat(cam.sensorFormat)} · ${phaseDescription(cam)} · ${stab}`;
+
+      btn.append(top, sub);
+      btn.addEventListener("click", () => {
+        selectCamera(cam.index);
+        closePopovers();
+      });
+      dom.camList.append(btn);
+    }
+  }
+}
+
+function buildSceneList() {
+  dom.sceneList.replaceChildren();
+  for (const sc of SCENES) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "scene-item";
+    btn.setAttribute("role", "option");
+    btn.dataset.sceneIdx = String(sc.idx);
+    btn.setAttribute("aria-selected", String(sc.idx === state.sceneIdx));
+
+    const nm = document.createElement("span");
+    nm.className = "item-name";
+    nm.textContent = sc.name;
+    const sub = document.createElement("span");
+    sub.className = "item-sub";
+    sub.textContent = sc.desc;
+    btn.append(nm, sub);
+    btn.addEventListener("click", () => {
+      selectScene(sc.idx);
+      if (sc.idx !== 7) closePopovers();
+    });
+    dom.sceneList.append(btn);
+  }
+}
+
+function syncApertureDial() {
+  const cam = currentCam();
+  const minF = Math.max(1.0, cam.minF || 2.8);
+  const maxF = Math.max(minF, cam.maxF || 16);
+  dom.dialAperture.min = Math.log2(minF).toFixed(4);
+  dom.dialAperture.max = Math.log2(maxF).toFixed(4);
+  const curF = clamp(state.apertureOverride ?? minF, minF, maxF);
+  dom.dialAperture.value = Math.log2(curF).toFixed(4);
+
+  const stops = STANDARD_STOPS.filter((s) => s >= minF - 0.05 && s <= maxF + 0.05);
+  if (!stops.some((s) => Math.abs(s - minF) < 0.12)) stops.unshift(minF);
+  dom.apertureStops.replaceChildren(
+    ...stops.map((f) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "chip-btn";
+      btn.dataset.fstop = String(f);
+      btn.textContent = fmtF(f);
+      btn.setAttribute("aria-pressed", String(Math.abs(f - curF) < 0.08));
+      btn.addEventListener("click", () => setApertureLive(f));
+      return btn;
+    })
+  );
+}
+
+function syncSceneControls() {
+  const t = telemView();
+  state.obstacleBits = Math.round(t[30]);
+  state.patternIdx = Math.round(t[41]);
+  for (const el of dom.sceneList.querySelectorAll("[data-scene-idx]")) {
+    el.setAttribute("aria-selected", String(Number(el.dataset.sceneIdx) === state.sceneIdx));
+  }
+  dom.patternBlock.hidden = state.sceneIdx !== 7 || state.customMediaKind !== null;
+  for (const btn of dom.patternBlock.querySelectorAll("[data-pattern]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.pattern) === state.patternIdx));
+  }
+  dom.chipObsPole.hidden = state.sceneIdx !== 4;
+  for (const btn of dom.popScene.querySelectorAll("[data-obs]")) {
+    const bit = Number(btn.dataset.obs);
+    btn.setAttribute("aria-pressed", String((state.obstacleBits & bit) !== 0));
+  }
+  dom.btnClearMedia.hidden = state.customMediaKind === null;
+}
+
+function selectCamera(idx) {
+  cancelBatchIfRunning();
+  state.cameraIdx = clamp(idx, 0, Math.max(0, state.cameras.length - 1));
+  state.apertureOverride = null;
+  state.hwPhasePct = null;
+  state.hwMotorScale = 1.0;
+  state.hwShiftCap = 0;
+  state.wasm.lab_set_camera(state.cameraIdx);
+  const cam = currentCam();
+  dom.hwPhase.value = String(Math.round(cam.phaseAreaPct));
+  dom.valHwPhase.textContent = `Camera default (${Math.round(cam.phaseAreaPct)}%)`;
+  dom.hwMotor.value = "1";
+  dom.valHwMotor.textContent = "1.00× stock";
+  dom.hwShiftCap.value = "0";
+  for (const el of dom.camList.querySelectorAll("[data-cam-idx]")) {
+    el.setAttribute("aria-selected", String(Number(el.dataset.camIdx) === state.cameraIdx));
+  }
+  syncApertureDial();
+  state.timeline.length = 0;
+  renderViewfinders();
+}
+
+function selectScene(idx) {
+  cancelBatchIfRunning();
+  stopCustomMedia(false);
+  state.sceneIdx = clamp(idx, 0, SCENES.length - 1);
+  state.lightOverride = null;
+  state.panX = 0;
+  state.panY = 0;
+  state.wasm.lab_set_scene(state.sceneIdx);
+  const autoMode = state.sceneIdx === 4 ? 1 : 0;
+  if (state.modeIdx !== autoMode) {
+    setFocusMode(autoMode);
+  }
+  state.timeline.length = 0;
+  syncSceneControls();
+  renderViewfinders();
+}
+
+function setApertureLive(f) {
+  const cam = currentCam();
+  const clamped = clamp(f, cam.minF || 1.4, cam.maxF || 16);
+  state.apertureOverride = clamped;
+  state.wasm.lab_set_aperture_live(clamped);
+  renderViewfinders();
+}
+
+function setLightOverride(evOrNull) {
+  if (evOrNull === null) {
+    state.lightOverride = null;
+    state.wasm.lab_set_ev(0, 0);
+  } else {
+    const v = clamp(evOrNull, -4, 15);
+    state.lightOverride = v;
+    state.wasm.lab_set_ev(v, 1);
+  }
+  renderViewfinders();
+}
+
+function setFocusMode(mode) {
+  state.modeIdx = clamp(mode, 0, 2);
+  state.wasm.lab_set_shooting_mode(state.modeIdx);
+  for (const btn of dom.popExposure.querySelectorAll("[data-mode]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.mode) === state.modeIdx));
+  }
+  renderViewfinders();
+}
+
+function applyHardwareOverrides() {
+  state.wasm.lab_set_hardware(
+    state.apertureOverride ?? -1,
+    state.hwPhasePct ?? -1,
+    state.hwMotorScale,
+    state.hwShiftCap
+  );
+  renderViewfinders();
+}
+
+function setOverlay(key) {
+  if (!OVERLAY_META[key]) return;
+  state.overlay = key;
+  for (const btn of dom.popOverlay.querySelectorAll("[data-overlay]")) {
+    btn.setAttribute("aria-checked", String(btn.dataset.overlay === key));
+  }
+  renderViewfinders();
+}
+
+function setViewMode(mode, byUser = true) {
+  if (!["dual", "split", "single"].includes(mode)) return;
+  state.viewMode = mode;
+  if (byUser) state.userPickedView = true;
+  dom.shell.dataset.view = mode;
+  dom.dualGrid.hidden = mode !== "dual";
+  dom.singleWrap.hidden = mode === "dual";
+  dom.singleSideRow.hidden = mode !== "single";
+  for (const btn of dom.drawer.querySelectorAll("[data-view-mode]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.viewMode === mode));
+  }
+  renderViewfinders();
+}
+
+function syncBTogglesFromPreset(presetIdx) {
+  const row = PRESET_TOGGLES[presetIdx];
+  if (!row) return;
+  const [tracking, maskGrid, phase, cross, dfd, dark, stripe, shift] = row;
+  const map = { 0: tracking, 2: phase, 3: cross, 4: dfd, 5: dark, 6: stripe };
+  for (const cb of dom.drawer.querySelectorAll("[data-btog]")) {
+    cb.checked = Boolean(map[Number(cb.dataset.btog)]);
+  }
+  dom.selMaskGrid.value = String(maskGrid);
+  dom.selShiftMode.value = String(shift);
+}
+
+function setTheme(theme, persist = true) {
+  state.theme = theme === "dark" ? "dark" : "light";
+  document.documentElement.dataset.theme = state.theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", state.theme === "dark" ? "#121210" : "#f4f2ee");
+  for (const btn of dom.drawer.querySelectorAll("[data-theme-pick]")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.themePick === state.theme));
+  }
+  if (persist) {
+    try {
+      localStorage.setItem("af-lab-theme", state.theme);
+    } catch {
+      // Ignore unavailable storage.
+    }
+  }
+  renderViewfinders();
+}
+
+function showToast(msg) {
+  dom.toast.textContent = msg;
+  dom.toast.hidden = false;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = window.setTimeout(() => {
+    dom.toast.hidden = true;
+  }, 1700);
+}
+
+function clearTapToAuto(announce = true) {
+  state.wasm.lab_set_af_lock(0);
+  state.wasm.lab_tap_focus(-1, -1);
+  if (announce) showToast("Automatic subject focus");
+  renderViewfinders();
+}
+
+// ---- Popover, Drawer & Loupe management ----
+const POP_MAP = {
+  camera: [dom.popCamera, dom.btnCamera],
+  scene: [dom.popScene, dom.btnScene],
+  exposure: [dom.popExposure, dom.btnExposure],
+  overlay: [dom.popOverlay, dom.btnOverlay],
+};
+
+function updateScrim() {
+  const mobileDrawer = state.drawerOpen && window.innerWidth <= 1024;
+  // Floating popovers use a transparent click-away scrim so live aperture, light, and overlay
+  // changes remain 100% undimmed on the viewfinder while adjusting controls.
+  dom.scrim.classList.toggle("is-clear", !mobileDrawer && Boolean(state.openPopover));
+  dom.scrim.hidden = !(state.openPopover || mobileDrawer);
+}
+
+function closePopovers() {
+  state.openPopover = null;
+  for (const [pop, btn] of Object.values(POP_MAP)) {
+    pop.hidden = true;
+    btn.setAttribute("aria-expanded", "false");
+  }
+  updateScrim();
+}
+
+function togglePopover(name) {
+  if (state.openPopover === name) {
+    closePopovers();
     return;
   }
+  if (state.drawerOpen && window.innerWidth <= 1024) {
+    setDrawerOpen(false);
+  }
+  closePopovers();
+  state.openPopover = name;
+  const [pop, btn] = POP_MAP[name];
+  pop.hidden = false;
+  btn.setAttribute("aria-expanded", "true");
+  if (name === "scene") syncSceneControls();
+  if (name === "exposure") syncApertureDial();
+  updateScrim();
+  renderViewfinders();
+}
 
-  const padL = 46;
-  const padR = 14;
-  const padT = 22;
-  const shiftH = 34;
-  const mainH = h - padT - shiftH - 18;
-  const pw = Math.max(40, w - padL - padR);
-  const yDist = (m) => padT + (1 - distToNorm(m)) * mainH;
-  const xIdx = (i) => padL + (i / Math.max(1, state.maxHistory - 1)) * pw;
+function setDrawerOpen(open) {
+  if (open) closePopovers();
+  state.drawerOpen = Boolean(open);
+  dom.drawer.hidden = !state.drawerOpen;
+  dom.btnLab.setAttribute("aria-expanded", String(state.drawerOpen));
+  updateScrim();
+  if (state.drawerOpen) renderViewfinders();
+}
 
-  // Gridlines (log-distance).
-  ctx.font = "500 10px ui-monospace, monospace";
-  ctx.fillStyle = pal.muted;
-  ctx.strokeStyle = pal.border;
-  ctx.lineWidth = 1;
-  ctx.textAlign = "right";
-  for (const dm of [0.15, 0.5, 1.5, 5, 20]) {
-    const gy = yDist(dm);
+function selectTab(tabName) {
+  state.activeTab = tabName;
+  for (const btn of dom.drawer.querySelectorAll("[data-tab]")) {
+    const on = btn.dataset.tab === tabName;
+    btn.setAttribute("aria-selected", String(on));
+    const pane = $(`pane-${btn.dataset.tab}`);
+    if (pane) pane.hidden = !on;
+  }
+  if (tabName === "inspect") renderInspectTab(telemView());
+}
+
+// ---- Tap-aware 1:1 Sharpness Loupe capture comparison ----
+function openCaptureLoupe() {
+  const t = telemView();
+  const aOff = TELEM_GLOBAL;
+  const bOff = TELEM_GLOBAL + TELEM_SYS;
+
+  const rw = 960;
+  const rh = 720;
+  renderOpticalScene(sceneBufA, rw, rh, t, aOff);
+  renderOpticalScene(sceneBufB, rw, rh, t, bOff);
+
+  const tx = clamp(t[43], 0.08, 0.92);
+  const ty = clamp(t[44], 0.08, 0.92);
+  const cropW = Math.round(rw * 0.24);
+  const cropH = Math.round(rh * 0.24);
+  const sx = Math.round(clamp(tx * rw - cropW * 0.5, 0, rw - cropW));
+  const sy = Math.round(clamp(ty * rh - cropH * 0.5, 0, rh - cropH));
+
+  const drawCrop = (dst, src, sOff) => {
+    const ctx = dst.getContext("2d");
+    ctx.clearRect(0, 0, dst.width, dst.height);
+    ctx.drawImage(src, sx, sy, cropW, cropH, 0, 0, dst.width, dst.height);
+    const cx = clamp(((tx * rw - sx) / cropW) * dst.width, 16, dst.width - 16);
+    const cy = clamp(((ty * rh - sy) / cropH) * dst.height, 16, dst.height - 16);
+    const bi = badgeInfo(t, sOff);
+    ctx.strokeStyle = "rgba(0,0,0,0.55)";
+    ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.moveTo(padL, gy);
-    ctx.lineTo(padL + pw, gy);
+    ctx.arc(cx, cy, 14, 0, Math.PI * 2);
     ctx.stroke();
-    ctx.fillText(dm >= 20 ? "∞" : `${dm}m`, padL - 6, gy + 3);
-  }
+    ctx.strokeStyle = bi.stroke;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 14, 0, Math.PI * 2);
+    ctx.stroke();
+  };
 
-  // System B translucent DoF band.
-  ctx.fillStyle = pal.dofBandB;
-  ctx.beginPath();
-  for (let i = 0; i < hist.length; i++) {
-    const x = xIdx(i);
-    const y = yDist(hist[i].bFar);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  }
-  for (let i = hist.length - 1; i >= 0; i--) {
-    ctx.lineTo(xIdx(i), yDist(hist[i].bNear));
-  }
-  ctx.closePath();
-  ctx.fill();
+  drawCrop(dom.loupeA, sceneBufA, aOff);
+  drawCrop(dom.loupeB, sceneBufB, bOff);
 
-  // True subject distance (dashed ink).
-  ctx.strokeStyle = pal.ink;
-  ctx.lineWidth = 1.4;
-  ctx.setLineDash([4, 4]);
-  ctx.beginPath();
-  hist.forEach((p, i) => {
-    const x = xIdx(i);
-    const y = yDist(p.subj);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-  ctx.setLineDash([]);
+  const biA = badgeInfo(t, aOff);
+  const biB = badgeInfo(t, bOff);
+  const nameA = PRESET_SHORT[state.presetA] || "System A";
+  const nameB = PRESET_SHORT[state.presetB] || "System B";
+  dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
+  dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
 
-  // System A focus distance (vermilion).
-  ctx.strokeStyle = pal.accent;
-  ctx.lineWidth = 1.9;
-  ctx.beginPath();
-  hist.forEach((p, i) => {
-    const x = xIdx(i);
-    const y = yDist(p.a);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
+  const tapped = t[42] > 0.5;
+  const layer = LAYER_NAMES[Math.round(t[46])] || "target";
+  dom.loupeSub.textContent = tapped
+    ? `Magnified 1:1 crop at your tapped ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`
+    : `Magnified 1:1 crop at the ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`;
 
-  // System B focus distance (emerald).
-  ctx.strokeStyle = pal.ok;
-  ctx.lineWidth = 2.2;
-  ctx.beginPath();
-  hist.forEach((p, i) => {
-    const x = xIdx(i);
-    const y = yDist(p.b);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-
-  // Bottom sub-strip: axial/lateral sensor-shift displacement (µm).
-  const sy0 = padT + mainH + 10;
-  const sMid = sy0 + shiftH * 0.5;
-  ctx.strokeStyle = pal.border;
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(padL, sMid);
-  ctx.lineTo(padL + pw, sMid);
-  ctx.stroke();
-  ctx.fillStyle = pal.muted;
-  ctx.textAlign = "right";
-  ctx.fillText("Shift", padL - 6, sMid + 3);
-
-  let maxShift = 20;
-  for (const p of hist) maxShift = Math.max(maxShift, Math.abs(p.bShift), Math.abs(p.aShift));
-  ctx.strokeStyle = pal.info;
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  hist.forEach((p, i) => {
-    const x = xIdx(i);
-    const y = sMid - clamp(p.bShift / maxShift, -1, 1) * (shiftH * 0.44);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-
-  // Compact top legend.
-  ctx.textAlign = "left";
-  ctx.font = "600 10px ui-monospace, monospace";
-  const items = [
-    ["Subject", pal.ink],
-    ["Sys A", pal.accent],
-    ["Sys B", pal.ok],
-    [`Shift (±${Math.round(maxShift)}µm)`, pal.info],
-  ];
-  let lx = padL;
-  for (const [label, col] of items) {
-    if (lx + 90 > w) break;
-    ctx.fillStyle = col;
-    ctx.fillRect(lx, 8, 10, 3);
-    ctx.fillText(label, lx + 14, 13);
-    lx += ctx.measureText(label).width + 28;
-  }
-
-  ctx.restore();
+  closePopovers();
+  state.loupeOpen = true;
+  dom.loupeModal.hidden = false;
+  dom.btnLoupeDone.focus();
 }
 
-function renderEnergyCanvas(a, b) {
-  const canvas = $("canvas-energy");
-  const { w, h, dpr } = fitCanvas(canvas, 70);
-  const ctx = canvas.getContext("2d");
-  const pal = themePalette();
-  ctx.save();
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-
-  const maxMj = Math.max(10, a.totalMj, b.totalMj) * 1.18;
-  const cols = [pal.accent, pal.ok, pal.info, pal.muted];
-  const padL = 46;
-  const barW = Math.max(40, w - padL - 74);
-
-  const rows = [
-    { name: "Sys A", s: a, y: 12 },
-    { name: "Sys B", s: b, y: 38 },
-  ];
-  ctx.font = "600 10px ui-monospace, monospace";
-  for (const row of rows) {
-    ctx.fillStyle = pal.ink;
-    ctx.textAlign = "left";
-    ctx.fillText(row.name, 8, row.y + 11);
-    const parts = [row.s.lensMj, row.s.cpuMj, row.s.coilMj, row.s.idleMj];
-    let x = padL;
-    for (let i = 0; i < parts.length; i++) {
-      const seg = Math.max(0, (parts[i] / maxMj) * barW);
-      if (seg > 0.4) {
-        ctx.fillStyle = cols[i];
-        ctx.fillRect(x, row.y, seg, 14);
-        x += seg;
-      }
-    }
-    ctx.fillStyle = pal.secondary;
-    ctx.fillText(`${row.s.totalMj.toFixed(0)} mJ`, padL + barW + 6, row.y + 11);
-  }
-
-  // Mini color key along bottom.
-  const labels = ["Lens", "Chip", "Shift", "Idle"];
-  let kx = 8;
-  ctx.font = "500 9.5px ui-monospace, monospace";
-  for (let i = 0; i < labels.length; i++) {
-    ctx.fillStyle = cols[i];
-    ctx.fillRect(kx, h - 14, 8, 8);
-    ctx.fillStyle = pal.muted;
-    ctx.fillText(labels[i], kx + 11, h - 7);
-    kx += ctx.measureText(labels[i]).width + 22;
-  }
-
-  ctx.restore();
+function closeCaptureLoupe() {
+  state.loupeOpen = false;
+  dom.loupeModal.hidden = true;
 }
 
-// =============================================================================
-// Plain-English Telemetry Readouts & 4-Stage Decision Strip
-// =============================================================================
-
-function updateSystemDom(suffix, g, sys, sideIdx) {
-  const bi = BADGE_INFO[sys.badge] || BADGE_INFO[1];
-  const lockEl = $(`lock-${suffix}`);
-  lockEl.textContent = bi.label;
-  lockEl.dataset.state = bi.state;
-
-  // Honest provenance badge (native X/Y stabilizer, experimental Z-shift, what-if hardware, or ceiling).
-  const provEl = $(`prov-${suffix}`);
-  if (sys.isCeiling) {
-    provEl.hidden = false;
-    provEl.dataset.kind = "ceiling";
-    provEl.textContent = "Diagnostic ceiling";
-    provEl.title = "Uses perfect true-subject weights as an upper-bound reference (not a camera algorithm).";
-  } else if (sys.shiftProv === 1) {
-    provEl.hidden = false;
-    provEl.dataset.kind = "native";
-    provEl.textContent = "Built-in X/Y IBIS";
-    provEl.title = "Uses this camera body's real X/Y sensor-shift stabilizer hardware.";
-  } else if (sys.shiftProv === 2) {
-    provEl.hidden = false;
-    provEl.dataset.kind = "exp";
-    provEl.textContent = "Experimental Z-shift";
-    provEl.title = "Simulates adding axial (±µm) back-focus sensor motion with strict stroke and coil-power limits.";
-  } else if (sys.shiftProv === 3) {
-    provEl.hidden = false;
-    provEl.dataset.kind = "whatif";
-    provEl.textContent = "What-if hardware";
-    provEl.title = "This camera body has a fixed sensor; simulating what-if sensor-shift hardware with real coil power billed.";
-  } else if (sys.shiftProv === 4) {
-    provEl.hidden = false;
-    provEl.dataset.kind = "locked";
-    provEl.textContent = "Shift locked off";
-    provEl.title = "Sensor shift is locked off in Custom camera tweaks.";
-  } else {
-    provEl.hidden = true;
-  }
-
-  // Optical DoF caption.
-  const dofSpan =
-    !Number.isFinite(sys.dofFarM) || sys.dofFarM >= 900
-      ? `${fmtDist(sys.dofNearM)}–∞`
-      : `${fmtDist(sys.dofNearM)}–${fmtDist(sys.dofFarM)} (${fmtThickness(sys.dofFarM - sys.dofNearM)})`;
-  $(`dof-text-${suffix}`).textContent =
-    `Focused ${fmtDist(sys.focusM)} · Sharp ${dofSpan} · Blur ${sys.cocUm.toFixed(1)} µm (${sys.cocSensorPx.toFixed(1)} px) · H ${fmtDist(sys.hyperfocalM)}`;
-
-  // 4-metric live row.
-  $(`m-sharp-${suffix}`).textContent = `${Math.round(sys.sharpPct)}%`;
-  $(`m-lock-${suffix}`).textContent =
-    sys.lockMs >= 0
-      ? `${Math.round(sys.lockMs)} ms`
-      : state.shootingMode === 1
-        ? "Live"
-        : "—";
-  $(`m-energy-${suffix}`).textContent = `${sys.totalMj.toFixed(0)} mJ`;
-  $(`m-bat-${suffix}`).textContent = `${Math.round(sys.estShots)} / ${Math.round(g.ratedShots)}`;
-
-  // Plain-English 1-line "why it made this move" + 4-stage live status pills.
-  $(`why-${suffix}`).textContent = explainReason(g, sys, sideIdx);
-  $(`st1-${suffix}`).textContent = `1. Power: ${WAKE_LABELS[sys.wakeCode] || "Active"}`;
-  const trackSummary =
-    sys.trackId > 0
-      ? `${TARGET_LABELS[sys.targetKind]} #${sys.trackId} (${TRACK_STATE_LABELS[sys.trackState]})`
-      : "Unmasked zone";
-  $(`st2-${suffix}`).textContent = `2. Track: ${trackSummary}`;
-  const shiftSuffix = sys.shiftMode > 0 ? ` + ${SHIFT_SHORT[sys.shiftMode]}` : "";
-  $(`st3-${suffix}`).textContent = `3. Optics: ${FUSION_LABELS[sys.fusionCode] || "Phase"}${shiftSuffix}`;
-  $(`st4-${suffix}`).textContent = `4. Lock: ${Math.round(sys.lockConfPct)}% · ${sys.cpuMs.toFixed(1)}ms · ${AFC_LABELS[sys.afcCode] || ""}`;
-}
-
-function explainReason(g, sys) {
-  if (sys.badge === 0) {
-    return "Sleeping at 0 mW until you lift the camera or half-press the shutter.";
-  }
-  if (sys.badge === 5) {
-    return `Too dark or urgent for optical lock — jumped cleanly to ${fmtDist(sys.focusM)} snap distance.`;
-  }
-  if (sys.badge === 4) {
-    return g.unfocusable
-      ? "Blank surface with zero detail — honestly reported no-lock instead of faking a green beep."
-      : "Light too weak for confident lock — held honest warning instead of hunting blindly.";
-  }
-  if (sys.badge === 3) {
-    return `Beeped green at ${fmtDist(sys.focusM)} while subject is at ${fmtDist(g.subjectM)} (snapped to foreground clutter or false peak).`;
-  }
-  const shiftTail =
-    sys.shiftMode === 3
-      ? ` (sensor Z ${sys.shiftZUm >= 0 ? "+" : ""}${sys.shiftZUm.toFixed(0)} µm${sys.coarseHandoffs ? `, ${sys.coarseHandoffs} lens handoff` : ""})`
-      : sys.shiftMode === 2
-        ? " (±20 µm sensor step gave first-move direction)"
-        : sys.shiftMode === 1 && sys.ibisActive
-          ? " (X/Y sensor shift steadied & sampled horizontal edges)"
-          : "";
-  switch (sys.reasonCode) {
-    case 2:
-      return `Rejected foreground clutter (${Math.round(sys.maskObsFrac * 100)}% of window ignored) and focused on subject at ${fmtDist(sys.focusM)}${shiftTail}.`;
-    case 3:
-      return `Spotted repeating-pattern twin peaks — checked and rejected false match before locking${shiftTail}.`;
-    case 4:
-      return `Subject outside phase zone — borrowed phase from connected body inside zone, then verified sharpness${shiftTail}.`;
-    case 5:
-      return `Verified true sharpness peak at ${fmtDist(sys.focusM)} without hunting${shiftTail}.`;
-    case 6:
-      return `Outside phase coverage — read two-frame blur direction toward ${fmtDist(sys.focusM)}${shiftTail}.`;
-    case 7:
-      return `Stacked ${sys.stackN} dim frames (EV ${g.ev.toFixed(1)}) to recover clean focus at ${fmtDist(sys.focusM)}${shiftTail}.`;
-    case 8:
-      return `Held tracked subject distance across camera reframe (gyro tilt compensated)${shiftTail}.`;
-    case 9:
-      return `Used tracked face/body size (~${fmtDist(sys.sizeEstM)}) for fast initial approach, waiting on optics to lock.`;
-    case 10:
-      return "Low optical detail this frame — holding steady without visible focus breathing.";
-    case 11:
-      return `Foreground obstacle crossed subject — coasting ${Math.round(sys.occludedMs)} ms on tracked motion instead of snapping to it.`;
-    case 12:
-      return `Unmasked zone grabbed strongest nearby phase edge toward ${fmtDist(sys.focusM)} (subject at ${fmtDist(g.subjectM)}).`;
-    case 13:
-      return `Sweeping lens by contrast toward ${fmtDist(sys.focusM)}${sys.reversals ? ` (${sys.reversals} direction reversals)` : ""}.`;
-    default:
-      return `Direct phase jump to ${fmtDist(sys.focusM)} (subject at ${fmtDist(g.subjectM)})${shiftTail}.`;
-  }
-}
-
-function updateTopReadouts(g, a, b) {
-  $("scene-spec-note").textContent = `Subject ${fmtDist(g.subjectM)} · ${SCENE_SHORT[state.sceneIdx]}`;
-  const evSign = g.ev >= 0 ? "+" : "";
-  $("out-ev").textContent = `EV ${evSign}${g.ev.toFixed(1)}`;
-  if (state.evOverride === null) {
-    $("slider-ev").value = String((Math.round(g.ev * 2) / 2).toFixed(1));
-  }
-  for (const btn of document.querySelectorAll("[data-ev]")) {
-    const target = Number(btn.dataset.ev);
-    btn.dataset.active =
-      state.evOverride !== null && Math.abs(state.evOverride - target) < 0.26 ? "true" : "false";
-  }
-
-  // Prominent optical DoF summary under the aperture slider (based on System B).
-  const span =
-    !Number.isFinite(b.dofFarM) || b.dofFarM >= 900
-      ? `${fmtDist(b.dofNearM)} to ∞`
-      : fmtThickness(Math.max(0, b.dofFarM - b.dofNearM));
-  $("dof-summary").textContent = `Sharp depth: ${span} · H ${fmtDist(b.hyperfocalM)}`;
-
-  // Sync obstacle chips with current scene flags.
-  for (const btn of document.querySelectorAll("[data-obstacle]")) {
-    const bit = Number(btn.dataset.obstacle);
-    btn.setAttribute("aria-pressed", (g.obstacleBits & bit) !== 0 ? "true" : "false");
-  }
-  state.obstacleBits = g.obstacleBits & 0x0f;
-
-  // Keep subject distance slider synced when not actively dragging it.
-  if (document.activeElement !== $("slider-subj-dist")) {
-    $("out-subj-dist").textContent = fmtDist(g.subjectM);
-    const norm = Math.log(clamp(g.subjectM, 0.08, 12) / 0.08) / Math.log(12 / 0.08);
-    $("slider-subj-dist").value = String(Math.round(clamp(norm, 0, 1) * 100));
-  }
-
-  $("energy-detail").textContent =
-    `Sys B: lens ${b.lensMj.toFixed(1)} · chip ${b.cpuMj.toFixed(1)} · shift ${b.coilMj.toFixed(1)} · idle ${b.idleMj.toFixed(1)} mJ (${Math.round(b.estShots)} shots/charge vs ${Math.round(a.estShots)} on A).`;
-  $("timeline-readout").textContent = `${(g.timeMs / 1000).toFixed(2)} s${state.slowMo ? " · 0.25×" : ""}`;
-}
-
-// =============================================================================
-// 1:1 Shutter Capture Loupe & 100-Shot Paired Benchmark Card
-// =============================================================================
-
-function captureLoupe() {
+function triggerFullShutter() {
   if (!state.wasm) return;
   state.wasm.lab_full_press();
-  const data = sampleAndRender(true);
-  const { g, a, b } = data;
-
-  const card = $("loupe-card");
-  card.hidden = false;
-  $("loupe-subtitle").textContent =
-    `Captured at f/${g.apertureF.toFixed(1)}, EV ${g.ev >= 0 ? "+" : ""}${g.ev.toFixed(1)} · Subject at ${fmtDist(g.subjectM)} (2.4× optical crop).`;
-
-  // Render clean overlay-free frames into a scratch canvas and crop 1:1 around the subject eye/center.
-  const scratch = document.createElement("canvas");
-  scratch.width = BASE_VF_W;
-  scratch.height = BASE_VF_H;
-
-  for (const [sys, lid, cid, label] of [
-    [a, "loupe-a", "loupe-cap-a", `System A (${presetLabel(state.presetA, false)})`],
-    [b, "loupe-b", "loupe-cap-b", `System B (${presetLabel(state.presetB, state.bCustom)})`],
-  ]) {
-    renderViewfinder(scratch, g, sys, [], 0, false);
-    const lc = $(lid);
-    const { w, h, dpr } = fitCanvas(lc, 120);
-    const lctx = lc.getContext("2d");
-    lctx.save();
-    lctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    const cropW = scratch.width * 0.34;
-    const cropH = cropW * (h / w);
-    const sx = clamp(g.subjectXy[0] * scratch.width - cropW * 0.5, 0, scratch.width - cropW);
-    const sy = clamp(g.subjectXy[1] * scratch.height - cropH * 0.5, 0, scratch.height - cropH);
-    lctx.drawImage(scratch, sx, sy, cropW, cropH, 0, 0, w, h);
-
-    // Subtle center reticle.
-    lctx.strokeStyle = "rgba(255,255,255,0.45)";
-    lctx.lineWidth = 1;
-    lctx.strokeRect(w * 0.5 - 14, h * 0.5 - 14, 28, 28);
-    lctx.restore();
-
-    const verdict =
-      sys.sharpPct >= 88 ? "Pin-sharp" : sys.sharpPct >= 70 ? "Acceptably sharp" : "Out of focus";
-    $(cid).textContent =
-      `${label}: ${verdict} (${Math.round(sys.sharpPct)}%) · Focused ${fmtDist(sys.focusM)} · Blur ${sys.cocUm.toFixed(1)} µm (${sys.cocSensorPx.toFixed(1)} px)`;
+  dom.btnShutter.classList.add("is-full");
+  if (!state.reducedMotion) {
+    dom.flash.classList.add("is-active");
+    window.setTimeout(() => dom.flash.classList.remove("is-active"), 90);
   }
+  window.setTimeout(() => dom.btnShutter.classList.remove("is-full"), 160);
+  renderViewfinders();
+  openCaptureLoupe();
 }
 
-function runHundredShotTest() {
-  if (!state.wasm) return;
-  const btn = $("btn-run-batch");
-  const allScenes = $("select-batch-scope").value === "all" ? 1 : 0;
-  btn.textContent = "Running 100 shots…";
-  btn.disabled = true;
+// ---- Viewfinder touch / mouse gesture controller ----
+function attachViewfinderGestures(canvas, isSplitCanvas) {
+  let g = null;
 
-  // Yield a micro-frame so button feedback renders cleanly, then execute synchronously in WASM.
-  requestAnimationFrame(() => {
-    const t0 = performance.now();
-    const len = state.wasm.lab_run_batch(100, allScenes, state.lastBatchSeed);
-    const report = readJsonFromWasm(len);
-    const elapsedMs = performance.now() - t0;
-    btn.textContent = "Run 100-Shot Test";
-    btn.disabled = false;
-    renderBatchReport(report, elapsedMs);
+  const isNearSplitHandle = (rect, clientX, clientY) => {
+    if (!isSplitCanvas || state.viewMode !== "split") return false;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    const sx = state.splitRatio * rect.width;
+    const sy = rect.height * 0.54;
+    return Math.hypot(x - sx, y - sy) <= SPLIT_GRAB_PX || (Math.abs(x - sx) <= 14 && y > 44);
+  };
+
+  canvas.addEventListener("pointermove", (e) => {
+    if (!g) {
+      if (isSplitCanvas) {
+        const rect = canvas.getBoundingClientRect();
+        canvas.classList.toggle("is-split-hover", isNearSplitHandle(rect, e.clientX, e.clientY));
+      }
+      return;
+    }
+    if (e.pointerId !== g.id) return;
+    const rect = canvas.getBoundingClientRect();
+
+    if (g.mode === "split") {
+      state.splitRatio = clamp((e.clientX - rect.left) / Math.max(1, rect.width), 0.1, 0.9);
+      canvas.setAttribute("aria-valuenow", String(Math.round(state.splitRatio * 100)));
+      renderViewfinders();
+      return;
+    }
+
+    const dx = e.clientX - g.startX;
+    const dy = e.clientY - g.startY;
+    if (g.mode === "pending" && Math.hypot(dx, dy) >= TAP_SLOP_PX) {
+      clearTimeout(g.holdTimer);
+      g.mode = "pan";
+      canvas.classList.add("is-panning");
+    }
+    if (g.mode === "pan") {
+      const xf = stageTransform(rect.width, rect.height, state.sceneIdx);
+      state.panX = clamp(g.basePanX + dx / Math.max(120, xf.sw), -0.35, 0.35);
+      state.panY = clamp(g.basePanY + dy / Math.max(120, xf.sh), -0.3, 0.3);
+      state.wasm.lab_set_pan(state.panX, state.panY);
+      renderViewfinders();
+    }
   });
+
+  canvas.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    if (state.openPopover) closePopovers();
+    const rect = canvas.getBoundingClientRect();
+    const mode = isNearSplitHandle(rect, e.clientX, e.clientY) ? "split" : "pending";
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic pointer events may omit active pointer capture.
+    }
+    const gesture = {
+      id: e.pointerId,
+      mode,
+      startX: e.clientX,
+      startY: e.clientY,
+      basePanX: state.panX,
+      basePanY: state.panY,
+      holdTimer: 0,
+    };
+    if (mode === "pending") {
+      gesture.holdTimer = window.setTimeout(() => {
+        if (g === gesture && gesture.mode === "pending") {
+          gesture.mode = "locked";
+          state.wasm.lab_set_af_lock(1);
+          showToast("Focus locked · tap Auto to release");
+          renderViewfinders();
+        }
+      }, HOLD_LOCK_MS);
+    }
+    g = gesture;
+  });
+
+  const finishPointer = (e, cancelled) => {
+    if (!g || e.pointerId !== g.id) return;
+    clearTimeout(g.holdTimer);
+    const done = g;
+    g = null;
+    canvas.classList.remove("is-panning");
+    if (cancelled || done.mode !== "pending") return;
+
+    const now = performance.now();
+    const rect = canvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
+
+    if (
+      now - state.lastTapTime <= DOUBLE_TAP_MS &&
+      Math.hypot(e.clientX - state.lastTapClient[0], e.clientY - state.lastTapClient[1]) < 28
+    ) {
+      state.lastTapTime = 0;
+      clearTapToAuto(true);
+      return;
+    }
+
+    state.lastTapTime = now;
+    state.lastTapClient = [e.clientX, e.clientY];
+    // Exact analytical inverse of isotropic `stageTransform()` so touch maps 1:1 to tapped pixel.
+    const xf = stageTransform(rect.width, rect.height, state.sceneIdx);
+    const nx = clamp((e.clientX - rect.left - xf.ox) / xf.sw, 0.02, 0.98);
+    const ny = clamp((e.clientY - rect.top - xf.oy) / xf.sh, 0.02, 0.98);
+    state.tapPulseMs = now;
+    state.wasm.lab_tap_focus(nx, ny);
+    if (!state.playing) {
+      for (let i = 0; i < 18; i++) state.wasm.lab_step(PHYSICS_DT_MS);
+    }
+    renderViewfinders();
+  };
+
+  canvas.addEventListener("pointerup", (e) => finishPointer(e, false));
+  canvas.addEventListener("pointercancel", (e) => finishPointer(e, true));
+
+  if (isSplitCanvas) {
+    canvas.addEventListener("keydown", (e) => {
+      if (state.viewMode !== "split") return;
+      if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+        e.preventDefault();
+        const step = e.shiftKey ? 0.1 : 0.04;
+        state.splitRatio = clamp(
+          state.splitRatio + (e.key === "ArrowRight" ? step : -step),
+          0.1,
+          0.9
+        );
+        canvas.setAttribute("aria-valuenow", String(Math.round(state.splitRatio * 100)));
+        renderViewfinders();
+      }
+    });
+  }
 }
 
-function renderBatchReport(rep, elapsedMs) {
-  const card = $("batch-card");
-  card.hidden = false;
-  const cam = state.cameras[state.cameraIdx];
-  const scopeTxt = rep.allScenes ? "all 8 scenes" : SCENE_SHORT[state.sceneIdx];
-  const nameA = presetLabel(state.presetA, false);
-  const nameB = presetLabel(state.presetB, state.bCustom);
+// ---- Non-blocking chunked 100-Shot benchmark ----
+function startBatch() {
+  if (!state.wasm || state.batchRunning) return;
+  state.batchTotal = state.wasm.lab_batch_begin(100, state.batchAllScenes ? 1 : 0, state.batchSeed);
+  state.batchDone = 0;
+  state.batchRunning = true;
+  dom.btnBatchRun.textContent = "Running…";
+  dom.btnBatchRun.disabled = true;
+  dom.btnBatchCancel.hidden = false;
+  dom.batchProgressWrap.hidden = false;
+  dom.batchProgress.max = state.batchTotal;
+  dom.batchProgress.value = 0;
+  dom.batchProgressText.textContent = `Running 0 of ${state.batchTotal} paired shots…`;
+}
 
-  $("th-batch-a").textContent = `A · ${nameA}`;
-  $("th-batch-b").textContent = `B · ${nameB}`;
-  $("batch-subtitle").textContent =
-    `${rep.trials} paired photos on ${cam ? cam.name : "camera"} (${scopeTxt}, f/${state.apertureF.toFixed(1)}, ${SHOOT_SHORT[state.shootingMode]}, ${BAT_SHORT[state.batteryMode]}) — finished in ${Math.round(elapsedMs)} ms.`;
+function cancelBatchIfRunning() {
+  if (!state.batchRunning) return;
+  state.batchRunning = false;
+  dom.btnBatchRun.textContent = "Run 100-Shot Test";
+  dom.btnBatchRun.disabled = false;
+  dom.btnBatchCancel.hidden = true;
+  dom.batchProgressWrap.hidden = true;
+}
 
-  const a = rep.a;
-  const b = rep.b;
-  const totalViol = a.safetyViolations + b.safetyViolations;
-  const pill = $("batch-safety-pill");
-  if (totalViol === 0) {
-    delete pill.dataset.bad;
-    pill.textContent = "0 stroke / speed / coil-limit violations";
-  } else {
-    pill.dataset.bad = "true";
-    pill.textContent = `${totalViol} hardware violations`;
+function stepBatchChunk() {
+  if (!state.batchRunning) return;
+  const done = state.wasm.lab_batch_step(5);
+  state.batchDone = done;
+  dom.batchProgress.value = done;
+  dom.batchProgressText.textContent = `Running ${done} of ${state.batchTotal} paired shots…`;
+  if (done >= state.batchTotal) {
+    const jsonLen = state.wasm.lab_batch_finish();
+    cancelBatchIfRunning();
+    if (jsonLen > 0) renderBatchReport(readJson(jsonLen));
   }
+}
+
+function renderBatchReport(rep) {
+  const { a, b } = rep;
+  dom.batchResults.hidden = false;
+
+  const scopeWord = rep.allScenes ? "all 8 scenes" : SCENES[state.sceneIdx].name;
+  const deltaSharp = b.sharpPer100 - a.sharpPer100;
+  const sign = deltaSharp >= 0 ? "+" : "";
+  const fgCount = Math.round(b.falseGreenPer100);
+  const fgWord = fgCount === 1 ? "false green lock" : "false green locks";
+  dom.batchSummary.textContent =
+    `Across ${rep.trials} paired shots on ${scopeWord}, System B delivered ` +
+    `${b.sharpPer100.toFixed(0)} sharp photos vs ${a.sharpPer100.toFixed(0)} for System A ` +
+    `(${sign}${deltaSharp.toFixed(0)}), with ${fgCount} ${fgWord} ` +
+    `and ~${Math.round(b.estShots)} shots per charge (${b.safetyViolations} safety issues).`;
+
+  const optRow = (label, va, vb, lowerBetter) => {
+    if (va === null && vb === null) return null;
+    const fa = va === null ? "—" : `${va.toFixed(1)}`;
+    const fb = vb === null ? "—" : `${vb.toFixed(1)}`;
+    let win = 0;
+    if (va !== null && vb !== null && Math.abs(vb - va) > 0.4) {
+      win = lowerBetter ? (vb < va ? 1 : -1) : vb > va ? 1 : -1;
+    }
+    return [label, fa, fb, win];
+  };
 
   const rows = [
-    { label: "Sharp photos (out of 100)", av: a.sharpPer100, bv: b.sharpPer100, unit: " / 100", dir: 1, dec: 1 },
-    { label: "Pin-sharp photos (out of 100)", av: a.pinSharpPer100, bv: b.pinSharpPer100, unit: " / 100", dir: 1, dec: 1 },
-    { label: "Typical lock time (median)", av: a.medianLockMs, bv: b.medianLockMs, unit: " ms", dir: -1, dec: 0 },
-    { label: "Slowest 5% lock time", av: a.slowLockMs, bv: b.slowLockMs, unit: " ms", dir: -1, dec: 0 },
-    { label: "False green locks (blurry photo)", av: a.falseGreenPer100, bv: b.falseGreenPer100, unit: " / 100", dir: -1, dec: 1 },
-    { label: "Visible back-and-forth hunts", av: a.huntsPer100, bv: b.huntsPer100, unit: " / 100", dir: -1, dec: 1 },
-    { label: "Wrong-way first focus moves", av: a.wrongFirstStepPer100, bv: b.wrongFirstStepPer100, unit: " / 100", dir: -1, dec: 1 },
-    { label: "Foreground obstacle / wrong-subject snaps", av: a.obstacleSnapsPer100 + a.wrongSubjectPer100, bv: b.obstacleSnapsPer100 + b.wrongSubjectPer100, unit: " / 100", dir: -1, dec: 1 },
-    { label: "Honest warning on blank/dark scenes", av: a.honestFallbackPer100, bv: b.honestFallbackPer100, unit: "%", dir: 0, dec: 0 },
-    { label: "Total focus energy per photo", av: a.totalMj, bv: b.totalMj, unit: " mJ", dir: -1, dec: 1 },
-    { label: "  · Lens motor / AF chip / Shift coils", custom: [
-      `${a.lensMotorMj.toFixed(0)} / ${a.computeMj.toFixed(0)} / ${a.coilMj.toFixed(1)} mJ`,
-      `${b.lensMotorMj.toFixed(0)} / ${b.computeMj.toFixed(0)} / ${b.coilMj.toFixed(1)} mJ`,
-      b.coilMj > 0.05 ? `+${(b.coilMj - a.coilMj).toFixed(1)} mJ coil` : "0 mJ coil",
-    ]},
-    { label: `Battery life (rated ${Math.round(b.ratedShots)} shots/charge)`, av: a.estShots, bv: b.estShots, unit: " shots", dir: 1, dec: 1 },
-    { label: "Peak axial sensor shift & lens handoffs", custom: [
-      `±${a.peakAxialUm.toFixed(0)} µm · ${a.coarseHandoffs} handoffs`,
-      `±${b.peakAxialUm.toFixed(0)} µm · ${b.coarseHandoffs} handoffs`,
-      `${a.safetyViolations + b.safetyViolations} violations`,
-    ]},
-  ];
+    optRow("Sharp photos (per 100)", a.sharpPer100, b.sharpPer100, false),
+    optRow("Pin-sharp photos (per 100)", a.pinSharpPer100, b.pinSharpPer100, false),
+    optRow("False green locks (per 100)", a.falseGreenPer100, b.falseGreenPer100, true),
+    optRow("Visible hunts (per 100)", a.huntsPer100, b.huntsPer100, true),
+    optRow("Wrong-way starts (per 100)", a.wrongFirstStepPer100, b.wrongFirstStepPer100, true),
+    optRow("Obstacle grabs (per 100)", a.obstacleSnapsPer100, b.obstacleSnapsPer100, true),
+    optRow("Honest refusals (%)", a.honestFallbackPer100, b.honestFallbackPer100, false),
+    [
+      "Typical lock time",
+      `${Math.round(a.medianLockMs)} ms`,
+      `${Math.round(b.medianLockMs)} ms`,
+      b.medianLockMs + 3 < a.medianLockMs ? 1 : a.medianLockMs + 3 < b.medianLockMs ? -1 : 0,
+    ],
+    [
+      "Slowest 5% lock time",
+      `${Math.round(a.slowLockMs)} ms`,
+      `${Math.round(b.slowLockMs)} ms`,
+      b.slowLockMs + 5 < a.slowLockMs ? 1 : a.slowLockMs + 5 < b.slowLockMs ? -1 : 0,
+    ],
+    [
+      "Energy per photo",
+      `${a.totalMj.toFixed(1)} mJ`,
+      `${b.totalMj.toFixed(1)} mJ`,
+      b.totalMj + 0.5 < a.totalMj ? 1 : a.totalMj + 0.5 < b.totalMj ? -1 : 0,
+    ],
+    ["Sensor-shift energy", `${a.coilMj.toFixed(1)} mJ`, `${b.coilMj.toFixed(1)} mJ`, 0],
+    [
+      "Estimated shots / charge",
+      `${Math.round(a.estShots)} (of ${Math.round(a.ratedShots)})`,
+      `${Math.round(b.estShots)} (of ${Math.round(b.ratedShots)})`,
+      0,
+    ],
+    ["Peak depth shift", `${a.peakAxialUm.toFixed(0)} µm`, `${b.peakAxialUm.toFixed(0)} µm`, 0],
+    ["Lens motor handoffs", `${a.coarseHandoffs}`, `${b.coarseHandoffs}`, 0],
+    ["Safety & limit issues", `${a.safetyViolations}`, `${b.safetyViolations}`, 0],
+  ].filter(Boolean);
 
-  const tbody = $("batch-tbody");
-  tbody.textContent = "";
-  for (const r of rows) {
-    const tr = document.createElement("tr");
-    const td0 = document.createElement("td");
-    td0.textContent = r.label;
-    tr.appendChild(td0);
-
-    if (r.custom) {
-      for (let i = 0; i < 3; i++) {
-        const td = document.createElement("td");
-        td.textContent = r.custom[i];
-        if (i === 2) td.className = "delta-neutral";
-        tr.appendChild(td);
-      }
-    } else {
-      const tdA = document.createElement("td");
-      tdA.textContent = `${r.av.toFixed(r.dec)}${r.unit}`;
-      const tdB = document.createElement("td");
-      tdB.textContent = `${r.bv.toFixed(r.dec)}${r.unit}`;
-      const tdD = document.createElement("td");
-      const diff = r.bv - r.av;
-      const sign = diff > 0 ? "+" : "";
-      if (Math.abs(diff) < (r.dec === 0 ? 0.5 : 0.05)) {
-        tdD.textContent = "Same";
-        tdD.className = "delta-neutral";
-      } else {
-        tdD.textContent = `${sign}${diff.toFixed(r.dec)}${r.unit}`;
-        if (r.dir === 0) {
-          tdD.className = "delta-neutral";
-        } else {
-          tdD.className = diff * r.dir > 0 ? "delta-good" : "delta-bad";
-        }
-      }
-      tr.append(tdA, tdB, tdD);
-    }
-    tbody.appendChild(tr);
-  }
-
-  const ceilingNote =
-    a.diagnosticCeiling || b.diagnosticCeiling
-      ? " Note: Perfect-Mask Ceiling uses oracle subject weights as a diagnostic upper bound only."
-      : "";
-  $("batch-footnote").textContent =
-    `Deterministic seed ${rep.seed} · Standby billed: A ${a.standbyMj.toFixed(1)} mJ vs B ${b.standbyMj.toFixed(1)} mJ per photo.${ceilingNote}`;
+  dom.batchTbody.replaceChildren(
+    ...rows.map(([label, va, vb, win]) => {
+      const tr = document.createElement("tr");
+      const td0 = document.createElement("td");
+      td0.textContent = label;
+      const td1 = document.createElement("td");
+      td1.textContent = va;
+      if (win < 0) td1.className = "is-win";
+      const td2 = document.createElement("td");
+      td2.textContent = vb;
+      if (win > 0) td2.className = "is-win";
+      tr.append(td0, td1, td2);
+      return tr;
+    })
+  );
 }
 
-// =============================================================================
-// Local Photo Drop/Upload & Live Webcam (100% in-browser, zero network)
-// =============================================================================
-
-function uploadCustomSourceToWasm(source) {
-  if (!state.wasm || !source) return;
-  const c = state.webcamFeedCtx;
-  drawCoverSource(c, source, LV_W, LV_H, 0, 0);
-  const rgba = c.getImageData(0, 0, LV_W, LV_H).data;
-  const ptr = state.wasm.lab_upload_ptr();
-  const dst = new Uint8Array(state.mem.buffer, ptr, LV_RGB_BYTES);
+// ---- 100%-local custom photo & live camera feed ----
+function pushSourceToEngine(sourceEl, sw, sh) {
+  resampleCtx.clearRect(0, 0, LV_W, LV_H);
+  resampleCtx.drawImage(sourceEl, 0, 0, sw, sh, 0, 0, LV_W, LV_H);
+  const rgba = resampleCtx.getImageData(0, 0, LV_W, LV_H).data;
+  const rgb = new Uint8Array(LV_BYTES);
   for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
-    dst[j] = rgba[i];
-    dst[j + 1] = rgba[i + 1];
-    dst[j + 2] = rgba[i + 2];
+    rgb[j] = rgba[i];
+    rgb[j + 1] = rgba[i + 1];
+    rgb[j + 2] = rgba[i + 2];
   }
-  state.wasm.lab_set_custom_rgb(LV_RGB_BYTES);
+  if (uploadBytes(rgb)) {
+    state.wasm.lab_set_custom_rgb(LV_BYTES);
+  }
 }
 
-function handlePhotoFile(file) {
-  if (!file || !file.type.startsWith("image/")) return;
-  stopWebcam(false);
-  const url = URL.createObjectURL(file);
-  const img = new Image();
-  img.onload = () => {
-    URL.revokeObjectURL(url);
-    state.customImage = img;
-    uploadCustomSourceToWasm(img);
-    state.wasm.lab_half_press(1);
-    $("btn-clear-source").hidden = false;
-    $("source-badge").hidden = false;
-    $("source-badge").textContent = "Local photo (on-device)";
-    sampleAndRender(true);
-  };
-  img.onerror = () => URL.revokeObjectURL(url);
-  img.src = url;
+async function handlePhotoFile(file) {
+  if (!file) return;
+  stopCustomMedia(false);
+  try {
+    const bmp = await createImageBitmap(file);
+    const maxDim = 960;
+    const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+    const c = document.createElement("canvas");
+    c.width = Math.max(64, Math.round(bmp.width * scale));
+    c.height = Math.max(48, Math.round(bmp.height * scale));
+    c.getContext("2d").drawImage(bmp, 0, 0, c.width, c.height);
+    bmp.close?.();
+    state.customSourceCanvas = c;
+    state.customMediaKind = "photo";
+    pushSourceToEngine(c, c.width, c.height);
+    dom.mediaStatus.textContent = `Loaded "${file.name}" on device. Tap anywhere to focus.`;
+    dom.mediaStatus.hidden = false;
+    dom.btnClearMedia.hidden = false;
+    closePopovers();
+    renderViewfinders();
+  } catch {
+    dom.mediaStatus.textContent = "Could not decode that image file.";
+    dom.mediaStatus.hidden = false;
+  }
 }
 
 async function toggleWebcam() {
-  if (state.webcamStream) {
-    clearCustomSource();
+  if (state.customMediaKind === "webcam") {
+    stopCustomMedia(true);
     return;
   }
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    $("source-badge").hidden = false;
-    $("source-badge").textContent = "Camera unavailable in this browser";
+  if (!navigator.mediaDevices?.getUserMedia) {
+    dom.mediaStatus.textContent = "Live camera is unavailable in this browser.";
+    dom.mediaStatus.hidden = false;
     return;
   }
   try {
@@ -2419,749 +3243,535 @@ async function toggleWebcam() {
       video: { width: { ideal: 640 }, height: { ideal: 480 }, facingMode: "user" },
       audio: false,
     });
-    state.customImage = null;
     state.webcamStream = stream;
-    const vid = document.createElement("video");
-    vid.srcObject = stream;
-    vid.muted = true;
-    vid.playsInline = true;
-    await vid.play();
-    state.webcamVideo = vid;
-    $("btn-webcam").setAttribute("aria-pressed", "true");
-    $("btn-clear-source").hidden = false;
-    $("source-badge").hidden = false;
-    $("source-badge").textContent = "Live camera (on-device)";
-    uploadCustomSourceToWasm(vid);
-    state.wasm.lab_half_press(1);
+    dom.webcamVideo.srcObject = stream;
+    await dom.webcamVideo.play();
+    const c = document.createElement("canvas");
+    c.width = dom.webcamVideo.videoWidth || 640;
+    c.height = dom.webcamVideo.videoHeight || 480;
+    state.customSourceCanvas = c;
+    state.customMediaKind = "webcam";
+    dom.btnWebcam.textContent = "Stop Camera";
+    dom.btnClearMedia.hidden = false;
+    dom.mediaStatus.textContent = "Live camera running locally (never uploaded).";
+    dom.mediaStatus.hidden = false;
+    closePopovers();
   } catch {
-    $("source-badge").hidden = false;
-    $("source-badge").textContent = "Camera permission declined";
+    dom.mediaStatus.textContent = "Camera permission was declined or no camera was found.";
+    dom.mediaStatus.hidden = false;
   }
 }
 
-function stopWebcam(resetBtn = true) {
+function stopCustomMedia(notifyEngine) {
   if (state.webcamStream) {
-    for (const t of state.webcamStream.getTracks()) t.stop();
+    for (const track of state.webcamStream.getTracks()) track.stop();
     state.webcamStream = null;
   }
-  state.webcamVideo = null;
-  if (resetBtn) $("btn-webcam").setAttribute("aria-pressed", "false");
-}
-
-function clearCustomSource() {
-  stopWebcam(true);
-  state.customImage = null;
-  $("input-photo").value = "";
-  $("btn-clear-source").hidden = true;
-  $("source-badge").hidden = true;
-  if (state.wasm) {
+  dom.webcamVideo.srcObject = null;
+  dom.btnWebcam.textContent = "Live Camera";
+  state.customMediaKind = null;
+  state.customSourceCanvas = null;
+  dom.btnClearMedia.hidden = true;
+  dom.mediaStatus.hidden = true;
+  if (notifyEngine && state.wasm) {
     state.wasm.lab_clear_custom_rgb();
-    resetHistory();
-    sampleAndRender(true);
+    renderViewfinders();
   }
 }
 
-// =============================================================================
-// Event Wiring, Pointer Manipulation & Keyboard Shortcuts
-// =============================================================================
-
-function syncBSwitchesFromPreset(presetIdx) {
-  const t = PRESET_TOGGLES[presetIdx] || PRESET_TOGGLES[5];
-  $("tog-tracking").checked = t.track;
-  $("select-mask-grid").value = String(t.grid);
-  $("tog-phase").checked = t.phase;
-  $("tog-cross-zone").checked = t.cross;
-  $("tog-contrast").checked = t.contrast;
-  $("tog-dark-stack").checked = t.dark;
-  $("tog-anti-stripe").checked = t.stripe;
-  $("select-sensor-shift").value = String(t.shift);
-  updateMaskGridNote();
-  updateShiftNotes();
-  updateBConfigSummary();
-  updateModelStatusText();
+// ---- Optional trained subject/mask weight loading ----
+async function loadWeightsBytes(u8, kind, label) {
+  if (!uploadBytes(u8)) {
+    dom.weightsStatus.textContent = `${label} exceeds upload size limit.`;
+    return false;
+  }
+  const ok =
+    kind === "person"
+      ? state.wasm.lab_load_person_head(u8.byteLength) !== 0
+      : state.wasm.lab_load_mask_head(u8.byteLength) !== 0;
+  if (ok) {
+    if (kind === "person") state.personHeadLoaded = true;
+    else state.maskHeadLoaded = true;
+  }
+  updateWeightsStatus();
+  return ok;
 }
 
-function updateMaskGridNote() {
-  const g = Number($("select-mask-grid").value) || 0;
-  $("mask-grid-note").textContent = ["256 tiles", "64 tiles", "16 tiles"][g] || "256 tiles";
-}
-
-function updateBConfigSummary() {
-  $("b-config-summary").textContent = presetLabel(state.presetB, state.bCustom);
-}
-
-function updateModeSummary() {
-  $("mode-summary").textContent = `${SHOOT_SHORT[state.shootingMode]} · ${BAT_SHORT[state.batteryMode]}`;
-}
-
-function applyBToggle(toggleId, val) {
-  if (!state.wasm) return;
-  state.bCustom = true;
-  state.wasm.lab_set_b_toggle(toggleId, val);
-  updateMaskGridNote();
-  updateShiftNotes();
-  updateBConfigSummary();
-  updateModelStatusText();
-  resetHistory();
-  sampleAndRender(true);
-}
-
-function selectScene(idx) {
-  const s = clamp(idx, 0, 7);
-  state.sceneIdx = s;
-  $("select-scene").value = String(s);
-  $("pattern-group").hidden = s !== 7;
-  // Auto-switch Continuous on Scene 5 (Walking + Passing Pole) for effortless discovery.
-  if (s === 4 && state.shootingMode === 0) {
-    state.shootingMode = 1;
-    $("select-shooting-mode").value = "1";
-    state.wasm.lab_set_shooting_mode(1);
-    updateModeSummary();
-  }
-  state.evOverride = null;
-  state.wasm.lab_set_ev(0, 0);
-  state.wasm.lab_set_scene(s);
-  resetHistory();
-  sampleAndRender(true);
-}
-
-function setTheme(theme) {
-  state.theme = theme === "dark" ? "dark" : "light";
-  const root = document.documentElement;
-  if (state.theme === "dark") {
-    root.dataset.theme = "dark";
-  } else {
-    delete root.dataset.theme;
-  }
-  const btn = $("btn-theme");
-  const isDark = state.theme === "dark";
-  btn.setAttribute("aria-pressed", isDark ? "true" : "false");
-  btn.textContent = isDark ? "Light" : "Dark";
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute("content", isDark ? "#12110f" : "#faf9f7");
-  try {
-    localStorage.setItem("gr-af-lab-theme", state.theme);
-  } catch {
-    // Storage disabled; ignore.
-  }
-  if (state.lastData) renderAll(state.lastData);
-}
-
-function wireControls() {
-  // Restore saved theme or keep default gallery light.
-  try {
-    const saved = localStorage.getItem("gr-af-lab-theme");
-    if (saved === "dark") setTheme("dark");
-  } catch {
-    // Ignore.
-  }
-
-  // Auto-collapse secondary drawers on narrow mobile screens to keep viewfinders front-and-center.
-  if (window.innerWidth <= 700) {
-    $("details-modes").open = false;
-  }
-
-  $("btn-theme").addEventListener("click", () => {
-    setTheme(state.theme === "dark" ? "light" : "dark");
-  });
-
-  // Shortcuts dialog.
-  const dlg = $("dialog-shortcuts");
-  $("btn-shortcuts").addEventListener("click", () => {
-    if (dlg.showModal) dlg.showModal();
-  });
-  $("btn-close-shortcuts").addEventListener("click", () => dlg.close());
-  dlg.addEventListener("click", (e) => {
-    if (e.target === dlg) dlg.close();
-  });
-
-  // Camera & scene selectors.
-  $("select-camera").addEventListener("change", (e) => {
-    const idx = Number(e.target.value) || 0;
-    state.wasm.lab_set_camera(idx);
-    syncCameraControlsFromProfile(idx);
-    resetHistory();
-    sampleAndRender(true);
-  });
-
-  $("select-scene").addEventListener("change", (e) => {
-    selectScene(Number(e.target.value) || 0);
-  });
-
-  // First-class Aperture (DoF) slider + Lens default button.
-  $("slider-aperture").addEventListener("input", (e) => {
-    state.apertureF = Number(e.target.value) || 2.8;
-    state.apertureCustom = true;
-    $("out-aperture").textContent = `f/${state.apertureF.toFixed(1)}`;
-    pushHardwareToWasm();
-  });
-  $("btn-aperture-native").addEventListener("click", () => {
-    const cam = state.cameras[state.cameraIdx];
-    if (!cam) return;
-    state.apertureF = cam.minF;
-    state.apertureCustom = false;
-    $("slider-aperture").value = cam.minF.toFixed(1);
-    $("out-aperture").textContent = `f/${cam.minF.toFixed(1)}`;
-    pushHardwareToWasm();
-  });
-
-  // First-class EV slider + quick lighting presets + scene auto.
-  $("slider-ev").addEventListener("input", (e) => {
-    const ev = Number(e.target.value);
-    state.evOverride = ev;
-    state.wasm.lab_set_ev(ev, 1);
-    sampleAndRender(true);
-  });
-  for (const btn of document.querySelectorAll("[data-ev]")) {
-    btn.addEventListener("click", () => {
-      const ev = Number(btn.dataset.ev);
-      state.evOverride = ev;
-      $("slider-ev").value = String(ev);
-      state.wasm.lab_set_ev(ev, 1);
-      sampleAndRender(true);
-    });
-  }
-  $("btn-ev-scene").addEventListener("click", () => {
-    state.evOverride = null;
-    state.wasm.lab_set_ev(0, 0);
-    sampleAndRender(true);
-  });
-
-  // Obstacles & pattern variants.
-  for (const btn of document.querySelectorAll("[data-obstacle]")) {
-    btn.addEventListener("click", () => {
-      const bit = Number(btn.dataset.obstacle);
-      const next = state.obstacleBits ^ bit;
-      state.obstacleBits = next;
-      state.wasm.lab_set_obstacles(next);
-      resetHistory();
-      sampleAndRender(true);
-    });
-  }
-  for (const btn of document.querySelectorAll("[data-pattern]")) {
-    btn.addEventListener("click", () => {
-      const p = Number(btn.dataset.pattern) || 0;
-      state.patternIdx = p;
-      for (const b of document.querySelectorAll("[data-pattern]")) {
-        b.setAttribute("aria-pressed", Number(b.dataset.pattern) === p ? "true" : "false");
-      }
-      state.wasm.lab_set_pattern(p);
-      resetHistory();
-      sampleAndRender(true);
-    });
-  }
-
-  // Local photo & webcam controls + drag-and-drop on either viewfinder.
-  $("input-photo").addEventListener("change", (e) => {
-    const f = e.target.files && e.target.files[0];
-    if (f) handlePhotoFile(f);
-  });
-  $("btn-webcam").addEventListener("click", () => toggleWebcam());
-  $("btn-clear-source").addEventListener("click", () => clearCustomSource());
-
-  // Custom hardware drawer sliders.
-  $("slider-phase-area").addEventListener("input", (e) => {
-    state.phaseAreaPct = Number(e.target.value) || 0;
-    state.phaseCustom = true;
-    $("out-phase-area").textContent = `${state.phaseAreaPct}%`;
-    pushHardwareToWasm();
-  });
-  $("slider-motor-speed").addEventListener("input", (e) => {
-    state.motorScale = Number(e.target.value) || 1;
-    $("out-motor-speed").textContent = `${state.motorScale.toFixed(2)}×`;
-    pushHardwareToWasm();
-  });
-  $("select-shift-cap").addEventListener("change", (e) => {
-    state.shiftCap = Number(e.target.value) || 0;
-    pushHardwareToWasm();
-  });
-  $("slider-subj-dist").addEventListener("input", (e) => {
-    const norm = (Number(e.target.value) || 0) / 100;
-    const dist = 0.08 * Math.pow(12 / 0.08, norm);
-    $("out-subj-dist").textContent = fmtDist(dist);
-    state.wasm.lab_drag_subject(-1, -1, dist);
-    sampleAndRender(true);
-  });
-  $("btn-hw-reset").addEventListener("click", () => {
-    state.wasm.lab_set_camera(state.cameraIdx);
-    syncCameraControlsFromProfile(state.cameraIdx);
-    resetHistory();
-    sampleAndRender(true);
-  });
-
-  // Transport controls.
-  $("btn-half-press").addEventListener("click", () => {
-    state.wasm.lab_half_press(1);
-    if (state.paused) {
-      state.wasm.lab_step(1000 / 60);
-    }
-    sampleAndRender(true);
-  });
-  $("btn-shutter").addEventListener("click", () => captureLoupe());
-  $("btn-close-loupe").addEventListener("click", () => {
-    $("loupe-card").hidden = true;
-  });
-  $("btn-slowmo").addEventListener("click", () => {
-    state.slowMo = !state.slowMo;
-    $("btn-slowmo").setAttribute("aria-pressed", state.slowMo ? "true" : "false");
-  });
-  $("btn-pause").addEventListener("click", () => {
-    state.paused = !state.paused;
-    $("btn-pause").setAttribute("aria-pressed", state.paused ? "true" : "false");
-    $("btn-pause").textContent = state.paused ? "Resume" : "Pause";
-  });
-  $("btn-whip-pan").addEventListener("click", () => {
-    state.wasm.lab_trigger_whip_pan();
-    sampleAndRender(true);
-  });
-  $("btn-reset").addEventListener("click", () => {
-    state.wasm.lab_reset();
-    resetHistory();
-    sampleAndRender(true);
-  });
-  $("btn-run-batch").addEventListener("click", () => runHundredShotTest());
-  $("btn-close-batch").addEventListener("click", () => {
-    $("batch-card").hidden = true;
-  });
-
-  // Pointer mode tools.
-  for (const btn of document.querySelectorAll("[data-tool]")) {
-    btn.addEventListener("click", () => {
-      state.tool = btn.dataset.tool;
-      for (const b of document.querySelectorAll("[data-tool]")) {
-        b.setAttribute("aria-pressed", b.dataset.tool === state.tool ? "true" : "false");
-      }
-    });
-  }
-
-  // Mobile pane switcher.
-  for (const btn of document.querySelectorAll("[data-pane]")) {
-    btn.addEventListener("click", () => {
-      state.paneMode = btn.dataset.pane;
-      $("vf-grid").dataset.pane = state.paneMode;
-      for (const b of document.querySelectorAll("[data-pane]")) {
-        b.setAttribute("aria-pressed", b.dataset.pane === state.paneMode ? "true" : "false");
-      }
-      if (state.lastData) renderAll(state.lastData);
-    });
-  }
-
-  // Debug & X-ray overlay toggles.
-  for (const btn of document.querySelectorAll("[data-overlay]")) {
-    btn.addEventListener("click", () => {
-      const k = btn.dataset.overlay;
-      state.overlays[k] = !state.overlays[k];
-      btn.setAttribute("aria-pressed", state.overlays[k] ? "true" : "false");
-      if (k === "curve" && state.overlays.curve) refreshCurves();
-      if (state.lastData) renderAll(state.lastData);
-    });
-  }
-
-  // System A & B presets + modular System B switches.
-  $("select-preset-a").addEventListener("change", (e) => {
-    state.presetA = Number(e.target.value) || 0;
-    state.wasm.lab_set_preset(0, state.presetA);
-    resetHistory();
-    sampleAndRender(true);
-  });
-  $("select-preset-b").addEventListener("change", (e) => {
-    state.presetB = Number(e.target.value) || 0;
-    state.bCustom = false;
-    state.wasm.lab_set_preset(1, state.presetB);
-    syncBSwitchesFromPreset(state.presetB);
-    resetHistory();
-    sampleAndRender(true);
-  });
-
-  $("tog-tracking").addEventListener("change", (e) => applyBToggle(0, e.target.checked ? 1 : 0));
-  $("select-mask-grid").addEventListener("change", (e) => applyBToggle(1, Number(e.target.value) || 0));
-  $("tog-phase").addEventListener("change", (e) => applyBToggle(2, e.target.checked ? 1 : 0));
-  $("tog-cross-zone").addEventListener("change", (e) => applyBToggle(3, e.target.checked ? 1 : 0));
-  $("tog-contrast").addEventListener("change", (e) => applyBToggle(4, e.target.checked ? 1 : 0));
-  $("tog-dark-stack").addEventListener("change", (e) => applyBToggle(5, e.target.checked ? 1 : 0));
-  $("tog-anti-stripe").addEventListener("change", (e) => applyBToggle(6, e.target.checked ? 1 : 0));
-  $("select-sensor-shift").addEventListener("change", (e) => applyBToggle(7, Number(e.target.value) || 0));
-
-  // Shooting & battery modes.
-  $("select-shooting-mode").addEventListener("change", (e) => {
-    state.shootingMode = Number(e.target.value) || 0;
-    state.wasm.lab_set_shooting_mode(state.shootingMode);
-    updateModeSummary();
-    resetHistory();
-    sampleAndRender(true);
-  });
-  $("select-battery-mode").addEventListener("change", (e) => {
-    state.batteryMode = Number(e.target.value) || 0;
-    state.wasm.lab_set_battery_mode(state.batteryMode);
-    updateModeSummary();
-    sampleAndRender(true);
-  });
-
-  // Direct pointer gestures + image file drop on both viewfinders.
-  for (const cid of ["canvas-a", "canvas-b"]) {
-    const cv = $(cid);
-    cv.addEventListener("pointerdown", (e) => onCanvasPointerDown(cv, e));
-    cv.addEventListener("pointermove", (e) => onCanvasPointerMove(cv, e));
-    cv.addEventListener("pointerup", () => {
-      state.dragging = false;
-    });
-    cv.addEventListener("pointercancel", () => {
-      state.dragging = false;
-    });
-    cv.addEventListener("dragover", (e) => {
-      e.preventDefault();
-    });
-    cv.addEventListener("drop", (e) => {
-      e.preventDefault();
-      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) handlePhotoFile(f);
-    });
-  }
-
-  // Release any live webcam tracks immediately if the user navigates away.
-  window.addEventListener("pagehide", () => stopWebcam(false));
-
-  // Keyboard shortcuts (ignored when typing inside form controls).
-  window.addEventListener("keydown", (e) => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return;
-    const tag = (e.target && e.target.tagName) || "";
-    const inControl = tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
-    if (e.key === "Escape") {
-      if (dlg.open) dlg.close();
-      return;
-    }
-    if (inControl) return;
-    if (e.key === "?") {
-      e.preventDefault();
-      if (dlg.open) dlg.close();
-      else if (dlg.showModal) dlg.showModal();
-      return;
-    }
-    if (e.code === "Space") {
-      e.preventDefault();
-      $("btn-half-press").click();
-    } else if (e.key === "Enter" && tag !== "BUTTON" && tag !== "A" && tag !== "SUMMARY") {
-      e.preventDefault();
-      captureLoupe();
-    } else if (e.key === "b" || e.key === "B") {
-      runHundredShotTest();
-    } else if (e.key === "s" || e.key === "S") {
-      $("btn-slowmo").click();
-    } else if (e.key === "p" || e.key === "P") {
-      $("btn-pause").click();
-    } else if (e.key === "w" || e.key === "W") {
-      $("btn-whip-pan").click();
-    } else if (e.key === "r" || e.key === "R") {
-      $("btn-reset").click();
-    } else if (e.key === "d" || e.key === "D") {
-      $("btn-theme").click();
-    } else if (e.key >= "1" && e.key <= "8") {
-      selectScene(Number(e.key) - 1);
-    }
-  });
-}
-
-function canvasNormCoords(canvas, e) {
-  const r = canvas.getBoundingClientRect();
-  return [
-    clamp((e.clientX - r.left) / Math.max(1, r.width), 0.04, 0.96),
-    clamp((e.clientY - r.top) / Math.max(1, r.height), 0.06, 0.94),
+function updateWeightsStatus() {
+  const parts = [
+    state.personHeadLoaded
+      ? "Trained subject detector active"
+      : "Built-in geometric subject detector active",
   ];
+  if (state.maskHeadLoaded) parts.push("trained obstacle mask active");
+  dom.weightsStatus.textContent = `${parts.join(" · ")}.`;
 }
 
-function onCanvasPointerDown(canvas, e) {
-  if (!state.wasm) return;
-  canvas.setPointerCapture(e.pointerId);
-  const [nx, ny] = canvasNormCoords(canvas, e);
-  state.dragging = true;
-  state.dragStart = [nx, ny];
-  const g = state.lastData ? state.lastData.g : null;
-  state.panOrigin = g ? [g.panXy[0], g.panXy[1]] : [0, 0];
+// ---- Wire all UI controls & keyboard shortcuts ----
+function bindControls() {
+  dom.btnCamera.addEventListener("click", () => togglePopover("camera"));
+  dom.btnScene.addEventListener("click", () => togglePopover("scene"));
+  dom.btnExposure.addEventListener("click", () => togglePopover("exposure"));
+  dom.btnOverlay.addEventListener("click", () => togglePopover("overlay"));
+  dom.btnLab.addEventListener("click", () => setDrawerOpen(!state.drawerOpen));
+  dom.btnLabClose.addEventListener("click", () => setDrawerOpen(false));
+  dom.btnAuto.addEventListener("click", () => clearTapToAuto(true));
 
-  const mode = e.shiftKey ? "pan" : state.tool;
-  if (mode === "tap") {
-    state.wasm.lab_tap_focus(nx, ny);
-    sampleAndRender(true);
-  } else if (mode === "move") {
-    state.wasm.lab_drag_subject(nx, ny, -1);
-    sampleAndRender(true);
+  for (const btn of document.querySelectorAll("[data-close-pop]")) {
+    btn.addEventListener("click", closePopovers);
   }
-}
-
-function onCanvasPointerMove(canvas, e) {
-  if (!state.dragging || !state.wasm) return;
-  const [nx, ny] = canvasNormCoords(canvas, e);
-  const mode = e.shiftKey ? "pan" : state.tool;
-  if (mode === "move") {
-    state.wasm.lab_drag_subject(nx, ny, -1);
-  } else if (mode === "pan" && state.dragStart) {
-    const px = clamp(state.panOrigin[0] - (nx - state.dragStart[0]) * 0.65, -0.35, 0.35);
-    const py = clamp(state.panOrigin[1] - (ny - state.dragStart[1]) * 0.55, -0.25, 0.25);
-    state.wasm.lab_set_pan(px, py);
-  } else if (mode === "tap") {
-    state.wasm.lab_tap_focus(nx, ny);
-  }
-}
-
-// =============================================================================
-// Main 60 fps Animation Loop
-// =============================================================================
-
-function resetHistory() {
-  state.history.length = 0;
-}
-
-function pushHistoryPoint(data) {
-  const { g, a, b } = data;
-  const aShift = a.shiftMode === 1 ? Math.hypot(a.shiftXUm, a.shiftYUm) : a.shiftZUm;
-  const bShift = b.shiftMode === 1 ? Math.hypot(b.shiftXUm, b.shiftYUm) : b.shiftZUm;
-  state.history.push({
-    t: g.timeMs,
-    subj: g.subjectM,
-    a: a.focusM,
-    b: b.focusM,
-    bNear: b.dofNearM,
-    bFar: Math.min(DOF_MAX_M, b.dofFarM),
-    aShift,
-    bShift,
+  dom.scrim.addEventListener("click", () => {
+    closePopovers();
+    if (state.drawerOpen && window.innerWidth <= 1024) setDrawerOpen(false);
   });
-  if (state.history.length > state.maxHistory) {
-    state.history.shift();
-  }
-}
 
-function sampleAndRender(forceCurves = false) {
-  const data = readTelemetry();
-  state.lastData = data;
-  if (forceCurves || state.frameCounter % 4 === 0) {
-    refreshCurves();
-  }
-  renderAll(data);
-  return data;
-}
-
-function renderAll(data) {
-  const { g, a, b } = data;
-  if (state.paneMode !== "b") {
-    renderViewfinder($("canvas-a"), g, a, state.curveA, 0, true);
-    renderDofScale($("dof-a"), g, a, 0);
-  }
-  if (state.paneMode !== "a") {
-    renderViewfinder($("canvas-b"), g, b, state.curveB, 1, true);
-    renderDofScale($("dof-b"), g, b, 1);
-  }
-  updateSystemDom("a", g, a, 0);
-  updateSystemDom("b", g, b, 1);
-  updateTopReadouts(g, a, b);
-  renderTimeline();
-  if ($("details-modes").open) {
-    renderEnergyCanvas(a, b);
-  }
-}
-
-function onFrame(nowMs) {
-  if (!state.ready) return;
-  const wallDt = state.lastRafMs > 0 ? Math.min(50, Math.max(4, nowMs - state.lastRafMs)) : 16.67;
-  state.lastRafMs = nowMs;
-  state.fpsEma = state.fpsEma * 0.92 + (1000 / Math.max(4, wallDt)) * 0.08;
-
-  if (!state.paused) {
-    // Stream live webcam RGB into WASM at ~15 Hz (keeps main thread locked at 60 fps).
-    if (state.webcamVideo && state.webcamVideo.readyState >= 2 && nowMs - state.lastWebcamUploadMs > 66) {
-      uploadCustomSourceToWasm(state.webcamVideo);
-      state.lastWebcamUploadMs = nowMs;
+  // Two-stage shutter: hold = half-press focus (true release), quick click = capture + 1:1 loupe.
+  let shutterPointer = null;
+  let shutterHoldTimer = 0;
+  let shutterHalfArmed = false;
+  dom.btnShutter.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 && e.pointerType === "mouse") return;
+    closePopovers();
+    shutterPointer = e.pointerId;
+    shutterHalfArmed = false;
+    state.shutterHolding = true;
+    state.shutterDownMs = performance.now();
+    dom.btnShutter.classList.add("is-half");
+    // Arm half-press refocus when held (or immediately if standby), keeping settled focus intact for quick capture.
+    const t = telemView();
+    const isStandby = Math.round(t[TELEM_GLOBAL + 18]) === 0 && Math.round(t[TELEM_GLOBAL + TELEM_SYS + 18]) === 0;
+    if (isStandby) {
+      shutterHalfArmed = true;
+      state.wasm.lab_half_press(1);
+    } else {
+      clearTimeout(shutterHoldTimer);
+      shutterHoldTimer = window.setTimeout(() => {
+        if (state.shutterHolding && !shutterHalfArmed) {
+          shutterHalfArmed = true;
+          state.wasm.lab_half_press(1);
+          renderViewfinders();
+        }
+      }, CLICK_SHUTTER_MS);
     }
-
-    const simDt = state.slowMo ? Math.max(4.16, wallDt * 0.25) : 16.6667;
-    state.wasm.lab_step(simDt);
-    state.frameCounter += 1;
-    const data = readTelemetry();
-    state.lastData = data;
-    pushHistoryPoint(data);
-    if (state.frameCounter % 4 === 0) refreshCurves();
-    renderAll(data);
-
-    if (state.frameCounter % 30 === 0) {
-      $("engine-pill-text").textContent = `WASM ${Math.round(clamp(state.fpsEma, 30, 120))} fps · Local`;
+    try {
+      dom.btnShutter.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events.
     }
-  }
-  requestAnimationFrame(onFrame);
-}
-
-// =============================================================================
-// Small Drawing & Formatting Helpers
-// =============================================================================
-
-function themePalette() {
-  if (state.theme === "dark") {
-    return {
-      ink: "#f3f0ea",
-      secondary: "#c4bfb5",
-      muted: "#969084",
-      border: "#32302b",
-      accent: "#e4633b",
-      ok: "#3cc887",
-      err: "#ee6a5e",
-      info: "#6db3ef",
-      dofBandA: "rgba(228, 99, 59, 0.18)",
-      dofBandB: "rgba(60, 200, 135, 0.20)",
-    };
-  }
-  return {
-    ink: "#171614",
-    secondary: "#504c46",
-    muted: "#6c675f",
-    border: "#ddd8ce",
-    accent: "#b83a14",
-    ok: "#196844",
-    err: "#9b2319",
-    info: "#1d4e78",
-    dofBandA: "rgba(184, 58, 20, 0.14)",
-    dofBandB: "rgba(25, 104, 68, 0.16)",
+    renderViewfinders();
+  });
+  const endShutter = (e, cancelled) => {
+    if (!state.shutterHolding || (shutterPointer !== null && e.pointerId !== shutterPointer)) {
+      return;
+    }
+    clearTimeout(shutterHoldTimer);
+    const heldMs = performance.now() - state.shutterDownMs;
+    const wasArmed = shutterHalfArmed;
+    shutterHalfArmed = false;
+    state.shutterHolding = false;
+    shutterPointer = null;
+    dom.btnShutter.classList.remove("is-half");
+    if (!cancelled && heldMs < CLICK_SHUTTER_MS) {
+      triggerFullShutter();
+    } else {
+      if (!wasArmed) state.wasm.lab_half_press(1);
+      state.wasm.lab_half_press(0);
+      renderViewfinders();
+    }
   };
-}
+  dom.btnShutter.addEventListener("pointerup", (e) => endShutter(e, false));
+  dom.btnShutter.addEventListener("pointercancel", (e) => endShutter(e, true));
+  dom.btnShutter.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      triggerFullShutter();
+    }
+  });
 
-function drawCornerFrame(ctx, x, y, w, h, dashed) {
-  if (dashed) {
-    ctx.strokeRect(x, y, w, h);
-    return;
+  dom.btnLoupeClose.addEventListener("click", closeCaptureLoupe);
+  dom.btnLoupeDone.addEventListener("click", closeCaptureLoupe);
+  dom.loupeModal.addEventListener("click", (e) => {
+    if (e.target === dom.loupeModal) closeCaptureLoupe();
+  });
+
+  dom.hwPhase.addEventListener("input", () => {
+    state.hwPhasePct = Number(dom.hwPhase.value);
+    dom.valHwPhase.textContent = `${Math.round(state.hwPhasePct)}% of frame`;
+    applyHardwareOverrides();
+  });
+  dom.hwMotor.addEventListener("input", () => {
+    state.hwMotorScale = Number(dom.hwMotor.value);
+    dom.valHwMotor.textContent = `${state.hwMotorScale.toFixed(2)}× stock`;
+    applyHardwareOverrides();
+  });
+  dom.hwShiftCap.addEventListener("change", () => {
+    state.hwShiftCap = Number(dom.hwShiftCap.value);
+    applyHardwareOverrides();
+  });
+  dom.btnHwReset.addEventListener("click", () => selectCamera(state.cameraIdx));
+
+  for (const btn of dom.patternBlock.querySelectorAll("[data-pattern]")) {
+    btn.addEventListener("click", () => {
+      state.patternIdx = Number(btn.dataset.pattern);
+      state.wasm.lab_set_pattern(state.patternIdx);
+      syncSceneControls();
+      renderViewfinders();
+    });
   }
-  const c = Math.max(6, Math.min(14, Math.min(w, h) * 0.24));
-  ctx.beginPath();
-  ctx.moveTo(x, y + c);
-  ctx.lineTo(x, y);
-  ctx.lineTo(x + c, y);
-  ctx.moveTo(x + w - c, y);
-  ctx.lineTo(x + w, y);
-  ctx.lineTo(x + w, y + c);
-  ctx.moveTo(x + w, y + h - c);
-  ctx.lineTo(x + w, y + h);
-  ctx.lineTo(x + w - c, y + h);
-  ctx.moveTo(x + c, y + h);
-  ctx.lineTo(x, y + h);
-  ctx.lineTo(x, y + h - c);
-  ctx.stroke();
+  for (const btn of dom.popScene.querySelectorAll("[data-obs]")) {
+    btn.addEventListener("click", () => {
+      const bit = Number(btn.dataset.obs);
+      state.obstacleBits ^= bit;
+      state.wasm.lab_set_obstacles(state.obstacleBits);
+      syncSceneControls();
+      renderViewfinders();
+    });
+  }
+  dom.btnWhipPan.addEventListener("click", () => {
+    state.wasm.lab_trigger_whip_pan();
+    closePopovers();
+    showToast("Quick camera pan");
+    renderViewfinders();
+  });
+  dom.btnSceneReset.addEventListener("click", () => {
+    resetSession();
+    closePopovers();
+  });
+  dom.inputPhoto.addEventListener("change", () => {
+    const f = dom.inputPhoto.files?.[0];
+    if (f) handlePhotoFile(f);
+    dom.inputPhoto.value = "";
+  });
+  dom.btnWebcam.addEventListener("click", toggleWebcam);
+  dom.btnClearMedia.addEventListener("click", () => stopCustomMedia(true));
+
+  dom.dialAperture.addEventListener("input", () => {
+    const f = Math.pow(2, Number(dom.dialAperture.value));
+    setApertureLive(f);
+  });
+  dom.dialLight.addEventListener("input", () => {
+    setLightOverride(Number(dom.dialLight.value));
+  });
+  for (const btn of dom.popExposure.querySelectorAll("[data-light]")) {
+    btn.addEventListener("click", () => {
+      const v = btn.dataset.light;
+      setLightOverride(v === "scene" ? null : Number(v));
+    });
+  }
+  for (const btn of dom.popExposure.querySelectorAll("[data-mode]")) {
+    btn.addEventListener("click", () => setFocusMode(Number(btn.dataset.mode)));
+  }
+
+  for (const btn of dom.popOverlay.querySelectorAll("[data-overlay]")) {
+    btn.addEventListener("click", () => {
+      setOverlay(btn.dataset.overlay);
+      closePopovers();
+    });
+  }
+
+  for (const btn of dom.drawer.querySelectorAll("[data-tab]")) {
+    btn.addEventListener("click", () => selectTab(btn.dataset.tab));
+  }
+
+  for (const btn of dom.drawer.querySelectorAll("[data-view-mode]")) {
+    btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode, true));
+  }
+  for (const btn of dom.drawer.querySelectorAll("[data-single-side]")) {
+    btn.addEventListener("click", () => {
+      state.singleSide = btn.dataset.singleSide;
+      for (const b of dom.drawer.querySelectorAll("[data-single-side]")) {
+        b.setAttribute("aria-pressed", String(b.dataset.singleSide === state.singleSide));
+      }
+      renderViewfinders();
+    });
+  }
+  dom.selPresetA.addEventListener("change", () => {
+    state.presetA = Number(dom.selPresetA.value);
+    state.wasm.lab_set_preset(0, state.presetA);
+    renderViewfinders();
+  });
+  dom.selPresetB.addEventListener("change", () => {
+    state.presetB = Number(dom.selPresetB.value);
+    state.wasm.lab_set_preset(1, state.presetB);
+    syncBTogglesFromPreset(state.presetB);
+    renderViewfinders();
+  });
+  for (const cb of dom.drawer.querySelectorAll("[data-btog]")) {
+    cb.addEventListener("change", () => {
+      state.presetB = 8;
+      dom.selPresetB.value = "8";
+      state.wasm.lab_set_b_toggle(Number(cb.dataset.btog), cb.checked ? 1 : 0);
+      renderViewfinders();
+    });
+  }
+  dom.selMaskGrid.addEventListener("change", () => {
+    state.presetB = 8;
+    dom.selPresetB.value = "8";
+    state.wasm.lab_set_b_toggle(1, Number(dom.selMaskGrid.value));
+    renderViewfinders();
+  });
+  dom.selShiftMode.addEventListener("change", () => {
+    state.presetB = 8;
+    dom.selPresetB.value = "8";
+    state.wasm.lab_set_b_toggle(7, Number(dom.selShiftMode.value));
+    renderViewfinders();
+  });
+  dom.selBattery.addEventListener("change", () => {
+    state.batteryIdx = Number(dom.selBattery.value);
+    state.wasm.lab_set_battery_mode(state.batteryIdx);
+    renderViewfinders();
+  });
+
+  dom.btnPlay.addEventListener("click", () => {
+    state.playing = !state.playing;
+    dom.btnPlay.textContent = state.playing ? "Pause" : "Play";
+    dom.btnPlay.setAttribute("aria-pressed", String(state.playing));
+  });
+  dom.btnSlowmo.addEventListener("click", () => {
+    state.slowMo = !state.slowMo;
+    dom.btnSlowmo.setAttribute("aria-pressed", String(state.slowMo));
+  });
+  dom.btnResetAll.addEventListener("click", resetSession);
+
+  for (const btn of dom.drawer.querySelectorAll("[data-batch-scope]")) {
+    btn.addEventListener("click", () => {
+      state.batchAllScenes = btn.dataset.batchScope === "all";
+      for (const b of dom.drawer.querySelectorAll("[data-batch-scope]")) {
+        b.setAttribute(
+          "aria-pressed",
+          String((b.dataset.batchScope === "all") === state.batchAllScenes)
+        );
+      }
+    });
+  }
+  dom.btnBatchRun.addEventListener("click", startBatch);
+  dom.btnBatchCancel.addEventListener("click", cancelBatchIfRunning);
+
+  for (const btn of dom.drawer.querySelectorAll("[data-theme-pick]")) {
+    btn.addEventListener("click", () => setTheme(btn.dataset.themePick, true));
+  }
+  dom.inputPersonW.addEventListener("change", async () => {
+    const f = dom.inputPersonW.files?.[0];
+    if (f) await loadWeightsBytes(new Uint8Array(await f.arrayBuffer()), "person", f.name);
+    dom.inputPersonW.value = "";
+  });
+  dom.inputMaskW.addEventListener("change", async () => {
+    const f = dom.inputMaskW.files?.[0];
+    if (f) await loadWeightsBytes(new Uint8Array(await f.arrayBuffer()), "mask", f.name);
+    dom.inputMaskW.value = "";
+  });
+
+  attachViewfinderGestures(dom.vfA, false);
+  attachViewfinderGestures(dom.vfB, false);
+  attachViewfinderGestures(dom.vfSplit, true);
+
+  window.addEventListener("dragover", (e) => e.preventDefault());
+  window.addEventListener("drop", (e) => {
+    e.preventDefault();
+    const f = e.dataTransfer?.files?.[0];
+    if (f && f.type.startsWith("image/")) handlePhotoFile(f);
+  });
+
+  window.addEventListener("resize", () => {
+    if (!state.userPickedView) {
+      const next = window.innerWidth > 1024 ? "dual" : "split";
+      if (next !== state.viewMode) setViewMode(next, false);
+    }
+    updateScrim();
+    renderViewfinders();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (state.loupeOpen) closeCaptureLoupe();
+      else if (state.openPopover) closePopovers();
+      else if (state.drawerOpen) setDrawerOpen(false);
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const tag = document.activeElement?.tagName || "";
+    const inForm = tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
+
+    if (e.code === "Space" && !inForm && tag !== "BUTTON" && !state.loupeOpen) {
+      e.preventDefault();
+      if (!state.spaceHeld) {
+        state.spaceHeld = true;
+        dom.btnShutter.classList.add("is-half");
+        state.wasm.lab_half_press(1);
+        renderViewfinders();
+      }
+      return;
+    }
+    if (
+      e.key === "Enter" &&
+      !inForm &&
+      tag !== "BUTTON" &&
+      tag !== "SUMMARY" &&
+      tag !== "A" &&
+      !state.loupeOpen
+    ) {
+      e.preventDefault();
+      triggerFullShutter();
+      return;
+    }
+    if (inForm || state.loupeOpen) return;
+
+    const k = e.key.toLowerCase();
+    if (k === "a") {
+      clearTapToAuto(true);
+    } else if (k === "v") {
+      const order = ["dual", "split", "single"];
+      setViewMode(order[(order.indexOf(state.viewMode) + 1) % order.length], true);
+    } else if (k === "l") {
+      setDrawerOpen(!state.drawerOpen);
+    } else if (k === "r") {
+      resetSession();
+    } else if (k === "t") {
+      setTheme(state.theme === "dark" ? "light" : "dark", true);
+    } else if (k >= "1" && k <= "6") {
+      setOverlay(OVERLAY_KEYS[Number(k) - 1]);
+    }
+  });
+
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "Space" && state.spaceHeld) {
+      state.spaceHeld = false;
+      dom.btnShutter.classList.remove("is-half");
+      state.wasm?.lab_half_press(0);
+      renderViewfinders();
+    }
+  });
 }
 
-function drawArrow(ctx, x0, y0, x1, y1, color) {
-  const ang = Math.atan2(y1 - y0, x1 - x0);
-  ctx.save();
-  ctx.strokeStyle = color;
-  ctx.fillStyle = color;
-  ctx.lineWidth = 1.8;
-  ctx.beginPath();
-  ctx.moveTo(x0, y0);
-  ctx.lineTo(x1, y1);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(x1, y1);
-  ctx.lineTo(x1 - 7 * Math.cos(ang - 0.45), y1 - 7 * Math.sin(ang - 0.45));
-  ctx.lineTo(x1 - 7 * Math.cos(ang + 0.45), y1 - 7 * Math.sin(ang + 0.45));
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
+function resetSession() {
+  cancelBatchIfRunning();
+  state.panX = 0;
+  state.panY = 0;
+  state.lightOverride = null;
+  state.wasm.lab_set_af_lock(0);
+  state.wasm.lab_set_ev(0, 0);
+  state.wasm.lab_reset();
+  state.timeline.length = 0;
+  syncSceneControls();
+  syncApertureDial();
+  showToast("Scene and focus reset");
+  renderViewfinders();
 }
 
-function drawHudTag(ctx, x, y, text, bg, fg, small = false) {
-  ctx.save();
-  ctx.font = `600 ${small ? 9.5 : 10.5}px ui-monospace, monospace`;
-  const tw = ctx.measureText(text).width;
-  const h = small ? 16 : 18;
-  ctx.fillStyle = bg;
-  roundedRectPath(ctx, x, y, tw + 10, h, 4);
-  ctx.fill();
-  ctx.fillStyle = fg;
-  ctx.textAlign = "left";
-  ctx.fillText(text, x + 5, y + h - 4.5);
-  ctx.restore();
+// ---- Wall-clock synchronized animation loop (true 1.0x speed on 60/120/144 Hz) ----
+function onFrame(now) {
+  if (state.prevRafMs === 0) state.prevRafMs = now;
+  const wallDt = clamp(now - state.prevRafMs, 0, 50);
+  state.prevRafMs = now;
+
+  if (state.batchRunning) {
+    stepBatchChunk();
+  }
+
+  if (
+    state.customMediaKind === "webcam" &&
+    state.customSourceCanvas &&
+    dom.webcamVideo.readyState >= 2
+  ) {
+    const c = state.customSourceCanvas;
+    c.getContext("2d").drawImage(dom.webcamVideo, 0, 0, c.width, c.height);
+    if ((state.frameCount & 1) === 0) pushSourceToEngine(c, c.width, c.height);
+  }
+
+  if (state.playing && !state.loupeOpen) {
+    state.simAccumMs += wallDt * (state.slowMo ? 0.25 : 1.0);
+    let steps = 0;
+    while (state.simAccumMs >= PHYSICS_DT_MS && steps < 3) {
+      state.wasm.lab_step(PHYSICS_DT_MS);
+      state.simAccumMs -= PHYSICS_DT_MS;
+      state.frameCount += 1;
+      recordTimelineSample(telemView());
+      steps += 1;
+    }
+    if (steps > 0) renderViewfinders();
+  }
+
+  window.requestAnimationFrame(onFrame);
 }
 
-function drawHudTagRight(ctx, rightX, y, text, bg, fg, small = false) {
-  ctx.save();
-  ctx.font = `600 ${small ? 9.5 : 10.5}px ui-monospace, monospace`;
-  const tw = ctx.measureText(text).width;
-  drawHudTag(ctx, Math.max(6, rightX - tw - 10), y, text, bg, fg, small);
-  ctx.restore();
-}
-
-function roundedRectPath(ctx, x, y, w, h, r) {
-  const rr = Math.min(r, w * 0.5, h * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.arcTo(x + w, y, x + w, y + h, rr);
-  ctx.arcTo(x + w, y + h, x, y + h, rr);
-  ctx.arcTo(x, y + h, x, y, rr);
-  ctx.arcTo(x, y, x + w, y, rr);
-  ctx.closePath();
-}
-
-function activeObstacleDistance(g) {
-  const b = g.obstacleBits;
-  if ((b & 16) !== 0 && Math.abs(g.poleX - g.subjectXy[0]) < 0.16) return g.poleM;
-  if ((b & 1) !== 0) return g.fenceM;
-  if ((b & 2) !== 0) return g.branchM;
-  if ((b & 8) !== 0) return g.glareM;
-  if ((b & 4) !== 0) return g.glassesM;
-  return null;
-}
-
-function presetLabel(idx, isCustom) {
-  const base = PRESET_NAMES[idx] || "Custom";
-  return isCustom ? `${base} (custom)` : base;
-}
-
-function fmtDist(m) {
-  if (!Number.isFinite(m) || m >= 99) return "∞";
-  if (m < 0.95) return `${Math.round(m * 100)} cm`;
-  if (m < 10) return `${m.toFixed(2)} m`;
-  return `${m.toFixed(1)} m`;
-}
-
-function fmtThickness(m) {
-  if (!Number.isFinite(m) || m >= 99) return "∞";
-  if (m < 0.02) return `${(m * 1000).toFixed(0)} mm`;
-  if (m < 1.0) return `${(m * 100).toFixed(m < 0.15 ? 1 : 0)} cm`;
-  if (m < 10) return `${m.toFixed(2)} m`;
-  return `${m.toFixed(1)} m`;
-}
-
-function fmtFocal(mm) {
-  return Number.isInteger(mm) ? `${mm} mm` : `${mm.toFixed(1)} mm`;
-}
-
-function clamp(v, lo, hi) {
-  return v < lo ? lo : v > hi ? hi : v;
-}
-
-// =============================================================================
-// Boot
-// =============================================================================
-
+// ---- Bootstrap ----
 async function boot() {
-  const pill = $("engine-pill");
-  const pillTxt = $("engine-pill-text");
-  try {
-    initOffscreenBuffers();
-    await instantiateLabWasm();
-    await tryLoadNeuralWeights();
-    loadCatalog();
-    syncBSwitchesFromPreset(state.presetB);
-    updateModeSummary();
-    wireControls();
-    setupResizeObserver();
-
-    state.ready = true;
-    pill.dataset.ready = "true";
-    pillTxt.textContent = "WASM 60 fps · Local";
-    const initial = sampleAndRender(true);
-    pushHistoryPoint(initial);
-    requestAnimationFrame(onFrame);
-  } catch (err) {
-    pill.dataset.error = "true";
-    pillTxt.textContent = "Engine failed to load";
-    $("why-a").textContent = `Could not start Autofocus Lab: ${err && err.message ? err.message : err}`;
-    $("why-b").textContent = "Run ./web/build.sh and open over a local HTTP server.";
+  const params = new URLSearchParams(window.location.search);
+  let initialTheme = "light";
+  if (params.get("theme") === "dark" || params.get("theme") === "light") {
+    initialTheme = params.get("theme");
+  } else {
+    try {
+      const saved = localStorage.getItem("af-lab-theme");
+      if (saved === "dark" || saved === "light") initialTheme = saved;
+    } catch {
+      // Ignore unavailable storage.
+    }
   }
+  document.documentElement.dataset.theme = initialTheme;
+  state.theme = initialTheme;
+
+  let instance;
+  const resp = await fetch("./gr_af_lab_wasm.wasm");
+  if (!resp.ok) throw new Error(`Engine fetch failed (${resp.status})`);
+  if (WebAssembly.instantiateStreaming) {
+    try {
+      ({ instance } = await WebAssembly.instantiateStreaming(resp, {}));
+    } catch {
+      const buf = await (await fetch("./gr_af_lab_wasm.wasm")).arrayBuffer();
+      ({ instance } = await WebAssembly.instantiate(buf, {}));
+    }
+  } else {
+    ({ instance } = await WebAssembly.instantiate(await resp.arrayBuffer(), {}));
+  }
+
+  state.wasm = instance.exports;
+  state.mem = state.wasm.memory;
+  state.wasm.lab_init(DEFAULT_SEED_LO, DEFAULT_SEED_HI);
+
+  try {
+    const wResp = await fetch("./person_head_nano_v1.q7");
+    if (wResp.ok) {
+      const u8 = new Uint8Array(await wResp.arrayBuffer());
+      await loadWeightsBytes(u8, "person", "person_head_nano_v1.q7");
+    }
+  } catch {
+    // Geometric subject detector remains active.
+  }
+  updateWeightsStatus();
+
+  const catLen = state.wasm.lab_build_catalog();
+  const cat = readJson(catLen);
+  state.cameras = cat.cameras || [];
+  state.personHeadLoaded = Boolean(cat.personHeadLoaded);
+  state.maskHeadLoaded = Boolean(cat.maskHeadLoaded);
+  updateWeightsStatus();
+
+  // Guarantee boot in Scene 1 (Daylight Street Portrait), Stock vs Whole-System + Sensor Shift.
+  state.sceneIdx = 0;
+  state.presetA = 0;
+  state.presetB = 6;
+  state.wasm.lab_set_camera(0);
+  state.wasm.lab_set_scene(0);
+  state.wasm.lab_set_preset(0, 0);
+  state.wasm.lab_set_preset(1, 6);
+  syncBTogglesFromPreset(6);
+
+  buildCameraList();
+  buildSceneList();
+  syncApertureDial();
+  syncSceneControls();
+  bindControls();
+  setTheme(initialTheme, false);
+  setViewMode(window.innerWidth > 1024 ? "dual" : "split", false);
+
+  state.wasm.lab_step(PHYSICS_DT_MS);
+  recordTimelineSample(telemView());
+  renderViewfinders();
+  window.requestAnimationFrame(onFrame);
 }
 
-boot();
+boot().catch((err) => {
+  dom.toast.textContent = `Could not start autofocus engine: ${err?.message || err}`;
+  dom.toast.hidden = false;
+});

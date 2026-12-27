@@ -213,6 +213,8 @@ pub enum SurfaceLayer {
     Branches = 4,
     Glare = 5,
     Pole = 6,
+    Midground = 7,
+    Foreground = 8,
 }
 
 impl SurfaceLayer {
@@ -226,6 +228,25 @@ impl SurfaceLayer {
             Self::Glasses | Self::Fence | Self::Branches | Self::Glare | Self::Pole
         )
     }
+}
+
+/// Smooth, strictly monotonic scene tone response across `EV -4..+15` (shared 1:1 with `web/af-lab/`).
+/// Avoids any daylight saturation plateau or sudden day-to-night cliff.
+#[inline]
+pub fn ev_tone_gain(ev: f64) -> f64 {
+    let e = ev.clamp(-4.0, 15.0);
+    // Smooth logistic + linear slope: strictly increasing across every 0.5-EV step in [-4, +15].
+    let norm = (e + 4.0) / 19.0;
+    let s = 1.0 / (1.0 + (-4.4 * (norm - 0.34)).exp());
+    (0.10 + 0.78 * s + 0.24 * norm).clamp(0.10, 1.12)
+}
+
+/// Continuous night-ambience blend `[0, 1]` (`0` in bright daylight `EV >= +8`, smooth twilight
+/// across `EV +7..0`, `1` in deep night `EV <= -2.5`), with zero step discontinuity.
+#[inline]
+pub fn ev_night_blend(ev: f64) -> f64 {
+    let t = ((6.5 - ev.clamp(-4.0, 15.0)) / 9.0).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// Physical optical properties of a single point `(nx, ny)` in the scene (plant-internal only).
@@ -270,6 +291,7 @@ pub struct SceneFrame {
     /// Primary subject focus distance (`m`) and radial velocity (`m/s`, negative = approaching).
     pub subject_distance_m: f64,
     pub shoulder_distance_m: f64,
+    pub foreground_distance_m: f64,
     pub midground_distance_m: f64,
     pub subject_radial_vel_m_s: f64,
     /// Background and active foreground obstacle plane distances (`m`).
@@ -293,8 +315,12 @@ pub struct SceneFrame {
     pub pitch_from_horizon_rad: f64,
     /// True when the scene at the target is genuinely unfocusable (featureless wall or pitch black).
     pub unfocusable: bool,
-    /// Optional user tap-to-focus point `[x, y]` in `[0, 1]^2`.
+    /// Optional user tap-to-focus point `[x, y]` in `[0, 1]^2` and monotonic selection counter.
     pub user_tap: Option<[f64; 2]>,
+    pub tap_seq: u32,
+    /// Post-hoc evaluation coordinate for an active tap (follows a tapped subject across motion /
+    /// reframe or follows a tapped world object across camera pan; never read by controllers).
+    tap_eval_xy: Option<[f64; 2]>,
     /// Derived spatial stats of custom local photo/webcam inside subject box.
     pub custom_hv_ratio: f64,
     pub custom_contrast: f64,
@@ -310,160 +336,255 @@ impl SceneFrame {
         self.face_box
     }
 
+    /// Near-foreground café table & ceramic cup (`[x0, y0, x1, y1]`, `~0.55–0.68 m`), mirrored
+    /// identically by the high-resolution viewfinder renderer in `web/af-lab/lab.js`.
+    pub fn foreground_rect(&self) -> Option<[f64; 4]> {
+        if self.custom_source || matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
+            return None;
+        }
+        let px = self.pan_xy[0] * 1.15;
+        let py = self.pan_xy[1] * 1.15;
+        let base = if matches!(self.kind, SceneKind::MacroToStreetJump) {
+            [0.05, 0.72, 0.28, 0.99]
+        } else {
+            [0.04, 0.78, 0.25, 0.99]
+        };
+        Some([base[0] + px, base[1] + py, base[2] + px, base[3] + py])
+    }
+
+    /// Midground café storefront & awning (`[x0, y0, x1, y1]`, `~3.4–4.6 m`), mirrored
+    /// identically by the high-resolution viewfinder renderer in `web/af-lab/lab.js`.
+    pub fn midground_rect(&self) -> Option<[f64; 4]> {
+        if self.custom_source || matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
+            return None;
+        }
+        let px = self.pan_xy[0] * 0.88;
+        let py = self.pan_xy[1] * 0.88;
+        let base = match self.kind {
+            SceneKind::OuterCornerPhaseBlind => [0.10, 0.42, 0.38, 0.84],
+            SceneKind::DimBarAndNight => [0.06, 0.44, 0.32, 0.86],
+            _ => [0.70, 0.40, 0.97, 0.84],
+        };
+        Some([base[0] + px, base[1] + py, base[2] + px, base[3] + py])
+    }
+
+    /// Backlit evening signboard (`[x0, y0, x1, y1]`) in `DimBarAndNight`, mirrored in `lab.js`.
+    pub fn neon_rect(&self) -> Option<[f64; 4]> {
+        if self.custom_source || !matches!(self.kind, SceneKind::DimBarAndNight) {
+            return None;
+        }
+        let px = self.pan_xy[0] * 0.80;
+        let py = self.pan_xy[1] * 0.80;
+        Some([0.68 + px, 0.16 + py, 0.86 + px, 0.30 + py])
+    }
+
+    /// Returns the active evaluation target `([nx, ny], SurfacePoint, unfocusable_target)` —
+    /// evaluating strictly against the **tapped world plane** when a user tap is active, or the
+    /// primary subject plane in automatic AF. Used strictly for post-hoc telemetry/sharpness.
+    pub fn eval_target(&self) -> ([f64; 2], SurfacePoint, bool) {
+        if let Some([tx, ty]) = self.tap_eval_xy.or(self.user_tap) {
+            let sp = self.sample_underlying_point(tx, ty);
+            let unfocus = self.ev <= -3.75 || sp.contrast < 0.04;
+            ([tx, ty], sp, unfocus)
+        } else {
+            let sp = self.sample_underlying_point(self.subject_xy[0], self.subject_xy[1]);
+            let primary = SurfacePoint {
+                distance_m: self.subject_distance_m,
+                layer: SurfaceLayer::Subject,
+                ..sp
+            };
+            (self.subject_xy, primary, self.unfocusable)
+        }
+    }
+
     /// Evaluates the physical depth and optical texture of point `(nx, ny)` in `[0, 1]^2`.
     pub fn sample_point(&self, nx: f64, ny: f64) -> SurfacePoint {
+        self.sample_point_inner(nx, ny, true)
+    }
+
+    /// Evaluates the physical world surface behind any thin foreground obstacle at `(nx, ny)`.
+    pub fn sample_underlying_point(&self, nx: f64, ny: f64) -> SurfacePoint {
+        self.sample_point_inner(nx, ny, false)
+    }
+
+    fn sample_point_inner(&self, nx: f64, ny: f64, include_obstacles: bool) -> SurfacePoint {
         let x = nx.clamp(0.0, 1.0);
         let y = ny.clamp(0.0, 1.0);
 
-        // 1. Passing vertical street pole (closest opaque occluder).
-        if self.obstacles.pole && (x - self.pole_x).abs() <= self.pole_half_w {
-            let edge = ((x - self.pole_x).abs() / self.pole_half_w.max(1e-3)).clamp(0.0, 1.0);
-            return SurfacePoint {
-                layer: SurfaceLayer::Pole,
-                distance_m: self.pole_distance_m,
-                contrast: 1.55 + 0.45 * edge,
-                hv_ratio: 0.90,
-                periodic_alias: 0.0,
-                alias_offset_um: 0.0,
-                clipped: 0.0,
-                luma: 0.62,
-            };
-        }
-
-        // 2. Chain-link diamond fence (high-contrast metallic foreground mesh with clear openings).
-        if self.obstacles.fence {
-            let u = (x - self.pan_xy[0] * 0.45) * 14.0
-                + (y - self.pan_xy[1] * 0.45) * 11.0
-                + self.obstacle_phase;
-            let v = (x - self.pan_xy[0] * 0.45) * 14.0 - (y - self.pan_xy[1] * 0.45) * 11.0
-                + self.obstacle_phase * 0.7;
-            let du = (u - u.round()).abs();
-            let dv = (v - v.round()).abs();
-            if du < 0.095 || dv < 0.095 {
+        if include_obstacles {
+            // 1. Passing vertical street pole (closest opaque occluder).
+            if self.obstacles.pole && (x - self.pole_x).abs() <= self.pole_half_w {
+                let edge = ((x - self.pole_x).abs() / self.pole_half_w.max(1e-3)).clamp(0.0, 1.0);
                 return SurfacePoint {
-                    layer: SurfaceLayer::Fence,
-                    distance_m: self.fence_distance_m,
-                    contrast: 2.15,
-                    hv_ratio: 0.72,
-                    periodic_alias: 0.35,
-                    alias_offset_um: 120.0,
-                    clipped: 0.02,
-                    luma: 0.76,
-                };
-            }
-        }
-
-        // 3. Foreground overhanging branches (diagonal woody twigs).
-        if self.obstacles.branches {
-            let bx = x - self.pan_xy[0] * 0.35;
-            let by = y - self.pan_xy[1] * 0.35;
-            let twig1 =
-                (by - (0.24 + 0.34 * bx + 0.025 * (bx * 19.0 + self.obstacle_phase).sin())).abs();
-            let twig2 = (by - (0.56 - 0.38 * bx + 0.02 * (bx * 23.0).cos())).abs();
-            if (twig1 < 0.022 && bx > 0.12 && bx < 0.88)
-                || (twig2 < 0.019 && bx > 0.18 && bx < 0.82)
-            {
-                return SurfacePoint {
-                    layer: SurfaceLayer::Branches,
-                    distance_m: self.branch_distance_m,
-                    contrast: 1.90,
-                    hv_ratio: 0.62,
+                    layer: SurfaceLayer::Pole,
+                    distance_m: self.pole_distance_m,
+                    contrast: 1.55 + 0.45 * edge,
+                    hv_ratio: 0.90,
                     periodic_alias: 0.0,
                     alias_offset_um: 0.0,
                     clipped: 0.0,
-                    luma: 0.20,
+                    luma: 0.62,
                 };
             }
-        }
 
-        // 4. Window reflection / specular glare ribbon.
-        if self.obstacles.glare {
-            let band = (x * 0.85 + y * 0.55 - 0.64 - 0.04 * self.obstacle_phase.sin()).abs();
-            if band < 0.036 && y > 0.16 && y < 0.76 {
-                return SurfacePoint {
-                    layer: SurfaceLayer::Glare,
-                    distance_m: self.glare_distance_m,
-                    contrast: 2.30,
-                    hv_ratio: 0.74,
-                    periodic_alias: 0.0,
-                    alias_offset_um: 0.0,
-                    clipped: 0.72,
-                    luma: 0.96,
-                };
+            // 2. Chain-link diamond fence (high-contrast metallic foreground mesh with clear openings).
+            if self.obstacles.fence {
+                let u = (x - self.pan_xy[0] * 0.45) * 14.0
+                    + (y - self.pan_xy[1] * 0.45) * 11.0
+                    + self.obstacle_phase;
+                let v = (x - self.pan_xy[0] * 0.45) * 14.0 - (y - self.pan_xy[1] * 0.45) * 11.0
+                    + self.obstacle_phase * 0.7;
+                let du = (u - u.round()).abs();
+                let dv = (v - v.round()).abs();
+                if du < 0.095 || dv < 0.095 {
+                    return SurfacePoint {
+                        layer: SurfaceLayer::Fence,
+                        distance_m: self.fence_distance_m,
+                        contrast: 2.15,
+                        hv_ratio: 0.72,
+                        periodic_alias: 0.35,
+                        alias_offset_um: 120.0,
+                        clipped: 0.02,
+                        luma: 0.76,
+                    };
+                }
             }
-        }
 
-        // 5. Eyeglass frames sitting slightly closer than the iris/eye plane.
-        if self.obstacles.glasses && self.has_portrait && in_glasses_rim(x, y, self.face_box) {
-            return SurfacePoint {
-                layer: SurfaceLayer::Glasses,
-                distance_m: self.glasses_distance_m,
-                contrast: 2.05,
-                hv_ratio: 0.78,
-                periodic_alias: 0.0,
-                alias_offset_um: 0.0,
-                clipped: 0.18,
-                luma: 0.14,
-            };
-        }
-
-        // 6. Primary subject (portrait head/eye + connected torso, custom photo subject, or pattern panel).
-        if self.is_on_subject(x, y) {
-            if self.custom_source {
-                return SurfacePoint {
-                    layer: SurfaceLayer::Subject,
-                    distance_m: self.subject_distance_m,
-                    contrast: self.custom_contrast,
-                    hv_ratio: self.custom_hv_ratio,
-                    periodic_alias: self.custom_periodic,
-                    alias_offset_um: if self.custom_periodic > 0.35 {
-                        165.0
-                    } else {
-                        0.0
-                    },
-                    clipped: self.custom_clipped,
-                    luma: 0.48,
-                };
-            }
-            if matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
-                return match self.pattern {
-                    PatternVariant::HorizontalBlinds => SurfacePoint {
-                        layer: SurfaceLayer::Subject,
-                        distance_m: self.subject_distance_m,
-                        contrast: 1.35,
-                        hv_ratio: 0.03,
-                        periodic_alias: 0.15,
-                        alias_offset_um: 0.0,
-                        clipped: 0.0,
-                        luma: 0.52,
-                    },
-                    PatternVariant::RepeatingStripes => SurfacePoint {
-                        layer: SurfaceLayer::Subject,
-                        distance_m: self.subject_distance_m,
-                        contrast: 1.48,
-                        hv_ratio: 0.94,
-                        periodic_alias: 0.88,
-                        alias_offset_um: 195.0,
-                        clipped: 0.0,
-                        luma: 0.50,
-                    },
-                    PatternVariant::FlatWall => SurfacePoint {
-                        layer: SurfaceLayer::Subject,
-                        distance_m: self.subject_distance_m,
-                        contrast: 0.006,
-                        hv_ratio: 0.45,
+            // 3. Foreground overhanging branches (diagonal woody twigs).
+            if self.obstacles.branches {
+                let bx = x - self.pan_xy[0] * 0.35;
+                let by = y - self.pan_xy[1] * 0.35;
+                let twig1 = (by
+                    - (0.24 + 0.34 * bx + 0.025 * (bx * 19.0 + self.obstacle_phase).sin()))
+                .abs();
+                let twig2 = (by - (0.56 - 0.38 * bx + 0.02 * (bx * 23.0).cos())).abs();
+                if (twig1 < 0.022 && bx > 0.12 && bx < 0.88)
+                    || (twig2 < 0.019 && bx > 0.18 && bx < 0.82)
+                {
+                    return SurfacePoint {
+                        layer: SurfaceLayer::Branches,
+                        distance_m: self.branch_distance_m,
+                        contrast: 1.90,
+                        hv_ratio: 0.62,
                         periodic_alias: 0.0,
                         alias_offset_um: 0.0,
                         clipped: 0.0,
-                        luma: 0.54,
+                        luma: 0.20,
+                    };
+                }
+            }
+
+            // 4. Window reflection / specular glare ribbon.
+            if self.obstacles.glare {
+                let band = (x * 0.85 + y * 0.55 - 0.64 - 0.04 * self.obstacle_phase.sin()).abs();
+                if band < 0.036 && y > 0.16 && y < 0.76 {
+                    return SurfacePoint {
+                        layer: SurfaceLayer::Glare,
+                        distance_m: self.glare_distance_m,
+                        contrast: 2.30,
+                        hv_ratio: 0.74,
+                        periodic_alias: 0.0,
+                        alias_offset_um: 0.0,
+                        clipped: 0.72,
+                        luma: 0.96,
+                    };
+                }
+            }
+
+            // 5. Eyeglass frames sitting slightly closer than the iris/eye plane.
+            if self.obstacles.glasses && self.has_portrait && in_glasses_rim(x, y, self.face_box) {
+                return SurfacePoint {
+                    layer: SurfaceLayer::Glasses,
+                    distance_m: self.glasses_distance_m,
+                    contrast: 2.05,
+                    hv_ratio: 0.78,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.18,
+                    luma: 0.14,
+                };
+            }
+        }
+
+        // 5b. Near-foreground café table & ceramic cup (distinct close-focus plane, `~0.56–0.68 m`).
+        if let Some(fg) = self.foreground_rect() {
+            if in_rect(x, y, fg) && !self.is_on_subject(x, y) {
+                return SurfacePoint {
+                    layer: SurfaceLayer::Foreground,
+                    distance_m: self.foreground_distance_m,
+                    contrast: 1.38,
+                    hv_ratio: 0.70,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: if matches!(self.kind, SceneKind::DimBarAndNight) {
+                        0.26
+                    } else {
+                        0.58
                     },
                 };
             }
-            // Portrait: eyes and brow have crisp bilateral detail; torso slightly deeper by ~3 cm.
+        }
+
+        // 6. Custom local photo/webcam (uniform planar depth, real measured spatial gradient stats)
+        //    or Scene 8 full-wall architectural blinds / repeating stripes / blank plaster wall.
+        if self.custom_source {
+            return SurfacePoint {
+                layer: SurfaceLayer::Subject,
+                distance_m: self.subject_distance_m,
+                contrast: self.custom_contrast,
+                hv_ratio: self.custom_hv_ratio,
+                periodic_alias: self.custom_periodic,
+                alias_offset_um: if self.custom_periodic > 0.35 {
+                    165.0
+                } else {
+                    0.0
+                },
+                clipped: self.custom_clipped,
+                luma: 0.48,
+            };
+        }
+        if matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
+            return match self.pattern {
+                PatternVariant::HorizontalBlinds => SurfacePoint {
+                    layer: SurfaceLayer::Subject,
+                    distance_m: self.subject_distance_m,
+                    contrast: 1.35,
+                    hv_ratio: 0.03,
+                    periodic_alias: 0.15,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: 0.52,
+                },
+                PatternVariant::RepeatingStripes => SurfacePoint {
+                    layer: SurfaceLayer::Subject,
+                    distance_m: self.subject_distance_m,
+                    contrast: 1.48,
+                    hv_ratio: 0.94,
+                    periodic_alias: 0.88,
+                    alias_offset_um: 195.0,
+                    clipped: 0.0,
+                    luma: 0.50,
+                },
+                PatternVariant::FlatWall => SurfacePoint {
+                    layer: SurfaceLayer::Subject,
+                    distance_m: self.subject_distance_m,
+                    contrast: 0.005,
+                    hv_ratio: 0.45,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: 0.54,
+                },
+            };
+        }
+
+        // 6b. Primary portrait subject (head/eye + connected neck & torso).
+        if self.is_on_subject(x, y) {
             let in_eye = in_rect(x, y, self.eye_box);
             let in_face = in_rect(x, y, self.face_box);
-            // Portrait: iris & face sit on the primary subject plane; outer shoulders sit further
-            // back (`shoulder_distance_m`) so wide apertures like 50mm f/1.4 separate eye vs shoulder!
+            // Iris & face sit on primary subject plane; outer shoulders sit slightly deeper so wide
+            // apertures like 50 mm f/1.4 separate eye from shoulder.
             let d = if in_eye || in_face {
                 self.subject_distance_m
             } else if (x - self.subject_xy[0]).abs() > 0.11 {
@@ -493,18 +614,39 @@ impl SceneFrame {
             };
         }
 
-        // 7. Background plane (with bright clipped neon signs in DimBarAndNight).
-        let is_neon = matches!(self.kind, SceneKind::DimBarAndNight)
-            && ((x - 0.66).abs() < 0.09 && (y - 0.28).abs() < 0.08);
+        // 7. Midground café storefront & awning (distinct intermediate depth plane `~3.4–4.6 m`).
+        if let Some(mg) = self.midground_rect() {
+            if in_rect(x, y, mg) {
+                return SurfacePoint {
+                    layer: SurfaceLayer::Midground,
+                    distance_m: self.midground_distance_m,
+                    contrast: 1.32,
+                    hv_ratio: 0.69,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: if matches!(self.kind, SceneKind::DimBarAndNight) {
+                        0.28
+                    } else {
+                        0.50
+                    },
+                };
+            }
+        }
+
+        // 8. Distant architectural facade & sky plane (plus backlit night signboard in Scene 7).
+        let is_neon = self.neon_rect().is_some_and(|nr| in_rect(x, y, nr));
+        let bx = x - self.pan_xy[0] * 0.80;
+        let by = y - self.pan_xy[1] * 0.80;
+        let open_sky = !is_neon && (0.35..0.67).contains(&bx) && by < 0.21;
+        let night = ev_night_blend(self.ev);
         SurfacePoint {
             layer: SurfaceLayer::Background,
             distance_m: self.bg_distance_m,
             contrast: if is_neon {
                 2.05
-            } else if matches!(self.kind, SceneKind::FlatBlindsAndStripes)
-                && matches!(self.pattern, PatternVariant::FlatWall)
-            {
-                0.005
+            } else if open_sky {
+                0.006
             } else {
                 1.25
             },
@@ -514,10 +656,10 @@ impl SceneFrame {
             clipped: if is_neon { 0.68 } else { 0.0 },
             luma: if is_neon {
                 0.92
-            } else if matches!(self.kind, SceneKind::DimBarAndNight) {
-                0.14
+            } else if open_sky {
+                (0.68 * (1.0 - night) + 0.10 * night).clamp(0.08, 0.82)
             } else {
-                0.42
+                (0.46 * (1.0 - night) + 0.14 * night).clamp(0.10, 0.72)
             },
         }
     }
@@ -526,7 +668,7 @@ impl SceneFrame {
         if self.custom_source || matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
             return in_rect(x, y, self.face_box);
         }
-        // Elliptical head + rounded-shoulder torso.
+        // Elliptical head + grounded neck bridge + rounded-shoulder torso (never detached).
         let [fx0, fy0, fx1, fy1] = self.face_box;
         let fcx = 0.5 * (fx0 + fx1);
         let fcy = 0.5 * (fy0 + fy1);
@@ -537,20 +679,32 @@ impl SceneFrame {
             return true;
         }
         let [tx0, ty0, tx1, ty1] = self.torso_box;
+        let tcx = 0.5 * (tx0 + tx1);
+        // Neck seamlessly joins chin to collar center even when shoulders angle inward (Scene 3).
+        let neck_y0 = fy1 - 0.22 * fry;
+        let neck_y1 = ty0 + 0.26 * fry;
+        if y >= neck_y0 && y <= neck_y1 {
+            let nt = ((y - neck_y0) / (neck_y1 - neck_y0).max(1e-3)).clamp(0.0, 1.0);
+            let ncx = fcx + 0.35 * nt * (tcx - fcx);
+            if (x - ncx).abs() <= frx * 0.42 {
+                return true;
+            }
+        }
         if x >= tx0 && x <= tx1 && y >= ty0 && y <= ty1 {
-            let tcx = 0.5 * (tx0 + tx1);
             let trx = (0.5 * (tx1 - tx0)).max(0.01);
             let shoulder_t = ((y - ty0) / (ty1 - ty0).max(0.01)).clamp(0.0, 1.0);
-            let max_nx = (0.72 + 0.35 * shoulder_t).min(1.0);
+            let max_nx = (0.74 + 0.34 * shoulder_t).min(1.0);
             return ((x - tcx) / trx).abs() <= max_nx;
         }
         false
     }
 
-    /// Renders a deterministic causal `128×96` RGB24 live-view frame (or composites enabled
-    /// obstacles onto the user's local photo/webcam `custom_rgb` buffer).
+    /// Renders a deterministic causal `128×96` RGB24 live-view frame from the exact same scene
+    /// layers, colors, depth planes, and continuous EV lighting as `web/af-lab/lab.js` (or
+    /// composites enabled obstacles onto the user's local photo/webcam `custom_rgb` buffer).
     pub fn render_live_view_rgb(&self, custom_rgb: Option<&[u8]>, out: &mut [u8; LV_RGB_BYTES]) {
-        let ev_gain = ((self.ev + 4.5) / 14.5).clamp(0.18, 1.08);
+        let ev_gain = ev_tone_gain(self.ev);
+        let night = ev_night_blend(self.ev);
         let has_custom =
             self.custom_source && custom_rgb.is_some_and(|buf| buf.len() == LV_RGB_BYTES);
 
@@ -560,44 +714,51 @@ impl SceneFrame {
                 let nx = (px as f64 + 0.5) / (LV_WIDTH as f64);
                 let idx = (py * LV_WIDTH + px) * 3;
                 let [mut r, mut g, mut b] = if let (true, Some(src)) = (has_custom, custom_rgb) {
-                    // Apply camera pan shift cleanly on custom photo/webcam frames too.
                     let sx = ((nx - self.pan_xy[0]).clamp(0.0, 0.999) * LV_WIDTH as f64) as usize;
                     let sy = ((ny - self.pan_xy[1]).clamp(0.0, 0.999) * LV_HEIGHT as f64) as usize;
                     let si = (sy.min(LV_HEIGHT - 1) * LV_WIDTH + sx.min(LV_WIDTH - 1)) * 3;
-                    [src[si], src[si + 1], src[si + 2]]
+                    [
+                        scale_u8(src[si], ev_gain),
+                        scale_u8(src[si + 1], ev_gain),
+                        scale_u8(src[si + 2], ev_gain),
+                    ]
                 } else {
-                    self.render_synthetic_pixel(nx, ny, ev_gain)
+                    self.render_synthetic_pixel(nx, ny, ev_gain, night)
                 };
 
-                // Composite active foreground obstacles consistently across synthetic & custom feeds.
+                // Composite active foreground obstacles identically across synthetic & custom feeds.
                 let sp = self.sample_point(nx, ny);
                 match sp.layer {
                     SurfaceLayer::Pole => {
-                        r = scale_u8(168, ev_gain);
-                        g = scale_u8(172, ev_gain);
-                        b = scale_u8(178, ev_gain);
+                        r = scale_u8(162, ev_gain);
+                        g = scale_u8(166, ev_gain);
+                        b = scale_u8(172, ev_gain);
                     }
                     SurfaceLayer::Fence => {
                         r = scale_u8(196, ev_gain);
-                        g = scale_u8(204, ev_gain);
-                        b = scale_u8(212, ev_gain);
+                        g = scale_u8(202, ev_gain);
+                        b = scale_u8(208, ev_gain);
                     }
                     SurfaceLayer::Branches => {
-                        r = scale_u8(54, ev_gain);
-                        g = scale_u8(46, ev_gain);
-                        b = scale_u8(34, ev_gain);
+                        r = scale_u8(58, ev_gain);
+                        g = scale_u8(48, ev_gain);
+                        b = scale_u8(36, ev_gain);
                     }
                     SurfaceLayer::Glare => {
-                        r = 248;
-                        g = 251;
-                        b = 255;
+                        let gl = (0.72 + 0.28 * ev_gain).clamp(0.65, 1.0);
+                        r = scale_u8(248, gl);
+                        g = scale_u8(250, gl);
+                        b = scale_u8(254, gl);
                     }
                     SurfaceLayer::Glasses => {
-                        r = scale_u8(32, ev_gain);
-                        g = scale_u8(30, ev_gain);
-                        b = scale_u8(34, ev_gain);
+                        r = scale_u8(34, ev_gain);
+                        g = scale_u8(31, ev_gain);
+                        b = scale_u8(33, ev_gain);
                     }
-                    SurfaceLayer::Subject | SurfaceLayer::Background => {}
+                    SurfaceLayer::Subject
+                    | SurfaceLayer::Background
+                    | SurfaceLayer::Midground
+                    | SurfaceLayer::Foreground => {}
                 }
                 out[idx] = r;
                 out[idx + 1] = g;
@@ -606,35 +767,51 @@ impl SceneFrame {
         }
     }
 
-    fn render_synthetic_pixel(&self, nx: f64, ny: f64, ev_gain: f64) -> [u8; 3] {
-        if matches!(self.kind, SceneKind::FlatBlindsAndStripes) && in_rect(nx, ny, self.face_box) {
+    fn render_synthetic_pixel(&self, nx: f64, ny: f64, ev_gain: f64, night: f64) -> [u8; 3] {
+        // Scene 8: full-frame architectural horizontal blinds, vertical louver stripes, or flat wall.
+        if matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
+            let wx = nx - self.pan_xy[0];
+            let wy = ny - self.pan_xy[1];
             return match self.pattern {
                 PatternVariant::HorizontalBlinds => {
-                    let s = (ny * 150.0).sin();
-                    let v = if s >= 0.0 { 212 } else { 62 };
-                    [
-                        scale_u8(v, ev_gain),
-                        scale_u8(v - 4, ev_gain),
-                        scale_u8(v - 10, ev_gain),
-                    ]
+                    let s = (wy * 150.0).sin();
+                    let v = if s >= 0.0 { 214 } else { 64 };
+                    tone_rgb([v, v - 5, v - 12], ev_gain, night)
                 }
                 PatternVariant::RepeatingStripes => {
-                    let s = (nx * 175.0).sin();
-                    let v = if s >= 0.0 { 218 } else { 48 };
-                    [
-                        scale_u8(v - 6, ev_gain),
-                        scale_u8(v, ev_gain),
-                        scale_u8(v + 4, ev_gain),
-                    ]
+                    let s = (wx * 175.0).sin();
+                    let v = if s >= 0.0 { 218 } else { 52 };
+                    tone_rgb([v - 4, v, v + 4], ev_gain, night)
                 }
-                PatternVariant::FlatWall => [
-                    scale_u8(168, ev_gain),
-                    scale_u8(165, ev_gain),
-                    scale_u8(158, ev_gain),
-                ],
+                PatternVariant::FlatWall => tone_rgb([178, 174, 166], ev_gain, night),
             };
         }
 
+        // Near-foreground bistro table & ceramic espresso cup (distinct close landmark, cool palette).
+        if let Some(fg) = self.foreground_rect() {
+            if in_rect(nx, ny, fg) && !self.is_on_subject(nx, ny) {
+                let u = ((nx - fg[0]) / (fg[2] - fg[0]).max(0.01)).clamp(0.0, 1.0);
+                let v = ((ny - fg[1]) / (fg[3] - fg[1]).max(0.01)).clamp(0.0, 1.0);
+                if (0.28..=0.68).contains(&u) && (0.08..=0.52).contains(&v) {
+                    let band = v < 0.16 || !(0.34..=0.62).contains(&u);
+                    let base = if band { [52, 76, 98] } else { [226, 228, 226] };
+                    return tone_rgb(base, ev_gain, night);
+                }
+                if v > 0.44 {
+                    let grain = if ((u * 9.0) as i32) % 2 == 0 { 6 } else { -5 };
+                    return tone_rgb(
+                        [(96 + grain) as u8, (104 + grain) as u8, (112 + grain) as u8],
+                        ev_gain,
+                        night,
+                    );
+                }
+            }
+        }
+
+        // Primary portrait subject (hair, brows, eyes with catchlight, skin, neck, terracotta coat).
+        // Evening street/bar scenes keep gentle practical key-light on the portrait while still
+        // scaling monotonically across every 0.5-EV step.
+        let subj_gain = (ev_gain + 0.12 * night).clamp(0.24, 1.12);
         if self.has_portrait {
             let [fx0, fy0, fx1, fy1] = self.face_box;
             let fw = (fx1 - fx0).max(0.01);
@@ -643,25 +820,22 @@ impl SceneFrame {
             let v = (ny - fy0) / fh;
             let head_d2 = ((u - 0.5) / 0.5).powi(2) + ((v - 0.5) / 0.5).powi(2);
             if head_d2 <= 1.0 {
-                // Hair crown.
                 if v < 0.24 || (v < 0.42 && !(0.14..=0.86).contains(&u)) {
                     return [
-                        scale_u8(44, ev_gain),
-                        scale_u8(34, ev_gain),
-                        scale_u8(28, ev_gain),
+                        scale_u8(44, subj_gain),
+                        scale_u8(34, subj_gain),
+                        scale_u8(28, subj_gain),
                     ];
                 }
-                // Eyebrows.
                 if (0.33..0.38).contains(&v)
                     && ((0.22..0.42).contains(&u) || (0.58..0.78).contains(&u))
                 {
                     return [
-                        scale_u8(52, ev_gain),
-                        scale_u8(38, ev_gain),
-                        scale_u8(30, ev_gain),
+                        scale_u8(52, subj_gain),
+                        scale_u8(38, subj_gain),
+                        scale_u8(30, subj_gain),
                     ];
                 }
-                // Bilateral eyes (sclera + dark iris + bright catchlight) for ClassicalMaskBackend.
                 for ecx in [0.33_f64, 0.67_f64] {
                     let edx = (u - ecx) / 0.105;
                     let edy = (v - 0.45) / 0.068;
@@ -672,72 +846,226 @@ impl SceneFrame {
                                 return [242, 242, 245];
                             }
                             return [
-                                scale_u8(24, ev_gain),
-                                scale_u8(22, ev_gain),
-                                scale_u8(20, ev_gain),
+                                scale_u8(24, subj_gain),
+                                scale_u8(22, subj_gain),
+                                scale_u8(20, subj_gain),
                             ];
                         }
                         return [
-                            scale_u8(232, ev_gain),
-                            scale_u8(230, ev_gain),
-                            scale_u8(226, ev_gain),
+                            scale_u8(232, subj_gain),
+                            scale_u8(230, subj_gain),
+                            scale_u8(226, subj_gain),
                         ];
                     }
                 }
-                // Lips.
                 if (0.74..0.80).contains(&v) && (0.38..0.62).contains(&u) {
                     return [
-                        scale_u8(172, ev_gain),
-                        scale_u8(102, ev_gain),
-                        scale_u8(94, ev_gain),
+                        scale_u8(172, subj_gain),
+                        scale_u8(102, subj_gain),
+                        scale_u8(94, subj_gain),
                     ];
                 }
-                // Warm natural portrait skin (distinct Cb/Cr so classical skin detector locks cleanly).
                 let shade = (1.0 - 0.14 * (u - 0.5).abs() - 0.08 * (v - 0.5).abs()).clamp(0.8, 1.0);
                 return [
-                    scale_u8((216.0 * shade) as u8, ev_gain),
-                    scale_u8((166.0 * shade) as u8, ev_gain),
-                    scale_u8((132.0 * shade) as u8, ev_gain),
+                    scale_u8((216.0 * shade) as u8, subj_gain),
+                    scale_u8((166.0 * shade) as u8, subj_gain),
+                    scale_u8((132.0 * shade) as u8, subj_gain),
                 ];
             }
             if self.is_on_subject(nx, ny) {
-                // Textured warm terracotta/camel jacket continuing smoothly from face for re-ID & cross-zone link.
-                let weave = ((nx * 90.0).sin() * 8.0 + (ny * 70.0).cos() * 6.0) as i32;
+                let [_, ty0, _, _] = self.torso_box;
+                // Grounded neck directly under chin (shaded softly below jawline).
+                if ny < ty0 + 0.014 && (nx - 0.5 * (fx0 + fx1)).abs() <= fw * 0.17 {
+                    return [
+                        scale_u8(178, ev_gain),
+                        scale_u8(136, ev_gain),
+                        scale_u8(108, ev_gain),
+                    ];
+                }
+                // Warm tan wool collar right under the chin (`rel_y < 0.29`, keeps small distant
+                // 3.4 m street heads solidly above classical detection threshold) over a deep
+                // navy-charcoal wool coat (`R < G < B`, zero skin-chroma spillover onto the torso
+                // so face boxes frame only the head/face cleanly; matched 1:1 in lab.js).
+                let coat_gain = (ev_gain * (1.0 - 0.30 * night)).clamp(0.11, 1.08);
+                let weave = ((nx * 90.0).sin() * 6.0 + (ny * 70.0).cos() * 5.0) as i32;
+                let (rc, gc, bc) =
+                    if ny < ty0 + 0.036 && (nx - 0.5 * (fx0 + fx1)).abs() <= fw * 0.42 {
+                        (148, 108, 82)
+                    } else {
+                        (48, 60, 78)
+                    };
+                let r_coat = lerp_u8((rc + weave).clamp(16, 228) as u8, 44, night * 0.50);
+                let g_coat = lerp_u8((gc + weave).clamp(16, 228) as u8, 56, night * 0.50);
+                let b_coat = lerp_u8((bc + weave).clamp(18, 228) as u8, 74, night * 0.50);
                 return [
-                    scale_u8((138 + weave).clamp(20, 240) as u8, ev_gain),
-                    scale_u8((98 + weave).clamp(20, 240) as u8, ev_gain),
-                    scale_u8((74 + weave).clamp(20, 240) as u8, ev_gain),
+                    scale_u8(r_coat, coat_gain),
+                    scale_u8(g_coat, coat_gain),
+                    scale_u8(b_coat, coat_gain),
                 ];
             }
         }
 
-        // Cool urban architectural street (or dark bar + neon) background.
-        if matches!(self.kind, SceneKind::DimBarAndNight) {
-            if (nx - 0.66).abs() < 0.09 && (ny - 0.28).abs() < 0.08 {
-                return [250, 96, 68];
+        // Midground café storefront (deep spruce-green/cream awning + mullioned shop window).
+        if let Some(mg) = self.midground_rect() {
+            if in_rect(nx, ny, mg) {
+                let u = ((nx - mg[0]) / (mg[2] - mg[0]).max(0.01)).clamp(0.0, 1.0);
+                let v = ((ny - mg[1]) / (mg[3] - mg[1]).max(0.01)).clamp(0.0, 1.0);
+                if v < 0.22 {
+                    let stripe = ((u * 7.0).floor() as i32) % 2 == 0;
+                    let c = if stripe {
+                        [48, 88, 78]
+                    } else {
+                        [216, 222, 220]
+                    };
+                    return tone_rgb(c, ev_gain, night);
+                }
+                if (0.10..=0.90).contains(&u) && (0.30..=0.82).contains(&v) {
+                    // Mullioned café glass with cool slate-teal evening interior glow (distinct
+                    // from warm portrait skin chromaticity so face detector stays unambiguous).
+                    let mullion = (u - 0.50).abs() < 0.03 || (v - 0.56).abs() < 0.03;
+                    if mullion {
+                        return tone_rgb([74, 68, 62], ev_gain, night);
+                    }
+                    let day_win = tone_rgb([112, 128, 140], ev_gain, night * 0.5);
+                    return [
+                        lerp_u8(day_win[0], 62, night * 0.72),
+                        lerp_u8(day_win[1], 96, night * 0.72),
+                        lerp_u8(day_win[2], 122, night * 0.72),
+                    ];
+                }
+                return tone_rgb([92, 86, 78], ev_gain, night);
             }
-            let bg = 28 + (((nx * 24.0).sin() * 6.0) as i32);
-            let bv = bg.clamp(12, 60) as u8;
-            return [bv, bv + 4, bv + 12];
         }
-        let sky = ny < 0.30;
-        if sky {
-            [
-                scale_u8(146, ev_gain),
-                scale_u8(168, ev_gain),
-                scale_u8(192, ev_gain),
-            ]
+
+        // Backlit evening signboard in Scene 7 (exact neon_rect shared with sample_point & lab.js).
+        if let Some(nr) = self.neon_rect() {
+            if in_rect(nx, ny, nr) {
+                let u = ((nx - nr[0]) / (nr[2] - nr[0]).max(0.01)).clamp(0.0, 1.0);
+                let v = ((ny - nr[1]) / (nr[3] - nr[1]).max(0.01)).clamp(0.0, 1.0);
+                let border = !(0.08..=0.92).contains(&u) || !(0.12..=0.88).contains(&v);
+                return if border {
+                    [168, 232, 252]
+                } else {
+                    [68, 164, 232]
+                };
+            }
+        }
+
+        // Distant architectural street facade, sky gradient, and stone pavement (shared w/ lab.js).
+        let bx = nx - self.pan_xy[0] * 0.80;
+        let by = ny - self.pan_xy[1] * 0.80;
+        // Left limestone building rises to y=0.06; central roofline sits at y=0.24; right wing y=0.16.
+        let roof_y = if bx < 0.34 {
+            0.06
+        } else if bx < 0.68 {
+            0.24
         } else {
-            let win = (((nx - self.pan_xy[0] * 0.8) * 32.0).sin()
-                * ((ny - self.pan_xy[1] * 0.8) * 26.0).cos()
-                * 18.0) as i32;
-            [
-                scale_u8((104 + win).clamp(30, 220) as u8, ev_gain),
-                scale_u8((114 + win).clamp(30, 220) as u8, ev_gain),
-                scale_u8((124 + win).clamp(30, 220) as u8, ev_gain),
-            ]
+            0.16
+        };
+        if by < roof_y {
+            let sky_t = (by / 0.28).clamp(0.0, 1.0);
+            let day_sky = [
+                lerp_u8(138, 178, sky_t),
+                lerp_u8(166, 196, sky_t),
+                lerp_u8(198, 214, sky_t),
+            ];
+            let night_sky = [
+                lerp_u8(18, 28, sky_t),
+                lerp_u8(22, 34, sky_t),
+                lerp_u8(36, 52, sky_t),
+            ];
+            let day_toned = tone_rgb(day_sky, ev_gain, 0.0);
+            return [
+                lerp_u8(day_toned[0], night_sky[0], night),
+                lerp_u8(day_toned[1], night_sky[1], night),
+                lerp_u8(day_toned[2], night_sky[2], night),
+            ];
         }
+        if by >= 0.84 {
+            let joint = ((bx * 12.0).fract() < 0.06) || ((by * 18.0).fract() < 0.08);
+            let base = if joint { [84, 90, 96] } else { [102, 108, 114] };
+            return tone_rgb(base, ev_gain, night);
+        }
+        // Cool architectural slate-stone facades with recessed windows (shared 1:1 with lab.js).
+        let base_wall = if bx < 0.34 {
+            [122, 132, 142]
+        } else if bx < 0.68 {
+            [112, 122, 134]
+        } else {
+            [118, 128, 138]
+        };
+        let cornice = (by - roof_y) < 0.022 || (by - 0.48).abs() < 0.010;
+        if cornice {
+            return tone_rgb([92, 100, 110], ev_gain, night);
+        }
+        // Distinct 2D architectural facade signs / clock dials (shared 1:1 with lab.js).
+        for [cx, cy, rx, ry] in [
+            [0.22, 0.54, 0.048, 0.052],
+            [0.20, 0.14, 0.038, 0.044],
+            [0.08, 0.11, 0.032, 0.036],
+        ] {
+            let dx = (bx - cx) / rx;
+            let dy = (by - cy) / ry;
+            let r2 = dx * dx + dy * dy;
+            if r2 <= 1.0 {
+                let c = if r2 > 0.72
+                    || (dx.abs() < 0.16 && dy < 0.15)
+                    || (dy.abs() < 0.15 && dx > -0.1)
+                {
+                    [58, 62, 68]
+                } else {
+                    [228, 223, 210]
+                };
+                return tone_rgb(c, ev_gain, night);
+            }
+        }
+        let col = (bx * 11.0).rem_euclid(1.0);
+        let row = ((by - roof_y - 0.04) * 9.5).rem_euclid(1.0);
+        let col_idx = (bx * 11.0).floor() as i32;
+        let row_idx = ((by - roof_y - 0.04) * 9.5).floor() as i32;
+        if by > roof_y + 0.04
+            && by < 0.78
+            && (0.22..=0.74).contains(&col)
+            && (0.18..=0.74).contains(&row)
+        {
+            let lit = night > 0.28
+                && !(0.34..0.68).contains(&bx)
+                && ((col_idx * 7 + row_idx * 13).rem_euclid(5) == 0);
+            if lit {
+                let day_pane = tone_rgb([84, 96, 108], ev_gain, 0.0);
+                let glow = ((night - 0.25) / 0.75).clamp(0.0, 1.0) * 0.78;
+                return [
+                    lerp_u8(day_pane[0], 118, glow),
+                    lerp_u8(day_pane[1], 144, glow),
+                    lerp_u8(day_pane[2], 168, glow),
+                ];
+            }
+            return tone_rgb([84, 96, 108], ev_gain, night);
+        }
+        tone_rgb(base_wall, ev_gain, night)
     }
+}
+
+#[inline]
+fn lerp_u8(a: u8, b: u8, t: f64) -> u8 {
+    let tc = t.clamp(0.0, 1.0);
+    (f64::from(a) + (f64::from(b) - f64::from(a)) * tc)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn tone_rgb(rgb: [u8; 3], ev_gain: f64, night: f64) -> [u8; 3] {
+    // Cool dusk/night blue shift and ambient falloff blended smoothly with continuous EV gain.
+    let amb = (1.0 - 0.32 * night).clamp(0.62, 1.0);
+    let rn = (1.0 - 0.22 * night).clamp(0.70, 1.0) * amb;
+    let gn = (1.0 - 0.10 * night).clamp(0.82, 1.0) * amb;
+    let bn = (1.0 + 0.18 * night).clamp(1.0, 1.22) * amb;
+    [
+        scale_u8(rgb[0], ev_gain * rn),
+        scale_u8(rgb[1], ev_gain * gn),
+        scale_u8(rgb[2], ev_gain * bn),
+    ]
 }
 
 #[inline]
@@ -783,6 +1111,9 @@ pub struct SceneWorld {
     pub pan_xy: [f64; 2],
     prev_pan_xy: [f64; 2],
     pub user_tap: Option<[f64; 2]>,
+    pub tap_seq: u32,
+    tap_subject_delta: Option<[f64; 2]>,
+    tap_pan_origin: [f64; 2],
     whip_pan_until_ms: f64,
     whip_pan_completed: bool,
     pub custom_source: bool,
@@ -817,6 +1148,9 @@ impl SceneWorld {
             pan_xy: [0.0, 0.0],
             prev_pan_xy: [0.0, 0.0],
             user_tap: None,
+            tap_seq: 0,
+            tap_subject_delta: None,
+            tap_pan_origin: [0.0, 0.0],
             whip_pan_until_ms: -1.0,
             whip_pan_completed: false,
             custom_source: false,
@@ -844,6 +1178,9 @@ impl SceneWorld {
         self.manual_distance = false;
         self.manual_position = false;
         self.user_tap = None;
+        self.tap_subject_delta = None;
+        self.tap_pan_origin = [0.0, 0.0];
+        self.tap_seq = self.tap_seq.wrapping_add(1);
         self.distance_scale = 1.0;
         self.obstacle_phase = 0.0;
         self.custom_source = keep_custom && !self.custom_rgb.is_empty();
@@ -855,6 +1192,67 @@ impl SceneWorld {
         self.prev_pan_xy = [0.0, 0.0];
         self.whip_pan_until_ms = -1.0;
         self.whip_pan_completed = false;
+        if self.user_tap.is_some() {
+            self.user_tap = None;
+            self.tap_subject_delta = None;
+            self.tap_pan_origin = [0.0, 0.0];
+            self.tap_seq = self.tap_seq.wrapping_add(1);
+            if self.custom_source {
+                self.recompute_custom_stats();
+            }
+        }
+    }
+
+    /// Sets or clears manual touch-AF target, advancing `tap_seq` monotonically (even on an
+    /// identical coordinate re-tap) and refreshing custom local photo/webcam gradient stats.
+    pub fn set_tap(&mut self, tap: Option<[f64; 2]>) {
+        self.user_tap = tap.map(|[x, y]| [x.clamp(0.03, 0.97), y.clamp(0.03, 0.97)]);
+        self.tap_subject_delta = None;
+        self.tap_pan_origin = self.pan_xy;
+        self.tap_seq = self.tap_seq.wrapping_add(1);
+        if self.custom_source {
+            self.recompute_custom_stats();
+        }
+    }
+
+    /// Sets a manual touch-AF target against `frame`, recording whether the tapped surface lies on
+    /// the portrait subject (for post-hoc `eval_target()` scoring across walk/reframe motion).
+    pub fn set_tap_on_frame(&mut self, xy: [f64; 2], frame: &SceneFrame) {
+        let clamped = [xy[0].clamp(0.03, 0.97), xy[1].clamp(0.03, 0.97)];
+        self.user_tap = Some(clamped);
+        self.tap_pan_origin = frame.pan_xy;
+        self.tap_subject_delta = if !frame.custom_source
+            && frame.has_portrait
+            && frame.is_on_subject(clamped[0], clamped[1])
+        {
+            Some([
+                clamped[0] - frame.subject_xy[0],
+                clamped[1] - frame.subject_xy[1],
+            ])
+        } else {
+            None
+        };
+        self.tap_seq = self.tap_seq.wrapping_add(1);
+        if self.custom_source {
+            self.recompute_custom_stats();
+        }
+    }
+
+    /// Snapshots and restores active tap binding across `lab_refocus` shared-start replays.
+    pub fn save_tap_binding(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>, [f64; 2]) {
+        (self.user_tap, self.tap_subject_delta, self.tap_pan_origin)
+    }
+
+    pub fn restore_tap_binding(&mut self, saved: (Option<[f64; 2]>, Option<[f64; 2]>, [f64; 2])) {
+        self.user_tap = saved.0;
+        self.tap_subject_delta = saved.1;
+        self.tap_pan_origin = saved.2;
+        if self.user_tap.is_some() {
+            self.tap_seq = self.tap_seq.wrapping_add(1);
+            if self.custom_source {
+                self.recompute_custom_stats();
+            }
+        }
     }
 
     pub fn effective_ev(&self) -> f64 {
@@ -881,6 +1279,20 @@ impl SceneWorld {
         if pan_x.is_finite() && pan_y.is_finite() {
             self.pan_xy = [pan_x.clamp(-0.42, 0.42), pan_y.clamp(-0.34, 0.34)];
         }
+    }
+
+    /// Evaluates current scene geometry for immediate paused preview without consuming `prev_pan_xy`.
+    pub fn evaluate_preview(
+        &mut self,
+        t_ms: f64,
+        frame_dt_ms: f64,
+        seed: u64,
+        fov_sw_sh_over_f: [f64; 2],
+    ) -> SceneFrame {
+        let saved_prev = self.prev_pan_xy;
+        let sf = self.evaluate_with_fov(t_ms, frame_dt_ms, seed, fov_sw_sh_over_f);
+        self.prev_pan_xy = saved_prev;
+        sf
     }
 
     pub fn trigger_whip_pan(&mut self, now_ms: f64) {
@@ -967,7 +1379,7 @@ impl SceneWorld {
         } else {
             0.5
         };
-        let contrast = ((g_tot / n) * 11.5).clamp(0.02, 2.2);
+        let contrast = ((g_tot / n) * 11.5).clamp(0.005, 2.2);
         let periodic = if ac0 > 1e-4 && contrast > 0.35 {
             ((ac_lag / ac0 - 0.58) * 2.2).clamp(0.0, 0.85)
         } else {
@@ -977,9 +1389,31 @@ impl SceneWorld {
         self.custom_stats = (hv, contrast, periodic, clipped);
     }
 
-    /// Evaluates the exact world state at `t_ms` (deterministic, zero side effects on noise RNG).
+    /// Evaluates the exact world state at `t_ms` using default 28 mm-eq. APS-C FOV scaling.
     pub fn evaluate(&mut self, t_ms: f64, frame_dt_ms: f64, seed: u64) -> SceneFrame {
+        self.evaluate_with_fov(t_ms, frame_dt_ms, seed, [23.5 / 18.3, 15.6 / 18.3])
+    }
+
+    /// Evaluates the exact world state at `t_ms` with physical pinhole `[sw / f, sh / f]` gyro
+    /// coupling (deterministic, zero side effects on photon-noise RNG).
+    pub fn evaluate_with_fov(
+        &mut self,
+        t_ms: f64,
+        frame_dt_ms: f64,
+        seed: u64,
+        fov_sw_sh_over_f: [f64; 2],
+    ) -> SceneFrame {
         let dt_s = (frame_dt_ms.clamp(1.0, 200.0)) * 1e-3;
+        let fov_x = if fov_sw_sh_over_f[0].is_finite() {
+            fov_sw_sh_over_f[0].clamp(0.15, 4.0)
+        } else {
+            1.28
+        };
+        let fov_y = if fov_sw_sh_over_f[1].is_finite() {
+            fov_sw_sh_over_f[1].clamp(0.15, 4.0)
+        } else {
+            0.85
+        };
         let ev = self.effective_ev();
         let mut base_dist = self.subject_distance_m * self.distance_scale;
         let mut radial_vel = 0.0;
@@ -1016,7 +1450,7 @@ impl SceneWorld {
                 auto_pan[0] = 0.30 * smooth;
                 if (260.0..=780.0).contains(&t_ms) {
                     let d_smooth = 6.0 * reframe_t * (1.0 - reframe_t) / 0.52;
-                    gyro[0] -= 0.30 * d_smooth * 0.72;
+                    gyro[0] -= 0.30 * d_smooth * fov_x;
                 }
                 // Apply real perspective cosine distance factor on reframe.
                 let theta = auto_pan[0] * 0.62;
@@ -1059,26 +1493,37 @@ impl SceneWorld {
             }
         }
 
-        // User pan-drag angular rate.
-        let total_pan = [
-            (self.pan_xy[0] + auto_pan[0]).clamp(-0.44, 0.44),
-            (self.pan_xy[1] + auto_pan[1]).clamp(-0.36, 0.36),
-        ];
+        // Exact pinhole-coupled user pan angular rate and handheld physiological micro-tremor:
+        // `dx_norm = -(f / sw) * d_yaw`, `dy_norm = +(f / sh) * d_pitch` (matches `gr_af_vision`).
         let user_dpan_x = (self.pan_xy[0] - self.prev_pan_xy[0]) / dt_s;
         let user_dpan_y = (self.pan_xy[1] - self.prev_pan_xy[1]) / dt_s;
         self.prev_pan_xy = self.pan_xy;
-        gyro[0] += (-user_dpan_x * 0.75).clamp(-4.5, 4.5);
-        gyro[1] += (user_dpan_y * 0.75).clamp(-4.5, 4.5);
+        gyro[0] += (-user_dpan_x * fov_x).clamp(-4.5, 4.5);
+        gyro[1] += (user_dpan_y * fov_y).clamp(-4.5, 4.5);
         if gyro[0].hypot(gyro[1]) > 2.35 {
             whip_pan = true;
         }
 
-        // Realistic handheld physiological micro-tremor (always tiny in daylight, critical in dim light!).
         let ph = (seed & 0xFFFF) as f64 * 0.001;
         let ts = t_ms * 1e-3;
-        let tremor_amp = if ev <= 2.0 { 0.165 } else { 0.022 };
-        gyro[0] += tremor_amp * (0.65 * (ts * 39.0 + ph).sin() + 0.35 * (ts * 67.0).cos());
-        gyro[1] += tremor_amp * (0.65 * (ts * 43.0 + ph).cos() + 0.35 * (ts * 71.0).sin());
+        let tremor_amp = if ev <= 2.0 { 0.165 } else { 0.018 };
+        // Analytical tremor angle `theta(t)` and exact angular rate `d(theta)/dt` so live-view image
+        // displacement and IMU gyro remain physically coupled with zero uncoupled synthetic wobble.
+        let omega_yaw = tremor_amp * (0.65 * (ts * 39.0 + ph).sin() + 0.35 * (ts * 67.0).cos());
+        let omega_pitch = tremor_amp * (0.65 * (ts * 43.0 + ph).cos() + 0.35 * (ts * 71.0).sin());
+        let theta_yaw = tremor_amp
+            * (-0.65 / 39.0 * ((ts * 39.0 + ph).cos() - ph.cos())
+                + 0.35 / 67.0 * (ts * 67.0).sin());
+        let theta_pitch = tremor_amp
+            * (0.65 / 43.0 * ((ts * 43.0 + ph).sin() - ph.sin())
+                - 0.35 / 71.0 * ((ts * 71.0).cos() - 1.0));
+        gyro[0] += omega_yaw;
+        gyro[1] += omega_pitch;
+
+        let total_pan = [
+            (self.pan_xy[0] + auto_pan[0] - theta_yaw / fov_x).clamp(-0.44, 0.44),
+            (self.pan_xy[1] + auto_pan[1] + theta_pitch / fov_y).clamp(-0.36, 0.36),
+        ];
 
         // Camera raise-to-eye gesture in first 120 ms (from 0.85 rad down to 0.0 rad level).
         let pitch_from_horizon_rad = if t_ms < 120.0 {
@@ -1135,12 +1580,12 @@ impl SceneWorld {
             ]);
             (fb, eb, tb)
         } else {
-            let center = self.user_tap.unwrap_or(subj_xy);
+            // Keep target panel stationary in world coordinates; taps sample the tapped spot directly.
             let fb = clamp_box([
-                center[0] - 0.16,
-                center[1] - 0.18,
-                center[0] + 0.16,
-                center[1] + 0.18,
+                subj_xy[0] - 0.16,
+                subj_xy[1] - 0.18,
+                subj_xy[0] + 0.16,
+                subj_xy[1] + 0.18,
             ]);
             (fb, fb, fb)
         };
@@ -1159,6 +1604,11 @@ impl SceneWorld {
             || (self.custom_source && self.custom_stats.1 < 0.04);
 
         let subj_d = base_dist.clamp(0.14, 30.0);
+        let fg_d = if matches!(self.kind, SceneKind::MacroToStreetJump) {
+            0.54
+        } else {
+            (subj_d * 0.32).clamp(0.48, 0.78)
+        };
         SceneFrame {
             kind: self.kind,
             pattern: self.pattern,
@@ -1174,7 +1624,8 @@ impl SceneWorld {
             has_portrait,
             subject_distance_m: subj_d,
             shoulder_distance_m: subj_d + 0.09,
-            midground_distance_m: (subj_d * 2.05).clamp(3.2, 6.8),
+            foreground_distance_m: fg_d,
+            midground_distance_m: (subj_d * 1.95).clamp(3.4, 6.2),
             subject_radial_vel_m_s: radial_vel,
             bg_distance_m: self.kind.default_bg_distance_m().max(subj_d + 2.5),
             fence_distance_m: (subj_d * 0.52).clamp(0.55, 1.45),
@@ -1192,6 +1643,19 @@ impl SceneWorld {
             pitch_from_horizon_rad,
             unfocusable,
             user_tap: self.user_tap,
+            tap_seq: self.tap_seq,
+            tap_eval_xy: self.user_tap.map(|[tx, ty]| {
+                if let Some([dx, dy]) = self.tap_subject_delta {
+                    [
+                        (subj_xy[0] + dx).clamp(0.02, 0.98),
+                        (subj_xy[1] + dy).clamp(0.02, 0.98),
+                    ]
+                } else {
+                    let dpx = total_pan[0] - self.tap_pan_origin[0];
+                    let dpy = total_pan[1] - self.tap_pan_origin[1];
+                    [(tx + dpx).clamp(0.02, 0.98), (ty + dpy).clamp(0.02, 0.98)]
+                }
+            }),
             custom_hv_ratio: self.custom_stats.0,
             custom_contrast: self.custom_stats.1,
             custom_periodic: self.custom_stats.2,

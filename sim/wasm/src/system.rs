@@ -508,6 +508,7 @@ struct HillClimbObs {
     fv_hi: f64,
     noise_floor: f64,
     canonical_seating: bool,
+    continuous: bool,
     dt_ms: f64,
 }
 
@@ -556,8 +557,14 @@ pub struct AfSystemInstance {
     prev_contrast_fv: f64,
     prev_contrast_z: f64,
     contrast_drops: u8,
+    contrast_steps: u8,
     best_contrast_fv: f64,
     best_contrast_z: f64,
+    contrast_hold_fv: f64,
+    contrast_drop_streak: u8,
+    low_mod_frames: u8,
+    min_contrast_fv: f64,
+    max_contrast_fv: f64,
     last_good_fusion: Option<(CooperativeFusionOutput, f64)>,
     confirm_streak: u8,
     dither_hint: Option<(f64, f64, f64)>, // (target_z_um, sigma_um, conf)
@@ -568,8 +575,13 @@ pub struct AfSystemInstance {
     pub tracking_dropped: bool,
     initial_track_id: u32,
     prev_frame_was_macro: bool,
-    /// Last applied user tap (causal).
+    /// Last applied user tap sequence & coordinate (causal).
     applied_tap: Option<[f64; 2]>,
+    applied_tap_seq: u32,
+    /// True once AF-C has converged within critical half-DoF on the current focus episode/tap;
+    /// cleared on every new tap/episode so fresh AF-C taps snap all the way to target before
+    /// engaging the wider stationary anti-wobble deadband.
+    afc_settled_once: bool,
 }
 
 /// Inputs for one synchronized per-frame tick (identical stimulus for System A & System B).
@@ -583,6 +595,7 @@ pub struct StepInput<'a> {
     pub lv_rgb: &'a [u8; LV_RGB_BYTES],
     pub s1_active: bool,
     pub s2_trigger: bool,
+    pub af_locked: bool,
     pub seed: u64,
     pub frame_idx: u64,
     pub use_neural_weights: bool,
@@ -686,8 +699,14 @@ impl AfSystemInstance {
             prev_contrast_fv: 0.0,
             prev_contrast_z: start_z_um,
             contrast_drops: 0,
+            contrast_steps: 0,
             best_contrast_fv: 0.0,
             best_contrast_z: start_z_um,
+            contrast_hold_fv: 0.0,
+            contrast_drop_streak: 0,
+            low_mod_frames: 0,
+            min_contrast_fv: f64::INFINITY,
+            max_contrast_fv: 0.0,
             last_good_fusion: None,
             confirm_streak: 0,
             dither_hint: None,
@@ -699,13 +718,18 @@ impl AfSystemInstance {
             initial_track_id: 0,
             prev_frame_was_macro: start_z_um > profile.lens.normal_stroke_um() * 0.62,
             applied_tap: None,
+            applied_tap_seq: 0,
+            afc_settled_once: false,
         }
     }
 
-    /// Re-arms half-press focus acquisition from the current physical lens position.
+    /// Re-arms half-press focus acquisition from the current physical lens position, flushing all
+    /// stale cross-episode / cross-tap servo, fusion, dither, and contrast-search state.
     pub fn restart_focus(&mut self, profile: &CameraProfile, aperture_f: f64, now_ms: f64) {
+        let cur_z = self.effective_z_um();
         self.terminal_status = None;
         self.lock_time_ms = None;
+        self.afc_settled_once = false;
         self.badge = LockBadge::Focusing;
         self.s1_start_ms = now_ms;
         self.s1_was_active = true;
@@ -713,14 +737,26 @@ impl AfSystemInstance {
         self.coadd_accum = 0;
         self.contrast_dir = 1;
         self.prev_contrast_fv = 0.0;
+        self.prev_contrast_z = cur_z;
         self.contrast_drops = 0;
+        self.contrast_steps = 0;
         self.best_contrast_fv = 0.0;
+        self.best_contrast_z = cur_z;
+        self.contrast_hold_fv = 0.0;
+        self.contrast_drop_streak = 0;
+        self.low_mod_frames = 0;
+        self.min_contrast_fv = f64::INFINITY;
+        self.max_contrast_fv = 0.0;
+        self.last_good_fusion = None;
         self.confirm_streak = 0;
         self.dither_hint = None;
         self.recorded_first_move = false;
         self.wrong_way_first_step = false;
         self.xray.curve_len = 0;
         self.xray.curve_cursor = 0;
+        self.xray.velocity_xy = [0.0, 0.0];
+        self.shift.recenter_axial(16.67);
+        self.servo = ContinuousAfServo::new(profile, ContinuousAfConfig::balanced());
         self.fuser
             .reset_episode(0.0, profile.lens.macro_stroke_um().max(500.0));
         let mut ctx = ControllerContext::new(profile)
@@ -819,8 +855,8 @@ impl AfSystemInstance {
             self.s1_start_ms = scene.timestamp_ms;
             self.recorded_first_move = false;
             self.wrong_way_first_step = false;
-            let z_subj_eval =
-                distance_m_to_extension_um(profile, inp.aperture_f, scene.subject_distance_m);
+            let eval_d = scene.eval_target().1.distance_m;
+            let z_subj_eval = distance_m_to_extension_um(profile, inp.aperture_f, eval_d);
             self.initial_true_defocus_um = z_subj_eval - self.effective_z_um();
             if self.terminal_status.is_none() {
                 self.badge = LockBadge::Focusing;
@@ -846,6 +882,25 @@ impl AfSystemInstance {
         // --- Stage 1: Idle / Preview Wake-Rest Gate when shutter is NOT pressed ---
         if !af_active {
             self.step_idle_preview(&inp, dt_ms);
+            return;
+        }
+
+        // --- Focus Lock (AF-L) & Single-Shot (AF-S) Post-Lock Freeze ---
+        // Freeze the locked AF frame, mask, velocity, and per-shot compute billing once AF-S
+        // reaches a terminal decision (or while user holds Focus Lock to recompose), matching real
+        // production camera behavior with zero post-lock reticle drift or energy creep.
+        if inp.af_locked || (already_done && !inp.s2_trigger) {
+            // Update live-view exposure/ISO readout when f/ or light changes while focus stays locked.
+            let ev_eff = scene.ev - 2.0 * (inp.aperture_f.max(0.7) / 2.8).log2();
+            let tier = AfFrameRateTier::from_ev(ev_eff);
+            let exp_ms = tier.frame_dt_ms().clamp(4.0, 133.0);
+            let raw_iso = (100.0 * 2.0_f64.powf((9.0 - ev_eff).clamp(0.0, 9.0)))
+                .clamp(profile.body.sensor.base_iso, profile.body.sensor.max_iso);
+            self.xray.iso = ((raw_iso / 50.0).round() * 50.0).clamp(100.0, 51_200.0) as u32;
+            self.xray.exposure_ms = exp_ms as f32;
+            self.xray.readout_fps = (1_000.0 / exp_ms).clamp(7.5, 120.0) as f32;
+            self.xray.velocity_xy = [0.0, 0.0];
+            self.shift.freeze_post_lock();
             return;
         }
 
@@ -1231,16 +1286,51 @@ impl AfSystemInstance {
             }
         }
 
-        // Apply new user touch-AF tap selection (or clear when user clears tap).
-        let out = if self.applied_tap != scene.user_tap {
+        // Apply new user touch-AF tap selection (or clear when user clears tap), keyed by
+        // monotonic `tap_seq` so even re-tapping the exact same coordinates restarts cleanly.
+        let tap_changed =
+            self.applied_tap_seq != scene.tap_seq || self.applied_tap != scene.user_tap;
+        let out = if tap_changed {
+            self.applied_tap_seq = scene.tap_seq;
             self.applied_tap = scene.user_tap;
             if let Some([tx, ty]) = scene.user_tap {
                 let pt = PointQ16 {
                     x_q16: to_q16(tx),
                     y_q16: to_q16(ty),
                 };
+                // Filter out oversized near-full-frame coarse `Person` expansions (> 42% frame
+                // area) on touch-AF so tapping foreground/sidewalk objects beside a portrait
+                // selects a tight LandmarkTap/SpotTap while taps on Eye/Face/Head/real Person
+                // boxes still bind cleanly via SemanticTap.
+                let mut raw_cands = [gr_af_vision::tracker::SubjectCandidate::EMPTY;
+                    gr_af_vision::tracker::MAX_CANDIDATES];
+                let raw_n = backend
+                    .detect_candidates(&frame, None, &mut raw_cands)
+                    .map_or(0, |(n, _)| n.min(raw_cands.len()));
+                let mut kept = [gr_af_vision::tracker::SubjectCandidate::EMPTY;
+                    gr_af_vision::tracker::MAX_CANDIDATES];
+                let mut kept_n = 0usize;
+                for &c in &raw_cands[..raw_n] {
+                    let b = rect_to_norm(c.bbox);
+                    let w = (b[2] - b[0]).max(0.0);
+                    let h = (b[3] - b[1]).max(0.0);
+                    let oversized_person =
+                        matches!(c.kind, TargetKind::Person) && (w * h > 0.34 || w > 0.65);
+                    let hits = tx >= b[0] && tx <= b[2] && ty >= b[1] && ty <= b[3];
+                    if oversized_person || !hits {
+                        continue;
+                    }
+                    kept[kept_n] = c;
+                    kept_n += 1;
+                }
                 self.tracker
-                    .select_tap(&frame, TapRequest::point(pt), &optics, &mut backend)
+                    .select_tap_with_candidates(
+                        &frame,
+                        TapRequest::point(pt),
+                        &kept[..kept_n],
+                        &optics,
+                        &mut backend,
+                    )
                     .ok()?
             } else {
                 self.tracker.clear_tap();
@@ -1283,6 +1373,7 @@ impl AfSystemInstance {
         {
             self.tracking_dropped = true;
         }
+        let prev_kind = self.target_kind_code;
         self.target_kind_code = match out.target_kind {
             None => 0,
             Some(TargetKind::Eye(EyeSide::Left)) => 1,
@@ -1292,6 +1383,16 @@ impl AfSystemInstance {
             Some(TargetKind::Person) => 5,
             Some(TargetKind::GenericTap) => 6,
         };
+        if prev_kind != 0 && self.target_kind_code != prev_kind && self.contrast_hold_fv == 0.0 {
+            // Re-baseline through-focus contrast peak tracking across semantic hierarchy promotion
+            // (e.g. Face -> Eye ROI resize) so a smaller Eye box never compares against a larger Face FV.
+            self.prev_contrast_fv = 0.0;
+            self.best_contrast_fv = 0.0;
+            self.min_contrast_fv = f64::INFINITY;
+            self.max_contrast_fv = 0.0;
+            self.contrast_steps = 0;
+            self.contrast_drops = 0;
+        }
         self.last_cross_zone = out.cross_zone;
         self.last_size_prior = out.size_prior;
 
@@ -1299,29 +1400,98 @@ impl AfSystemInstance {
             let tb = rect_to_norm(out.target_box);
             self.track_box = tb;
             self.person_box = out.person_box.filter(|r| r.is_valid()).map(rect_to_norm);
-            let mroi = if out.mask.roi.is_valid() {
+            let mut mroi = if matches!(out.target_kind, Some(TargetKind::GenericTap)) {
+                pad_box(tb, 0.015)
+            } else if out.mask.roi.is_valid() {
                 rect_to_norm(out.mask.roi)
             } else {
                 pad_box(tb, 0.03)
             };
+            let mut active_mask = out.mask;
+            // Strictly causal periocular clutter probe: on a tight eye box, check the surrounding
+            // 0.16×0.16 periocular patch in `frame` and widen the optical mask ROI *only* when the
+            // image-derived obstacle mask reveals heavy foreground clutter (>= 25% ignored cells,
+            // e.g. wire mesh or branches), keeping unoccluded eye-AF (including FF f/1.4) pinpoint.
+            if matches!(out.target_kind, Some(TargetKind::Eye(_)))
+                && ((mroi[2] - mroi[0]) < 0.14 || (mroi[3] - mroi[1]) < 0.14)
+            {
+                let cx = 0.5 * (mroi[0] + mroi[2]);
+                let cy = 0.5 * (mroi[1] + mroi[3]);
+                let wide = roi_around(
+                    cx,
+                    cy,
+                    (mroi[2] - mroi[0]).max(0.16),
+                    (mroi[3] - mroi[1]).max(0.16),
+                );
+                if let Ok(wide_rect) =
+                    gr_af_vision::tracker::RectQ16::from_norm(wide[0], wide[1], wide[2], wide[3])
+                {
+                    let mut wide_me = gr_af_vision::tracker::MaskEmbedOutput::default();
+                    if gr_af_vision::tracker::MaskTrackBackend::extract_mask_and_embed(
+                        &mut backend,
+                        &frame,
+                        wide_rect,
+                        TargetKind::Face,
+                        None,
+                        &mut wide_me,
+                    )
+                    .is_ok()
+                    {
+                        self.bill_cpu_us(profile, 35.0);
+                        let wide_obs_cells = wide_me
+                            .mask
+                            .obstacle_ignore
+                            .iter()
+                            .filter(|&&v| v >= 120)
+                            .count();
+                        if wide_obs_cells * 4 >= ROI_GRID_CELLS {
+                            mroi = wide;
+                            active_mask = wide_me.mask;
+                        }
+                    }
+                }
+            }
             self.active_roi = mroi;
 
-            // Project 16×16 mask through real TileMaskProjection at chosen granularity (16/8/4).
+            // Project 16×16 mask through real TileMaskProjection at chosen granularity (16/8/4),
+            // preserving foreground obstacle rejection (chain-link fence, branches, glare) on both
+            // semantic and non-semantic taps (only falling back to uniform weights if a non-semantic
+            // tap would otherwise leave zero kept cells on a solid bright surface).
             let side = self.cfg.mask_grid.side();
             let mut proj = TileMaskProjection::empty(side, side);
-            if out
-                .mask
+            if active_mask
                 .project_to_roi_tiles(usize::from(side), usize::from(side), &mut proj)
                 .is_ok()
             {
-                if side == 16 {
-                    self.last_mask =
-                        MaskWeights::fine_16x16(out.mask.subject_weight, out.mask.obstacle_ignore);
+                let mut candidate = if side == 16 {
+                    MaskWeights::fine_16x16(active_mask.subject_weight, active_mask.obstacle_ignore)
                 } else if let Some(coarse) =
                     MaskWeights::from_grid(side, side, proj.subject_slice(), proj.obstacle_slice())
                 {
-                    self.last_mask = expand_coarse_to_16x16(&coarse);
+                    expand_coarse_to_16x16(&coarse)
+                } else {
+                    self.last_mask
+                };
+                if matches!(out.target_kind, Some(TargetKind::GenericTap)) {
+                    // For a non-semantic spot/landmark tap, retain thin foreground obstacle
+                    // rejection (`obstacle_ignore`) while keeping unoccluded background/object
+                    // cells active so narrow fence-gap & bright-object taps focus cleanly through
+                    // wire mesh without zeroing the tapped surface behind the mesh.
+                    let mut kept_cells = 0usize;
+                    let mut subj = [0u8; ROI_GRID_CELLS];
+                    for (s, &ign) in subj.iter_mut().zip(candidate.obstacle_ignore.iter()) {
+                        *s = 255u8.saturating_sub(ign);
+                        if ign < 180 {
+                            kept_cells += 1;
+                        }
+                    }
+                    candidate = if kept_cells >= 6 {
+                        MaskWeights::fine_16x16(subj, candidate.obstacle_ignore)
+                    } else {
+                        MaskWeights::fine_16x16([255u8; ROI_GRID_CELLS], [0u8; ROI_GRID_CELLS])
+                    };
                 }
+                self.last_mask = candidate;
                 self.last_tile_proj = proj;
             }
         } else {
@@ -1409,12 +1579,22 @@ impl AfSystemInstance {
                 .max_by(|a, b| a.contrast_l.total_cmp(&b.contrast_l));
             if let Some(pd) = best_pd {
                 let cur_z = self.lens.estimated_open_loop_z_um(profile);
+                let crit = profile.lens.critical_half_dof_um(aperture_f).max(8.0);
                 let target_z =
                     (cur_z + pd.phase_defocus_um).clamp(0.0, profile.lens.macro_stroke_um());
                 self.fusion_source = FusionSource::DirectMaskedPhase;
-                self.drive_one_leg_nominal(profile, target_z, profile.actuator().max_velocity_sps);
-                let crit = profile.lens.critical_half_dof_um(aperture_f).max(8.0);
-                self.badge = if pd.phase_defocus_um.abs() <= crit * 1.9 {
+                // Apply a standard ~0.9-DoF stationary deadband once locked so Stock AF-C does not
+                // chatter on sub-DoF photon noise while remaining reactive to motion & obstacles.
+                let hold_deadband = matches!(self.badge, LockBadge::Locked)
+                    && pd.phase_defocus_um.abs() <= crit * 0.90;
+                if !hold_deadband {
+                    self.drive_one_leg_nominal(
+                        profile,
+                        target_z,
+                        profile.actuator().max_velocity_sps,
+                    );
+                }
+                self.badge = if pd.phase_defocus_um.abs() <= crit * 1.85 {
                     if self.lock_time_ms.is_none() {
                         self.lock_time_ms =
                             Some((scene.timestamp_ms - self.s1_start_ms).max(dt_ms));
@@ -1433,6 +1613,7 @@ impl AfSystemInstance {
                         fv_hi: cdaf.fv_hi,
                         noise_floor: cdaf.noise_floor_est,
                         canonical_seating: false,
+                        continuous: true,
                         dt_ms,
                     },
                 );
@@ -1440,11 +1621,11 @@ impl AfSystemInstance {
             return;
         }
 
-        // Single-shot: run real `gr_af_core::BaselineAfController`!
+        // Single-shot: run real `gr_af_core::BaselineAfController` (using exact single-rate pose bijection)!
         let elapsed = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
         let obs = AfObservation {
             timestamp_ms: elapsed,
-            commanded_pulse: self.lens.commanded_pulse,
+            commanded_pulse: self.lens.to_single_rate_pulse(profile),
             motor_dir: self.lens.motor_dir,
             roi_norm: [
                 0.5 * (self.active_roi[0] + self.active_roi[2]),
@@ -1467,7 +1648,7 @@ impl AfSystemInstance {
         } else {
             FusionSource::MaskedContrastPeak
         };
-        self.apply_af_command(profile, cmd, elapsed + dt_ms);
+        self.apply_single_rate_af_command(profile, cmd, elapsed + dt_ms);
         if elapsed > 1_250.0 && self.terminal_status.is_none() {
             self.finish_single_shot(AfStatus::Failed, elapsed);
         }
@@ -1487,7 +1668,7 @@ impl AfSystemInstance {
         let elapsed = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
         let obs = AfObservation {
             timestamp_ms: elapsed,
-            commanded_pulse: self.lens.commanded_pulse,
+            commanded_pulse: self.lens.to_single_rate_pulse(profile),
             motor_dir: self.lens.motor_dir,
             roi_norm: [
                 0.5 * (self.active_roi[0] + self.active_roi[2]),
@@ -1507,6 +1688,11 @@ impl AfSystemInstance {
         let Some(ref mut bayes) = self.bayes_ctrl else {
             return;
         };
+        bayes.set_roi_priority(if scene.user_tap.is_some() {
+            gr_af_core::RoiPriority::SpotTap
+        } else {
+            gr_af_core::RoiPriority::AutoArea
+        });
         let cmd = bayes.step(&obs);
         let summary = bayes.posterior_summary();
         self.last_confidence = summary.mass_in_std.clamp(0.0, 1.0);
@@ -1522,22 +1708,37 @@ impl AfSystemInstance {
                     target_pulse,
                     max_pps,
                     ..
-                } => self.lens.command_move(profile, None, target_pulse, max_pps),
+                } => {
+                    let tp = self.lens.from_single_rate_target(profile, target_pulse);
+                    self.lens.command_move(profile, None, tp, max_pps);
+                }
                 AfCommand::MoveVia {
                     via_pulse,
                     target_pulse,
                     max_pps,
-                } => self
-                    .lens
-                    .command_move(profile, Some(via_pulse), target_pulse, max_pps),
+                } => {
+                    let (vp, tp) = self
+                        .lens
+                        .from_single_rate_via(profile, via_pulse, target_pulse);
+                    self.lens.command_move(profile, Some(vp), tp, max_pps);
+                }
                 AfCommand::MoveAndFinish {
                     via_pulse,
                     target_pulse,
                     max_pps,
                     status,
                 } => {
-                    self.lens
-                        .command_move(profile, via_pulse, target_pulse, max_pps);
+                    let (vp, tp) = match via_pulse {
+                        Some(v) => {
+                            let (mv, mt) = self.lens.from_single_rate_via(profile, v, target_pulse);
+                            (Some(mv), mt)
+                        }
+                        None => (
+                            None,
+                            self.lens.from_single_rate_target(profile, target_pulse),
+                        ),
+                    };
+                    self.lens.command_move(profile, vp, tp, max_pps);
                     self.badge = status_to_badge(status);
                     if matches!(status, AfStatus::Locked) && self.lock_time_ms.is_none() {
                         self.lock_time_ms = Some(elapsed + dt_ms);
@@ -1563,10 +1764,10 @@ impl AfSystemInstance {
                         b.reset(&ctx);
                     }
                 }
-                AfCommand::Capture { .. } => {}
+                AfCommand::Capture { frames } => self.coadd_pending = frames.clamp(1, 8),
             }
         } else {
-            self.apply_af_command(profile, cmd, elapsed + dt_ms);
+            self.apply_single_rate_af_command(profile, cmd, elapsed + dt_ms);
             if elapsed > 1_200.0 && self.terminal_status.is_none() {
                 self.finish_single_shot(AfStatus::SnapFallback, elapsed);
             }
@@ -1683,6 +1884,27 @@ impl AfSystemInstance {
             scene.ev.max(5.0)
         };
 
+        // Center-weight non-semantic taps (`LandmarkTap` / `SpotTap`) around the tracked ROI
+        // center `[0.5, 0.5]` (which moves with tracked landmarks and gyro-compensated pans), while
+        // letting tracked semantic `Eye/Face/Head/Person` taps follow the moving subject mask
+        // freely without clamping to stale initial screen coordinates during walk/reframe pans.
+        let tap_in_roi = if scene.user_tap.is_some() && matches!(self.target_kind_code, 0 | 6) {
+            Some([0.5, 0.5])
+        } else {
+            None
+        };
+        // Strictly causal partial-occluder check: the image-derived mask flags significant thin
+        // foreground clutter while preserving substantial unoccluded subject aperture and on-sensor
+        // phase support (distinguishing see-through clutter from a solid opaque occluder).
+        let causal_partial_clutter = self.cfg.tracking_enabled
+            && self.xray.mask_obstacle_frac >= 0.14
+            && self.xray.mask_obstacle_frac <= 0.88
+            && self.xray.mask_subject_frac >= 0.10
+            && roi_obs.roi_pdaf_fraction > 0.25;
+        if matches!(track_status, TrackStatus::CoastingOccluded) && causal_partial_clutter {
+            finp.track_status = TrackStatus::Locked;
+        }
+        self.fuser.set_user_tap(tap_in_roi);
         let fout = self.fuser.fuse_frame(&finp);
         self.fusion_source = fout.source;
         self.last_confidence = fout.in_std_dof_prob.clamp(0.0, 1.0);
@@ -1711,7 +1933,51 @@ impl AfSystemInstance {
             FusionSource::Uninformative => 10, // low-signal / honest hold
         };
 
-        if fout.has_optical_support && fout.target_z_um.is_finite() {
+        // Strictly causal low-modulation (flat-wall / cloudless-sky / pitch-dark) tracking:
+        // uses ONLY observed masked contrast vs. noise floor & phase support (never peeks at plant).
+        let has_phase_like_support = fout.has_optical_support
+            && matches!(
+                fout.source,
+                FusionSource::DirectMaskedPhase
+                    | FusionSource::MultiPeakProbe
+                    | FusionSource::BorrowedInnerPhase
+                    | FusionSource::ReframeMemory
+            );
+        let nf_hi = masked_c.noise_floor_hi.max(0.35);
+        let nf_lo = masked_c.noise_floor_lo.max(0.30);
+        // True zero-texture surface has BOTH high- and low-frequency contrast buried in noise
+        // (whereas a defocused real subject still carries low-band `fv_lo` energy above floor).
+        let low_contrast =
+            !masked_c.valid || (masked_c.fv_hi < nf_hi * 1.28 && masked_c.fv_lo < nf_lo * 1.38);
+        if !has_phase_like_support && low_contrast {
+            if masked_c.valid {
+                self.min_contrast_fv = self.min_contrast_fv.min(masked_c.fv_hi);
+                self.max_contrast_fv = self.max_contrast_fv.max(masked_c.fv_hi);
+            }
+            let flat_span = !self.min_contrast_fv.is_finite()
+                || (self.max_contrast_fv - self.min_contrast_fv) < nf_hi * 1.05;
+            if flat_span {
+                self.low_mod_frames = self.low_mod_frames.saturating_add(1);
+            }
+        } else if has_phase_like_support
+            || (masked_c.valid && (masked_c.fv_hi > nf_hi * 1.75 || masked_c.fv_lo > nf_lo * 1.85))
+        {
+            self.low_mod_frames = 0;
+            self.min_contrast_fv = f64::INFINITY;
+            self.max_contrast_fv = 0.0;
+        }
+        // Reject noise-only two-frame DfD when both contrast bands remain stuck at noise floor.
+        let unverified_dfd =
+            matches!(fout.source, FusionSource::MaskedDfd) && self.low_mod_frames >= 3;
+        let low_mod_abstain =
+            !has_phase_like_support && self.low_mod_frames >= 6 && elapsed >= 120.0;
+        if low_mod_abstain {
+            self.fusion_source = FusionSource::Uninformative;
+            self.xray.reason_code = 10;
+            self.last_confidence = 0.0;
+        }
+
+        if fout.has_optical_support && !unverified_dfd && fout.target_z_um.is_finite() {
             self.last_good_fusion = Some((fout, scene.timestamp_ms));
             if fout.lock_permitted && self.track_id != 0 {
                 self.fuser.notify_confirmed_lock(
@@ -1728,52 +1994,129 @@ impl AfSystemInstance {
             if matches!(track_status, TrackStatus::CoastingOccluded) {
                 self.badge = LockBadge::Coasting;
             }
-            let optical = AfcOpticalObs::from_fusion(&fout).or_else(|| {
-                dither_obs.valid.then(|| {
-                    AfcOpticalObs::sharp(
-                        (est_lens_z + dither_obs.defocus_um).clamp(0.0, max_z),
-                        dither_obs.sigma_um,
-                    )
-                })
-            });
-
-            // When phase & cross-zone are absent and no dither reading yet, arm fast ±20 µm dither!
-            if optical.is_none()
+            // Pitch-dark / unfocusable scene: when `step_with_contrast` is active it handles
+            // deep-defocus vs. flat-wall discrimination itself via bounded monotonic probes and
+            // latches dead-still `FlatHold` without prematurely aborting deep-macro->infinity hops.
+            if low_mod_abstain
+                && (!self.cfg.contrast_dfd_enabled || scene.ev <= -3.5)
                 && !matches!(track_status, TrackStatus::CoastingOccluded)
-                && self.cfg.contrast_dfd_enabled
-                && matches!(
-                    self.shift.active_mode,
-                    SensorShiftMode::AxialMicroDither | SensorShiftMode::AxialVernierTrim
-                )
-                && self
-                    .shift
-                    .arm_micro_dither(self.lens.commanded_pulse, crit_half, dt_ms)
             {
-                self.fusion_source = FusionSource::MaskedDfd;
+                self.shift.recenter_axial(dt_ms);
+                self.badge = LockBadge::Failed;
+                self.xray.afc_state_code = 3;
                 return;
             }
 
-            let afc_out = self.servo.step(&AfcFrameInput {
-                timestamp_ms: scene.timestamp_ms,
-                commanded_pulse: self.lens.commanded_pulse,
-                motor_dir: self.lens.motor_dir,
-                aperture_f,
-                shutter_release_lag_ms: profile.body.shutter_lag_ms(),
-                macro_mode: true,
-                track_status,
-                track_id: self.track_id,
-                gyro_rad_s: scene.gyro_rad_s,
-                whip_pan,
-                optical,
-            });
+            let contrast_held =
+                self.contrast_hold_fv > 0.0 && masked_c.fv_hi >= self.contrast_hold_fv * 0.76;
+            let stale_contrast_peak = matches!(
+                fout.source,
+                FusionSource::MaskedContrastPeak | FusionSource::MaskedDfd
+            ) && (contrast_held
+                || masked_c.fv_hi < masked_c.fv_lo * 0.64);
+            let stripe_aliased = self.cfg.anti_stripe_enabled && fout.secondary_peak_mass > 0.19;
+            // Route all phase-blind AF-C frames (0%-phase cameras, outer corners, 1D horizontal
+            // blinds) cleanly through `ContinuousAfServo::step_with_contrast` so its internal
+            // 2-frame DfD + 3-point Lorentzian contrast tracker owns acquisition and flat/peak hold
+            // without mid-bracket resets from transient uncorroborated DfD/size estimates.
+            // Strictly causal clutter-spike rejection: once settled behind heavy image-masked
+            // partial clutter on a subject whose servo-estimated axial speed is near-stationary,
+            // drop transient outlier phase leaks from foreground clutter or background bleed (while
+            // letting genuine tracked subject motion and solid-occluder coasting run unimpeded).
+            let cur_total_z = (est_lens_z + self.shift.z_um).clamp(0.0, max_z);
+            let servo_vz_um_s = self.servo.snap_estimate().map_or(0.0, |s| s.vz_um_s);
+            let servo_stationary = servo_vz_um_s.abs() < 85.0;
+            let heavy_causal_clutter =
+                causal_partial_clutter && self.xray.mask_obstacle_frac >= 0.20;
+            let near_occluder_spike = heavy_causal_clutter
+                && servo_stationary
+                && (fout.secondary_peak_mass > 0.08
+                    || fout.phase.confidence < 0.88
+                    || fout.in_std_dof_prob < 0.88)
+                && ((self.afc_settled_once
+                    && (fout.target_z_um - cur_total_z).abs() > crit_half * 2.2)
+                    || (matches!(track_status, TrackStatus::CoastingOccluded)
+                        && fout.target_z_um > cur_total_z + crit_half * 2.8));
+            let phase_blind_contrast = self.cfg.contrast_dfd_enabled
+                && (!has_phase_like_support || profile.body.phase_detect.array().is_none());
+            let optical = if phase_blind_contrast
+                || near_occluder_spike
+                || unverified_dfd
+                || low_mod_abstain
+                || stale_contrast_peak
+                || stripe_aliased
+            {
+                None
+            } else {
+                AfcOpticalObs::from_fusion(&fout)
+            };
 
-            if matches!(track_status, TrackStatus::CoastingOccluded) || afc_out.rejected_occluder {
+            let _ = contrast_held;
+            // Only engage the phase-blind contrast servo when phase coverage is genuinely absent
+            // (not when on-sensor PDAF is active behind heavy masked partial clutter).
+            let clutter_has_pdaf =
+                heavy_causal_clutter && !stripe_aliased && roi_obs.roi_pdaf_fraction > 0.30;
+            let allow_cdaf_servo = self.cfg.contrast_dfd_enabled
+                && optical.is_none()
+                && !near_occluder_spike
+                && !clutter_has_pdaf
+                && !matches!(track_status, TrackStatus::CoastingOccluded);
+            if allow_cdaf_servo && self.lens.is_in_transit() {
+                self.shift.recenter_axial(dt_ms);
+                return;
+            }
+            let settled_contrast = if allow_cdaf_servo {
+                gr_af_core::AfcContrastObs::from_fusion(&fout)
+            } else {
+                None
+            };
+            let see_through_mesh = causal_partial_clutter
+                && matches!(
+                    fout.source,
+                    FusionSource::DirectMaskedPhase | FusionSource::BorrowedInnerPhase
+                )
+                && fout.has_optical_support
+                && !near_occluder_spike;
+            let servo_track_status =
+                if matches!(track_status, TrackStatus::CoastingOccluded) && see_through_mesh {
+                    TrackStatus::Locked
+                } else {
+                    track_status
+                };
+            let afc_out = self.servo.step_with_contrast(
+                &AfcFrameInput {
+                    timestamp_ms: scene.timestamp_ms,
+                    commanded_pulse: self.lens.commanded_pulse,
+                    motor_dir: self.lens.motor_dir,
+                    aperture_f,
+                    shutter_release_lag_ms: profile.body.shutter_lag_ms(),
+                    macro_mode: true,
+                    track_status: servo_track_status,
+                    track_id: self.track_id,
+                    gyro_rad_s: scene.gyro_rad_s,
+                    whip_pan,
+                    optical,
+                },
+                settled_contrast,
+            );
+
+            // See-through wire mesh (unlike a solid pole) still yields clean foreground-masked
+            // subject phase through its apertures; only freeze in Coasting when no clean direct
+            // masked subject phase is available or the depth gate rejects an occluder jump.
+            let clean_see_through_phase = see_through_mesh && !afc_out.rejected_occluder;
+            if (matches!(track_status, TrackStatus::CoastingOccluded) && !clean_see_through_phase)
+                || afc_out.rejected_occluder
+            {
                 self.badge = LockBadge::Coasting;
                 self.xray.afc_state_code = 4;
                 self.xray.reason_code = 11; // coasting behind obstacle, holding subject velocity
                 self.shift.hold_axial_tick(dt_ms, true);
                 return;
             }
+            let in_hold = matches!(
+                afc_out.state,
+                gr_af_core::AfcState::StationaryHold | gr_af_core::AfcState::PanHold
+            );
             self.xray.afc_state_code = match afc_out.state {
                 gr_af_core::AfcState::Uninitialized => 0,
                 gr_af_core::AfcState::Acquiring => 1,
@@ -1788,15 +2131,36 @@ impl AfSystemInstance {
             }
 
             if optical.is_some() && afc_out.predicted_shutter_z_um.is_finite() {
-                // With AxialVernierTrim, absorb fine AF-C tracking lead & residuals in <2 ms via
-                // the ±160 µm voice-coil stage, offloading coarse travel (>96–160 µm) to the lens!
+                // With AxialVernierTrim, absorb fine AF-C tracking lead in <2 ms via the ±160 µm
+                // voice-coil stage; converge tightly within `0.55 * crit_half` on a fresh episode /
+                // tap before entering the wider StationaryHold/PanHold anti-wobble deadband.
                 if matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim) {
                     let desired = afc_out.predicted_shutter_z_um.clamp(0.0, max_z);
-                    let (need_lens, lens_z) = self
-                        .shift
-                        .plan_vernier_split(desired, est_lens_z, dt_ms, true);
-                    if need_lens {
-                        self.drive_canonical(profile, lens_z, profile.actuator().max_velocity_sps);
+                    let cur_eff = est_lens_z + self.shift.z_um;
+                    if (desired - cur_eff).abs() <= crit_half * 0.55 {
+                        self.afc_settled_once = true;
+                    }
+                    let hold_tol = (std_half * 0.72).max(crit_half * 0.95);
+                    if self.afc_settled_once && in_hold && (desired - cur_eff).abs() <= hold_tol {
+                        if self.shift.hold_axial_tick(dt_ms, true) {
+                            // Offload released thermal-hold offset seamlessly onto main lens motor.
+                            self.drive_canonical(
+                                profile,
+                                desired,
+                                profile.actuator().max_velocity_sps,
+                            );
+                        }
+                    } else {
+                        let (need_lens, lens_z) = self
+                            .shift
+                            .plan_vernier_split(desired, est_lens_z, dt_ms, true);
+                        if need_lens {
+                            self.drive_canonical(
+                                profile,
+                                lens_z,
+                                profile.actuator().max_velocity_sps,
+                            );
+                        }
                     }
                 } else {
                     self.shift.recenter_axial(dt_ms);
@@ -1819,27 +2183,94 @@ impl AfSystemInstance {
                         | AfCommand::MoveAndFinish { .. } => {}
                     }
                 }
-            } else if self.cfg.contrast_dfd_enabled {
-                self.step_simple_contrast_hillclimb(
-                    profile,
-                    aperture_f,
-                    scene,
-                    HillClimbObs {
-                        fv_hi: masked_c.fv_hi,
-                        noise_floor: masked_c.noise_floor_hi,
-                        canonical_seating: true,
-                        dt_ms,
-                    },
-                );
+            } else if allow_cdaf_servo {
+                // Execute phase-blind `ContinuousAfServo::step_with_contrast` bracket / hold commands.
+                self.shift.recenter_axial(dt_ms);
+                match afc_out.command {
+                    AfCommand::MoveTo {
+                        target_pulse,
+                        max_pps,
+                        ..
+                    } => {
+                        self.fusion_source = FusionSource::MaskedContrastPeak;
+                        self.xray.reason_code = 5;
+                        let raw_tz = self.lens.pulse_to_z_um(f64::from(target_pulse));
+                        // Bound single-probe CDAF jumps while climbing an active contrast basin so
+                        // a 2-frame DfD overshoot cannot skip right past the high-band crest.
+                        let cur_z = self
+                            .lens
+                            .pulse_to_z_um(f64::from(self.lens.commanded_pulse));
+                        let fine_crest = masked_c.fv_hi > masked_c.noise_floor_hi * 5.2;
+                        let in_crest = fine_crest
+                            || (raw_tz >= cur_z
+                                && (masked_c.fv_hi > masked_c.noise_floor_hi * 2.2
+                                    || masked_c.fv_lo > masked_c.noise_floor_lo * 6.5));
+                        let tz = if in_crest {
+                            let max_hop = if fine_crest {
+                                (2.0 * crit_half).max(2.6 * self.lens.um_per_step)
+                            } else {
+                                (2.8 * crit_half).max(3.5 * self.lens.um_per_step)
+                            };
+                            (cur_z + (raw_tz - cur_z).clamp(-max_hop, max_hop)).clamp(0.0, max_z)
+                        } else {
+                            raw_tz.clamp(0.0, max_z)
+                        };
+                        self.drive_canonical(profile, tz, max_pps);
+                    }
+                    AfCommand::MoveVia {
+                        via_pulse,
+                        target_pulse,
+                        max_pps,
+                    } => {
+                        self.fusion_source = FusionSource::MaskedContrastPeak;
+                        self.xray.reason_code = 5;
+                        self.lens
+                            .command_move(profile, Some(via_pulse), target_pulse, max_pps);
+                    }
+                    AfCommand::Capture { .. }
+                    | AfCommand::Finish(_)
+                    | AfCommand::MoveAndFinish { .. } => {}
+                }
+                self.last_confidence = afc_out.in_dof_confidence.clamp(0.0, 1.0);
+                if afc_out.is_in_focus && !low_contrast {
+                    self.fusion_source = FusionSource::MaskedContrastPeak;
+                    self.xray.reason_code = 5;
+                    self.afc_settled_once = true;
+                    if self.lock_time_ms.is_none() {
+                        self.lock_time_ms = Some(elapsed + dt_ms);
+                    }
+                    self.badge = LockBadge::Locked;
+                } else if (in_hold || matches!(afc_out.state, gr_af_core::AfcState::Uninitialized))
+                    && low_contrast
+                    && elapsed >= 100.0
+                {
+                    self.badge = LockBadge::Failed;
+                } else if !matches!(self.badge, LockBadge::Locked) {
+                    self.badge = LockBadge::Focusing;
+                }
                 return;
+            } else {
+                // Optical rejected (e.g. causal clutter spike or low modulation) and CDAF servo
+                // held: preserve any settled axial vernier trim and offload smoothly to the lens
+                // only if the thermal duty guard releases it.
+                let prev_shift_z = self.shift.z_um;
+                if self.shift.hold_axial_tick(dt_ms, true) && prev_shift_z.abs() > 0.1 {
+                    self.drive_canonical(
+                        profile,
+                        (est_lens_z + prev_shift_z).clamp(0.0, max_z),
+                        profile.actuator().max_velocity_sps,
+                    );
+                }
             }
 
             self.last_confidence = afc_out.in_dof_confidence.clamp(0.0, 1.0);
-            let close_enough = afc_out.is_in_focus
-                || (optical.is_some()
-                    && (afc_out.predicted_shutter_z_um - (est_lens_z + self.shift.z_um)).abs()
-                        <= std_half * 1.15);
+            let verified_optical = optical.is_some() && (has_phase_like_support || !low_contrast);
+            let close_enough = verified_optical
+                && (afc_out.is_in_focus
+                    || (afc_out.predicted_shutter_z_um - (est_lens_z + self.shift.z_um)).abs()
+                        <= std_half * 1.05);
             self.badge = if close_enough {
+                self.afc_settled_once = true;
                 if self.lock_time_ms.is_none() {
                     self.lock_time_ms = Some((elapsed + dt_ms).max(dt_ms));
                 }
@@ -1851,9 +2282,11 @@ impl AfSystemInstance {
         }
 
         // --- Stage 3 + Sensor-Shift: Single-Shot AF acquisition ---
-        // Honest abstention on pitch-dark / featureless flat wall (zero false green locks!).
-        let low_contrast = !masked_c.valid || masked_c.fv_hi < masked_c.noise_floor_hi * 1.55;
-        if !fout.has_optical_support && low_contrast && elapsed >= 180.0 {
+        // Honest abstention on pitch-dark / featureless flat wall / smooth sky (zero false locks,
+        // zero multi-reversal ping-pong hunting!).
+        if low_mod_abstain
+            || ((!fout.has_optical_support || unverified_dfd) && low_contrast && elapsed >= 150.0)
+        {
             self.shift.recenter_axial(dt_ms);
             let snap_z = distance_m_to_extension_um(
                 profile,
@@ -1899,20 +2332,38 @@ impl AfSystemInstance {
                 }
             }
 
-            // Confirm green lock when residual lies well inside DoF and secondary peak is resolved.
+            // Confirm green lock when residual lies well inside DoF, secondary peak is resolved,
+            // and corroboration gates pass (`BorrowedInnerPhase`, `MaskedContrastPeak`, and
+            // `MaskedDfd` strictly require `fout.lock_permitted` — never bypassed by `in_std_dof_prob`).
             let tight_tol = if aperture_f < 1.9 { 0.62 } else { 0.85 };
-            let can_lock = (fout.lock_permitted || fout.in_std_dof_prob >= 0.72)
+            let requires_strict_permit = matches!(
+                fout.source,
+                FusionSource::BorrowedInnerPhase
+                    | FusionSource::MaskedContrastPeak
+                    | FusionSource::MaskedDfd
+            );
+            let permit_ok = if requires_strict_permit {
+                fout.lock_permitted
+            } else {
+                fout.lock_permitted || fout.in_std_dof_prob >= 0.72
+            };
+            let can_lock = permit_ok
+                && !self.fuser.low_contrast_abstain()
                 && residual <= crit_half * (if aperture_f < 1.9 { 0.75 } else { 1.10 })
-                && (!self.cfg.anti_stripe_enabled || fout.secondary_peak_mass <= 0.28)
+                && (!self.cfg.anti_stripe_enabled || fout.secondary_peak_mass <= 0.19)
                 && (!matches!(fout.source, FusionSource::MaskedContrastPeak)
-                    || masked_c.fv_hi > masked_c.noise_floor_hi * 2.2);
-            if can_lock {
-                if matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim) {
+                    || (masked_c.fv_hi > masked_c.noise_floor_hi * 2.2
+                        && residual <= crit_half * 0.55));
+            if can_lock && !self.lens.is_in_transit() {
+                if matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim)
+                    && fout.sigma_um <= crit_half * 1.15
+                {
                     // Instant zero-backlash sub-step polish within ±160 µm!
                     let fine_z = fout.target_z_um.clamp(0.0, max_z) - est_lens_z;
                     if fine_z.abs() <= self.shift.axial_limit_um() {
                         self.shift.apply_vernier_trim(fine_z, dt_ms);
                     }
+                    self.lens.freeze_at_current();
                     self.finish_single_shot(AfStatus::Locked, elapsed + dt_ms);
                     return;
                 }
@@ -1923,13 +2374,33 @@ impl AfSystemInstance {
                     && aperture_f >= 1.9
                     || self.confirm_streak >= 2
                 {
+                    self.lens.freeze_at_current();
                     self.finish_single_shot(AfStatus::Locked, elapsed + dt_ms);
                     return;
                 }
             } else {
                 self.confirm_streak = 0;
             }
-            self.drive_with_shift(profile, cmd_z, dt_ms, false);
+            let next_cmd_z = if matches!(fout.source, FusionSource::BorrowedInnerPhase)
+                && !fout.lock_permitted
+                && residual <= crit_half * 1.20
+                && self.cfg.contrast_dfd_enabled
+                && !low_contrast
+            {
+                // Probe flanking local contrast shoulders to corroborate (or refute) an
+                // unverified borrowed inner-zone phase jump before permitting green lock.
+                self.fuser
+                    .next_contrast_bracket_z(
+                        cur_total_z,
+                        crit_half,
+                        self.lens.um_per_step,
+                        f64::from(self.contrast_dir),
+                    )
+                    .clamp(0.0, max_z)
+            } else {
+                cmd_z
+            };
+            self.drive_with_shift(profile, next_cmd_z, dt_ms, false);
             if elapsed > 1_150.0 {
                 self.finish_single_shot(AfStatus::SnapFallback, elapsed + dt_ms);
             }
@@ -1939,6 +2410,7 @@ impl AfSystemInstance {
         // 2. Phase-blind zone or 0%-phase camera: AxialMicroDither / AxialVernierTrim gives an
         //    instant backlash-free focus-direction sign and jump before ever moving the main lens!
         if self.cfg.contrast_dfd_enabled
+            && !low_contrast
             && matches!(
                 self.shift.active_mode,
                 SensorShiftMode::AxialMicroDither | SensorShiftMode::AxialVernierTrim
@@ -1957,6 +2429,7 @@ impl AfSystemInstance {
                     } else {
                         self.shift.recenter_axial(dt_ms);
                     }
+                    self.lens.freeze_at_current();
                     self.finish_single_shot(AfStatus::Locked, elapsed + dt_ms);
                     return;
                 }
@@ -1989,7 +2462,10 @@ impl AfSystemInstance {
 
         // 3. Pure optical Stage-3 masked 2-frame DfD / 3-point parabolic contrast bracket search.
         if self.cfg.contrast_dfd_enabled && masked_c.valid {
-            if matches!(fout.source, FusionSource::MaskedDfd) && fout.has_optical_support {
+            if matches!(fout.source, FusionSource::MaskedDfd)
+                && fout.has_optical_support
+                && !unverified_dfd
+            {
                 let cmd_z = fout.command_z_um.clamp(0.0, max_z);
                 if (cmd_z - cur_total_z).abs() > crit_half * 0.65 {
                     self.drive_with_shift(profile, cmd_z, dt_ms, false);
@@ -1997,24 +2473,26 @@ impl AfSystemInstance {
                 }
             }
             self.shift.recenter_axial(dt_ms);
-            let next_z = self
-                .fuser
-                .next_contrast_bracket_z(
-                    cur_total_z,
-                    crit_half,
-                    self.lens.um_per_step,
-                    f64::from(self.contrast_dir),
-                )
-                .clamp(0.0, max_z);
-            if self.fuser.cdaf_pose_count() <= 6
-                && (next_z - cur_total_z).abs() > self.lens.um_per_step * 0.8
-            {
-                self.fusion_source = FusionSource::MaskedContrastPeak;
-                self.drive_canonical(profile, next_z, profile.actuator().scan_velocity_sps);
-                if elapsed > 1_150.0 {
-                    self.finish_single_shot(AfStatus::SnapFallback, elapsed + dt_ms);
+            if !low_contrast {
+                let next_z = self
+                    .fuser
+                    .next_contrast_bracket_z(
+                        cur_total_z,
+                        crit_half,
+                        self.lens.um_per_step,
+                        f64::from(self.contrast_dir),
+                    )
+                    .clamp(0.0, max_z);
+                if self.fuser.cdaf_pose_count() <= 6
+                    && (next_z - cur_total_z).abs() > self.lens.um_per_step * 0.8
+                {
+                    self.fusion_source = FusionSource::MaskedContrastPeak;
+                    self.drive_canonical(profile, next_z, profile.actuator().scan_velocity_sps);
+                    if elapsed > 1_150.0 {
+                        self.finish_single_shot(AfStatus::SnapFallback, elapsed + dt_ms);
+                    }
+                    return;
                 }
-                return;
             }
             self.step_simple_contrast_hillclimb(
                 profile,
@@ -2024,6 +2502,7 @@ impl AfSystemInstance {
                     fv_hi: masked_c.fv_hi,
                     noise_floor: masked_c.noise_floor_hi,
                     canonical_seating: true,
+                    continuous: false,
                     dt_ms,
                 },
             );
@@ -2111,30 +2590,105 @@ impl AfSystemInstance {
         scene: &SceneFrame,
         hc: HillClimbObs,
     ) {
-        let fv_hi = hc.fv_hi;
-        let noise_floor = hc.noise_floor;
+        let fv_hi = hc.fv_hi.max(0.0);
+        let noise_floor = hc.noise_floor.max(0.35);
         let canonical_seating = hc.canonical_seating;
         let dt_ms = hc.dt_ms;
-        self.xray.reason_code = 5;
         let elapsed = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
         let cur_z = self.lens.estimated_open_loop_z_um(profile);
         let max_z = profile.lens.normal_stroke_um().max(400.0);
         let crit = profile.lens.critical_half_dof_um(aperture_f).max(10.0);
-        let step_um = (crit * 2.1).clamp(24.0, 95.0);
+
+        // Stationary AF-C contrast-hold deadband: once a valid contrast peak is acquired, stay
+        // rock-steady with zero lens wobble until a genuine >=28% sustained focus drop occurs.
+        if hc.continuous && self.contrast_hold_fv > 0.0 {
+            if fv_hi >= self.contrast_hold_fv * 0.72 {
+                self.contrast_drop_streak = 0;
+                self.badge = LockBadge::Locked;
+                self.xray.afc_state_code = 3;
+                self.fusion_source = FusionSource::MaskedContrastPeak;
+                return;
+            }
+            self.contrast_drop_streak = self.contrast_drop_streak.saturating_add(1);
+            if self.contrast_drop_streak < 3 {
+                self.badge = LockBadge::Locked;
+                self.xray.afc_state_code = 3;
+                return;
+            }
+            // Genuine target motion / scene change: re-open local peak search cleanly.
+            self.contrast_hold_fv = 0.0;
+            self.contrast_drop_streak = 0;
+            self.contrast_drops = 0;
+            self.contrast_steps = 0;
+            self.best_contrast_fv = fv_hi;
+            self.best_contrast_z = cur_z;
+            self.prev_contrast_fv = fv_hi;
+            self.prev_contrast_z = cur_z;
+        }
+
+        // Flat-wall / zero-modulation guard: never walk into macro rail or claim false green lock.
+        self.min_contrast_fv = self.min_contrast_fv.min(fv_hi);
+        self.max_contrast_fv = self.max_contrast_fv.max(fv_hi);
+        self.contrast_steps = self.contrast_steps.saturating_add(1);
+        if self.contrast_steps >= 4
+            && self.max_contrast_fv < noise_floor * 1.85
+            && (self.max_contrast_fv - self.min_contrast_fv) < noise_floor * 1.40
+        {
+            self.fusion_source = FusionSource::Uninformative;
+            self.xray.reason_code = 10;
+            if hc.continuous {
+                self.badge = LockBadge::Failed;
+                self.xray.afc_state_code = 3;
+            } else {
+                let st = if canonical_seating {
+                    AfStatus::SnapFallback
+                } else {
+                    AfStatus::Failed
+                };
+                self.finish_single_shot(st, elapsed + dt_ms);
+            }
+            return;
+        }
+
+        self.xray.reason_code = 5;
         self.fusion_source = FusionSource::MaskedContrastPeak;
+        let fine_phase = self.contrast_drops >= 1 && self.best_contrast_fv > noise_floor * 2.8;
+        let step_um = if fine_phase {
+            (crit * 1.15).clamp(14.0, 52.0)
+        } else {
+            (crit * 2.25).clamp(26.0, 110.0)
+        };
 
         if fv_hi > self.best_contrast_fv {
             self.best_contrast_fv = fv_hi;
             self.best_contrast_z = cur_z;
         }
-        if self.prev_contrast_fv > 0.0 && fv_hi + noise_floor * 0.25 < self.prev_contrast_fv {
+        // Reverse immediately when a probe step decreases contrast (including the very first step
+        // away from a distant 12.5 m target so 0%-phase cameras never march into the macro rail!).
+        let drop_margin = if self.contrast_steps <= 2 {
+            noise_floor * 0.14
+        } else {
+            noise_floor * 0.62
+        };
+        let was_climbing = self.contrast_steps > 2 && fv_hi + drop_margin < self.prev_contrast_fv;
+        let wrong_way_start =
+            self.contrast_steps == 2 && fv_hi + drop_margin < self.prev_contrast_fv;
+        if self.prev_contrast_fv > 0.0 && (wrong_way_start || was_climbing) {
             self.contrast_dir = -self.contrast_dir;
-            self.contrast_drops = self.contrast_drops.saturating_add(1);
+            // Only count true peak crossings (not the initial wrong-way direction discovery flip).
+            if was_climbing {
+                self.contrast_drops = self.contrast_drops.saturating_add(1);
+            }
         }
         self.prev_contrast_fv = fv_hi;
         self.prev_contrast_z = cur_z;
 
-        if self.contrast_drops >= 2 && self.best_contrast_fv > noise_floor * 2.45 {
+        let peak_prominence = self.best_contrast_fv - self.min_contrast_fv.min(fv_hi);
+        if self.contrast_drops >= 2
+            && self.best_contrast_fv > noise_floor * 3.6
+            && (self.best_contrast_fv > noise_floor * 5.2 || self.contrast_steps >= 10)
+            && peak_prominence > noise_floor * 1.95
+        {
             let sps = profile.actuator().scan_velocity_sps;
             if canonical_seating {
                 self.drive_canonical(profile, self.best_contrast_z, sps);
@@ -2142,11 +2696,20 @@ impl AfSystemInstance {
                 self.drive_one_leg_nominal(profile, self.best_contrast_z, sps);
             }
             self.contrast_drops = 0;
+            self.contrast_hold_fv = self.best_contrast_fv;
+            self.contrast_drop_streak = 0;
+            self.last_confidence = (self.best_contrast_fv
+                / (self.best_contrast_fv + 2.2 * noise_floor))
+                .clamp(0.35, 0.96);
             if self.lock_time_ms.is_none() {
                 self.lock_time_ms = Some(elapsed + dt_ms);
             }
             self.badge = LockBadge::Locked;
-            self.terminal_status = Some(AfStatus::Locked);
+            if hc.continuous {
+                self.xray.afc_state_code = 3;
+            } else {
+                self.terminal_status = Some(AfStatus::Locked);
+            }
             return;
         }
 
@@ -2154,9 +2717,15 @@ impl AfSystemInstance {
         if next_z >= max_z {
             next_z = max_z;
             self.contrast_dir = -1;
+            if (max_z - self.best_contrast_z) <= step_um * 1.2 {
+                self.contrast_drops = self.contrast_drops.saturating_add(1);
+            }
         } else if next_z <= 0.0 {
             next_z = 0.0;
             self.contrast_dir = 1;
+            if self.best_contrast_z <= step_um * 1.2 {
+                self.contrast_drops = self.contrast_drops.saturating_add(1);
+            }
         }
         let sps = profile.actuator().scan_velocity_sps;
         if canonical_seating {
@@ -2164,13 +2733,16 @@ impl AfSystemInstance {
         } else {
             self.drive_one_leg_nominal(profile, next_z, sps);
         }
-        if elapsed > 1_150.0 {
+        if !hc.continuous && elapsed > 1_150.0 {
             let st = if canonical_seating {
                 AfStatus::SnapFallback
             } else {
                 AfStatus::Failed
             };
             self.finish_single_shot(st, elapsed + dt_ms);
+        } else if hc.continuous {
+            self.badge = LockBadge::Focusing;
+            self.xray.afc_state_code = 1;
         }
     }
 
@@ -2201,8 +2773,7 @@ impl AfSystemInstance {
 
     fn drive_canonical(&mut self, profile: &CameraProfile, target_z_um: f64, sps: u16) {
         let act = profile.actuator();
-        let raw_p = (target_z_um.max(0.0) / self.lens.um_per_step).round() as i32;
-        let target_p = act.clamp_pos(raw_p);
+        let target_p = act.clamp_pos(self.lens.z_um_to_pulse(target_z_um));
         let via = plan_canonical_near_via(
             act,
             self.lens.commanded_pulse,
@@ -2221,8 +2792,7 @@ impl AfSystemInstance {
             gr_af_core::MotorDir::Near => self.lens.commanded_pulse,
             gr_af_core::MotorDir::Far => self.lens.commanded_pulse + lash,
         };
-        let desired_p =
-            act.clamp_pos((target_z_um.max(0.0) / self.lens.um_per_step).round() as i32);
+        let desired_p = act.clamp_pos(self.lens.z_um_to_pulse(target_z_um));
         let cmd_p = if desired_p > cur_opt {
             desired_p
         } else if desired_p < cur_opt {
@@ -2232,6 +2802,67 @@ impl AfSystemInstance {
         };
         self.lens
             .command_move(profile, None, cmd_p, act.clamp_velocity_sps(sps));
+    }
+
+    /// Applies an [`AfCommand`] emitted by a generic single-rate `AfController`
+    /// (`BaselineAfController` / `BayesAfController`, `[0, pos_max]` @ `nominal_um_per_step`)
+    /// onto `LensPlant`'s physical `KpActuatorPose` coordinates.
+    fn apply_single_rate_af_command(
+        &mut self,
+        profile: &CameraProfile,
+        cmd: AfCommand,
+        lock_ms: f64,
+    ) {
+        let mapped = match cmd {
+            AfCommand::MoveTo {
+                target_pulse,
+                max_pps,
+                flyby,
+            } => AfCommand::MoveTo {
+                target_pulse: self.lens.from_single_rate_target(profile, target_pulse),
+                max_pps,
+                flyby,
+            },
+            AfCommand::MoveVia {
+                via_pulse,
+                target_pulse,
+                max_pps,
+            } => {
+                let (vp, tp) = self
+                    .lens
+                    .from_single_rate_via(profile, via_pulse, target_pulse);
+                AfCommand::MoveVia {
+                    via_pulse: vp,
+                    target_pulse: tp,
+                    max_pps,
+                }
+            }
+            AfCommand::MoveAndFinish {
+                via_pulse,
+                target_pulse,
+                max_pps,
+                status,
+            } => {
+                let (vp, tp) = match via_pulse {
+                    Some(v) => {
+                        let (mv, mt) = self.lens.from_single_rate_via(profile, v, target_pulse);
+                        (Some(mv), mt)
+                    }
+                    None => (
+                        None,
+                        self.lens.from_single_rate_target(profile, target_pulse),
+                    ),
+                };
+                AfCommand::MoveAndFinish {
+                    via_pulse: vp,
+                    target_pulse: tp,
+                    max_pps,
+                    status,
+                }
+            }
+            other => other,
+        };
+        self.apply_af_command(profile, mapped, lock_ms);
     }
 
     fn apply_af_command(&mut self, profile: &CameraProfile, cmd: AfCommand, lock_ms: f64) {
@@ -2267,7 +2898,12 @@ impl AfSystemInstance {
                 self.coadd_pending = frames.clamp(1, 8);
                 self.badge = LockBadge::Focusing;
             }
-            AfCommand::Finish(status) => self.finish_single_shot(status, lock_ms),
+            AfCommand::Finish(status) => {
+                if matches!(status, AfStatus::Locked) {
+                    self.lens.freeze_at_current();
+                }
+                self.finish_single_shot(status, lock_ms);
+            }
             AfCommand::MoveAndFinish {
                 via_pulse,
                 target_pulse,
@@ -2287,6 +2923,7 @@ impl AfSystemInstance {
 
     fn finish_single_shot(&mut self, status: AfStatus, lock_ms: f64) {
         self.terminal_status = Some(status);
+        self.shift.freeze_post_lock();
         if self.lock_time_ms.is_none() {
             self.lock_time_ms = Some(lock_ms.max(2.0));
         }

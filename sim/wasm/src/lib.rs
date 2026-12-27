@@ -21,12 +21,13 @@ pub mod system;
 #[cfg(test)]
 mod tests;
 
-use batch::{run_paired_batch, BatchReport, BatchRequest};
+use batch::{run_paired_batch, BatchReport, BatchRequest, BatchRunner};
 use fmt_num::JsonBuf;
 use gr_af_core::{profiles, PhaseDetectSpec};
 use plant::{
     body_has_native_ibis, coc_um_to_sensor_and_vf_px, compute_dof_band, distance_m_to_extension_um,
-    pdaf_rect_norm, resolve_camera_profile, BatteryModel, HardwareOverrides, ROI_GRID_CELLS,
+    false_lock_coc_um, pdaf_rect_norm, resolve_camera_profile, standard_coc_um, BatteryModel,
+    HardwareOverrides, ROI_GRID_CELLS,
 };
 use scene::{SceneFrame, SceneKind, SceneWorld, LV_RGB_BYTES};
 use sensor_shift::{SensorShiftCapability, SensorShiftMode};
@@ -39,16 +40,59 @@ use system::{
 #[cfg(target_arch = "wasm32")]
 const MAX_UPLOAD_BYTES: usize = 196_608;
 /// Shared global telemetry `f32` header length.
-pub const TELEM_GLOBAL_F32S: usize = 40;
-/// Per-system telemetry `f32` block length (System A at `40..144`, System B at `144..248`).
-pub const TELEM_SYS_F32S: usize = 104;
-/// Total packed `f32` telemetry count (`40 + 2 * 104 = 248` floats = `992 B`, zero GC per frame).
+pub const TELEM_GLOBAL_F32S: usize = 48;
+/// Per-system telemetry `f32` block length (System A at `48..154`, System B at `154..260`).
+pub const TELEM_SYS_F32S: usize = 106;
+/// Total packed `f32` telemetry count (`48 + 2 * 106 = 260` floats = `1,040 B`, zero GC per frame).
 pub const TELEM_TOTAL_F32S: usize = TELEM_GLOBAL_F32S + 2 * TELEM_SYS_F32S;
 /// Packed `16×16` mask byte buffer (`[subj_a(256), obs_a(256), subj_b(256), obs_b(256)] = 1,024 B`).
 pub const MASK_BUF_BYTES: usize = ROI_GRID_CELLS * 4;
 
 /// Default deterministic lab session seed.
 pub const DEFAULT_LAB_SEED: u64 = 20_261_227;
+
+#[inline]
+fn profile_fov(profile: &gr_af_core::CameraProfile) -> [f64; 2] {
+    let f = profile.lens.focal_length_mm.max(4.0);
+    [
+        profile.body.sensor.width_mm / f,
+        profile.body.sensor.height_mm / f,
+    ]
+}
+
+fn vendor_from_profile_id(id: &str) -> &'static str {
+    let prefix = id.split('_').next().unwrap_or("");
+    match prefix {
+        "ricoh" | "pentax" | "gr" => "Ricoh",
+        "fuji" | "fujifilm" => "Fujifilm",
+        "panasonic" | "lumix" => "Panasonic",
+        "sony" => "Sony",
+        "canon" => "Canon",
+        "nikon" => "Nikon",
+        "om" | "olympus" => "OM System",
+        "leica" => "Leica",
+        "sigma" => "Sigma",
+        "hasselblad" => "Hasselblad",
+        "ref" | "reference" => "Reference",
+        _ => "Other",
+    }
+}
+
+fn sensor_format_label(diag_mm: f64) -> &'static str {
+    if diag_mm >= 50.0 {
+        "Medium Format"
+    } else if diag_mm >= 38.0 {
+        "Full-Frame"
+    } else if diag_mm >= 24.5 {
+        "APS-C"
+    } else if diag_mm >= 19.0 {
+        "Micro Four Thirds"
+    } else if diag_mm >= 14.0 {
+        "1-inch"
+    } else {
+        "Compact"
+    }
+}
 
 /// Complete dual-instance interactive Autofocus Lab session.
 pub struct DualAfLab {
@@ -66,11 +110,13 @@ pub struct DualAfLab {
     pub frame_idx: u64,
     pub timestamp_ms: f64,
     pub s1_held: bool,
+    pub af_locked: bool,
     pending_s2: bool,
     pub last_scene: SceneFrame,
     lv_rgb: Box<[u8; LV_RGB_BYTES]>,
     telem: [f32; TELEM_TOTAL_F32S],
     masks: [u8; MASK_BUF_BYTES],
+    active_batch: Option<BatchRunner>,
     #[cfg(target_arch = "wasm32")]
     upload_buf: Vec<u8>,
     json_buf: String,
@@ -87,7 +133,8 @@ impl DualAfLab {
         let camera_idx = 0; // Ricoh GR IV
         let hw = HardwareOverrides::default();
         let (profile, aperture_f) = resolve_camera_profile(camera_idx, &hw);
-        let mut world = SceneWorld::new(SceneKind::ClutterAndObstacles);
+        // Boot synchronized into Scene 1 (`DaylightStreetPortrait`, matching UI selector 1:1).
+        let mut world = SceneWorld::new(SceneKind::DaylightStreetPortrait);
         let cfg_a = AfSystemConfig::for_preset(AfPreset::StockCamera);
         let cfg_b = AfSystemConfig::for_preset(AfPreset::FullWholeSystem);
         let shooting_mode = ShootingMode::SingleShot;
@@ -112,7 +159,7 @@ impl DualAfLab {
             start_z,
             seed,
         );
-        let last_scene = world.evaluate(0.0, 1000.0 / 60.0, seed);
+        let last_scene = world.evaluate_with_fov(0.0, 1000.0 / 60.0, seed, profile_fov(&profile));
         let mut lv_rgb = Box::new([0u8; LV_RGB_BYTES]);
         last_scene.render_live_view_rgb(None, &mut lv_rgb);
         let mut lab = Self {
@@ -130,11 +177,13 @@ impl DualAfLab {
             frame_idx: 0,
             timestamp_ms: 0.0,
             s1_held: true,
+            af_locked: false,
             pending_s2: false,
             last_scene,
             lv_rgb,
             telem: [0.0; TELEM_TOTAL_F32S],
             masks: [0u8; MASK_BUF_BYTES],
+            active_batch: None,
             #[cfg(target_arch = "wasm32")]
             upload_buf: vec![0u8; MAX_UPLOAD_BYTES],
             json_buf: String::new(),
@@ -149,6 +198,7 @@ impl DualAfLab {
         if reset_clock {
             self.frame_idx = 0;
             self.timestamp_ms = 0.0;
+            self.af_locked = false;
             self.world.reset_motion();
         }
         let start_z = distance_m_to_extension_um(&profile, aperture_f, self.world.start_distance_m);
@@ -170,9 +220,12 @@ impl DualAfLab {
             start_z,
             self.seed,
         );
-        self.last_scene = self
-            .world
-            .evaluate(self.timestamp_ms, 1000.0 / 60.0, self.seed);
+        self.last_scene = self.world.evaluate_with_fov(
+            self.timestamp_ms,
+            1000.0 / 60.0,
+            self.seed,
+            profile_fov(&profile),
+        );
         self.last_scene
             .render_live_view_rgb(self.world.custom_rgb_slice(), &mut self.lv_rgb);
         self.pack_telemetry();
@@ -221,9 +274,27 @@ impl DualAfLab {
         self.rebuild_systems(true);
     }
 
+    /// Updates optical shooting aperture within the mounted lens's physical `[min_f, max_f]` range
+    /// (or `None` for lens wide-open default) smoothly in place WITHOUT wiping lens focus, lock
+    /// status, active subject track, user tap, or cumulative energy (`AC 1b`).
+    pub fn set_aperture_live(&mut self, aperture_f: Option<f64>) {
+        let base = profiles::ALL[self.camera_idx.min(profiles::ALL.len() - 1)];
+        let min_f = base.lens.min_f_number.max(0.7);
+        let max_f = base.lens.max_f_number.max(min_f);
+        self.hw.aperture_f =
+            aperture_f.and_then(|f| (f.is_finite() && f > 0.0).then_some(f.clamp(min_f, max_f)));
+        self.pack_telemetry();
+    }
+
+    /// Engages or releases real-camera Focus Lock (`AF-L`, e.g. long-press >= 450 ms on canvas).
+    pub fn set_af_lock(&mut self, locked: bool) {
+        self.af_locked = locked;
+        self.pack_telemetry();
+    }
+
     pub fn half_press(&mut self, pressed: bool) {
         self.s1_held = pressed;
-        if pressed {
+        if pressed && !self.af_locked {
             let (profile, aperture_f) = resolve_camera_profile(self.camera_idx, &self.hw);
             self.sys_a
                 .restart_focus(&profile, aperture_f, self.timestamp_ms);
@@ -253,11 +324,22 @@ impl DualAfLab {
 
     pub fn tap_focus(&mut self, nx: f64, ny: f64) {
         if nx.is_finite() && ny.is_finite() {
+            self.af_locked = false;
             if nx < 0.0 || ny < 0.0 {
-                self.world.user_tap = None;
+                self.world.set_tap(None);
             } else {
-                self.world.user_tap = Some([nx.clamp(0.03, 0.97), ny.clamp(0.03, 0.97)]);
+                let prev = self.last_scene;
+                self.world.set_tap_on_frame([nx, ny], &prev);
             }
+            let (profile, _) = resolve_camera_profile(self.camera_idx, &self.hw);
+            self.last_scene = self.world.evaluate_with_fov(
+                self.timestamp_ms,
+                1000.0 / 60.0,
+                self.seed,
+                profile_fov(&profile),
+            );
+            self.last_scene
+                .render_live_view_rgb(self.world.custom_rgb_slice(), &mut self.lv_rgb);
             self.half_press(true);
         }
     }
@@ -271,14 +353,19 @@ impl DualAfLab {
             1000.0 / 60.0
         };
         let (profile, aperture_f) = resolve_camera_profile(self.camera_idx, &self.hw);
-        let sf = self.world.evaluate(self.timestamp_ms, dt, self.seed);
+        let sf =
+            self.world
+                .evaluate_with_fov(self.timestamp_ms, dt, self.seed, profile_fov(&profile));
         // Re-render `128×96` RGB frame every other tick (30 Hz, faster than 10–15 Hz tracker rate)
         // and immediately on frame 0 or custom/tap changes — identical bytes passed to A and B!
-        if self.frame_idx == 0 || self.frame_idx.is_multiple_of(2) {
+        let tap_dirty = sf.tap_seq != self.last_scene.tap_seq;
+        let ev_dirty = (sf.ev - self.last_scene.ev).abs() > 1e-4;
+        if self.frame_idx == 0 || tap_dirty || ev_dirty || self.frame_idx.is_multiple_of(2) {
             sf.render_live_view_rgb(self.world.custom_rgb_slice(), &mut self.lv_rgb);
         }
         let s2 = self.pending_s2;
         self.pending_s2 = false;
+        let af_locked = self.af_locked;
         let fi = self.frame_idx;
         let seed = self.seed;
         // Run PersonHead-Nano INT8 primarily on custom real photos/webcam (and optional on synthetic).
@@ -295,6 +382,7 @@ impl DualAfLab {
             lv_rgb: &self.lv_rgb,
             s1_active: self.s1_held,
             s2_trigger: s2,
+            af_locked,
             seed,
             frame_idx: fi,
             use_neural_weights: use_nn,
@@ -310,6 +398,7 @@ impl DualAfLab {
             lv_rgb: &self.lv_rgb,
             s1_active: self.s1_held,
             s2_trigger: s2,
+            af_locked,
             seed,
             frame_idx: fi,
             use_neural_weights: use_nn,
@@ -322,9 +411,8 @@ impl DualAfLab {
         self.pack_telemetry();
     }
 
-    /// Runs the seeded paired 100-shot benchmark for the current camera, settings, and systems.
-    pub fn run_batch(&mut self, trials: u32, all_scenes: bool, seed: u64) -> BatchReport {
-        let req = BatchRequest {
+    fn make_batch_request(&self, trials: u32, all_scenes: bool, seed: u64) -> BatchRequest {
+        BatchRequest {
             camera_idx: self.camera_idx,
             hw: self.hw,
             base_scene: self.world.kind,
@@ -338,10 +426,48 @@ impl DualAfLab {
             battery_mode: self.battery_mode,
             trials,
             seed,
-        };
+        }
+    }
+
+    /// Runs the seeded paired 100-shot benchmark for the current camera, settings, and systems.
+    pub fn run_batch(&mut self, trials: u32, all_scenes: bool, seed: u64) -> BatchReport {
+        let req = self.make_batch_request(trials, all_scenes, seed);
         let report = run_paired_batch(&req, self.world.custom_rgb_slice());
         self.json_buf = report.to_json();
         report
+    }
+
+    /// Begins an incremental non-blocking paired 100-shot run and returns total trial count.
+    pub fn batch_begin(&mut self, trials: u32, all_scenes: bool, seed: u64) -> u32 {
+        let req = self.make_batch_request(trials.clamp(1, 200), all_scenes, seed);
+        let runner = BatchRunner::new(req);
+        let total = runner.total();
+        self.active_batch = Some(runner);
+        total
+    }
+
+    /// Executes up to `chunk` trials of the active incremental run and returns completed count.
+    pub fn batch_step(&mut self, chunk: u32) -> u32 {
+        let custom = self.world.custom_rgb_slice();
+        match self.active_batch.as_mut() {
+            Some(r) => r.step(chunk.clamp(1, 200), custom),
+            None => 0,
+        }
+    }
+
+    /// Finalizes the active incremental run into `json_buf` and returns UTF-8 byte length.
+    pub fn batch_finish(&mut self) -> usize {
+        if let Some(runner) = self.active_batch.take() {
+            let report = runner.finish();
+            self.json_buf = report.to_json();
+            self.json_buf.len()
+        } else {
+            0
+        }
+    }
+
+    pub fn live_view_rgb(&self) -> &[u8; LV_RGB_BYTES] {
+        &self.lv_rgb
     }
 
     pub fn telemetry(&self) -> &[f32; TELEM_TOTAL_F32S] {
@@ -352,9 +478,9 @@ impl DualAfLab {
         &self.masks
     }
 
-    /// Builds static + live camera catalog JSON for all 8 built-in `gr_af_core::profiles::ALL`.
+    /// Builds static + live multi-vendor camera body + lens catalog JSON from `gr_af_core::profiles::ALL`.
     pub fn write_catalog_json(&mut self) -> &str {
-        let mut jb = JsonBuf::with_capacity(2_600);
+        let mut jb = JsonBuf::with_capacity(3_600);
         jb.raw("{\"cameras\":[");
         for (i, p) in profiles::ALL.iter().enumerate() {
             if i > 0 {
@@ -368,12 +494,30 @@ impl DualAfLab {
                 PhaseDetectSpec::DualPixel(_) => "dual_pixel",
                 PhaseDetectSpec::QuadPd(_) => "quad_pd",
             };
+            let vendor = vendor_from_profile_id(p.id.as_str());
+            let mount_kind = match p.body.mount {
+                gr_af_core::MountKind::Fixed => "fixed",
+                _ => "interchangeable",
+            };
+            let diag = p
+                .body
+                .sensor
+                .width_mm
+                .hypot(p.body.sensor.height_mm)
+                .max(4.0);
+            let sensor_format = sensor_format_label(diag);
+            let equiv35 = p.lens.focal_length_mm * (43.266_615 / diag);
             jb.raw("{");
             jb.kv_u64("index", i as u64, true);
             jb.kv_str("id", p.id.as_str());
+            jb.kv_str("vendor", vendor);
             jb.kv_str("name", p.display_name.as_str());
+            jb.kv_str("lensName", p.lens.name.as_str());
+            jb.kv_str("mount", mount_kind);
+            jb.kv_str("sensorFormat", sensor_format);
             for (k, v, dec) in [
                 ("focalMm", p.lens.focal_length_mm, 1u8),
+                ("equiv35Mm", equiv35, 0),
                 ("minF", p.lens.min_f_number, 1),
                 ("maxF", p.lens.max_f_number, 1),
                 ("sensorW", p.body.sensor.width_mm, 1),
@@ -412,11 +556,12 @@ impl DualAfLab {
         let sf = &self.last_scene;
         let pdr = pdaf_rect_norm(&profile).unwrap_or([0.0; 4]);
         let pd_pct = profile.body.phase_detect.coverage_area_fraction() * 100.0;
-        let subj_z = distance_m_to_extension_um(&profile, aperture_f, sf.subject_distance_m);
+        let (eval_xy, eval_sp, eval_unfocusable) = sf.eval_target();
+        let eval_z = distance_m_to_extension_um(&profile, aperture_f, eval_sp.distance_m);
         let crit_half = profile.lens.critical_half_dof_um(aperture_f);
         let std_half = profile
             .lens
-            .half_dof_um(aperture_f, profile.lens.coc_standard_um.max(12.0));
+            .half_dof_um(aperture_f, standard_coc_um(&profile));
 
         let g = &mut self.telem[..TELEM_GLOBAL_F32S];
         g.fill(0.0);
@@ -429,7 +574,7 @@ impl DualAfLab {
         g[6] = (pdr[2] - pdr[0]).max(0.0) as f32;
         g[7] = (pdr[3] - pdr[1]).max(0.0) as f32;
         g[8] = sf.subject_distance_m as f32;
-        g[9] = subj_z as f32;
+        g[9] = eval_z as f32;
         g[10] = sf.shoulder_distance_m as f32;
         g[11] = sf.midground_distance_m as f32;
         g[12] = sf.bg_distance_m as f32;
@@ -463,7 +608,18 @@ impl DualAfLab {
             + 2.0 * f32::from(u8::from(self.weights.has_person_head()))
             + 4.0 * f32::from(u8::from(self.weights.has_mask_head()))
             + 8.0 * f32::from(u8::from(sf.whip_pan_active))
-            + 16.0 * f32::from(u8::from(sf.unfocusable));
+            + 16.0 * f32::from(u8::from(eval_unfocusable))
+            + 32.0 * f32::from(u8::from(self.af_locked))
+            + 64.0 * f32::from(u8::from(sf.custom_source));
+        // [40..48]: Canonical world/tap/plane synchronization (single source of truth w/ lab.js).
+        g[40] = f32::from(sf.kind as u8);
+        g[41] = f32::from(sf.pattern as u8);
+        g[42] = f32::from(u8::from(sf.user_tap.is_some()));
+        g[43] = eval_xy[0] as f32;
+        g[44] = eval_xy[1] as f32;
+        g[45] = eval_sp.distance_m as f32;
+        g[46] = f32::from(eval_sp.layer as u8);
+        g[47] = sf.foreground_distance_m as f32;
 
         pack_one_system(
             &mut self.telem[TELEM_GLOBAL_F32S..TELEM_GLOBAL_F32S + TELEM_SYS_F32S],
@@ -500,14 +656,18 @@ fn pack_one_system(
     out.fill(0.0);
     let focus_m = sys.focused_distance_m(profile, aperture_f);
     let dof = compute_dof_band(profile, aperture_f, focus_m);
-    let (subj_coc_um, subj_sharp) =
-        sys.plane_blur_and_sharpness(profile, aperture_f, sf.subject_distance_m);
-    let (subj_px, subj_vf_px) = coc_um_to_sensor_and_vf_px(profile, subj_coc_um, 640.0);
+    // Grade sharpness %, blur circle, and Sharp vs. Missed badge against the ACTIVE target plane
+    // (tapped surface depth when a user tap is set, primary subject depth otherwise).
+    let (_, eval_sp, eval_unfocusable) = sf.eval_target();
+    let (target_coc_um, target_sharp) =
+        sys.plane_blur_and_sharpness(profile, aperture_f, eval_sp.distance_m);
+    let (target_px, _) = coc_um_to_sensor_and_vf_px(profile, target_coc_um, 640.0);
+    // Perceptual viewfinder defocus radius (`0..28 px` on 640-px reference frame), directly
+    // proportional to physical `coc_um / sensor_width_um` with zero bias when `coc <= 0.35 * std`.
     let vf_blur = |d_m: f64| -> f32 {
         let (c_um, _) = sys.plane_blur_and_sharpness(profile, aperture_f, d_m);
         let (_, vp) = coc_um_to_sensor_and_vf_px(profile, c_um, 640.0);
-        // Scale perceptually to realistic viewfinder circle radius (`0..26 px`).
-        (vp * 0.85).clamp(0.0, 26.0) as f32
+        (vp * 1.45).clamp(0.0, 28.0) as f32
     };
     let (total_mj, idle_mj, est_shots) = sys.energy_and_battery(profile, battery_mode);
     let xr = &sys.xray;
@@ -516,10 +676,10 @@ fn pack_one_system(
     out[0] = focus_m as f32;
     out[1] = sys.effective_z_um() as f32;
     out[2] = sys.lens.true_lens_z_um() as f32;
-    out[3] = (subj_sharp * 100.0) as f32;
-    out[4] = subj_coc_um as f32;
-    out[5] = subj_px as f32;
-    out[6] = (subj_vf_px * 0.85).clamp(0.0, 26.0) as f32; // subject eye blur px
+    out[3] = (target_sharp * 100.0) as f32;
+    out[4] = target_coc_um as f32;
+    out[5] = target_px as f32;
+    out[6] = vf_blur(sf.subject_distance_m); // portrait eye/face blur px
     out[7] = vf_blur(sf.shoulder_distance_m);
     out[8] = vf_blur(sf.midground_distance_m);
     out[9] = vf_blur(sf.bg_distance_m);
@@ -532,13 +692,14 @@ fn pack_one_system(
     out[16] = dof.far_m as f32;
     out[17] = dof.hyperfocal_m as f32;
     // UI display badge (`0=Idle, 1=Focusing, 2=SharpLock, 3=FalseGreen, 4=HonestNoLock, 5=Snap, 6=Coasting`).
-    // False-green detection is strictly post-hoc display telemetry and never feeds back into any controller.
-    let fl_coc = (profile.lens.coc_standard_um * 1.65).max(30.0);
+    // Uses the single canonical `false_lock_coc_um(profile)` derived from `coc_standard_um`;
+    // strictly post-hoc display telemetry and never feeds back into any controller.
+    let fl_coc = false_lock_coc_um(profile);
     let ui_badge: u8 = match sys.badge {
         system::LockBadge::Standby => 0,
         system::LockBadge::Focusing => 1,
         system::LockBadge::Locked => {
-            if sf.unfocusable || subj_coc_um > fl_coc {
+            if eval_unfocusable || target_coc_um > fl_coc {
                 3
             } else {
                 2
@@ -646,6 +807,9 @@ fn pack_one_system(
             f32::NAN
         };
     }
+    // [104..106]: Near-foreground plane blur px & canonical format standard CoC (`µm`).
+    out[104] = vf_blur(sf.foreground_distance_m);
+    out[105] = standard_coc_um(profile) as f32;
 }
 
 // =============================================================================
@@ -726,9 +890,12 @@ mod wasm_ffi {
             let frame = lab.upload_buf[..LV_RGB_BYTES].to_vec();
             let ok = lab.world.set_custom_rgb(&frame);
             if ok {
+                let (profile, _) = resolve_camera_profile(lab.camera_idx, &lab.hw);
                 let ts = lab.timestamp_ms;
                 let seed = lab.seed;
-                let sf = lab.world.evaluate(ts, 1000.0 / 60.0, seed);
+                let sf =
+                    lab.world
+                        .evaluate_with_fov(ts, 1000.0 / 60.0, seed, profile_fov(&profile));
                 sf.render_live_view_rgb(Some(&frame), &mut lab.lv_rgb);
                 lab.last_scene = sf;
                 lab.pack_telemetry();
@@ -772,6 +939,20 @@ mod wasm_ffi {
     }
 
     #[no_mangle]
+    pub extern "C" fn lab_set_aperture_live(aperture_f: f32) {
+        with_lab((), |lab| {
+            let next =
+                (aperture_f.is_finite() && aperture_f > 0.0).then_some(f64::from(aperture_f));
+            lab.set_aperture_live(next);
+        });
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_set_af_lock(locked: u32) {
+        with_lab((), |lab| lab.set_af_lock(locked != 0));
+    }
+
+    #[no_mangle]
     pub extern "C" fn lab_set_ev(ev: f32, use_override: u32) {
         with_lab((), |lab| {
             lab.world.ev_override = if use_override != 0 && ev.is_finite() {
@@ -779,10 +960,16 @@ mod wasm_ffi {
             } else {
                 None
             };
+            let (profile, _) = resolve_camera_profile(lab.camera_idx, &lab.hw);
             let ts = lab.timestamp_ms;
             let seed = lab.seed;
-            lab.last_scene = lab.world.evaluate(ts, 1000.0 / 60.0, seed);
-            if matches!(lab.shooting_mode, ShootingMode::SingleShot)
+            lab.last_scene =
+                lab.world
+                    .evaluate_with_fov(ts, 1000.0 / 60.0, seed, profile_fov(&profile));
+            lab.last_scene
+                .render_live_view_rgb(lab.world.custom_rgb_slice(), &mut lab.lv_rgb);
+            if !lab.af_locked
+                && matches!(lab.shooting_mode, ShootingMode::SingleShot)
                 && (lab.sys_a.terminal_status.is_some() || lab.sys_b.terminal_status.is_some())
             {
                 lab.half_press(true);
@@ -863,7 +1050,35 @@ mod wasm_ffi {
     pub extern "C" fn lab_reset() {
         with_lab((), |lab| {
             lab.s1_held = true;
+            lab.af_locked = false;
+            lab.world.ev_override = None;
             lab.rebuild_systems(true);
+        });
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_refocus() {
+        with_lab((), |lab| {
+            // Re-run a fair shared-start focus race while preserving any active tap & pan.
+            let saved_tap = lab.world.save_tap_binding();
+            let saved_pan = lab.world.pan_xy;
+            lab.af_locked = false;
+            lab.s1_held = true;
+            lab.rebuild_systems(false);
+            lab.world.pan_xy = saved_pan;
+            lab.world.restore_tap_binding(saved_tap);
+            if saved_tap.0.is_some() {
+                let (profile, _) = resolve_camera_profile(lab.camera_idx, &lab.hw);
+                lab.last_scene = lab.world.evaluate_with_fov(
+                    lab.timestamp_ms,
+                    1000.0 / 60.0,
+                    lab.seed,
+                    profile_fov(&profile),
+                );
+                lab.last_scene
+                    .render_live_view_rgb(lab.world.custom_rgb_slice(), &mut lab.lv_rgb);
+                lab.pack_telemetry();
+            }
         });
     }
 
@@ -881,10 +1096,21 @@ mod wasm_ffi {
             if dist_m > 0.0 {
                 lab.world.set_subject_distance_m(f64::from(dist_m));
             }
-            if matches!(lab.shooting_mode, ShootingMode::SingleShot)
+            let (profile, _) = resolve_camera_profile(lab.camera_idx, &lab.hw);
+            let ts = lab.timestamp_ms;
+            let seed = lab.seed;
+            lab.last_scene =
+                lab.world
+                    .evaluate_with_fov(ts, 1000.0 / 60.0, seed, profile_fov(&profile));
+            lab.last_scene
+                .render_live_view_rgb(lab.world.custom_rgb_slice(), &mut lab.lv_rgb);
+            if !lab.af_locked
+                && matches!(lab.shooting_mode, ShootingMode::SingleShot)
                 && (lab.sys_a.terminal_status.is_some() || lab.sys_b.terminal_status.is_some())
             {
                 lab.half_press(true);
+            } else {
+                lab.pack_telemetry();
             }
         });
     }
@@ -893,6 +1119,16 @@ mod wasm_ffi {
     pub extern "C" fn lab_set_pan(pan_x: f32, pan_y: f32) {
         with_lab((), |lab| {
             lab.world.set_pan(f64::from(pan_x), f64::from(pan_y));
+            // Update scene geometry immediately so pan/reframe feels live even while paused.
+            let (profile, _) = resolve_camera_profile(lab.camera_idx, &lab.hw);
+            let ts = lab.timestamp_ms;
+            let seed = lab.seed;
+            lab.last_scene =
+                lab.world
+                    .evaluate_preview(ts, 1000.0 / 60.0, seed, profile_fov(&profile));
+            lab.last_scene
+                .render_live_view_rgb(lab.world.custom_rgb_slice(), &mut lab.lv_rgb);
+            lab.pack_telemetry();
         });
     }
 
@@ -930,6 +1166,16 @@ mod wasm_ffi {
     #[no_mangle]
     pub extern "C" fn lab_mask_len() -> usize {
         MASK_BUF_BYTES
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_lv_rgb_ptr() -> usize {
+        with_lab(0, |lab| lab.lv_rgb.as_ptr() as usize)
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_lv_rgb_len() -> usize {
+        LV_RGB_BYTES
     }
 
     #[no_mangle]
@@ -975,6 +1221,28 @@ mod wasm_ffi {
             let _ = lab.run_batch(trials.clamp(1, 200), all_scenes != 0, s);
             lab.json_buf.len()
         })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_batch_begin(trials: u32, all_scenes: u32, seed: u32) -> u32 {
+        with_lab(0, |lab| {
+            let s = if seed == 0 {
+                DEFAULT_LAB_SEED
+            } else {
+                u64::from(seed)
+            };
+            lab.batch_begin(trials.clamp(1, 200), all_scenes != 0, s)
+        })
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_batch_step(chunk: u32) -> u32 {
+        with_lab(0, |lab| lab.batch_step(chunk))
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_batch_finish() -> usize {
+        with_lab(0, |lab| lab.batch_finish())
     }
 
     #[no_mangle]
