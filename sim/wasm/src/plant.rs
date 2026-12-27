@@ -432,6 +432,8 @@ pub struct LensPlant {
     pub min_visited_pulse: i32,
     pub motor_energy_mj: f64,
     pub motor_active_ms: f64,
+    /// Exact drive duration (`ms`) consumed inside the most recent [`Self::advance`] call.
+    pub last_step_drive_ms: f64,
     pub elapsed_ms: f64,
     pub safety_violations: u32,
     pub slew_violations: u32,
@@ -499,6 +501,7 @@ impl LensPlant {
             min_visited_pulse: start_p,
             motor_energy_mj: 0.0,
             motor_active_ms: 0.0,
+            last_step_drive_ms: 0.0,
             elapsed_ms: 0.0,
             safety_violations: 0,
             slew_violations: 0,
@@ -648,10 +651,12 @@ impl LensPlant {
         let act = profile.actuator();
         let sps = self.pending_sps.clamp(1, self.max_sps);
         let mut budget_steps = ((f64::from(sps) * (dt * 1e-3)).floor() as i32).max(1);
+        let mut moved_steps = 0i32;
 
         // Leg 1: optional anti-backlash pullback (`via_pulse`).
         if let Some(via) = self.pending_via {
             let used = self.execute_sub_leg(act, via, sps, budget_steps);
+            moved_steps += used;
             budget_steps -= used;
             if self.commanded_pulse == via {
                 self.pending_via = None;
@@ -662,8 +667,13 @@ impl LensPlant {
             && budget_steps > 0
             && self.commanded_pulse != self.pending_target
         {
-            let _ = self.execute_sub_leg(act, self.pending_target, sps, budget_steps);
+            moved_steps += self.execute_sub_leg(act, self.pending_target, sps, budget_steps);
         }
+        self.last_step_drive_ms = if moved_steps > 0 {
+            ((f64::from(moved_steps) / f64::from(sps)) * 1_000.0).clamp(0.1, dt)
+        } else {
+            0.0
+        };
     }
 
     fn execute_sub_leg(
@@ -1187,16 +1197,19 @@ pub fn diagnostic_oracle_mask(scene: &SceneFrame, roi: [f64; 4], grid_side: u8) 
     let ry0 = roi[1].clamp(0.0, 0.96);
     let rw = (roi[2] - rx0).clamp(0.04, 1.0 - rx0);
     let rh = (roi[3] - ry0).clamp(0.04, 1.0 - ry0);
-    let target_layer = scene.user_tap.map_or(SurfaceLayer::Subject, |[tx, ty]| {
-        scene.sample_underlying_point(tx, ty).layer
-    });
+    let target_layer = scene.eval_target().1.layer;
     for r in 0..ROI_GRID_SIDE {
         let ny = ry0 + ((r as f64 + 0.5) / ROI_GRID_SIDE as f64) * rh;
         for c in 0..ROI_GRID_SIDE {
             let nx = rx0 + ((c as f64 + 0.5) / ROI_GRID_SIDE as f64) * rw;
             let idx = r * ROI_GRID_SIDE + c;
             let layer = scene.sample_point(nx, ny).layer;
-            if layer.is_obstacle() {
+            let other_walker = matches!(
+                (target_layer, layer),
+                (SurfaceLayer::Subject, SurfaceLayer::Distractor)
+                    | (SurfaceLayer::Distractor, SurfaceLayer::Subject)
+            );
+            if layer.is_obstacle() || other_walker {
                 subj[idx] = 24;
                 obs[idx] = 252;
             } else if layer == target_layer {

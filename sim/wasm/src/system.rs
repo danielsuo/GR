@@ -3,8 +3,8 @@
 
 use crate::plant::{
     coc_to_sharpness, diagnostic_oracle_mask, distance_m_to_extension_um, expand_coarse_to_16x16,
-    extension_um_to_distance_m, observe_inner_phase_anchor, observe_roi, pdaf_rect_norm,
-    BatteryModel, LensPlant, ObserveParams, ROI_GRID_CELLS,
+    extension_um_to_distance_m, false_lock_coc_um, observe_inner_phase_anchor, observe_roi,
+    pdaf_rect_norm, standard_coc_um, BatteryModel, LensPlant, ObserveParams, ROI_GRID_CELLS,
 };
 use crate::scene::{SceneFrame, LV_HEIGHT, LV_RGB_BYTES, LV_WIDTH};
 use crate::sensor_shift::{
@@ -158,7 +158,7 @@ impl MaskGridSize {
     }
 }
 
-/// The 3 real-world camera shooting modes.
+/// The 4 real-world camera shooting / focus modes (preserving wire IDs `0..=2` + `3 = Tracking`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ShootingMode {
@@ -166,17 +166,30 @@ pub enum ShootingMode {
     SingleShot = 0,
     Continuous = 1,
     FullPressSnap = 2,
+    /// Continuous 3D subject, appearance re-ID, obstacle-masked, and depth-lead tracking mode.
+    Tracking = 3,
 }
 
 impl ShootingMode {
-    pub const ALL: [Self; 3] = [Self::SingleShot, Self::Continuous, Self::FullPressSnap];
+    pub const ALL: [Self; 4] = [
+        Self::SingleShot,
+        Self::Continuous,
+        Self::FullPressSnap,
+        Self::Tracking,
+    ];
 
     pub const fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Continuous,
             2 => Self::FullPressSnap,
+            3 => Self::Tracking,
             _ => Self::SingleShot,
         }
+    }
+
+    /// True for continuous servo modes (`Continuous` and `Tracking`).
+    pub const fn is_continuous_like(self) -> bool {
+        matches!(self, Self::Continuous | Self::Tracking)
     }
 }
 
@@ -502,6 +515,7 @@ struct DispatchCtx<'a> {
     roi_obs: &'a crate::plant::RoiOpticalObs,
     coadd_frames: u8,
     dt_ms: f64,
+    sub_ts_ms: f64,
 }
 
 struct HillClimbObs {
@@ -510,6 +524,77 @@ struct HillClimbObs {
     canonical_seating: bool,
     continuous: bool,
     dt_ms: f64,
+    sub_ts_ms: f64,
+}
+
+/// Strictly post-hoc live tracking retention & recovery audit accumulator.
+///
+/// Computed exclusively AFTER all causal vision, fusion, servo, and actuator outputs finish for
+/// each tick — ZERO fields of [`TrackingAudit`] are ever read by any controller or tracker!
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrackingAudit {
+    pub visible_frames: u32,
+    pub held_frames: u32,
+    pub sharp_frames: u32,
+    pub drops: u32,
+    pub swaps: u32,
+    pub relock_count: u32,
+    pub last_re_id_ms: Option<f64>,
+    pub last_re_settle_ms: Option<f64>,
+    relock_sum_ms: f64,
+    pub live_err_cm: Option<f64>,
+    err_sq_sum_m2: f64,
+    err_samples: u32,
+    settled_err_sq_sum_m2: f64,
+    settled_err_samples: u32,
+    /// `0=acquiring, 1=held+sharp, 2=held+soft, 3=coasting_occluded, 4=dropped, 5=swapped`.
+    pub live_frame_state: u8,
+    ever_held: bool,
+    ever_settled: bool,
+    prev_occluded: bool,
+    in_drop: bool,
+    off_streak: u8,
+    on_streak: u8,
+    in_swap: bool,
+    swap_streak: u8,
+    clear_swap_streak: u8,
+    recovery_start_ms: Option<f64>,
+    pending_re_id_ms: Option<f64>,
+}
+
+impl TrackingAudit {
+    pub fn held_pct(&self) -> Option<f64> {
+        (self.visible_frames > 0).then(|| {
+            (100.0 * f64::from(self.held_frames) / f64::from(self.visible_frames)).clamp(0.0, 100.0)
+        })
+    }
+
+    pub fn sharp_pct(&self) -> Option<f64> {
+        (self.visible_frames > 0).then(|| {
+            (100.0 * f64::from(self.sharp_frames) / f64::from(self.visible_frames))
+                .clamp(0.0, 100.0)
+        })
+    }
+
+    pub fn mean_relock_ms(&self) -> Option<f64> {
+        (self.relock_count > 0).then(|| self.relock_sum_ms / f64::from(self.relock_count))
+    }
+
+    pub fn rms_err_cm(&self) -> Option<f64> {
+        if self.settled_err_samples > 0 {
+            Some(
+                ((self.settled_err_sq_sum_m2 / f64::from(self.settled_err_samples)).sqrt() * 100.0)
+                    .clamp(0.0, 2_500.0),
+            )
+        } else if self.err_samples > 0 {
+            Some(
+                ((self.err_sq_sum_m2 / f64::from(self.err_samples)).sqrt() * 100.0)
+                    .clamp(0.0, 2_500.0),
+            )
+        } else {
+            None
+        }
+    }
 }
 
 /// Complete per-system instance telemetry + physical plant state.
@@ -519,6 +604,7 @@ pub struct AfSystemInstance {
     pub shift: SensorShiftStage,
     wake_gate: WakeRestGate,
     tracker: SubjectTracker,
+    tracker_fast_mode: bool,
     fuser: CooperativeOpticalFuser,
     servo: ContinuousAfServo,
     snap_resolver: FullPressSnapResolver,
@@ -527,7 +613,21 @@ pub struct AfSystemInstance {
     // Causal episode state:
     pub badge: LockBadge,
     pub terminal_status: Option<AfStatus>,
+    /// Causal time from shared `t = 0` acquisition start to first valid target identification (`ms`).
+    pub id_ms: Option<f64>,
+    /// Physical time from shared `t = 0` acquisition start to settled optical focus plane (`ms`).
+    pub settle_ms: Option<f64>,
+    /// Alias kept synchronized with [`Self::settle_ms`] (physical focus settle time in `ms`).
     pub lock_time_ms: Option<f64>,
+    pending_settle: bool,
+    frame_arrival_ms: f64,
+    pub(crate) stage2_id_cpu_ms: f64,
+    last_settle_sub_ms: f64,
+    /// Strictly causal unmasked contrast-zone center for systems without subject tracking in Tracking mode.
+    stock_zone_center: [f64; 2],
+    stock_zone_initialized: bool,
+    /// Strictly post-hoc tracking retention & recovery audit (never read by causal control!).
+    pub audit: TrackingAudit,
     s1_start_ms: f64,
     s1_was_active: bool,
     pub active_roi: [f64; 4],
@@ -665,6 +765,7 @@ impl AfSystemInstance {
             shift,
             wake_gate,
             tracker,
+            tracker_fast_mode: false,
             fuser,
             servo,
             snap_resolver,
@@ -672,7 +773,16 @@ impl AfSystemInstance {
             bayes_ctrl,
             badge: LockBadge::Standby,
             terminal_status: None,
+            id_ms: None,
+            settle_ms: None,
             lock_time_ms: None,
+            pending_settle: false,
+            frame_arrival_ms: 0.0,
+            stage2_id_cpu_ms: 0.0,
+            last_settle_sub_ms: 0.0,
+            stock_zone_center: [0.50, 0.40],
+            stock_zone_initialized: false,
+            audit: TrackingAudit::default(),
             s1_start_ms: 0.0,
             s1_was_active: false,
             active_roi: [0.36, 0.24, 0.64, 0.56],
@@ -732,7 +842,14 @@ impl AfSystemInstance {
     pub fn restart_focus(&mut self, profile: &CameraProfile, aperture_f: f64, now_ms: f64) {
         let cur_z = self.effective_z_um();
         self.terminal_status = None;
+        self.id_ms = None;
+        self.settle_ms = None;
         self.lock_time_ms = None;
+        self.pending_settle = false;
+        self.frame_arrival_ms = 0.0;
+        self.stage2_id_cpu_ms = 0.0;
+        self.last_settle_sub_ms = 0.0;
+        self.stock_zone_initialized = false;
         self.afc_settled_once = false;
         self.badge = LockBadge::Focusing;
         self.s1_start_ms = now_ms;
@@ -772,6 +889,176 @@ impl AfSystemInstance {
         self.stock_ctrl.reset(&ctx);
         if let Some(ref mut b) = self.bayes_ctrl {
             b.reset(&ctx);
+        }
+    }
+
+    /// Resets the post-hoc live Tracking HUD session counters (e.g. on a fresh user tap or Auto).
+    pub fn reset_tracking_audit(&mut self) {
+        self.audit = TrackingAudit::default();
+        self.stock_zone_initialized = false;
+    }
+
+    /// True once both main lens actuator and axial sensor-shift stage have physically arrived.
+    #[inline]
+    pub fn is_optically_arrived(&self) -> bool {
+        !self.lens.is_in_transit() && !self.shift.is_axial_in_transit()
+    }
+
+    /// True when the system holds a genuine causal target identification (`Eye`/`Face`/`Head`/
+    /// `Person` or classified `LandmarkTap`/`SpotTap` with a non-empty valid subject mask).
+    #[inline]
+    pub fn has_valid_causal_target_id(&self) -> bool {
+        if !(self.cfg.tracking_enabled || self.cfg.oracle_mask) {
+            return false;
+        }
+        if !matches!(self.track_state, TrackState::Locked | TrackState::Reframed) {
+            return false;
+        }
+        if !(1..=6).contains(&self.target_kind_code) {
+            return false;
+        }
+        let active_cells = self
+            .last_mask
+            .subject_weight
+            .iter()
+            .zip(self.last_mask.obstacle_ignore.iter())
+            .filter(|(&s, &o)| s >= 80 && s >= o)
+            .count();
+        active_cells >= 4
+    }
+
+    fn latch_settle_at(&mut self, raw_ms: f64) {
+        if self.settle_ms.is_some() || !raw_ms.is_finite() {
+            return;
+        }
+        // Physical focus settle can never precede causal target identification (`0 < id_ms <= settle_ms`).
+        let floor = self.id_ms.map_or(0.5, |tid| tid.max(0.2));
+        let t = raw_ms.max(floor);
+        self.settle_ms = Some(t);
+        self.lock_time_ms = Some(t);
+        self.pending_settle = false;
+    }
+
+    /// Latches `settle_ms` immediately if both lens & sensor-shift have physically arrived at the
+    /// settled plane, or arms `pending_settle` to latch on the exact tick physical transit finishes.
+    fn request_settle(&mut self, sub_ts_ms: f64, sub_dt_ms: f64, instant_snap: bool) {
+        if self.settle_ms.is_some() {
+            return;
+        }
+        if !self.is_optically_arrived() {
+            self.pending_settle = true;
+            return;
+        }
+        let elapsed = (sub_ts_ms - self.s1_start_ms).max(0.0);
+        let stage34_ms = (f64::from(self.xray.frame_cpu_ms) - self.stage2_id_cpu_ms).max(0.18);
+        let coil_ms = self.shift.last_axial_move_ms.max(0.0);
+        let motor_ms = self.lens.last_step_drive_ms.max(0.0);
+        let within_sub = if instant_snap {
+            // Zero-search full-press snap with no lens slew: arrival + compute + axial coil snap.
+            (self.frame_arrival_ms + self.stage2_id_cpu_ms + stage34_ms + coil_ms)
+                .max(motor_ms)
+                .clamp(0.8, sub_dt_ms)
+        } else {
+            // Closed-loop AF confirmation integrates the optical sub-frame while bounding below
+            // by causal arrival + compute + full axial voice-coil / lens motor drive within it.
+            sub_dt_ms
+                .max(self.frame_arrival_ms + self.stage2_id_cpu_ms + stage34_ms + coil_ms)
+                .max(motor_ms)
+        };
+        self.last_settle_sub_ms = within_sub;
+        let min_after_id = self.id_ms.map_or(0.5, |tid| tid + stage34_ms + coil_ms);
+        self.latch_settle_at((elapsed + within_sub).max(min_after_id));
+    }
+
+    /// Checks whether an armed in-flight `pending_settle` move completed during the preceding
+    /// actuator advance starting at `sub_start_ms`, latching exact physical transit completion.
+    fn poll_pending_settle(&mut self, sub_start_ms: f64) {
+        if !self.pending_settle || self.settle_ms.is_some() {
+            return;
+        }
+        if self.is_optically_arrived() {
+            let elapsed = (sub_start_ms - self.s1_start_ms).max(0.0);
+            let arrival_in_sub = self
+                .lens
+                .last_step_drive_ms
+                .max(self.shift.last_axial_move_ms)
+                .max(0.2);
+            self.last_settle_sub_ms = arrival_in_sub;
+            self.latch_settle_at(elapsed + arrival_in_sub);
+            if let Some(st) = self.terminal_status {
+                self.badge = status_to_badge(st);
+            }
+        }
+    }
+
+    fn ensure_tracker_mode(&mut self, profile: &CameraProfile, tracking_mode: bool) {
+        if self.tracker_fast_mode == tracking_mode {
+            return;
+        }
+        self.tracker_fast_mode = tracking_mode;
+        let mut cfg = TrackerConfig::default();
+        if tracking_mode {
+            // Dedicated Tracking mode: 30 Hz causal candidate association + 60 Hz Kalman/gyro
+            // prediction, 950 ms solid-pillar occlusion coasting, and stricter crowd re-ID gates
+            // (all extra compute cycles billed honestly via `out.cost`!).
+            cfg.detect_interval_us = 33_333;
+            cfg.event_gated_skip = false;
+            cfg.max_coast_ms = 950;
+            cfg.occlusion_sim_thr_q15 = 14_500;
+            cfg.reacquire_sim_thr_q15 = 18_000;
+        }
+        if let Ok(c) = cfg.with_compute_envelope(profile.compute()) {
+            cfg = c;
+        }
+        if let Ok(t) = SubjectTracker::new(cfg) {
+            self.tracker = t;
+            self.applied_tap = None;
+            self.applied_tap_seq = 0;
+        }
+    }
+
+    /// 100% causal unmasked contrast-zone follower for stock cameras (`!tracking_enabled`) in
+    /// `Tracking` mode (and `Continuous` on dynamic scenes): zero `scene.*` ground-truth reads,
+    /// zero semantic face/eye detector, zero appearance re-ID, and zero obstacle mask.
+    fn step_causal_stock_zone(&mut self, scene: &SceneFrame, lv_rgb: &[u8; LV_RGB_BYTES]) {
+        let tap_changed =
+            self.applied_tap_seq != scene.tap_seq || self.applied_tap != scene.user_tap;
+        if tap_changed {
+            self.applied_tap_seq = scene.tap_seq;
+            self.applied_tap = scene.user_tap;
+            self.stock_zone_center = scene.user_tap.unwrap_or([0.50, 0.40]);
+            self.stock_zone_initialized = true;
+        } else if !self.stock_zone_initialized {
+            self.stock_zone_center = scene.user_tap.unwrap_or([0.50, 0.40]);
+            self.stock_zone_initialized = true;
+        }
+        // Sample 5×5 neighborhood high-frequency contrast on raw `128×96` RGB (pure edge energy:
+        // naturally follows a lone walker slowly, lags fast sprints, and grabs high-contrast
+        // foreground pillars, fences, crossing passersby, and bright cafe lights).
+        let [cx, cy] = self.stock_zone_center;
+        let mut best_xy = [cx, cy];
+        let mut best_score = -1.0_f64;
+        for dy_i in -2..=2_i32 {
+            for dx_i in -2..=2_i32 {
+                let px = (cx + f64::from(dx_i) * 0.028).clamp(0.12, 0.88);
+                let py = (cy + f64::from(dy_i) * 0.022).clamp(0.14, 0.86);
+                let edge = sample_rgb_patch_contrast(lv_rgb, px, py, 0.075, 0.09);
+                // Mild center-stay inertia unless a stronger local edge sits nearby.
+                let dist_pen = 0.035 * f64::from(dx_i * dx_i + dy_i * dy_i).sqrt();
+                let score = edge - dist_pen;
+                if score > best_score {
+                    best_score = score;
+                    best_xy = [px, py];
+                }
+            }
+        }
+        if best_score > 0.08 {
+            let step_x = (best_xy[0] - cx).clamp(-0.0085, 0.0085);
+            let step_y = (best_xy[1] - cy).clamp(-0.007, 0.007);
+            self.stock_zone_center = [
+                (cx + step_x).clamp(0.12, 0.88),
+                (cy + step_y).clamp(0.14, 0.86),
+            ];
         }
     }
 
@@ -843,6 +1130,7 @@ impl AfSystemInstance {
             matches!(inp.shooting_mode, ShootingMode::SingleShot) && self.terminal_status.is_some();
         if !already_done {
             self.xray.frame_cpu_ms = 0.0;
+            self.stage2_id_cpu_ms = 0.0;
         }
         let is_fast_cdaf = matches!(profile.body.phase_detect, PhaseDetectSpec::None)
             && profile.body.sensor.max_contrast_rate_hz >= 200.0
@@ -861,8 +1149,35 @@ impl AfSystemInstance {
         };
         let sub_dt_ms = dt_ms / (sub_n as f64);
 
+        // Causal sensor binned-AF arrival latency (`ms`) from readout rate & light-limited exposure.
+        if !already_done {
+            let max_lv_fps = if matches!(profile.body.phase_detect, PhaseDetectSpec::None) {
+                profile.body.sensor.max_contrast_rate_hz.clamp(60.0, 240.0)
+            } else {
+                profile.body.sensor.live_view_rate_hz.clamp(60.0, 120.0)
+            };
+            let min_frame_ms = 1_000.0 / max_lv_fps;
+            let ev_eff = scene.ev - 2.0 * (inp.aperture_f.max(0.7) / 2.8).log2();
+            let exp_est_ms = if matches!(profile.body.phase_detect, PhaseDetectSpec::None) {
+                (16.6 * 2.0_f64.powf(((4.0 - scene.ev) * 0.45).clamp(-3.0, 3.0))).clamp(1.0, 133.0)
+            } else {
+                AfFrameRateTier::from_ev(ev_eff)
+                    .frame_dt_ms()
+                    .clamp(min_frame_ms, 133.0)
+            };
+            let base_slice = (min_frame_ms * 0.25).max(0.8);
+            let dim_extra = if exp_est_ms > min_frame_ms * 1.15 {
+                0.28 * (exp_est_ms - min_frame_ms)
+            } else {
+                0.0
+            };
+            self.frame_arrival_ms = (base_slice + dim_extra).clamp(0.8, dt_ms * 0.82);
+        }
+
         let prev_opt_z = self.lens.true_lens_z_um() + self.shift.z_um;
         self.lens.advance(profile, sub_dt_ms);
+        self.shift.advance_pending_axial(sub_dt_ms);
+        self.poll_pending_settle(scene.timestamp_ms);
 
         // Synchronize WakeRestGate mode with user battery selector.
         let desired_idle = inp.battery_mode.to_idle_power_mode();
@@ -876,6 +1191,10 @@ impl AfSystemInstance {
         if af_active && !self.s1_was_active {
             self.s1_was_active = true;
             self.s1_start_ms = scene.timestamp_ms;
+            self.id_ms = None;
+            self.settle_ms = None;
+            self.lock_time_ms = None;
+            self.pending_settle = false;
             self.recorded_first_move = false;
             self.wrong_way_first_step = false;
             let eval_d = scene.eval_target().1.distance_m;
@@ -947,12 +1266,23 @@ impl AfSystemInstance {
         // --- Stage 2: Subject / Eye / Obstacle Mask & Sticky ID Tracker (causal 128×96 RGB) ---
         let mut tracker_out: Option<TrackerOutput> = None;
         if self.cfg.tracking_enabled {
+            self.ensure_tracker_mode(profile, matches!(inp.shooting_mode, ShootingMode::Tracking));
+            let cpu_before = f64::from(self.xray.frame_cpu_ms);
             if let Some(out) = self.run_stage2_tracker(&mut inp, dt_ms) {
                 tracker_out = Some(out);
             }
+            self.stage2_id_cpu_ms = (f64::from(self.xray.frame_cpu_ms) - cpu_before).max(0.05);
         } else {
-            // Unmasked systems use user tap box or fixed scene focus area (no eye/obstacle mask).
-            let center = scene.user_tap.unwrap_or(scene.subject_xy);
+            // Unmasked systems have no semantic eye/face detector, appearance re-ID, or obstacle
+            // mask: in Tracking mode run a 100% causal unmasked local contrast-zone follower (`0`
+            // ground-truth reads, `0` scene-kind switches!); otherwise use the photographer's
+            // placed focus box or touch coordinate.
+            let center = if matches!(inp.shooting_mode, ShootingMode::Tracking) {
+                self.step_causal_stock_zone(scene, inp.lv_rgb);
+                self.stock_zone_center
+            } else {
+                scene.user_tap.unwrap_or(scene.subject_xy)
+            };
             self.active_roi = roi_around(center[0], center[1], 0.24, 0.28);
             self.track_box = self.active_roi;
             self.person_box = None;
@@ -975,15 +1305,43 @@ impl AfSystemInstance {
 
         // Diagnostic-only Perfect-Mask Ceiling (explicitly flagged, still uses noisy optics only).
         if self.cfg.oracle_mask {
-            self.active_roi = pad_box(scene.target_box(), 0.035);
-            self.track_box = scene.target_box();
+            let at = scene.audit_target();
+            self.active_roi = pad_box(at.face_box, 0.035);
+            self.track_box = at.face_box;
             self.last_mask =
                 diagnostic_oracle_mask(scene, self.active_roi, self.cfg.mask_grid.side());
-            if scene.pole_occluding {
+            if at.occluded {
                 self.track_state = TrackState::CoastingOccluded;
-            } else if self.track_id == 0 {
-                self.track_id = 1;
+            } else if !at.unfocusable {
+                if self.track_id == 0 {
+                    self.track_id = 1;
+                }
                 self.track_state = TrackState::Locked;
+                if self.target_kind_code == 0 {
+                    self.target_kind_code = if at.is_person { 3 } else { 6 };
+                }
+            }
+        }
+
+        // Latch causal target-ID latency `id_ms` on the first frame after shared `t = 0` that
+        // establishes a genuine semantic or classified tap identification with valid mask.
+        // Do not latch post-hoc after a completed `FullPressSnap` (which already fired with `ID —`
+        // and its locked physical `settle_ms`).
+        let snap_already_fired = matches!(inp.shooting_mode, ShootingMode::FullPressSnap)
+            && self.terminal_status.is_some()
+            && !inp.s2_trigger;
+        if !snap_already_fired && self.id_ms.is_none() && self.has_valid_causal_target_id() {
+            let elapsed_start = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
+            let id_within = (self.frame_arrival_ms + self.stage2_id_cpu_ms).clamp(0.4, dt_ms);
+            let tid = elapsed_start + id_within;
+            self.id_ms = Some(tid);
+            // If an earlier searching-box frame had settled on the background before the subject
+            // was identified, re-arm `settle_ms` so it strictly measures physical settle ON the
+            // identified target (`0 < id_ms <= settle_ms` invariant).
+            if self.settle_ms.is_some_and(|st| st < tid) {
+                self.settle_ms = None;
+                self.lock_time_ms = None;
+                self.pending_settle = false;
             }
         }
 
@@ -1003,12 +1361,19 @@ impl AfSystemInstance {
         // Causal noisy optical observation + Stage 3+4 dispatch (supports 240 Hz sub-ticks on
         // fast contrast-only bodies without altering 60 Hz display/tracker cadence).
         for sub_i in 0..sub_n {
+            let sub_ts_ms = scene.timestamp_ms + (sub_i as f64) * sub_dt_ms;
             if sub_i > 0 {
                 self.lens.advance(profile, sub_dt_ms);
-                if matches!(inp.shooting_mode, ShootingMode::SingleShot)
-                    && self.terminal_status.is_some()
+                self.shift.advance_pending_axial(sub_dt_ms);
+                self.poll_pending_settle(sub_ts_ms);
+                if matches!(
+                    inp.shooting_mode,
+                    ShootingMode::SingleShot | ShootingMode::FullPressSnap
+                ) && self.terminal_status.is_some()
                 {
-                    break;
+                    // Keep stepping remaining 240 Hz sub-ticks so in-flight `MoveAndFinish` and
+                    // axial coil slews physically advance and latch exact sub-frame `settle_ms`.
+                    continue;
                 }
             }
             let obs_frame_idx = if sub_n > 1 {
@@ -1158,7 +1523,25 @@ impl AfSystemInstance {
             if matches!(inp.shooting_mode, ShootingMode::FullPressSnap)
                 && (inp.s2_trigger || self.terminal_status.is_none())
             {
-                self.execute_full_press_snap(profile, inp.aperture_f, scene, sub_dt_ms);
+                if inp.s2_trigger && self.terminal_status.is_some() {
+                    self.s1_start_ms = sub_ts_ms;
+                    self.settle_ms = None;
+                    self.lock_time_ms = None;
+                    self.pending_settle = false;
+                    self.id_ms = self
+                        .has_valid_causal_target_id()
+                        .then(|| (self.frame_arrival_ms + self.stage2_id_cpu_ms).clamp(0.4, dt_ms));
+                }
+                self.execute_full_press_snap(profile, inp.aperture_f, scene, sub_ts_ms, sub_dt_ms);
+                break;
+            }
+
+            if matches!(inp.shooting_mode, ShootingMode::FullPressSnap)
+                && self.terminal_status.is_some()
+                && (self.lens.is_in_transit() || scene.user_tap.is_none())
+            {
+                // Hold the resolved full-press snap target cleanly through physical motor +
+                // backlash arrival (only allowing post-snap touch-AF follow-up once arrived).
                 break;
             }
 
@@ -1179,6 +1562,7 @@ impl AfSystemInstance {
                 roi_obs: &roi_obs,
                 coadd_frames,
                 dt_ms: sub_dt_ms,
+                sub_ts_ms,
             };
             if self.cfg.stock_focus_loop {
                 self.step_stock_controller(&dctx);
@@ -1189,7 +1573,7 @@ impl AfSystemInstance {
             }
         }
 
-        // Post-hoc audit: detect if the system snapped onto the passing foreground pole.
+        // --- Strictly Post-Hoc Audit (never read by any causal controller or tracker!) ---
         if scene.obstacles.pole && scene.pole_occluding {
             let z_pole = distance_m_to_extension_um(profile, inp.aperture_f, scene.pole_distance_m);
             let z_subj =
@@ -1199,6 +1583,7 @@ impl AfSystemInstance {
                 self.occluded_pole_grab = true;
             }
         }
+        self.record_posthoc_tracking_audit(profile, inp.aperture_f, scene, dt_ms);
     }
 
     fn step_idle_preview(&mut self, inp: &StepInput<'_>, dt_ms: f64) {
@@ -1343,6 +1728,11 @@ impl AfSystemInstance {
             }
         }
 
+        let mut backend = CausalReIdBackend {
+            inner: backend,
+            active: matches!(inp.shooting_mode, ShootingMode::Tracking),
+        };
+
         // Apply new user touch-AF tap selection (or clear when user clears tap), keyed by
         // monotonic `tap_seq` so even re-tapping the exact same coordinates restarts cleanly.
         let tap_changed =
@@ -1358,7 +1748,7 @@ impl AfSystemInstance {
                 // Filter out oversized near-full-frame coarse `Person` expansions (> 42% frame
                 // area) on touch-AF so tapping foreground/sidewalk objects beside a portrait
                 // selects a tight LandmarkTap/SpotTap while taps on Eye/Face/Head/real Person
-                // boxes still bind cleanly via SemanticTap.
+                // boxes still bind cleanly via SemanticTap (preserving causal re-ID embedding!).
                 let mut raw_cands = [gr_af_vision::tracker::SubjectCandidate::EMPTY;
                     gr_af_vision::tracker::MAX_CANDIDATES];
                 let raw_n = backend
@@ -1552,8 +1942,9 @@ impl AfSystemInstance {
                 self.last_tile_proj = proj;
             }
         } else {
-            // Searching fallback: initialize soft focus box around center / tap without oracle labels.
-            let center = scene.user_tap.unwrap_or(scene.subject_xy);
+            // Searching fallback: initialize soft focus box around center / tap (100% causal,
+            // zero `scene.subject_xy` reads!).
+            let center = scene.user_tap.unwrap_or([0.50, 0.42]);
             self.active_roi = roi_around(center[0], center[1], 0.24, 0.28);
             self.track_box = self.active_roi;
             // Extract pixel-causal classical subject/obstacle mask inside the active focus box!
@@ -1627,7 +2018,8 @@ impl AfSystemInstance {
             (roi_obs.pdaf_zones.clone(), roi_obs.cdaf)
         };
 
-        if matches!(shooting_mode, ShootingMode::Continuous) {
+        let sub_ts_ms = dc.sub_ts_ms;
+        if shooting_mode.is_continuous_like() {
             // Stock continuous AF: reactive un-coasted single-frame phase or contrast hill-climb
             // (no radial-velocity shutter lead, no occlusion gating — snaps onto passing poles!).
             let best_pd = pdaf_zones
@@ -1652,12 +2044,14 @@ impl AfSystemInstance {
                     );
                 }
                 self.badge = if pd.phase_defocus_um.abs() <= crit * 1.85 {
-                    if self.lock_time_ms.is_none() {
-                        self.lock_time_ms =
-                            Some((scene.timestamp_ms - self.s1_start_ms).max(dt_ms));
+                    self.request_settle(sub_ts_ms, dt_ms, false);
+                    if self.pending_settle && self.settle_ms.is_none() {
+                        LockBadge::Focusing
+                    } else {
+                        LockBadge::Locked
                     }
-                    LockBadge::Locked
                 } else {
+                    self.pending_settle = false;
                     LockBadge::Focusing
                 };
                 self.last_confidence = pd.confidence;
@@ -1672,6 +2066,7 @@ impl AfSystemInstance {
                         canonical_seating: false,
                         continuous: true,
                         dt_ms,
+                        sub_ts_ms,
                     },
                 );
             }
@@ -1679,7 +2074,7 @@ impl AfSystemInstance {
         }
 
         // Single-shot: run real `gr_af_core::BaselineAfController` (using exact single-rate pose bijection)!
-        let elapsed = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
+        let elapsed = (sub_ts_ms - self.s1_start_ms).max(0.0);
         let obs = AfObservation {
             timestamp_ms: elapsed,
             commanded_pulse: self.lens.to_single_rate_pulse(profile),
@@ -1705,9 +2100,9 @@ impl AfSystemInstance {
         } else {
             FusionSource::MaskedContrastPeak
         };
-        self.apply_single_rate_af_command(profile, cmd, elapsed + dt_ms);
+        self.apply_single_rate_af_command(profile, cmd, sub_ts_ms, dt_ms);
         if elapsed > 1_250.0 && self.terminal_status.is_none() {
-            self.finish_single_shot(AfStatus::Failed, elapsed);
+            self.finish_single_shot(AfStatus::Failed, sub_ts_ms, dt_ms, false);
         }
     }
 
@@ -1721,8 +2116,9 @@ impl AfSystemInstance {
             dc.coadd_frames,
             dc.dt_ms,
         );
+        let sub_ts_ms = dc.sub_ts_ms;
         self.bill_cpu_us(profile, 520.0);
-        let elapsed = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
+        let elapsed = (sub_ts_ms - self.s1_start_ms).max(0.0);
         let obs = AfObservation {
             timestamp_ms: elapsed,
             commanded_pulse: self.lens.to_single_rate_pulse(profile),
@@ -1758,7 +2154,7 @@ impl AfSystemInstance {
         } else {
             FusionSource::MaskedDfd
         };
-        if matches!(shooting_mode, ShootingMode::Continuous) {
+        if shooting_mode.is_continuous_like() {
             // Re-run BayesAfController continuously without stopping on terminal Finish.
             match cmd {
                 AfCommand::MoveTo {
@@ -1796,9 +2192,16 @@ impl AfSystemInstance {
                         ),
                     };
                     self.lens.command_move(profile, vp, tp, max_pps);
-                    self.badge = status_to_badge(status);
-                    if matches!(status, AfStatus::Locked) && self.lock_time_ms.is_none() {
-                        self.lock_time_ms = Some(elapsed + dt_ms);
+                    if matches!(status, AfStatus::Locked) {
+                        self.request_settle(sub_ts_ms, dt_ms, false);
+                        self.badge = if self.pending_settle && self.settle_ms.is_none() {
+                            LockBadge::Focusing
+                        } else {
+                            LockBadge::Locked
+                        };
+                    } else {
+                        self.pending_settle = false;
+                        self.badge = status_to_badge(status);
                     }
                     let mut ctx = ControllerContext::new(profile)
                         .with_aperture(aperture_f)
@@ -1809,10 +2212,13 @@ impl AfSystemInstance {
                     }
                 }
                 AfCommand::Finish(status) => {
-                    self.badge = status_to_badge(status);
-                    if matches!(status, AfStatus::Locked) && self.lock_time_ms.is_none() {
-                        self.lock_time_ms = Some(elapsed + dt_ms);
+                    if matches!(status, AfStatus::Locked) {
+                        self.lens.freeze_at_current();
+                        self.request_settle(sub_ts_ms, dt_ms, false);
+                    } else {
+                        self.pending_settle = false;
                     }
+                    self.badge = status_to_badge(status);
                     let mut ctx = ControllerContext::new(profile)
                         .with_aperture(aperture_f)
                         .with_operating_mode(OperatingMode::Balanced);
@@ -1824,9 +2230,9 @@ impl AfSystemInstance {
                 AfCommand::Capture { frames } => self.coadd_pending = frames.clamp(1, 8),
             }
         } else {
-            self.apply_single_rate_af_command(profile, cmd, elapsed + dt_ms);
+            self.apply_single_rate_af_command(profile, cmd, sub_ts_ms, dt_ms);
             if elapsed > 1_200.0 && self.terminal_status.is_none() {
-                self.finish_single_shot(AfStatus::SnapFallback, elapsed);
+                self.finish_single_shot(AfStatus::SnapFallback, sub_ts_ms, dt_ms, false);
             }
         }
     }
@@ -1845,8 +2251,9 @@ impl AfSystemInstance {
             dc.roi_obs,
             dc.dt_ms,
         );
+        let sub_ts_ms = dc.sub_ts_ms;
         self.bill_cpu_us(profile, 640.0);
-        let elapsed = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
+        let elapsed = (sub_ts_ms - self.s1_start_ms).max(0.0);
         let est_lens_z = self.lens.estimated_open_loop_z_um(profile);
         let cur_total_z = (est_lens_z + self.shift.z_um).max(0.0);
         let crit_half = profile.lens.critical_half_dof_um(aperture_f).max(7.0);
@@ -2046,8 +2453,8 @@ impl AfSystemInstance {
             }
         }
 
-        // --- Stage 4A: Continuous AF (`ContinuousAfServo` + occlusion coasting + vernier trim) ---
-        if matches!(shooting_mode, ShootingMode::Continuous) {
+        // --- Stage 4A: Continuous & Tracking AF (`ContinuousAfServo` + occlusion coasting + vernier trim) ---
+        if shooting_mode.is_continuous_like() {
             if matches!(track_status, TrackStatus::CoastingOccluded) {
                 self.badge = LockBadge::Coasting;
             }
@@ -2142,7 +2549,7 @@ impl AfSystemInstance {
                 };
             let afc_out = self.servo.step_with_contrast(
                 &AfcFrameInput {
-                    timestamp_ms: scene.timestamp_ms,
+                    timestamp_ms: sub_ts_ms,
                     commanded_pulse: self.lens.commanded_pulse,
                     motor_dir: self.lens.motor_dir,
                     aperture_f,
@@ -2293,16 +2700,20 @@ impl AfSystemInstance {
                     self.fusion_source = FusionSource::MaskedContrastPeak;
                     self.xray.reason_code = 5;
                     self.afc_settled_once = true;
-                    if self.lock_time_ms.is_none() {
-                        self.lock_time_ms = Some(elapsed + dt_ms);
-                    }
-                    self.badge = LockBadge::Locked;
+                    self.request_settle(sub_ts_ms, dt_ms, false);
+                    self.badge = if self.pending_settle && self.settle_ms.is_none() {
+                        LockBadge::Focusing
+                    } else {
+                        LockBadge::Locked
+                    };
                 } else if (in_hold || matches!(afc_out.state, gr_af_core::AfcState::Uninitialized))
                     && low_contrast
                     && elapsed >= 100.0
                 {
+                    self.pending_settle = false;
                     self.badge = LockBadge::Failed;
                 } else if !matches!(self.badge, LockBadge::Locked) {
+                    self.pending_settle = false;
                     self.badge = LockBadge::Focusing;
                 }
                 return;
@@ -2322,17 +2733,20 @@ impl AfSystemInstance {
 
             self.last_confidence = afc_out.in_dof_confidence.clamp(0.0, 1.0);
             let verified_optical = optical.is_some() && (has_phase_like_support || !low_contrast);
+            let post_cmd_eff_z = self.lens.estimated_open_loop_z_um(profile) + self.shift.z_um;
             let close_enough = verified_optical
                 && (afc_out.is_in_focus
-                    || (afc_out.predicted_shutter_z_um - (est_lens_z + self.shift.z_um)).abs()
-                        <= std_half * 1.05);
+                    || (afc_out.predicted_shutter_z_um - post_cmd_eff_z).abs() <= std_half * 1.05);
             self.badge = if close_enough {
                 self.afc_settled_once = true;
-                if self.lock_time_ms.is_none() {
-                    self.lock_time_ms = Some((elapsed + dt_ms).max(dt_ms));
+                self.request_settle(sub_ts_ms, dt_ms, false);
+                if self.pending_settle && self.settle_ms.is_none() {
+                    LockBadge::Focusing
+                } else {
+                    LockBadge::Locked
                 }
-                LockBadge::Locked
             } else {
+                self.pending_settle = false;
                 LockBadge::Focusing
             };
             return;
@@ -2351,7 +2765,7 @@ impl AfSystemInstance {
                 profile.body.default_snap_distance_m(),
             );
             self.drive_canonical(profile, snap_z, profile.actuator().max_velocity_sps);
-            self.finish_single_shot(AfStatus::SnapFallback, elapsed + dt_ms);
+            self.finish_single_shot(AfStatus::SnapFallback, sub_ts_ms, dt_ms, false);
             return;
         }
 
@@ -2421,7 +2835,7 @@ impl AfSystemInstance {
                         self.shift.apply_vernier_trim(fine_z, dt_ms);
                     }
                     self.lens.freeze_at_current();
-                    self.finish_single_shot(AfStatus::Locked, elapsed + dt_ms);
+                    self.finish_single_shot(AfStatus::Locked, sub_ts_ms, dt_ms, false);
                     return;
                 }
                 self.shift.recenter_axial(dt_ms);
@@ -2432,7 +2846,7 @@ impl AfSystemInstance {
                     || self.confirm_streak >= 2
                 {
                     self.lens.freeze_at_current();
-                    self.finish_single_shot(AfStatus::Locked, elapsed + dt_ms);
+                    self.finish_single_shot(AfStatus::Locked, sub_ts_ms, dt_ms, false);
                     return;
                 }
             } else {
@@ -2459,7 +2873,7 @@ impl AfSystemInstance {
             };
             self.drive_with_shift(profile, next_cmd_z, dt_ms, false);
             if elapsed > 1_150.0 {
-                self.finish_single_shot(AfStatus::SnapFallback, elapsed + dt_ms);
+                self.finish_single_shot(AfStatus::SnapFallback, sub_ts_ms, dt_ms, false);
             }
             return;
         }
@@ -2487,7 +2901,7 @@ impl AfSystemInstance {
                         self.shift.recenter_axial(dt_ms);
                     }
                     self.lens.freeze_at_current();
-                    self.finish_single_shot(AfStatus::Locked, elapsed + dt_ms);
+                    self.finish_single_shot(AfStatus::Locked, sub_ts_ms, dt_ms, false);
                     return;
                 }
                 // Check residual from current combined focus plane `est_lens_z + shift.z_um`!
@@ -2568,7 +2982,7 @@ impl AfSystemInstance {
                     self.fusion_source = FusionSource::MaskedContrastPeak;
                     self.drive_canonical(profile, next_z, profile.actuator().scan_velocity_sps);
                     if elapsed > 1_150.0 {
-                        self.finish_single_shot(AfStatus::SnapFallback, elapsed + dt_ms);
+                        self.finish_single_shot(AfStatus::SnapFallback, sub_ts_ms, dt_ms, false);
                     }
                     return;
                 }
@@ -2583,6 +2997,7 @@ impl AfSystemInstance {
                     canonical_seating: true,
                     continuous: false,
                     dt_ms,
+                    sub_ts_ms,
                 },
             );
             return;
@@ -2598,7 +3013,7 @@ impl AfSystemInstance {
                     profile.actuator().max_velocity_sps,
                 );
             }
-            self.finish_single_shot(AfStatus::SnapFallback, elapsed + dt_ms);
+            self.finish_single_shot(AfStatus::SnapFallback, sub_ts_ms, dt_ms, false);
         }
     }
 
@@ -2607,6 +3022,7 @@ impl AfSystemInstance {
         profile: &CameraProfile,
         aperture_f: f64,
         scene: &SceneFrame,
+        sub_ts_ms: f64,
         dt_ms: f64,
     ) {
         self.bill_cpu_us(profile, 180.0);
@@ -2615,7 +3031,7 @@ impl AfSystemInstance {
             // Stock full-press snap drives straight to fixed preset snap distance (e.g. 2.0 m).
             let snap_z = distance_m_to_extension_um(profile, aperture_f, snap_m);
             self.drive_one_leg_nominal(profile, snap_z, profile.actuator().max_velocity_sps);
-            self.finish_single_shot(AfStatus::SnapFallback, dt_ms);
+            self.finish_single_shot(AfStatus::SnapFallback, sub_ts_ms, dt_ms, true);
             return;
         }
         let tracked = self.servo.snap_estimate().or_else(|| {
@@ -2631,7 +3047,7 @@ impl AfSystemInstance {
         let res = self.snap_resolver.resolve(
             profile,
             &FullPressSnapInput {
-                timestamp_ms: scene.timestamp_ms,
+                timestamp_ms: sub_ts_ms,
                 commanded_pulse: self.lens.commanded_pulse,
                 motor_dir: self.lens.motor_dir,
                 aperture_f,
@@ -2656,9 +3072,9 @@ impl AfSystemInstance {
             if need_lens {
                 self.drive_canonical(profile, lz, profile.actuator().max_velocity_sps);
             }
-            self.finish_single_shot(res.status, res.drive_time_ms.min(dt_ms).max(2.0));
+            self.finish_single_shot(res.status, sub_ts_ms, dt_ms, true);
         } else {
-            self.apply_af_command(profile, res.command, res.drive_time_ms.max(dt_ms));
+            self.apply_af_command(profile, res.command, sub_ts_ms, dt_ms, true);
         }
     }
 
@@ -2673,7 +3089,9 @@ impl AfSystemInstance {
         let noise_floor = hc.noise_floor.max(0.35);
         let canonical_seating = hc.canonical_seating;
         let dt_ms = hc.dt_ms;
-        let elapsed = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
+        let sub_ts_ms = hc.sub_ts_ms;
+        let elapsed = (sub_ts_ms - self.s1_start_ms).max(0.0);
+        let _ = scene;
         let cur_z = self.lens.estimated_open_loop_z_um(profile);
         let max_z = profile.lens.normal_stroke_um().max(400.0);
         let crit = profile.lens.critical_half_dof_um(aperture_f).max(10.0);
@@ -2686,6 +3104,7 @@ impl AfSystemInstance {
                 self.badge = LockBadge::Locked;
                 self.xray.afc_state_code = 3;
                 self.fusion_source = FusionSource::MaskedContrastPeak;
+                self.request_settle(hc.sub_ts_ms, hc.dt_ms, false);
                 return;
             }
             self.contrast_drop_streak = self.contrast_drop_streak.saturating_add(1);
@@ -2724,7 +3143,7 @@ impl AfSystemInstance {
                 } else {
                     AfStatus::Failed
                 };
-                self.finish_single_shot(st, elapsed + dt_ms);
+                self.finish_single_shot(st, sub_ts_ms, dt_ms, false);
             }
             return;
         }
@@ -2782,14 +3201,21 @@ impl AfSystemInstance {
             self.last_confidence = (self.best_contrast_fv
                 / (self.best_contrast_fv + 2.2 * noise_floor))
                 .clamp(0.35, 0.96);
-            if self.lock_time_ms.is_none() {
-                self.lock_time_ms = Some(elapsed + dt_ms);
-            }
-            self.badge = LockBadge::Locked;
+            self.request_settle(sub_ts_ms, dt_ms, false);
             if hc.continuous {
+                self.badge = if self.pending_settle && self.settle_ms.is_none() {
+                    LockBadge::Focusing
+                } else {
+                    LockBadge::Locked
+                };
                 self.xray.afc_state_code = 3;
             } else {
                 self.terminal_status = Some(AfStatus::Locked);
+                self.badge = if self.pending_settle {
+                    LockBadge::Focusing
+                } else {
+                    LockBadge::Locked
+                };
             }
             return;
         }
@@ -2820,7 +3246,7 @@ impl AfSystemInstance {
             } else {
                 AfStatus::Failed
             };
-            self.finish_single_shot(st, elapsed + dt_ms);
+            self.finish_single_shot(st, sub_ts_ms, dt_ms, false);
         } else if hc.continuous {
             self.badge = LockBadge::Focusing;
             self.xray.afc_state_code = 1;
@@ -2892,7 +3318,8 @@ impl AfSystemInstance {
         &mut self,
         profile: &CameraProfile,
         cmd: AfCommand,
-        lock_ms: f64,
+        sub_ts_ms: f64,
+        dt_ms: f64,
     ) {
         let mapped = match cmd {
             AfCommand::MoveTo {
@@ -2943,10 +3370,17 @@ impl AfSystemInstance {
             }
             other => other,
         };
-        self.apply_af_command(profile, mapped, lock_ms);
+        self.apply_af_command(profile, mapped, sub_ts_ms, dt_ms, false);
     }
 
-    fn apply_af_command(&mut self, profile: &CameraProfile, cmd: AfCommand, lock_ms: f64) {
+    fn apply_af_command(
+        &mut self,
+        profile: &CameraProfile,
+        cmd: AfCommand,
+        sub_ts_ms: f64,
+        dt_ms: f64,
+        is_snap_mode: bool,
+    ) {
         let act = profile.actuator();
         match cmd {
             AfCommand::MoveTo {
@@ -2983,7 +3417,7 @@ impl AfSystemInstance {
                 if matches!(status, AfStatus::Locked) {
                     self.lens.freeze_at_current();
                 }
-                self.finish_single_shot(status, lock_ms);
+                self.finish_single_shot(status, sub_ts_ms, dt_ms, is_snap_mode);
             }
             AfCommand::MoveAndFinish {
                 via_pulse,
@@ -2997,18 +3431,284 @@ impl AfSystemInstance {
                     act.clamp_pos(target_pulse),
                     act.clamp_velocity_sps(max_pps),
                 );
-                self.finish_single_shot(status, lock_ms);
+                self.finish_single_shot(status, sub_ts_ms, dt_ms, is_snap_mode);
             }
         }
     }
 
-    fn finish_single_shot(&mut self, status: AfStatus, lock_ms: f64) {
+    fn finish_single_shot(
+        &mut self,
+        status: AfStatus,
+        sub_ts_ms: f64,
+        sub_dt_ms: f64,
+        is_snap_mode: bool,
+    ) {
         self.terminal_status = Some(status);
-        self.shift.freeze_post_lock();
-        if self.lock_time_ms.is_none() {
-            self.lock_time_ms = Some(lock_ms.max(2.0));
+        // Latch/arm physical `settle_ms` BEFORE `freeze_post_lock` zeroes `last_axial_move_ms` so
+        // real voice-coil slew time (`coil_ms > 0`) and any pending axial arrival are included in
+        // `settle_ms`. Refusals (`Failed` or non-Snap `SnapFallback`) honestly report `None` (`—`).
+        self.shift.cancel_dither();
+        let settles = matches!(status, AfStatus::Locked)
+            || (is_snap_mode && matches!(status, AfStatus::SnapFallback));
+        if settles {
+            self.request_settle(sub_ts_ms, sub_dt_ms, is_snap_mode);
+            self.badge = if self.pending_settle && self.settle_ms.is_none() {
+                LockBadge::Focusing
+            } else {
+                status_to_badge(status)
+            };
+        } else {
+            self.pending_settle = false;
+            self.badge = status_to_badge(status);
         }
-        self.badge = status_to_badge(status);
+        self.shift.freeze_post_lock();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_pending_move_for_test(&mut self, profile: &CameraProfile, delta_pulses: i32) {
+        let act = &profile.lens.actuator;
+        let tgt = act.clamp_pos(self.lens.commanded_pulse + delta_pulses);
+        self.s1_was_active = true;
+        self.s1_start_ms = 0.0;
+        self.lens
+            .command_move(profile, None, tgt, act.max_velocity_sps);
+        self.finish_single_shot(gr_af_core::AfStatus::Locked, 0.0, 1_000.0 / 240.0, false);
+    }
+
+    /// Updates strictly post-hoc live Tracking HUD metrics (`Held %`, `Sharp %`, `Drops`, `Swaps`,
+    /// `Re-lock ms` [`re_id_ms` / `re_settle_ms`], and `Err cm`) AFTER all causal control is done.
+    /// Zero fields of `self.audit` are ever read by any controller, fuser, servo, or tracker!
+    fn record_posthoc_tracking_audit(
+        &mut self,
+        profile: &CameraProfile,
+        aperture_f: f64,
+        scene: &SceneFrame,
+        dt_ms: f64,
+    ) {
+        let at = scene.audit_target();
+        if at.unfocusable {
+            self.audit.live_err_cm = None;
+            self.audit.live_frame_state = 0;
+            return;
+        }
+
+        let focus_m = self.focused_distance_m(profile, aperture_f);
+        let err_m = (focus_m - at.distance_m).abs().clamp(0.0, 25.0);
+        self.audit.live_err_cm = Some(err_m * 100.0);
+
+        let std_coc = standard_coc_um(profile);
+        let fl_coc = false_lock_coc_um(profile);
+        let (coc_um, _) = self.plane_blur_and_sharpness(profile, aperture_f, at.distance_m);
+        let in_dof = coc_um <= std_coc;
+
+        // Spatial target-box alignment against the true active target.
+        let tb = self.track_box;
+        let tcx = 0.5 * (tb[0] + tb[2]);
+        let tcy = 0.5 * (tb[1] + tb[3]);
+        let box_on_target = if matches!(self.track_state, TrackState::Lost)
+            || matches!(self.badge, LockBadge::Failed)
+        {
+            false
+        } else if at.is_person {
+            // Identical arm-agnostic geometric predicate for both System A and System B: focus box
+            // center falls on the subject's head/face, or a compact box tightly frames the face.
+            let pad_face = pad_box(at.face_box, 0.032);
+            let tb_area = ((tb[2] - tb[0]).max(0.01)) * ((tb[3] - tb[1]).max(0.01));
+            let center_on_face = tcx >= pad_face[0]
+                && tcx <= pad_face[2]
+                && tcy >= pad_face[1]
+                && tcy <= pad_face[3];
+            let tight_face_frame = tb_area <= 0.10
+                && box_overlap_frac(at.face_box, tb) >= 0.50
+                && box_overlap_frac(tb, pad_face) >= 0.52;
+            center_on_face || tight_face_frame
+        } else {
+            (tcx - at.target_xy[0]).hypot(tcy - at.target_xy[1]) <= 0.11
+        };
+
+        // Wrong-subject (crossing person) or foreground-obstacle identity/focus swap detection.
+        let swapped_to_other_person = at.other_person.is_some_and(|(ofb, otb, od_m)| {
+            let ocx = 0.5 * (ofb[0] + ofb[2]);
+            let ocy = 0.5 * (ofb[1] + ofb[3]);
+            let fcx = 0.5 * (at.face_box[0] + at.face_box[2]);
+            let fcy = 0.5 * (at.face_box[1] + at.face_box[3]);
+            let sep = (ocx - fcx).hypot(ocy - fcy);
+            let d_other = (tcx - ocx).hypot(tcy - ocy);
+            let d_self = (tcx - fcx).hypot(tcy - fcy);
+            let box_hijacked = sep > 0.08
+                && d_other + 0.035 < d_self
+                && (box_overlap_frac(ofb, tb) >= 0.25
+                    || (tcx >= otb[0] && tcx <= otb[2] && tcy >= ofb[1] && tcy <= otb[3]));
+            let (other_coc, _) = self.plane_blur_and_sharpness(profile, aperture_f, od_m);
+            let depth_hijacked = (od_m - at.distance_m).abs() > 0.40
+                && coc_um > fl_coc
+                && other_coc <= std_coc * 0.92
+                && !matches!(self.badge, LockBadge::Coasting);
+            box_hijacked || depth_hijacked
+        });
+
+        let mut swapped_to_obstacle = false;
+        if coc_um > fl_coc && !matches!(self.badge, LockBadge::Coasting) {
+            let mut check_obs = |enabled: bool, obs_d: f64, overlaps_roi: bool| {
+                if enabled && overlaps_roi && (at.distance_m - obs_d) > 0.35 {
+                    let (oc, _) = self.plane_blur_and_sharpness(profile, aperture_f, obs_d);
+                    if oc <= std_coc * 0.95
+                        && (focus_m - obs_d).abs() < (focus_m - at.distance_m).abs() * 0.55
+                    {
+                        swapped_to_obstacle = true;
+                    }
+                }
+            };
+            let pole_in_roi = self.active_roi[2] >= scene.pole_x - scene.pole_half_w
+                && self.active_roi[0] <= scene.pole_x + scene.pole_half_w;
+            check_obs(scene.obstacles.pole, scene.pole_distance_m, pole_in_roi);
+            check_obs(scene.obstacles.fence, scene.fence_distance_m, true);
+            check_obs(
+                scene.obstacles.branches,
+                scene.branch_distance_m,
+                self.active_roi[1] < 0.42,
+            );
+            check_obs(scene.obstacles.glare, scene.glare_distance_m, true);
+        }
+
+        let hijacked = swapped_to_other_person || swapped_to_obstacle;
+
+        // Debounced swap transition counter (counts distinct hijack episodes on both visible & occluded frames).
+        if self.audit.ever_held || self.settle_ms.is_some() || self.audit.visible_frames >= 4 {
+            if hijacked {
+                self.audit.clear_swap_streak = 0;
+                self.audit.swap_streak = self.audit.swap_streak.saturating_add(1);
+                if !self.audit.in_swap && self.audit.swap_streak >= 2 {
+                    self.audit.in_swap = true;
+                    self.audit.swaps = self.audit.swaps.saturating_add(1);
+                }
+            } else {
+                self.audit.swap_streak = 0;
+                if self.audit.in_swap {
+                    self.audit.clear_swap_streak = self.audit.clear_swap_streak.saturating_add(1);
+                    if self.audit.clear_swap_streak >= 3 {
+                        self.audit.in_swap = false;
+                    }
+                }
+            }
+        }
+
+        // Occluded / active whip-pan frame: do not penalize visible `Held %` for clean coasting,
+        // and arm post-occlusion `Re-ID / Re-settle` stopwatch upon emergence.
+        if at.occluded {
+            // Snapping focus onto the occluder during occlusion also triggers a target loss!
+            if swapped_to_obstacle && self.audit.ever_held && !self.audit.in_drop {
+                self.audit.in_drop = true;
+                self.audit.drops = self.audit.drops.saturating_add(1);
+            }
+            self.audit.prev_occluded = true;
+            self.audit.live_frame_state = if hijacked { 5 } else { 3 };
+            return;
+        }
+
+        let just_emerged = self.audit.prev_occluded;
+        self.audit.prev_occluded = false;
+        if just_emerged
+            && (self.audit.ever_settled || self.audit.ever_held)
+            && self.audit.recovery_start_ms.is_none()
+        {
+            self.audit.recovery_start_ms = Some(scene.timestamp_ms);
+            self.audit.pending_re_id_ms = None;
+        }
+
+        let on_target = box_on_target && !hijacked;
+        let sharp_and_held = on_target && in_dof;
+
+        self.audit.visible_frames = self.audit.visible_frames.saturating_add(1);
+        self.audit.err_sq_sum_m2 += err_m * err_m;
+        self.audit.err_samples = self.audit.err_samples.saturating_add(1);
+        if self.audit.ever_settled {
+            self.audit.settled_err_sq_sum_m2 += err_m * err_m;
+            self.audit.settled_err_samples = self.audit.settled_err_samples.saturating_add(1);
+        }
+
+        if on_target {
+            self.audit.held_frames = self.audit.held_frames.saturating_add(1);
+            self.audit.ever_held = true;
+            self.audit.off_streak = 0;
+            if self.audit.in_drop {
+                self.audit.on_streak = self.audit.on_streak.saturating_add(1);
+                if self.audit.on_streak >= 2 {
+                    self.audit.in_drop = false;
+                    self.audit.on_streak = 0;
+                }
+            }
+        } else if self.audit.ever_held {
+            self.audit.on_streak = 0;
+            self.audit.off_streak = self.audit.off_streak.saturating_add(1);
+            if !self.audit.in_drop && self.audit.off_streak >= 2 {
+                self.audit.in_drop = true;
+                self.audit.drops = self.audit.drops.saturating_add(1);
+                if self.audit.recovery_start_ms.is_none() {
+                    // Back-date by 1 frame to the exact start of the target-loss event.
+                    self.audit.recovery_start_ms = Some((scene.timestamp_ms - dt_ms).max(0.0));
+                    self.audit.pending_re_id_ms = None;
+                }
+            }
+        }
+
+        let arrived = self.is_optically_arrived();
+        if sharp_and_held {
+            self.audit.sharp_frames = self.audit.sharp_frames.saturating_add(1);
+            if arrived && self.settle_ms.is_some() {
+                self.audit.ever_settled = true;
+            }
+        }
+
+        // Complete post-occlusion / post-whip-pan / post-drop `Re-ID` & `Re-settle` stopwatch.
+        if let Some(rec_t0) = self.audit.recovery_start_ms {
+            let rec_elapsed = (scene.timestamp_ms - rec_t0).max(0.0);
+            let has_id = self.has_valid_causal_target_id();
+            if self.audit.pending_re_id_ms.is_none() && has_id && on_target {
+                let id_within = (self.frame_arrival_ms + self.stage2_id_cpu_ms).clamp(0.4, dt_ms);
+                let rid = rec_elapsed + id_within;
+                self.audit.pending_re_id_ms = Some(rid);
+                self.audit.last_re_id_ms = Some(rid);
+                // Clear prior recovery's `last_re_settle_ms` while this recovery's optical settle
+                // is still in flight so `Inspect` never transiently shows `Re-ID > Re-settle`
+                // (while the corner Tracking HUD falls back cleanly to `mean_relock_ms`).
+                self.audit.last_re_settle_ms = None;
+            }
+            let tracking_sys = self.cfg.tracking_enabled || self.cfg.oracle_mask;
+            let id_ready = !tracking_sys || has_id;
+            if sharp_and_held && arrived && id_ready {
+                let stage34_ms =
+                    (f64::from(self.xray.frame_cpu_ms) - self.stage2_id_cpu_ms).max(0.18);
+                let coil_ms = self.shift.last_axial_move_ms.max(0.0);
+                let motor_ms = self.lens.last_step_drive_ms.max(0.0);
+                let sub_done =
+                    (self.frame_arrival_ms + self.stage2_id_cpu_ms + stage34_ms + coil_ms)
+                        .max(motor_ms)
+                        .clamp(0.6, dt_ms);
+                let min_after_reid = self
+                    .audit
+                    .pending_re_id_ms
+                    .map_or(0.6, |rid| rid + stage34_ms + coil_ms);
+                let relock = (rec_elapsed + sub_done).max(min_after_reid);
+                self.audit.last_re_settle_ms = Some(relock);
+                self.audit.relock_sum_ms += relock;
+                self.audit.relock_count = self.audit.relock_count.saturating_add(1);
+                self.audit.recovery_start_ms = None;
+                self.audit.pending_re_id_ms = None;
+            }
+        }
+
+        self.audit.live_frame_state = if hijacked {
+            5
+        } else if sharp_and_held {
+            1
+        } else if on_target {
+            2
+        } else if self.audit.ever_held {
+            4
+        } else {
+            0
+        };
     }
 
     fn bill_cpu_us(&mut self, profile: &CameraProfile, ref_us_at_800mhz: f64) {
@@ -3236,4 +3936,267 @@ fn pad_box(b: [f64; 4], pad: f64) -> [f64; 4] {
     let x1 = (b[2] + pad).clamp(x0 + 0.04, 0.99);
     let y1 = (b[3] + pad).clamp(y0 + 0.04, 0.99);
     [x0, y0, x1, y1]
+}
+
+/// Fraction of `target`'s area covered by `probe` (post-hoc audit helper).
+fn box_overlap_frac(target: [f64; 4], probe: [f64; 4]) -> f64 {
+    let ix0 = target[0].max(probe[0]);
+    let iy0 = target[1].max(probe[1]);
+    let ix1 = target[2].min(probe[2]);
+    let iy1 = target[3].min(probe[3]);
+    let inter = (ix1 - ix0).max(0.0) * (iy1 - iy0).max(0.0);
+    let tarea = ((target[2] - target[0]).max(1e-4)) * ((target[3] - target[1]).max(1e-4));
+    (inter / tarea).clamp(0.0, 1.0)
+}
+
+/// Strictly causal pixel-gradient energy inside a normalized sub-patch of `128×96` RGB24 live view
+/// (used by unmasked stock zone-follower in `Tracking` mode; zero ground-truth inputs).
+fn sample_rgb_patch_contrast(
+    lv_rgb: &[u8; LV_RGB_BYTES],
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+) -> f64 {
+    let x0 = (((cx - hw).clamp(0.02, 0.95)) * (LV_WIDTH as f64)) as usize;
+    let x1 = (((cx + hw).clamp(0.04, 0.98)) * (LV_WIDTH as f64)) as usize;
+    let y0 = (((cy - hh).clamp(0.02, 0.95)) * (LV_HEIGHT as f64)) as usize;
+    let y1 = (((cy + hh).clamp(0.04, 0.98)) * (LV_HEIGHT as f64)) as usize;
+    let x1 = x1.min(LV_WIDTH - 2).max(x0 + 1);
+    let y1 = y1.min(LV_HEIGHT - 2).max(y0 + 1);
+    let luma = |px: usize, py: usize| -> i32 {
+        let i = (py * LV_WIDTH + px) * 3;
+        (77 * i32::from(lv_rgb[i]) + 150 * i32::from(lv_rgb[i + 1]) + 29 * i32::from(lv_rgb[i + 2]))
+            >> 8
+    };
+    let mut grad_sum = 0_u64;
+    let mut samples = 0_u64;
+    let mut py = y0;
+    while py < y1 {
+        let mut px = x0;
+        while px < x1 {
+            let c = luma(px, py);
+            let gx = (luma(px + 1, py) - c).unsigned_abs();
+            let gy = (luma(px, py + 1) - c).unsigned_abs();
+            grad_sum += u64::from(gx + gy);
+            samples += 1;
+            px += 2;
+        }
+        py += 2;
+    }
+    if samples == 0 {
+        0.0
+    } else {
+        (grad_sum as f64) / ((samples as f64) * 64.0)
+    }
+}
+
+/// Strictly pixel-causal [`MaskTrackBackend`] adapter wrapping [`ClassicalMaskBackend`] to attach
+/// a scale-invariant 32-D Q7 hair+face+collar+torso appearance descriptor (`embed_q7`) derived
+/// solely from `frame: &FrameView<'_>` RGB pixels (with honest `BackendWork` cycle billing and
+/// ZERO ground-truth reads) for multi-person crossover re-identification in `Tracking` mode.
+struct CausalReIdBackend<'a> {
+    inner: ClassicalMaskBackend<'a>,
+    active: bool,
+}
+
+impl CausalReIdBackend<'_> {
+    fn attach_reid(
+        &self,
+        frame: &FrameView<'_>,
+        cands: &mut [gr_af_vision::tracker::SubjectCandidate],
+        mut work: gr_af_vision::tracker::BackendWork,
+    ) -> gr_af_vision::tracker::BackendWork {
+        if !self.active {
+            return work;
+        }
+        for c in cands.iter_mut() {
+            if c.embed_q7.is_none()
+                && matches!(
+                    c.kind,
+                    TargetKind::Face | TargetKind::Head | TargetKind::Person
+                )
+            {
+                if let Some(emb) = extract_causal_person_reid_q7(frame, c.bbox, c.kind) {
+                    c.embed_q7 = Some(emb);
+                    work.cycles_est = work.cycles_est.saturating_add(6_400);
+                }
+            }
+        }
+        work
+    }
+}
+
+impl MaskTrackBackend for CausalReIdBackend<'_> {
+    fn detect_candidates(
+        &mut self,
+        frame: &FrameView<'_>,
+        search_hint: Option<RectQ16>,
+        out: &mut [gr_af_vision::tracker::SubjectCandidate; gr_af_vision::tracker::MAX_CANDIDATES],
+    ) -> Result<(usize, gr_af_vision::tracker::BackendWork), gr_af_vision::tracker::TrackerError>
+    {
+        let (n, work) = self.inner.detect_candidates(frame, search_hint, out)?;
+        let work = self.attach_reid(frame, &mut out[..n], work);
+        Ok((n, work))
+    }
+
+    fn detect_candidates_for_tap(
+        &mut self,
+        frame: &FrameView<'_>,
+        search_hint: Option<RectQ16>,
+        out: &mut [gr_af_vision::tracker::SubjectCandidate; gr_af_vision::tracker::MAX_CANDIDATES],
+    ) -> Result<(usize, gr_af_vision::tracker::BackendWork), gr_af_vision::tracker::TrackerError>
+    {
+        let (n, work) = self
+            .inner
+            .detect_candidates_for_tap(frame, search_hint, out)?;
+        let work = self.attach_reid(frame, &mut out[..n], work);
+        Ok((n, work))
+    }
+
+    fn extract_mask_and_embed(
+        &mut self,
+        frame: &FrameView<'_>,
+        roi: RectQ16,
+        kind: TargetKind,
+        prior: Option<&gr_af_vision::tracker::AppearanceTemplate>,
+        out: &mut MaskEmbedOutput,
+    ) -> Result<gr_af_vision::tracker::BackendWork, gr_af_vision::tracker::TrackerError> {
+        self.inner
+            .extract_mask_and_embed(frame, roi, kind, prior, out)
+    }
+
+    fn refine_roi(
+        &mut self,
+        frame: &FrameView<'_>,
+        predicted_roi: RectQ16,
+        template: &gr_af_vision::tracker::AppearanceTemplate,
+    ) -> Result<
+        (Option<(RectQ16, i16)>, gr_af_vision::tracker::BackendWork),
+        gr_af_vision::tracker::TrackerError,
+    > {
+        self.inner.refine_roi(frame, predicted_roi, template)
+    }
+
+    fn sram_bytes(&self) -> u32 {
+        self.inner.sram_bytes()
+    }
+}
+
+/// Computes a pure-pixel 32-D L2-normalized Q7 appearance embedding over a detected portrait's
+/// `[crown/hair, face, collar, upper-torso coat]` zones (reads ONLY `frame` pixels; zero floats
+/// beyond normalization; ignores bright neutral metallic mesh spikes).
+fn extract_causal_person_reid_q7(
+    frame: &FrameView<'_>,
+    bbox: RectQ16,
+    kind: TargetKind,
+) -> Option<[i8; gr_af_vision::tracker::EMBED_DIM]> {
+    let w = frame.width();
+    let h = frame.height();
+    if w < 16 || h < 16 || !bbox.is_valid() {
+        return None;
+    }
+    let b = rect_to_norm(bbox);
+    // Normalize anchor box to estimated head region even when `kind == Person`.
+    let (fx0, fy0, fx1, fy1) = if matches!(kind, TargetKind::Person) {
+        let bw = (b[2] - b[0]).max(0.04);
+        let bh = (b[3] - b[1]).max(0.06);
+        let cx = 0.5 * (b[0] + b[2]);
+        (cx - 0.26 * bw, b[1], cx + 0.26 * bw, b[1] + 0.42 * bh)
+    } else {
+        (b[0], b[1], b[2], b[3])
+    };
+    let fcx = 0.5 * (fx0 + fx1);
+    let fw = (fx1 - fx0).max(0.03);
+    let fh = (fy1 - fy0).max(0.04);
+
+    let sample_zone = |x_half: f64, y_rel0: f64, y_rel1: f64| -> [f64; 3] {
+        let mut sum = [0.0_f64; 3];
+        let mut wsum = 0.0_f64;
+        for iy in 0..4 {
+            let fy =
+                (fy0 + (y_rel0 + (y_rel1 - y_rel0) * ((iy as f64 + 0.5) / 4.0))).clamp(0.01, 0.989);
+            let py = ((fy * h as f64) as usize).min(h - 1);
+            for ix in 0..5 {
+                let u = ((ix as f64 + 0.5) / 5.0) * 2.0 - 1.0;
+                let fx = (fcx + u * x_half * fw).clamp(0.01, 0.989);
+                let px = ((fx * w as f64) as usize).min(w - 1);
+                let yuv = frame.sample_ycbcr_i8(px, py);
+                let y = f64::from(yuv[0]);
+                let cb = f64::from(yuv[1]);
+                let cr = f64::from(yuv[2]);
+                // Down-weight bright achromatic foreground wire/glare outliers strictly by pixel chroma.
+                let wt = if y > 62.0 && cb.abs() < 6.0 && cr.abs() < 6.0 {
+                    0.2
+                } else {
+                    1.0
+                };
+                sum[0] += wt * y;
+                sum[1] += wt * cb;
+                sum[2] += wt * cr;
+                wsum += wt;
+            }
+        }
+        if wsum > 0.1 {
+            [sum[0] / wsum, sum[1] / wsum, sum[2] / wsum]
+        } else {
+            [0.0; 3]
+        }
+    };
+
+    let hair = sample_zone(0.42, -0.10 * fh, 0.24 * fh);
+    let face = sample_zone(0.36, 0.30 * fh, 0.84 * fh);
+    let collar = sample_zone(0.44, 0.96 * fh, 1.24 * fh);
+    let chest = sample_zone(0.68, 1.26 * fh, 1.85 * fh);
+    let torso = sample_zone(0.76, 1.70 * fh, 2.40 * fh);
+
+    let mut feat = [0.0_f64; gr_af_vision::tracker::EMBED_DIM];
+    // Hair/crown brightness & contrast against face (strongly separates dark vs. light hair).
+    feat[0] = hair[0] * 1.4;
+    feat[1] = hair[1] * 1.1;
+    feat[2] = hair[2] * 1.1;
+    feat[3] = (hair[0] - face[0]) * 1.5;
+    feat[4] = (hair[0] - chest[0]) * 1.3;
+    // Face tone & chrominance.
+    feat[5] = face[0] * 0.8;
+    feat[6] = face[1] * 1.1;
+    feat[7] = face[2] * 1.1;
+    // Collar / scarf appearance & contrast.
+    feat[8] = collar[0] * 1.1;
+    feat[9] = collar[1] * 1.3;
+    feat[10] = collar[2] * 1.3;
+    feat[11] = (collar[0] - chest[0]) * 1.1;
+    // Upper-chest & mid-torso coat chrominance (strongly separates navy, emerald, ochre, burgundy).
+    feat[12] = chest[0] * 1.0;
+    feat[13] = chest[1] * 2.4;
+    feat[14] = chest[2] * 2.4;
+    feat[15] = (chest[1] - chest[2]) * 2.0;
+    feat[16] = (chest[1] + chest[2]) * 2.0;
+    feat[17] = torso[0] * 1.0;
+    feat[18] = torso[1] * 2.4;
+    feat[19] = torso[2] * 2.4;
+    feat[20] = (torso[1] - torso[2]) * 2.0;
+    feat[21] = (torso[1] + torso[2]) * 2.0;
+    // Cross-region relational invariants (stable under global lighting/exposure shifts).
+    feat[22] = (face[0] - chest[0]) * 1.2;
+    feat[23] = (chest[1] - face[1]) * 1.8;
+    feat[24] = (chest[2] - face[2]) * 1.8;
+    feat[25] = (torso[1] - hair[1]) * 1.6;
+    feat[26] = (torso[2] - hair[2]) * 1.6;
+    feat[27] = (hair[0] - torso[0]) * 1.4;
+    feat[28] = (collar[1] - chest[1]) * 1.4;
+    feat[29] = (collar[2] - chest[2]) * 1.4;
+    feat[30] = (hair[0] + collar[0] - face[0]) * 1.0;
+    feat[31] = chest[1] * 1.5 - chest[2] * 1.5 + hair[0] * 0.8;
+
+    let norm = feat.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if norm < 4.0 {
+        return None;
+    }
+    let scale = 126.0 / norm;
+    let mut out = [0i8; gr_af_vision::tracker::EMBED_DIM];
+    for (dst, &v) in out.iter_mut().zip(feat.iter()) {
+        *dst = (v * scale).round().clamp(-127.0, 127.0) as i8;
+    }
+    Some(out)
 }

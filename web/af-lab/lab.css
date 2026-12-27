@@ -260,6 +260,37 @@ input {
   filter: brightness(1.06);
 }
 
+/* 1-click Tracking mode pill with live status indicator dot */
+.track-pill {
+  flex: 0 0 auto;
+}
+
+.track-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--border);
+  transition: background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.track-pill[aria-pressed="true"] {
+  background: var(--ok-soft);
+  border-color: var(--ok);
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.track-pill[aria-pressed="true"] .track-dot {
+  background: var(--ok);
+}
+
+.chip-compact {
+  min-height: 44px;
+  padding: 0 12px;
+  font-size: var(--t-xs);
+}
+
 /* Machined two-stage camera shutter button */
 .shutter-btn {
   position: relative;
@@ -370,7 +401,151 @@ input {
   cursor: grabbing;
 }
 
-/* Overlay legend chip (docked cleanly at bottom-center of stage, never touches face or truncates) */
+/* Corner split-latency pill (ID ms · Settle ms) — single-line, >= 12 px, >= 10:1 contrast */
+.vf-pill {
+  position: absolute;
+  top: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  max-width: calc(100% - 16px);
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: rgba(18, 17, 15, 0.86);
+  color: #f7f5f0;
+  border: 1px solid rgba(247, 245, 240, 0.34);
+  font-size: var(--t-xs);
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.vf-pill-left {
+  left: 8px;
+}
+
+.vf-pill-right {
+  right: 8px;
+}
+
+.vf-frame-full .vf-pill.is-split-pair {
+  max-width: calc(50% - 10px);
+}
+
+.vf-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e6e2d8;
+}
+
+.vf-dot.dot-ok {
+  background: #3ad084;
+}
+
+.vf-dot.dot-active {
+  background: #f7f5f0;
+}
+
+.vf-dot.dot-warn {
+  background: #f5b449;
+}
+
+.vf-dot.dot-bad {
+  background: #ff6b61;
+}
+
+.vf-dot.dot-hold {
+  background: #5fd3ff;
+}
+
+.vf-dot.dot-idle {
+  background: #d8d4ca;
+}
+
+.vf-pill-text {
+  white-space: nowrap;
+}
+
+/* Live Viewfinder Tracking HUD — compact smoked-glass bottom-corner strip, >= 7.5:1 contrast */
+.vf-track-hud {
+  position: absolute;
+  bottom: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: calc(100% - 16px);
+  padding: 6px 10px;
+  border-radius: 10px;
+  background: rgba(18, 17, 15, 0.86);
+  color: #f7f5f0;
+  border: 1px solid rgba(247, 245, 240, 0.32);
+  font-size: var(--t-xs);
+  font-weight: 500;
+  line-height: 1.32;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.vf-hud-left {
+  left: 8px;
+}
+
+.vf-hud-right {
+  right: 8px;
+}
+
+.vf-frame-full .vf-track-hud.is-split-pair {
+  max-width: calc(50% - 10px);
+}
+
+.vf-hud-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.vf-hud-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.vf-hud-k {
+  color: #d6d2c8;
+  font-weight: 500;
+}
+
+.vf-hud-v {
+  color: #f7f5f0;
+  font-weight: 650;
+}
+
+.vf-hud-v.is-good {
+  color: #5ee09b;
+}
+
+.vf-hud-v.is-warn {
+  color: #f8c15c;
+}
+
+.vf-hud-v.is-bad {
+  color: #ff8e85;
+}
+
+.vf-hud-sep {
+  color: rgba(247, 245, 240, 0.42);
+}
+
+/* Overlay legend chip (docked cleanly at bottom-center; lifts below top pills when Tracking HUD is up) */
 .overlay-legend {
   position: absolute;
   left: 50%;
@@ -389,6 +564,15 @@ input {
   white-space: nowrap;
   pointer-events: none;
   z-index: 4;
+}
+
+.shell[data-track-hud="on"] .overlay-legend {
+  bottom: auto;
+  top: 46px;
+}
+
+.chart-canvas-compact {
+  height: 96px;
 }
 
 @media (max-width: 640px) {
@@ -570,6 +754,12 @@ input {
   transition: background-color 110ms ease, border-color 110ms ease;
 }
 
+.list-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
 .cam-item:hover,
 .scene-item:hover,
 .overlay-item:hover {
@@ -721,6 +911,11 @@ input[type="range"] {
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
   gap: 8px;
+}
+
+.seg-row.seg-grid-2 {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .seg-btn,
@@ -1204,8 +1399,69 @@ input[type="range"] {
   }
 
   .dock {
+    grid-template-columns: auto auto minmax(0, 1fr);
     padding: 0 8px max(4px, env(safe-area-inset-bottom));
     gap: 8px;
+  }
+
+  .track-dot {
+    display: none;
+  }
+
+  .vf-pill {
+    top: 6px;
+    height: 26px;
+    gap: 4px;
+    padding: 0 7px;
+  }
+
+  .vf-pill-left {
+    left: 6px;
+  }
+
+  .vf-pill-right {
+    right: 6px;
+  }
+
+  .vf-frame-full .vf-pill.is-split-pair {
+    max-width: calc(50% - 8px);
+  }
+
+  .vf-dot {
+    width: 6px;
+    height: 6px;
+  }
+
+  .vf-track-hud {
+    bottom: 6px;
+    padding: 5px 7px;
+    gap: 1px;
+    border-radius: 8px;
+    line-height: 1.28;
+  }
+
+  .vf-hud-left {
+    left: 6px;
+  }
+
+  .vf-hud-right {
+    right: 6px;
+  }
+
+  .vf-frame-full .vf-track-hud.is-split-pair {
+    max-width: calc(50% - 8px);
+  }
+
+  .vf-hud-row {
+    gap: 4px;
+  }
+
+  .vf-hud-item {
+    gap: 2px;
+  }
+
+  .shell[data-track-hud="on"] .overlay-legend {
+    top: 40px;
   }
 
   .pill-btn {
@@ -1216,6 +1472,11 @@ input[type="range"] {
 
   .auto-pill {
     padding: 0 9px;
+  }
+
+  .track-pill {
+    padding: 0 9px;
+    gap: 5px;
   }
 
   .shutter-btn {

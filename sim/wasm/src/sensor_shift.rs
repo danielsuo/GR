@@ -193,6 +193,10 @@ pub struct SensorShiftStage {
     pub xy_um: [f64; 2],
     /// Current axial Z back-focus shift (`µm`, positive = sensor shifted back = closer focus).
     pub z_um: f64,
+    /// Most recent commanded axial Z target (`µm`, bounded to stroke) for settle detection.
+    axial_goal_um: f64,
+    /// Physical axial voice-coil transit time (`ms`) on the most recent axial move.
+    pub last_axial_move_ms: f64,
     /// Peak absolute axial shift reached during current episode (`µm`).
     pub peak_abs_z_um: f64,
     /// Peak absolute lateral shift reached during current episode (`µm`).
@@ -249,6 +253,8 @@ impl SensorShiftStage {
             axial_max_um,
             xy_um: [0.0, 0.0],
             z_um: 0.0,
+            axial_goal_um: 0.0,
+            last_axial_move_ms: 0.0,
             peak_abs_z_um: 0.0,
             peak_abs_xy_um: 0.0,
             quadrature_phase: 0,
@@ -270,6 +276,8 @@ impl SensorShiftStage {
     pub fn reset_episode(&mut self) {
         self.xy_um = [0.0, 0.0];
         self.z_um = 0.0;
+        self.axial_goal_um = 0.0;
+        self.last_axial_move_ms = 0.0;
         self.peak_abs_z_um = 0.0;
         self.peak_abs_xy_um = 0.0;
         self.quadrature_phase = 0;
@@ -285,6 +293,16 @@ impl SensorShiftStage {
         self.duty_violations = 0;
         self.lateral_stepped_this_tick = false;
         self.dither = DitherPairState::default();
+    }
+
+    /// True while the axial voice-coil stage is still slewing toward its commanded offset or is
+    /// mid-dither (within 1.5 µm physical settle tolerance once arrived).
+    pub fn is_axial_in_transit(&self) -> bool {
+        self.dither.phase != 0
+            || (matches!(
+                self.active_mode,
+                SensorShiftMode::AxialMicroDither | SensorShiftMode::AxialVernierTrim
+            ) && (self.axial_goal_um - self.z_um).abs() > 1.5)
     }
 
     pub const fn axial_limit_um(&self) -> f64 {
@@ -698,12 +716,30 @@ impl SensorShiftStage {
         self.move_axial_clamped(clamped, frame_dt_ms);
     }
 
+    /// Advances any unfinished axial voice-coil slew toward `axial_goal_um` at the start of a
+    /// sub-tick and clears stale `last_axial_move_ms` when no axial displacement occurs.
+    pub fn advance_pending_axial(&mut self, sub_dt_ms: f64) {
+        self.last_axial_move_ms = 0.0;
+        if self.axial_max_um > 0.0 && (self.axial_goal_um - self.z_um).abs() > 0.25 {
+            self.move_axial_clamped(self.axial_goal_um, sub_dt_ms);
+        }
+    }
+
+    /// Clears any active micro-dither phase without erasing `last_axial_move_ms` or `axial_goal_um`.
+    pub fn cancel_dither(&mut self) {
+        self.dither.phase = 0;
+    }
+
     /// Freezes the sensor-shift stage after a completed Single-Shot (AF-S) lock or during Focus
-    /// Lock (AF-L): preserves the locked vernier trim & completed per-shot energy ledger while
-    /// resetting instantaneous coil power to `0.0 mW` (never diverging power or snapping `z_um`).
+    /// Lock (AF-L): cancels any micro-dither, preserves any still-in-flight `axial_goal_um` until
+    /// physical arrival (`advance_pending_axial`), and resets instantaneous coil power to `0.0 mW`.
     pub fn freeze_post_lock(&mut self) {
         self.lateral_stepped_this_tick = false;
         self.dither.phase = 0;
+        if (self.axial_goal_um - self.z_um).abs() <= 0.25 {
+            self.axial_goal_um = self.z_um;
+        }
+        self.last_axial_move_ms = 0.0;
         self.last_power_mw = 0.0;
     }
 
@@ -779,6 +815,7 @@ impl SensorShiftStage {
         let max_slew = self.active_mode.max_axial_slew_um_per_ms();
         let max_delta = max_slew * dt;
         let bounded = requested_z_um.clamp(-self.axial_max_um, self.axial_max_um);
+        self.axial_goal_um = bounded;
         let delta = (bounded - self.z_um).clamp(-max_delta, max_delta);
         let new_z = (self.z_um + delta).clamp(-self.axial_max_um, self.axial_max_um);
         let step_abs = (new_z - self.z_um).abs();
@@ -797,6 +834,7 @@ impl SensorShiftStage {
         } else {
             0.0
         };
+        self.last_axial_move_ms = move_time_ms;
         let hold_mw = self.axial_hold_power_mw(new_z);
         // Dynamic voice-coil copper + acceleration dissipation (`~0.85 mJ` per ±20 µm dither step,
         // `~4.8 mJ` per full 160 µm vernier snap on APS-C; scales with sensor-assembly mass).

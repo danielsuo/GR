@@ -4,8 +4,8 @@
 
 const DEFAULT_SEED_LO = 20261227;
 const DEFAULT_SEED_HI = 0;
-const TELEM_GLOBAL = 48;
-const TELEM_SYS = 106;
+const TELEM_GLOBAL = 64;
+const TELEM_SYS = 122;
 const LV_W = 128;
 const LV_H = 96;
 const LV_BYTES = LV_W * LV_H * 3;
@@ -26,6 +26,7 @@ const SCENES = [
     name: "Daylight Street Portrait",
     desc: "Eye, face, café terrace, and distant street in bright sun",
     defaultLight: 12.5,
+    dynamic: false,
   },
   {
     idx: 1,
@@ -33,6 +34,7 @@ const SCENES = [
     name: "Close-Up to Street Jump",
     desc: "Starts at close range and jumps out to a street portrait",
     defaultLight: 11.5,
+    dynamic: false,
   },
   {
     idx: 2,
@@ -40,6 +42,7 @@ const SCENES = [
     name: "Outer Corner Subject",
     desc: "Face outside central phase zone; body crosses inner zone",
     defaultLight: 11.0,
+    dynamic: false,
   },
   {
     idx: 3,
@@ -47,20 +50,23 @@ const SCENES = [
     name: "Foreground Fence & Glasses",
     desc: "Portrait behind a close chain-link fence and glasses",
     defaultLight: 11.5,
+    dynamic: false,
   },
   {
     idx: 4,
-    short: "Walking & Pole",
-    name: "Walking Subject & Pole",
-    desc: "Approaching walker passes behind a close streetlamp pole",
+    short: "Approaching Walk",
+    name: "Approaching Walk & Pole",
+    desc: "Continuous lateral and depth walk behind a close streetlamp pole",
     defaultLight: 11.0,
+    dynamic: true,
   },
   {
     idx: 5,
-    short: "Pan & Reframe",
-    name: "Camera Pan & Reframe",
-    desc: "Handheld reframe followed by a sudden camera whip-pan",
+    short: "Whip-Pan & Reframe",
+    name: "Handheld Whip-Pan & Reframe",
+    desc: "Outer-corner reframe with periodic camera whip-pan and recovery",
     defaultLight: 11.5,
+    dynamic: true,
   },
   {
     idx: 6,
@@ -68,6 +74,7 @@ const SCENES = [
     name: "Dim Bar & Night Street",
     desc: "Candlelit portrait with bright bistro sign and hand tremor",
     defaultLight: -1.5,
+    dynamic: false,
   },
   {
     idx: 7,
@@ -75,8 +82,53 @@ const SCENES = [
     name: "Blinds, Stripes & Blank Wall",
     desc: "Horizontal blinds, repeating vertical slats, or smooth wall",
     defaultLight: 9.5,
+    dynamic: false,
+  },
+  {
+    idx: 8,
+    short: "Pillar & Crossover",
+    name: "Pillar & Crowd Crossover",
+    desc: "Two walkers cross at different depths plus solid stone pillar — tap either",
+    defaultLight: 10.5,
+    dynamic: true,
+    dedicatedTracking: true,
+  },
+  {
+    idx: 9,
+    short: "Sprint & Stop",
+    name: "Erratic Sprint & Stop",
+    desc: "Fast lateral zig-zag with sudden 4.2 m to 0.95 m depth sprints and stops",
+    defaultLight: 11.0,
+    dynamic: true,
+    dedicatedTracking: true,
+  },
+  {
+    idx: 10,
+    short: "Walk Behind Fence",
+    name: "Walk Behind Fence",
+    desc: "Continuous 3.4 m to 1.5 m walk behind a foreground chain-link fence",
+    defaultLight: 10.5,
+    dynamic: true,
+    dedicatedTracking: true,
+  },
+  {
+    idx: 11,
+    short: "Dim Cafe Walk",
+    name: "Dim Cafe Walk",
+    desc: "Low-light walk across warm café pendant lamps and twilight reflections",
+    defaultLight: 0.5,
+    dynamic: true,
+    dedicatedTracking: true,
   },
 ];
+
+// Grouped Scene menu ordering: Still & Obstacles (6) and Dynamic Tracking (6, flagship first).
+const SCENE_GROUPS = [
+  { heading: "Still & Obstacles", indices: [0, 1, 2, 3, 6, 7] },
+  { heading: "Dynamic Tracking", indices: [8, 9, 10, 11, 4, 5] },
+];
+
+const FLAGSHIP_TRACKING_SCENE = 8;
 
 const PRESET_SHORT = [
   "Stock",
@@ -128,7 +180,47 @@ const OVERLAY_META = {
   },
 };
 
-const MODE_NAMES = ["Single", "Continuous", "Snap"];
+const MODE_NAMES = ["Single", "Continuous", "Snap", "Tracking"];
+
+const PRIMARY_PORTRAIT_PALETTE = {
+  hair: [48, 37, 30],
+  hairBack: [44, 34, 28],
+  hairStrand: [88, 68, 54],
+  brow: [56, 42, 34],
+  skinHi: [232, 184, 150],
+  skinMid: [214, 164, 130],
+  skinLo: [178, 132, 102],
+  neckTop: [170, 128, 100],
+  neckBot: [192, 146, 116],
+  iris: [96, 68, 46],
+  nose: [168, 122, 94],
+  lip: [174, 108, 96],
+  collarDay: [148, 108, 82],
+  collarNight: [86, 76, 74],
+  coatDay: [48, 60, 78],
+  coatNight: [44, 56, 74],
+};
+
+// Exact 1:1 parity with `SECONDARY_PORTRAIT_PALETTE` in `sim/wasm/src/scene.rs`:
+// warm silver-sand hair, deeper bronze skin, cool ice scarf, tailored burgundy-crimson coat.
+const SECONDARY_PORTRAIT_PALETTE = {
+  hair: [222, 216, 202],
+  hairBack: [198, 192, 178],
+  hairStrand: [242, 238, 228],
+  brow: [76, 62, 50],
+  skinHi: [196, 144, 110],
+  skinMid: [176, 126, 94],
+  skinLo: [144, 102, 74],
+  neckTop: [138, 98, 72],
+  neckBot: [158, 114, 84],
+  iris: [64, 82, 72],
+  nose: [134, 92, 68],
+  lip: [146, 84, 78],
+  collarDay: [204, 224, 232],
+  collarNight: [154, 172, 182],
+  coatDay: [152, 34, 74],
+  coatNight: [118, 28, 60],
+};
 
 const TARGET_NAMES = [
   "Focus area",
@@ -195,6 +287,7 @@ const LAYER_NAMES = [
   "passing pole",
   "midground café",
   "foreground table",
+  "crossing walker",
 ];
 
 // ---- Application state ----
@@ -221,7 +314,7 @@ const state = {
   singleSide: "b",
   splitRatio: 0.5,
   playing: true,
-  slowMo: false,
+  motionSpeed: 1.0,
   theme: "light",
   openPopover: null,
   drawerOpen: false,
@@ -236,7 +329,7 @@ const state = {
   shutterDownMs: 0,
   spaceHeld: false,
   batchRunning: false,
-  batchAllScenes: false,
+  batchScope: 0,
   batchTotal: 100,
   batchDone: 0,
   batchSeed: DEFAULT_SEED_LO,
@@ -305,6 +398,7 @@ const dom = {
   lblExposure: $("lbl-exposure"),
   btnAuto: $("btn-auto"),
   btnShutter: $("btn-shutter"),
+  btnTracking: $("btn-tracking"),
   btnOverlay: $("btn-overlay"),
   lblOverlay: $("lbl-overlay"),
   dualGrid: $("dual-grid"),
@@ -312,6 +406,22 @@ const dom = {
   vfA: $("vf-a"),
   vfB: $("vf-b"),
   vfSplit: $("vf-split"),
+  pillDualA: $("pill-dual-a"),
+  dotDualA: $("dot-dual-a"),
+  txtDualA: $("txt-dual-a"),
+  pillDualB: $("pill-dual-b"),
+  dotDualB: $("dot-dual-b"),
+  txtDualB: $("txt-dual-b"),
+  pillSplitA: $("pill-split-a"),
+  dotSplitA: $("dot-split-a"),
+  txtSplitA: $("txt-split-a"),
+  pillSplitB: $("pill-split-b"),
+  dotSplitB: $("dot-split-b"),
+  txtSplitB: $("txt-split-b"),
+  hudDualA: $("hud-dual-a"),
+  hudDualB: $("hud-dual-b"),
+  hudSplitA: $("hud-split-a"),
+  hudSplitB: $("hud-split-b"),
   legend: $("overlay-legend"),
   flash: $("shutter-flash"),
   toast: $("status-toast"),
@@ -348,7 +458,7 @@ const dom = {
   selPresetA: $("sel-preset-a"),
   selPresetB: $("sel-preset-b"),
   btnPlay: $("btn-play"),
-  btnSlowmo: $("btn-slowmo"),
+  btnExpPause: $("btn-exp-pause"),
   btnResetAll: $("btn-reset-all"),
   selMaskGrid: $("sel-mask-grid"),
   selShiftMode: $("sel-shift-mode"),
@@ -362,6 +472,9 @@ const dom = {
   st4: $("st-4"),
   dofCanvas: $("dof-canvas"),
   timelineCanvas: $("timeline-canvas"),
+  inspectTrackBlock: $("inspect-track-block"),
+  trackHealthCanvas: $("track-health-canvas"),
+  trackHealthSummary: $("track-health-summary"),
   inspectTbody: $("inspect-tbody"),
   btnBatchRun: $("btn-batch-run"),
   btnBatchCancel: $("btn-batch-cancel"),
@@ -455,8 +568,48 @@ function fmtF(f) {
 }
 
 function fmtMs(ms) {
-  if (!Number.isFinite(ms) || ms < 0) return "—";
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return "—";
+  if (ms < 9.95) return `${ms.toFixed(1)} ms`;
   return `${Math.round(ms)} ms`;
+}
+
+function fmtMsCompact(ms, withUnit = true) {
+  if (ms === null || ms === undefined || !Number.isFinite(ms) || ms <= 0) return "—";
+  const u = withUnit ? "ms" : "";
+  if (ms < 9.95) return `${ms.toFixed(1)}${u}`;
+  if (withUnit && ms >= 1000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.round(ms)}${u}`;
+}
+
+function fmtDeltaMs(idMs, settleMs) {
+  if (
+    idMs === null ||
+    settleMs === null ||
+    !Number.isFinite(idMs) ||
+    !Number.isFinite(settleMs) ||
+    idMs <= 0 ||
+    settleMs <= 0
+  ) {
+    return "—";
+  }
+  const d = Math.max(0, settleMs - idMs);
+  if (d < 9.95) return `+${d.toFixed(1)} ms`;
+  return `+${Math.round(d)} ms`;
+}
+
+function fmtCm(cm, compact = false) {
+  if (cm === null || cm === undefined || !Number.isFinite(cm) || cm < 0) return "—";
+  const sp = compact ? "" : " ";
+  if (cm >= 200) return `${(cm / 100).toFixed(1)}${sp}m`;
+  return `${Math.round(cm)}${sp}cm`;
+}
+
+function isTrackingHudVisible() {
+  if (state.modeIdx === 3) return true;
+  if (state.modeIdx === 1 && !state.customMediaKind && Boolean(SCENES[state.sceneIdx]?.dynamic)) {
+    return true;
+  }
+  return false;
 }
 
 function fmtPct(p) {
@@ -584,14 +737,14 @@ function midgroundRect(kind, panX, panY, custom) {
   const b =
     kind === 2
       ? [0.1, 0.42, 0.38, 0.84]
-      : kind === 6
+      : kind === 6 || kind === 11
         ? [0.06, 0.44, 0.32, 0.86]
         : [0.7, 0.4, 0.97, 0.84];
   return [b[0] + px, b[1] + py, b[2] + px, b[3] + py];
 }
 
 function neonRect(kind, panX, panY, custom) {
-  if (custom || kind !== 6) return null;
+  if (custom || (kind !== 6 && kind !== 11)) return null;
   const px = panX * 0.8;
   const py = panY * 0.8;
   return [0.68 + px, 0.16 + py, 0.86 + px, 0.3 + py];
@@ -641,7 +794,7 @@ function drawBlurredPlane(targetCtx, w, h, blurPx, drawFn) {
     targetCtx.restore();
     return;
   }
-  const pad = Math.min(40, Math.ceil(r * 1.6));
+  const pad = Math.min(Math.ceil(40 * Math.max(1, scale)), Math.ceil(r * 1.6));
   const bw = Math.round(xf.vw) + pad * 2;
   const bh = Math.round(xf.vh) + pad * 2;
   ensureSize(layerBuf, bw, bh);
@@ -941,222 +1094,309 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
       });
     }
 
-    // 3. Portrait subject: (3a) wool coat/shoulders (shldBlur), (3b) sculpted head & iris (subjBlur).
-    //    Use isotropic horizontal scale on tall portrait canvases so face proportions stay natural
-    //    while eye & box centers remain 100% locked to exact engine telemetry coordinates.
-    const fx = t[20] * w;
-    const fy = t[21] * h;
-    const fw = t[22] * w;
-    const fh = t[23] * h;
-    const fcx = fx + 0.5 * fw;
-    const fcy = fy + 0.5 * fh;
+    if (kind === 11) {
+      // Exact 1:1 parity with `CAFE_BOKEH_LIGHTS` (pan * 0.80, background plane) in `scene.rs`.
+      drawBlurredPlane(ctx, w, h, bgBlur, (c) => {
+        for (const [bx, by, br] of [
+          [0.16, 0.2, 0.03],
+          [0.31, 0.16, 0.026],
+          [0.48, 0.22, 0.032],
+          [0.64, 0.17, 0.028],
+          [0.79, 0.21, 0.034],
+          [0.88, 0.3, 0.025],
+        ]) {
+          const lx = (bx + panX * 0.8) * w;
+          const ly = (by + panY * 0.8) * h;
+          const lr = Math.max(6, br * w);
+          const lg = c.createRadialGradient(lx, ly, lr * 0.12, lx, ly, lr);
+          lg.addColorStop(0, "rgba(255,214,138,0.90)");
+          lg.addColorStop(0.58, "rgba(250,196,114,0.48)");
+          lg.addColorStop(1, "rgba(250,196,114,0)");
+          c.fillStyle = lg;
+          c.beginPath();
+          c.arc(lx, ly, lr, 0, Math.PI * 2);
+          c.fill();
+        }
+      });
+    }
 
-    const tx = t[24] * w;
-    const ty = t[25] * h;
-    const tw = t[26] * w;
-    // Exact 1:1 parity with `scene.rs` `torso_box` (zero visual/depth discrepancy or stretched hem).
-    const th = t[27] * h;
-    const tcx = tx + 0.5 * tw;
-
+    // 3. Portrait subject(s): primary walker (and in Pillar & Crowd Crossover, secondary crossing
+    //    walker at exact Rust telemetry coordinates & depth), sorted back-to-front by distance!
     const subjGain = clamp(gain + 0.13 * night, 0.24, 1.1);
     const coatGain = clamp(gain * (1 - 0.3 * night), 0.11, 1.08);
     const sc = (r, g, b, k = subjGain) =>
       `rgb(${clamp(Math.round(r * k), 0, 255)},${clamp(Math.round(g * k), 0, 255)},${clamp(Math.round(b * k), 0, 255)})`;
 
-    drawBlurredPlane(ctx, w, h, shldBlur, (c) => {
-      const neckW = Math.max(fw * 0.34, fh * 0.22);
-      const neckTop = fy + fh * 0.82;
-      const neckBot = ty + th * 0.16;
-      const neckGrad = c.createLinearGradient(0, neckTop, 0, neckBot);
-      neckGrad.addColorStop(0, sc(170, 128, 100, gain));
-      neckGrad.addColorStop(1, sc(192, 146, 116, gain));
-      c.beginPath();
-      c.moveTo(fcx - neckW * 0.5, neckTop);
-      c.lineTo(fcx + neckW * 0.5, neckTop);
-      c.lineTo(tcx + neckW * 0.58, neckBot);
-      c.lineTo(tcx - neckW * 0.58, neckBot);
-      c.closePath();
-      c.fillStyle = neckGrad;
-      c.fill();
+    const drawPortraitFigure = (faceNorm, torsoNorm, headBlur, torsoBlur, pal) => {
+      const fx = faceNorm[0] * w;
+      const fy = faceNorm[1] * h;
+      const fw = faceNorm[2] * w;
+      const fh = faceNorm[3] * h;
+      const fcx = fx + 0.5 * fw;
+      const fcy = fy + 0.5 * fh;
 
-      // Tailored deep navy-charcoal wool coat with subtle warm camel scarf collar (exact parity w/ scene.rs).
-      const rc = Math.round(lerp(48, 44, night * 0.5));
-      const gc = Math.round(lerp(60, 56, night * 0.5));
-      const bc = Math.round(lerp(78, 74, night * 0.5));
-      const cg = c.createLinearGradient(tx, ty, tx + tw, ty + th);
-      cg.addColorStop(0, sc(rc + 16, gc + 16, bc + 18, coatGain));
-      cg.addColorStop(0.55, sc(rc, gc, bc, coatGain));
-      cg.addColorStop(1, sc(rc - 14, gc - 16, bc - 18, coatGain));
-      c.beginPath();
-      c.moveTo(tx, ty + th);
-      c.quadraticCurveTo(tx + tw * 0.02, ty + th * 0.12, tcx - neckW * 0.55, ty);
-      c.lineTo(tcx + neckW * 0.55, ty);
-      c.quadraticCurveTo(tx + tw * 0.98, ty + th * 0.12, tx + tw, ty + th);
-      c.closePath();
-      c.fillStyle = cg;
-      c.fill();
+      const tx = torsoNorm[0] * w;
+      const ty = torsoNorm[1] * h;
+      const tw = torsoNorm[2] * w;
+      const th = torsoNorm[3] * h;
+      const tcx = tx + 0.5 * tw;
 
-      c.save();
-      c.clip();
-      c.strokeStyle = sc(rc - 18, gc - 20, bc - 22, coatGain);
-      c.lineWidth = Math.max(1.2, w * 0.002);
-      c.beginPath();
-      c.moveTo(tcx - neckW * 0.52, ty);
-      c.lineTo(tcx, ty + th * 0.44);
-      c.lineTo(tcx + neckW * 0.52, ty);
-      c.moveTo(tcx, ty + th * 0.44);
-      c.lineTo(tcx, ty + th);
-      c.stroke();
-      c.strokeStyle = `rgba(255,245,235,${(0.065 * clamp(gain, 0.3, 1)).toFixed(3)})`;
-      c.lineWidth = 1;
-      const step = Math.max(5, Math.round(tw * 0.045));
-      for (let x = tx; x < tx + tw; x += step) {
+      drawBlurredPlane(ctx, w, h, torsoBlur, (c) => {
+        const neckW = Math.max(fw * 0.34, fh * 0.22);
+        const neckTop = fy + fh * 0.82;
+        const neckBot = ty + th * 0.16;
+        const neckGrad = c.createLinearGradient(0, neckTop, 0, neckBot);
+        neckGrad.addColorStop(0, sc(pal.neckTop[0], pal.neckTop[1], pal.neckTop[2], gain));
+        neckGrad.addColorStop(1, sc(pal.neckBot[0], pal.neckBot[1], pal.neckBot[2], gain));
         c.beginPath();
-        c.moveTo(x, ty);
-        c.lineTo(x - th * 0.12, ty + th);
-        c.stroke();
-      }
-      c.restore();
-
-      // Warm tan collar band directly under jawline (centered on head, matching scene.rs:892-893).
-      const collarCx = fx + fw * 0.5;
-      const sr = Math.round(lerp(148, 86, night * 0.5));
-      const sg = Math.round(lerp(108, 76, night * 0.5));
-      const sb = Math.round(lerp(82, 74, night * 0.5));
-      c.fillStyle = sc(sr, sg, sb, coatGain);
-      c.beginPath();
-      c.moveTo(collarCx - neckW * 0.6, ty + 1);
-      c.quadraticCurveTo(
-        collarCx,
-        ty + Math.min(th * 0.22, h * 0.036),
-        collarCx + neckW * 0.6,
-        ty + 1
-      );
-      c.lineTo(collarCx + neckW * 0.46, ty);
-      c.lineTo(collarCx - neckW * 0.46, ty);
-      c.closePath();
-      c.fill();
-    });
-
-    drawBlurredPlane(ctx, w, h, subjBlur, (c) => {
-      // Natural human head aspect ratio (~0.76 width/height) across both landscape & phone portrait.
-      const ry = fh * 0.48;
-      const rx = clamp(fw * 0.5, ry * 0.68, ry * 0.84);
-
-      c.fillStyle = sc(44, 34, 28);
-      c.beginPath();
-      c.ellipse(fcx, fcy - ry * 0.08, rx * 1.08, ry * 1.04, 0, Math.PI * 0.92, Math.PI * 2.08);
-      c.fill();
-
-      const fg = c.createRadialGradient(
-        fcx - rx * 0.24,
-        fcy - ry * 0.14,
-        rx * 0.12,
-        fcx,
-        fcy,
-        Math.max(rx, ry) * 1.12
-      );
-      fg.addColorStop(0, sc(232, 184, 150));
-      fg.addColorStop(0.62, sc(214, 164, 130));
-      fg.addColorStop(1, sc(178, 132, 102));
-      c.fillStyle = fg;
-      c.beginPath();
-      c.ellipse(fcx, fcy + ry * 0.02, rx * 0.94, ry * 0.95, 0, 0, Math.PI * 2);
-      c.fill();
-
-      // Natural crown & side hair with crisp fine strand detail.
-      c.fillStyle = sc(48, 37, 30);
-      c.beginPath();
-      c.ellipse(fcx, fcy - ry * 0.56, rx * 1.01, ry * 0.5, 0, Math.PI, Math.PI * 2);
-      c.quadraticCurveTo(fcx + rx * 0.86, fcy - ry * 0.28, fcx + rx * 0.93, fcy - ry * 0.08);
-      c.quadraticCurveTo(fcx + rx * 0.42, fcy - ry * 0.52, fcx - rx * 0.12, fcy - ry * 0.5);
-      c.quadraticCurveTo(fcx - rx * 0.62, fcy - ry * 0.48, fcx - rx * 0.94, fcy - ry * 0.1);
-      c.closePath();
-      c.fill();
-
-      c.strokeStyle = sc(88, 68, 54);
-      c.lineWidth = Math.max(1, rx * 0.024);
-      for (let k = -3; k <= 3; k++) {
-        c.beginPath();
-        c.arc(fcx + k * rx * 0.11, fcy - ry * 0.44, rx * 0.42, Math.PI * 1.15, Math.PI * 1.78);
-        c.stroke();
-      }
-
-      const eyeY = fy + fh * 0.45;
-      const eyeRx = Math.max(3.2, rx * 0.195);
-      const eyeRy = Math.max(2.1, eyeRx * 0.52);
-      const irisR = Math.max(1.9, eyeRy * 0.92);
-
-      for (const sgn of [-1, 1]) {
-        const ex = fcx + sgn * rx * 0.35;
-
-        c.strokeStyle = sc(56, 42, 34);
-        c.lineWidth = Math.max(1.6, ry * 0.044);
-        c.lineCap = "round";
-        c.beginPath();
-        c.moveTo(ex - eyeRx * 1.05, eyeY - eyeRy * 2.05);
-        c.quadraticCurveTo(ex, eyeY - eyeRy * 2.7, ex + eyeRx * 1.08, eyeY - eyeRy * 1.95);
-        c.stroke();
-
-        c.fillStyle = sc(242, 238, 234);
-        c.beginPath();
-        c.moveTo(ex - eyeRx, eyeY);
-        c.quadraticCurveTo(ex, eyeY - eyeRy * 1.32, ex + eyeRx, eyeY);
-        c.quadraticCurveTo(ex, eyeY + eyeRy * 1.12, ex - eyeRx, eyeY);
+        c.moveTo(fcx - neckW * 0.5, neckTop);
+        c.lineTo(fcx + neckW * 0.5, neckTop);
+        c.lineTo(tcx + neckW * 0.58, neckBot);
+        c.lineTo(tcx - neckW * 0.58, neckBot);
         c.closePath();
+        c.fillStyle = neckGrad;
+        c.fill();
+
+        const rc = Math.round(lerp(pal.coatDay[0], pal.coatNight[0], night * 0.5));
+        const gc = Math.round(lerp(pal.coatDay[1], pal.coatNight[1], night * 0.5));
+        const bc = Math.round(lerp(pal.coatDay[2], pal.coatNight[2], night * 0.5));
+        const cg = c.createLinearGradient(tx, ty, tx + tw, ty + th);
+        cg.addColorStop(0, sc(rc + 16, gc + 16, bc + 18, coatGain));
+        cg.addColorStop(0.55, sc(rc, gc, bc, coatGain));
+        cg.addColorStop(1, sc(rc - 14, gc - 16, bc - 18, coatGain));
+        c.beginPath();
+        c.moveTo(tx, ty + th);
+        c.quadraticCurveTo(tx + tw * 0.02, ty + th * 0.12, tcx - neckW * 0.55, ty);
+        c.lineTo(tcx + neckW * 0.55, ty);
+        c.quadraticCurveTo(tx + tw * 0.98, ty + th * 0.12, tx + tw, ty + th);
+        c.closePath();
+        c.fillStyle = cg;
         c.fill();
 
         c.save();
         c.clip();
-        c.fillStyle = sc(96, 68, 46);
+        c.strokeStyle = sc(rc - 18, gc - 20, bc - 22, coatGain);
+        c.lineWidth = Math.max(1.2, w * 0.002);
         c.beginPath();
-        c.arc(ex, eyeY, irisR, 0, Math.PI * 2);
-        c.fill();
-        c.strokeStyle = sc(38, 28, 22);
-        c.lineWidth = Math.max(0.9, irisR * 0.22);
+        c.moveTo(tcx - neckW * 0.52, ty);
+        c.lineTo(tcx, ty + th * 0.44);
+        c.lineTo(tcx + neckW * 0.52, ty);
+        c.moveTo(tcx, ty + th * 0.44);
+        c.lineTo(tcx, ty + th);
         c.stroke();
-        c.fillStyle = sc(18, 16, 16);
-        c.beginPath();
-        c.arc(ex, eyeY, irisR * 0.5, 0, Math.PI * 2);
-        c.fill();
-        c.fillStyle = sc(252, 250, 246);
-        c.beginPath();
-        c.arc(
-          ex - irisR * 0.3,
-          eyeY - irisR * 0.28,
-          Math.max(0.9, irisR * 0.24),
-          0,
-          Math.PI * 2
-        );
-        c.fill();
+        c.strokeStyle = `rgba(255,245,235,${(0.065 * clamp(gain, 0.3, 1)).toFixed(3)})`;
+        c.lineWidth = 1;
+        const step = Math.max(5, Math.round(tw * 0.045));
+        for (let x = tx; x < tx + tw; x += step) {
+          c.beginPath();
+          c.moveTo(x, ty);
+          c.lineTo(x - th * 0.12, ty + th);
+          c.stroke();
+        }
         c.restore();
 
-        c.strokeStyle = sc(34, 26, 22);
-        c.lineWidth = Math.max(1.3, ry * 0.032);
+        const collarCx = fx + fw * 0.5;
+        const sr = Math.round(lerp(pal.collarDay[0], pal.collarNight[0], night * 0.5));
+        const sg = Math.round(lerp(pal.collarDay[1], pal.collarNight[1], night * 0.5));
+        const sb = Math.round(lerp(pal.collarDay[2], pal.collarNight[2], night * 0.5));
+        c.fillStyle = sc(sr, sg, sb, coatGain);
         c.beginPath();
-        c.moveTo(ex - eyeRx * 1.04, eyeY + eyeRy * 0.05);
-        c.quadraticCurveTo(ex, eyeY - eyeRy * 1.34, ex + eyeRx * 1.04, eyeY + eyeRy * 0.05);
+        c.moveTo(collarCx - neckW * 0.6, ty + 1);
+        c.quadraticCurveTo(
+          collarCx,
+          ty + Math.min(th * 0.22, h * 0.036),
+          collarCx + neckW * 0.6,
+          ty + 1
+        );
+        c.lineTo(collarCx + neckW * 0.46, ty);
+        c.lineTo(collarCx - neckW * 0.46, ty);
+        c.closePath();
+        c.fill();
+      });
+
+      drawBlurredPlane(ctx, w, h, headBlur, (c) => {
+        const ry = fh * 0.48;
+        const rx = clamp(fw * 0.5, ry * 0.68, ry * 0.84);
+
+        c.fillStyle = sc(pal.hairBack[0], pal.hairBack[1], pal.hairBack[2]);
+        c.beginPath();
+        c.ellipse(fcx, fcy - ry * 0.08, rx * 1.08, ry * 1.04, 0, Math.PI * 0.92, Math.PI * 2.08);
+        c.fill();
+
+        const fg = c.createRadialGradient(
+          fcx - rx * 0.24,
+          fcy - ry * 0.14,
+          rx * 0.12,
+          fcx,
+          fcy,
+          Math.max(rx, ry) * 1.12
+        );
+        fg.addColorStop(0, sc(pal.skinHi[0], pal.skinHi[1], pal.skinHi[2]));
+        fg.addColorStop(0.62, sc(pal.skinMid[0], pal.skinMid[1], pal.skinMid[2]));
+        fg.addColorStop(1, sc(pal.skinLo[0], pal.skinLo[1], pal.skinLo[2]));
+        c.fillStyle = fg;
+        c.beginPath();
+        c.ellipse(fcx, fcy + ry * 0.02, rx * 0.94, ry * 0.95, 0, 0, Math.PI * 2);
+        c.fill();
+
+        c.fillStyle = sc(pal.hair[0], pal.hair[1], pal.hair[2]);
+        c.beginPath();
+        c.ellipse(fcx, fcy - ry * 0.56, rx * 1.01, ry * 0.5, 0, Math.PI, Math.PI * 2);
+        c.quadraticCurveTo(fcx + rx * 0.86, fcy - ry * 0.28, fcx + rx * 0.93, fcy - ry * 0.08);
+        c.quadraticCurveTo(fcx + rx * 0.42, fcy - ry * 0.52, fcx - rx * 0.12, fcy - ry * 0.5);
+        c.quadraticCurveTo(fcx - rx * 0.62, fcy - ry * 0.48, fcx - rx * 0.94, fcy - ry * 0.1);
+        c.closePath();
+        c.fill();
+
+        c.strokeStyle = sc(pal.hairStrand[0], pal.hairStrand[1], pal.hairStrand[2]);
+        c.lineWidth = Math.max(1, rx * 0.024);
+        for (let k = -3; k <= 3; k++) {
+          c.beginPath();
+          c.arc(fcx + k * rx * 0.11, fcy - ry * 0.44, rx * 0.42, Math.PI * 1.15, Math.PI * 1.78);
+          c.stroke();
+        }
+
+        const eyeY = fy + fh * 0.45;
+        const eyeRx = Math.max(3.2, rx * 0.195);
+        const eyeRy = Math.max(2.1, eyeRx * 0.52);
+        const irisR = Math.max(1.9, eyeRy * 0.92);
+
+        for (const sgn of [-1, 1]) {
+          const ex = fcx + sgn * rx * 0.35;
+
+          c.strokeStyle = sc(pal.brow[0], pal.brow[1], pal.brow[2]);
+          c.lineWidth = Math.max(1.6, ry * 0.044);
+          c.lineCap = "round";
+          c.beginPath();
+          c.moveTo(ex - eyeRx * 1.05, eyeY - eyeRy * 2.05);
+          c.quadraticCurveTo(ex, eyeY - eyeRy * 2.7, ex + eyeRx * 1.08, eyeY - eyeRy * 1.95);
+          c.stroke();
+
+          c.fillStyle = sc(242, 238, 234);
+          c.beginPath();
+          c.moveTo(ex - eyeRx, eyeY);
+          c.quadraticCurveTo(ex, eyeY - eyeRy * 1.32, ex + eyeRx, eyeY);
+          c.quadraticCurveTo(ex, eyeY + eyeRy * 1.12, ex - eyeRx, eyeY);
+          c.closePath();
+          c.fill();
+
+          c.save();
+          c.clip();
+          c.fillStyle = sc(pal.iris[0], pal.iris[1], pal.iris[2]);
+          c.beginPath();
+          c.arc(ex, eyeY, irisR, 0, Math.PI * 2);
+          c.fill();
+          c.strokeStyle = sc(38, 28, 22);
+          c.lineWidth = Math.max(0.9, irisR * 0.22);
+          c.stroke();
+          c.fillStyle = sc(18, 16, 16);
+          c.beginPath();
+          c.arc(ex, eyeY, irisR * 0.5, 0, Math.PI * 2);
+          c.fill();
+          c.fillStyle = sc(252, 250, 246);
+          c.beginPath();
+          c.arc(
+            ex - irisR * 0.3,
+            eyeY - irisR * 0.28,
+            Math.max(0.9, irisR * 0.24),
+            0,
+            Math.PI * 2
+          );
+          c.fill();
+          c.restore();
+
+          c.strokeStyle = sc(34, 26, 22);
+          c.lineWidth = Math.max(1.3, ry * 0.032);
+          c.beginPath();
+          c.moveTo(ex - eyeRx * 1.04, eyeY + eyeRy * 0.05);
+          c.quadraticCurveTo(ex, eyeY - eyeRy * 1.34, ex + eyeRx * 1.04, eyeY + eyeRy * 0.05);
+          c.stroke();
+        }
+
+        c.strokeStyle = sc(pal.nose[0], pal.nose[1], pal.nose[2]);
+        c.lineWidth = Math.max(1.1, rx * 0.03);
+        c.beginPath();
+        c.moveTo(fcx + rx * 0.02, eyeY + eyeRy * 0.8);
+        c.lineTo(fcx + rx * 0.05, fy + fh * 0.62);
+        c.quadraticCurveTo(fcx, fy + fh * 0.655, fcx - rx * 0.06, fy + fh * 0.63);
         c.stroke();
+
+        const my = fy + fh * 0.755;
+        const mw = rx * 0.3;
+        c.fillStyle = sc(pal.lip[0], pal.lip[1], pal.lip[2]);
+        c.beginPath();
+        c.moveTo(fcx - mw, my);
+        c.quadraticCurveTo(fcx, my - ry * 0.06, fcx + mw, my);
+        c.quadraticCurveTo(fcx, my + ry * 0.085, fcx - mw, my);
+        c.closePath();
+        c.fill();
+      });
+    };
+
+    const people = [
+      {
+        dist: t[8],
+        face: [t[20], t[21], t[22], t[23]],
+        torso: [t[24], t[25], t[26], t[27]],
+        headBlur: subjBlur,
+        torsoBlur: shldBlur,
+        pal: PRIMARY_PORTRAIT_PALETTE,
+      },
+    ];
+    if (t[48] > 0.5 && t[52] > 0.01) {
+      people.push({
+        dist: t[49],
+        face: [t[50], t[51], t[52], t[53]],
+        torso: [t[54], t[55], t[56], t[57]],
+        headBlur: t[sOff + 119],
+        torsoBlur: t[sOff + 120],
+        pal: SECONDARY_PORTRAIT_PALETTE,
+      });
+    }
+    const drawPrimaryGlasses = () => {
+      drawBlurredPlane(ctx, w, h, glassBlur, (c) => {
+        const fx = t[20] * w;
+        const fy = t[21] * h;
+        const fw = t[22] * w;
+        const fh = t[23] * h;
+        const fcx = fx + 0.5 * fw;
+        const ry = fh * 0.48;
+        const rx = clamp(fw * 0.5, ry * 0.68, ry * 0.84);
+        const ey = fy + fh * 0.45;
+        const lx = fcx - rx * 0.36;
+        const rxx = fcx + rx * 0.36;
+        const lr = Math.max(5, rx * 0.3);
+        const lh = Math.max(4, lr * 0.72);
+        c.strokeStyle = rgbCss(toneRgb(38, 34, 32, gain, night));
+        c.lineWidth = Math.max(1.8, rx * 0.045);
+        for (const gx of [lx, rxx]) {
+          c.fillStyle = "rgba(220, 236, 248, 0.16)";
+          c.beginPath();
+          c.roundRect(gx - lr, ey - lh, lr * 2, lh * 2, lh * 0.65);
+          c.fill();
+          c.stroke();
+          c.save();
+          c.strokeStyle = "rgba(255, 255, 255, 0.48)";
+          c.lineWidth = Math.max(1.2, rx * 0.028);
+          c.beginPath();
+          c.moveTo(gx - lr * 0.55, ey - lh * 0.55);
+          c.lineTo(gx - lr * 0.05, ey + lh * 0.45);
+          c.stroke();
+          c.restore();
+        }
+        c.beginPath();
+        c.moveTo(lx + lr, ey - lh * 0.12);
+        c.quadraticCurveTo(fcx, ey - lh * 0.45, rxx - lr, ey - lh * 0.12);
+        c.stroke();
+      });
+    };
+    people.sort((p, q) => q.dist - p.dist);
+    for (const p of people) {
+      drawPortraitFigure(p.face, p.torso, p.headBlur, p.torsoBlur, p.pal);
+      if (p.pal !== SECONDARY_PORTRAIT_PALETTE && (obsBits & 1) !== 0) {
+        drawPrimaryGlasses();
       }
-
-      c.strokeStyle = sc(168, 122, 94);
-      c.lineWidth = Math.max(1.1, rx * 0.03);
-      c.beginPath();
-      c.moveTo(fcx + rx * 0.02, eyeY + eyeRy * 0.8);
-      c.lineTo(fcx + rx * 0.05, fy + fh * 0.62);
-      c.quadraticCurveTo(fcx, fy + fh * 0.655, fcx - rx * 0.06, fy + fh * 0.63);
-      c.stroke();
-
-      const my = fy + fh * 0.755;
-      const mw = rx * 0.3;
-      c.fillStyle = sc(174, 108, 96);
-      c.beginPath();
-      c.moveTo(fcx - mw, my);
-      c.quadraticCurveTo(fcx, my - ry * 0.06, fcx + mw, my);
-      c.quadraticCurveTo(fcx, my + ry * 0.085, fcx - mw, my);
-      c.closePath();
-      c.fill();
-    });
+    }
 
     // 4. Near-foreground café bistro table & ceramic espresso cup (fgBlur).
     const fg = foregroundRect(kind, panX, panY, false);
@@ -1200,45 +1440,8 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
   }
 
   // 5. Foreground obstacles — exact bitmask parity with scene.rs:
-  //    1 = Glasses, 2 = Chain Fence, 4 = Branches, 8 = Window Glare, 16 = Passing Pole.
-  if ((obsBits & 1) !== 0 && !custom && kind !== 7) {
-    drawBlurredPlane(ctx, w, h, glassBlur, (c) => {
-      const fx = t[20] * w;
-      const fy = t[21] * h;
-      const fw = t[22] * w;
-      const fh = t[23] * h;
-      const fcx = fx + 0.5 * fw;
-      const ry = fh * 0.48;
-      const rx = clamp(fw * 0.5, ry * 0.68, ry * 0.84);
-      const ey = fy + fh * 0.45;
-      const lx = fcx - rx * 0.36;
-      const rxx = fcx + rx * 0.36;
-      const lr = Math.max(5, rx * 0.3);
-      const lh = Math.max(4, lr * 0.72);
-      c.strokeStyle = rgbCss(toneRgb(38, 34, 32, gain, night));
-      c.lineWidth = Math.max(1.8, rx * 0.045);
-      for (const gx of [lx, rxx]) {
-        c.fillStyle = "rgba(220, 236, 248, 0.16)";
-        c.beginPath();
-        c.roundRect(gx - lr, ey - lh, lr * 2, lh * 2, lh * 0.65);
-        c.fill();
-        c.stroke();
-        c.save();
-        c.strokeStyle = "rgba(255, 255, 255, 0.48)";
-        c.lineWidth = Math.max(1.2, rx * 0.028);
-        c.beginPath();
-        c.moveTo(gx - lr * 0.55, ey - lh * 0.55);
-        c.lineTo(gx - lr * 0.05, ey + lh * 0.45);
-        c.stroke();
-        c.restore();
-      }
-      c.beginPath();
-      c.moveTo(lx + lr, ey - lh * 0.12);
-      c.quadraticCurveTo(fcx, ey - lh * 0.45, rxx - lr, ey - lh * 0.12);
-      c.stroke();
-    });
-  }
-
+  //    1 = Glasses (drawn in subject depth order above), 2 = Chain Fence, 4 = Branches,
+  //    8 = Window Glare, 16 = Passing Pole / Stone Pillar.
   if ((obsBits & 4) !== 0) {
     drawBlurredPlane(ctx, w, h, branchBlur, (c) => {
       const bx = panX * 1.15 * w;
@@ -1317,11 +1520,29 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
     if (px + phw > -20 && px - phw < w + 20) {
       drawBlurredPlane(ctx, w, h, poleBlur, (c) => {
         const pg = c.createLinearGradient(px - phw, 0, px + phw, 0);
-        pg.addColorStop(0, rgbCss(toneRgb(48, 52, 58, gain, night)));
-        pg.addColorStop(0.35, rgbCss(toneRgb(92, 98, 106, gain, night)));
-        pg.addColorStop(1, rgbCss(toneRgb(38, 42, 48, gain, night)));
-        c.fillStyle = pg;
-        c.fillRect(px - phw, -16, phw * 2, h + 32);
+        if (kind === 8) {
+          // Architectural fluted colonnade stone pillar (exact parity with x=pole_x, half_w=pole_half_w).
+          pg.addColorStop(0, rgbCss(toneRgb(66, 68, 72, gain, night)));
+          pg.addColorStop(0.28, rgbCss(toneRgb(118, 118, 116, gain, night)));
+          pg.addColorStop(0.68, rgbCss(toneRgb(96, 97, 98, gain, night)));
+          pg.addColorStop(1, rgbCss(toneRgb(54, 56, 60, gain, night)));
+          c.fillStyle = pg;
+          c.fillRect(px - phw, -16, phw * 2, h + 32);
+          c.strokeStyle = rgbCss(toneRgb(74, 75, 78, gain, night), 0.55);
+          c.lineWidth = Math.max(1, w * 0.0018);
+          for (const u of [-0.52, 0, 0.52]) {
+            c.beginPath();
+            c.moveTo(px + u * phw, -16);
+            c.lineTo(px + u * phw, h + 32);
+            c.stroke();
+          }
+        } else {
+          pg.addColorStop(0, rgbCss(toneRgb(48, 52, 58, gain, night)));
+          pg.addColorStop(0.35, rgbCss(toneRgb(92, 98, 106, gain, night)));
+          pg.addColorStop(1, rgbCss(toneRgb(38, 42, 48, gain, night)));
+          c.fillStyle = pg;
+          c.fillRect(px - phw, -16, phw * 2, h + 32);
+        }
       });
     }
   }
@@ -1366,29 +1587,78 @@ function renderOpticalScene(buf, viewW, viewH, t, sOff) {
 }
 
 // ---- Status badge palette & plain-English text ----
+const TRACK_STATE_COASTING = 2; // TrackState: Searching=0, Locked=1, CoastingOccluded=2, Reframed=3
+
 function badgeInfo(t, sOff) {
   const code = Math.round(t[sOff + 18]);
-  const lockMs = t[sOff + 19];
+  const settleMs = t[sOff + 107];
+  const trackState = Math.round(t[sOff + 49]);
   const flags = Math.round(t[39]);
   const afLocked = (flags & 32) !== 0;
   const ev = t[2];
 
   if (afLocked && code === 2) {
-    return { word: "Locked", color: "#3ad084", stroke: "#34d07f", dashed: false, time: fmtMs(lockMs) };
+    return {
+      word: "Locked",
+      color: "#3ad084",
+      dotClass: "dot-ok",
+      stroke: "#34d07f",
+      dashed: false,
+      time: fmtMs(settleMs),
+    };
+  }
+  if (trackState === TRACK_STATE_COASTING && (state.modeIdx === 3 || state.modeIdx === 1)) {
+    return {
+      word: "Holding",
+      color: "#5fd3ff",
+      dotClass: "dot-hold",
+      stroke: "#5fd3ff",
+      dashed: true,
+      time: fmtMs(settleMs),
+    };
   }
   switch (code) {
     case 0:
-      return { word: "Ready", color: "#e6e2d8", stroke: "#f2efe8", dashed: false, time: "" };
+      return {
+        word: "Ready",
+        color: "#e6e2d8",
+        dotClass: "dot-idle",
+        stroke: "#f2efe8",
+        dashed: false,
+        time: "",
+      };
     case 1:
-      return { word: "Focusing", color: "#f2efe8", stroke: "#ffffff", dashed: false, time: "" };
+      return {
+        word: "Focusing",
+        color: "#f2efe8",
+        dotClass: "dot-active",
+        stroke: "#ffffff",
+        dashed: false,
+        time: "",
+      };
     case 2:
-      return { word: "Sharp", color: "#3ad084", stroke: "#34d07f", dashed: false, time: fmtMs(lockMs) };
+      return {
+        word: "Sharp",
+        color: "#3ad084",
+        dotClass: "dot-ok",
+        stroke: "#34d07f",
+        dashed: false,
+        time: fmtMs(settleMs),
+      };
     case 3:
-      return { word: "Missed", color: "#ff7268", stroke: "#ff6459", dashed: true, time: fmtMs(lockMs) };
+      return {
+        word: "Missed",
+        color: "#ff7268",
+        dotClass: "dot-bad",
+        stroke: "#ff6459",
+        dashed: true,
+        time: fmtMs(settleMs),
+      };
     case 4:
       return {
         word: ev <= -3.2 ? "Too dark" : "No texture",
         color: "#f5b449",
+        dotClass: "dot-warn",
         stroke: "#f5b449",
         dashed: true,
         time: "",
@@ -1398,16 +1668,38 @@ function badgeInfo(t, sOff) {
         return {
           word: ev <= -3.2 ? "Too dark" : "No texture",
           color: "#f5b449",
+          dotClass: "dot-warn",
           stroke: "#f5b449",
           dashed: true,
           time: "",
         };
       }
-      return { word: "Snap", color: "#f5b449", stroke: "#f5b449", dashed: false, time: fmtMs(lockMs) };
+      return {
+        word: "Snap",
+        color: "#f5b449",
+        dotClass: "dot-warn",
+        stroke: "#f5b449",
+        dashed: false,
+        time: fmtMs(settleMs),
+      };
     case 6:
-      return { word: "Holding", color: "#5fd3ff", stroke: "#5fd3ff", dashed: false, time: "" };
+      return {
+        word: "Holding",
+        color: "#5fd3ff",
+        dotClass: "dot-hold",
+        stroke: "#5fd3ff",
+        dashed: true,
+        time: fmtMs(settleMs),
+      };
     default:
-      return { word: "Ready", color: "#e6e2d8", stroke: "#f2efe8", dashed: false, time: "" };
+      return {
+        word: "Ready",
+        color: "#e6e2d8",
+        dotClass: "dot-idle",
+        stroke: "#f2efe8",
+        dashed: false,
+        time: "",
+      };
   }
 }
 
@@ -1451,7 +1743,7 @@ function drawSafeTag(
   const minX = leftBound + Math.round(7 * ui);
   const maxX = Math.max(minX, rightBound - Math.round(7 * ui) - bw);
   const minY = Math.round(44 * ui);
-  const maxY = h - Math.round(52 * ui) - bh;
+  const maxY = h - Math.round((isTrackingHudVisible() ? 72 : 52) * ui) - bh;
 
   const prefX = clamp(anchorRect[0], minX, maxX);
   const candidates = [
@@ -1506,6 +1798,33 @@ function drawCameraReticle(ctx, w, h, realDpr, t, sOff, binfo) {
   if (bh < minSide) {
     by -= 0.5 * (minSide - bh);
     bh = minSide;
+  }
+  // On portrait cover-crop viewports, if a tracked subject steps temporarily past the left/right
+  // visible edge, draw a subtle edge-chevron cue at the subject's height instead of pinning a
+  // detached green reticle onto the empty background wall.
+  const rawCx = bx + 0.5 * bw;
+  const rawCy = by + 0.5 * bh;
+  if (rawCx < -4 * dpr || rawCx > w + 4 * dpr || rawCy < -4 * dpr || rawCy > h + 4 * dpr) {
+    const onRight = rawCx > w * 0.5;
+    const ex = onRight ? w - 10 * dpr : 10 * dpr;
+    const ey = clamp(rawCy, 56 * dpr, h - 56 * dpr);
+    const dir = onRight ? 1 : -1;
+    const arm = 6 * dpr;
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
+    ctx.lineWidth = Math.max(3, 3.2 * dpr);
+    ctx.beginPath();
+    ctx.moveTo(ex - dir * arm, ey - arm);
+    ctx.lineTo(ex, ey);
+    ctx.lineTo(ex - dir * arm, ey + arm);
+    ctx.stroke();
+    ctx.strokeStyle = binfo.stroke;
+    ctx.lineWidth = Math.max(1.8, 2 * dpr);
+    ctx.stroke();
+    ctx.restore();
+    return;
   }
   bx = clamp(bx, 6, w - bw - 6);
   by = clamp(by, 6, h - bh - 6);
@@ -1764,7 +2083,15 @@ function drawActiveOverlay(ctx, sceneBuf, w, h, realDpr, t, sOff, side, clipRang
     const gw = Math.min(w - Math.round(20 * dpr), Math.round(212 * dpr));
     const gh = Math.round(44 * dpr);
     const gx = Math.round(10 * dpr);
-    const gy = h - gh - Math.round(52 * dpr);
+    const hudBottomPad =
+      dom.shell.dataset.trackHud === "on"
+        ? window.innerWidth <= 900
+          ? 80
+          : 62
+        : window.innerWidth <= 640
+          ? 64
+          : 52;
+    const gy = h - gh - Math.round(hudBottomPad * dpr);
     ctx.fillStyle = "rgba(18, 17, 15, 0.86)";
     ctx.beginPath();
     ctx.roundRect(gx, gy, gw, gh, 8 * dpr);
@@ -1864,7 +2191,8 @@ function drawActiveOverlay(ctx, sceneBuf, w, h, realDpr, t, sOff, side, clipRang
     const cw = Math.min(w - Math.round(20 * dpr), Math.round(236 * dpr));
     const ch = Math.round(96 * dpr);
     const cx = w - cw - Math.round(10 * dpr);
-    const cy = h - ch - Math.round(52 * dpr);
+    const hudLift = isTrackingHudVisible() ? 74 : 52;
+    const cy = h - ch - Math.round(hudLift * dpr);
     const px0 = cx + 12 * dpr;
     const pw = cw - 24 * dpr;
     const py0 = cy + 14 * dpr;
@@ -1962,45 +2290,248 @@ function drawActiveOverlay(ctx, sceneBuf, w, h, realDpr, t, sOff, side, clipRang
   }
 }
 
-// ---- Minimal high-contrast outer-corner status pill (never touches subject face) ----
-function drawCornerHud(ctx, w, h, realDpr, t, sOff, side, alignRight, compact) {
-  const dpr = Math.max(1, realDpr);
+// ---- Semantic DOM outer-corner split-latency pill + live Viewfinder Tracking HUD ----
+function formatCornerPillText(t, sOff, side, tier) {
+  // tier: "full" (dual / wide single), "medium" (tablet split >= 600 px), "compact" (phone split < 600 px)
   const binfo = badgeInfo(t, sOff);
+  const code = Math.round(t[sOff + 18]);
+  const flags = Math.round(t[39]);
+  const refused = code === 4 || (code === 5 && (flags & 16) !== 0 && state.modeIdx !== 2);
+  const idMs = t[sOff + 106];
+  const settleMs = t[sOff + 107];
+  const hasId = Number.isFinite(idMs) && idMs > 0;
+  const hasSettle = Number.isFinite(settleMs) && settleMs > 0;
+
+  const sideLetter = side === 0 ? "A" : "B";
   const presetName = PRESET_SHORT[side === 0 ? state.presetA : state.presetB] || "Custom";
-  const prefix = compact ? (side === 0 ? "A" : "B") : `${side === 0 ? "A" : "B"} · ${presetName}`;
-  const dist = fmtDist(t[sOff]);
-  const timePart = !compact && binfo.time ? ` ${binfo.time}` : "";
-  const label = `${prefix}  ${binfo.word}${timePart} · ${dist}`;
+  const prefix = tier === "full" ? `${sideLetter} · ${presetName}` : sideLetter;
 
-  ctx.save();
-  const fontPx = cssFontPx(compact ? 12 : 12.5, dpr);
-  ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
-  const dotR = Math.max(3.8, 4.2 * dpr);
-  const padX = Math.round(10 * dpr);
-  const ph = Math.round(28 * dpr);
-  const textW = Math.ceil(ctx.measureText(label).width);
-  const inset = Math.round(8 * dpr);
-  const pw = Math.min(w - inset * 2, padX * 2 + dotR * 2 + Math.round(7 * dpr) + textW);
-  const px = alignRight ? w - pw - inset : inset;
-  const py = inset;
+  if (refused) {
+    return tier === "compact"
+      ? `${prefix} · ${binfo.word} · —`
+      : `${prefix} · ${binfo.word} · ID — · Settle —`;
+  }
+  if (code === 0 && !hasSettle) {
+    if (hasId) {
+      return tier === "compact"
+        ? `${prefix} · ID ${fmtMsCompact(idMs, true)} · Ready`
+        : `${prefix} · ID ${fmtMs(idMs)} · Ready`;
+    }
+    return `${prefix} · Ready · ${fmtDist(t[sOff])}`;
+  }
+  if (!hasSettle) {
+    const liveWord = code === 1 ? "Focusing…" : code === 6 ? "Holding…" : "Settle —";
+    if (hasId) {
+      return tier === "compact"
+        ? `${prefix} · ID ${fmtMsCompact(idMs, false)} · ${liveWord}`
+        : `${prefix} · ID ${fmtMs(idMs)} · ${liveWord}`;
+    }
+    return `${prefix} · ID — · ${liveWord}`;
+  }
 
-  ctx.fillStyle = "rgba(18, 17, 15, 0.84)";
-  ctx.beginPath();
-  ctx.roundRect(px, py, pw, ph, ph * 0.5);
-  ctx.fill();
-  ctx.strokeStyle = "rgba(247, 245, 240, 0.34)";
-  ctx.lineWidth = Math.max(1, dpr * 0.75);
-  ctx.stroke();
+  // Physical settle latched (`settle_ms >= id_ms` whenever `id_ms` is present).
+  if (tier === "compact") {
+    const idPart = hasId ? fmtMsCompact(idMs, false) : "—";
+    const stPart = fmtMsCompact(settleMs, true);
+    return `${prefix} · ID ${idPart} · Settle ${stPart}`;
+  }
+  const idPart = hasId ? fmtMs(idMs) : "—";
+  const stPart = fmtMs(settleMs);
+  const statusTag =
+    binfo.word === "Missed" ? "Missed · " : binfo.word === "Snap" ? "Snap · " : "";
+  return `${prefix} · ${statusTag}ID ${idPart} · Settle ${stPart}`;
+}
 
-  ctx.fillStyle = binfo.color;
-  ctx.beginPath();
-  ctx.arc(px + padX + dotR, py + ph * 0.5, dotR, 0, Math.PI * 2);
-  ctx.fill();
+function updateOneCornerPill(pillEl, dotEl, txtEl, t, sOff, side, tier, isSplitPair) {
+  const binfo = badgeInfo(t, sOff);
+  const dotCls = `vf-dot ${binfo.dotClass}`;
+  if (dotEl.className !== dotCls) dotEl.className = dotCls;
+  const text = formatCornerPillText(t, sOff, side, tier);
+  if (txtEl.textContent !== text) txtEl.textContent = text;
+  pillEl.classList.toggle("is-split-pair", isSplitPair);
+}
 
-  ctx.fillStyle = "#f7f5f0";
-  ctx.textBaseline = "middle";
-  ctx.fillText(label, px + padX + dotR * 2 + Math.round(7 * dpr), py + ph * 0.5 + 0.5);
-  ctx.restore();
+function makeHudItem(key, val, toneClass) {
+  const item = document.createElement("span");
+  item.className = "vf-hud-item";
+  const k = document.createElement("span");
+  k.className = "vf-hud-k";
+  k.textContent = key;
+  const v = document.createElement("span");
+  v.className = toneClass ? `vf-hud-v ${toneClass}` : "vf-hud-v";
+  v.textContent = val;
+  item.append(k, v);
+  return item;
+}
+
+function makeHudRow(items) {
+  const row = document.createElement("div");
+  row.className = "vf-hud-row";
+  items.forEach((it, idx) => {
+    if (idx > 0) {
+      const sep = document.createElement("span");
+      sep.className = "vf-hud-sep";
+      sep.setAttribute("aria-hidden", "true");
+      sep.textContent = "·";
+      row.append(sep);
+    }
+    row.append(it);
+  });
+  return row;
+}
+
+function updateOneTrackingHud(hudEl, t, sOff, compact, isSplitPair) {
+  const visN = Math.round(Math.max(0, t[sOff + 117] || 0));
+  const held = t[sOff + 111];
+  const sharp = t[sOff + 112];
+  const drops = Math.round(Math.max(0, t[sOff + 113] || 0));
+  const swaps = Math.round(Math.max(0, t[sOff + 114] || 0));
+  const lastRelock = t[sOff + 109];
+  const meanRelock = t[sOff + 110];
+  const relockMs = Number.isFinite(lastRelock) && lastRelock > 0 ? lastRelock : meanRelock;
+  const errCm = t[sOff + 115];
+
+  const heldStr = visN > 0 && Number.isFinite(held) && held >= 0 ? `${Math.round(clamp(held, 0, 100))}%` : "—";
+  const sharpStr = visN > 0 && Number.isFinite(sharp) && sharp >= 0 ? `${Math.round(clamp(sharp, 0, 100))}%` : "—";
+  const relockStr = compact ? fmtMsCompact(relockMs, true) : fmtMs(relockMs);
+  const errStr = fmtCm(errCm, compact);
+
+  const heldTone =
+    visN < 6
+      ? ""
+      : held >= 88
+        ? "is-good"
+        : held >= 62
+          ? "is-warn"
+          : "is-bad";
+  const sharpTone =
+    visN < 6
+      ? ""
+      : sharp >= 82
+        ? "is-good"
+        : sharp >= 50
+          ? "is-warn"
+          : "is-bad";
+  const dropTone = drops === 0 ? "" : drops <= 2 ? "is-warn" : "is-bad";
+  const swapTone = swaps === 0 ? "" : "is-bad";
+  const relockTone =
+    !Number.isFinite(relockMs) || relockMs <= 0
+      ? ""
+      : relockMs <= 180
+        ? "is-good"
+        : relockMs <= 500
+          ? "is-warn"
+          : "is-bad";
+  const errTone =
+    !Number.isFinite(errCm) || errCm < 0
+      ? ""
+      : errCm <= 25
+        ? ""
+        : errCm <= 65
+          ? "is-warn"
+          : "is-bad";
+
+  const sig = `${compact ? 1 : 0}|${isSplitPair ? 1 : 0}|${heldStr}|${sharpStr}|${drops}|${swaps}|${relockStr}|${errStr}|${heldTone}|${sharpTone}`;
+  hudEl.classList.toggle("is-split-pair", isSplitPair);
+  if (hudEl.dataset.sig === sig) return;
+  hudEl.dataset.sig = sig;
+
+  if (compact) {
+    hudEl.replaceChildren(
+      makeHudRow([
+        makeHudItem("Held", heldStr, heldTone),
+        makeHudItem("Sharp", sharpStr, sharpTone),
+      ]),
+      makeHudRow([
+        makeHudItem("Drops", String(drops), dropTone),
+        makeHudItem("Swaps", String(swaps), swapTone),
+      ]),
+      makeHudRow([
+        makeHudItem("Re-lock", relockStr, relockTone),
+        makeHudItem("Err", errStr, errTone),
+      ])
+    );
+  } else {
+    hudEl.replaceChildren(
+      makeHudRow([
+        makeHudItem("Held", heldStr, heldTone),
+        makeHudItem("Sharp", sharpStr, sharpTone),
+        makeHudItem("Re-lock", relockStr, relockTone),
+      ]),
+      makeHudRow([
+        makeHudItem("Drops", String(drops), dropTone),
+        makeHudItem("Swaps", String(swaps), swapTone),
+        makeHudItem("Err", errStr, errTone),
+      ])
+    );
+  }
+}
+
+function syncViewfinderHuds(t) {
+  const aOff = TELEM_GLOBAL;
+  const bOff = TELEM_GLOBAL + TELEM_SYS;
+  const showTrack = isTrackingHudVisible();
+  const vw = window.innerWidth;
+  dom.shell.dataset.trackHud = showTrack ? "on" : "off";
+
+  if (state.viewMode === "dual") {
+    const dualTier = vw >= 920 ? "full" : vw >= 600 ? "medium" : "compact";
+    const dualCompact = vw < 600;
+    dom.pillDualA.hidden = false;
+    dom.pillDualB.hidden = false;
+    updateOneCornerPill(dom.pillDualA, dom.dotDualA, dom.txtDualA, t, aOff, 0, dualTier, false);
+    updateOneCornerPill(dom.pillDualB, dom.dotDualB, dom.txtDualB, t, bOff, 1, dualTier, false);
+    dom.hudDualA.hidden = !showTrack;
+    dom.hudDualB.hidden = !showTrack;
+    if (showTrack) {
+      updateOneTrackingHud(dom.hudDualA, t, aOff, dualCompact, false);
+      updateOneTrackingHud(dom.hudDualB, t, bOff, dualCompact, false);
+    }
+    return;
+  }
+
+  if (state.viewMode === "single") {
+    const showA = state.singleSide === "a";
+    const singleTier = vw >= 540 ? "full" : "medium";
+    const singleCompact = vw < 360;
+    dom.pillSplitA.hidden = !showA;
+    dom.pillSplitB.hidden = showA;
+    dom.pillSplitB.classList.toggle("vf-pill-left", !showA);
+    dom.pillSplitB.classList.toggle("vf-pill-right", showA);
+    if (showA) {
+      updateOneCornerPill(dom.pillSplitA, dom.dotSplitA, dom.txtSplitA, t, aOff, 0, singleTier, false);
+    } else {
+      updateOneCornerPill(dom.pillSplitB, dom.dotSplitB, dom.txtSplitB, t, bOff, 1, singleTier, false);
+    }
+    dom.hudSplitA.hidden = !(showTrack && showA);
+    dom.hudSplitB.hidden = !(showTrack && !showA);
+    dom.hudSplitB.classList.toggle("vf-hud-left", !showA);
+    dom.hudSplitB.classList.toggle("vf-hud-right", showA);
+    if (showTrack) {
+      if (showA) updateOneTrackingHud(dom.hudSplitA, t, aOff, singleCompact, false);
+      else updateOneTrackingHud(dom.hudSplitB, t, bOff, singleCompact, false);
+    }
+    return;
+  }
+
+  // Interactive Split-Curtain mode (tablet & phone default).
+  const splitTier = vw >= 880 ? "full" : vw >= 600 ? "medium" : "compact";
+  const splitCompact = vw < 640;
+  dom.pillSplitA.hidden = false;
+  dom.pillSplitB.hidden = false;
+  dom.pillSplitB.classList.remove("vf-pill-left");
+  dom.pillSplitB.classList.add("vf-pill-right");
+  updateOneCornerPill(dom.pillSplitA, dom.dotSplitA, dom.txtSplitA, t, aOff, 0, splitTier, true);
+  updateOneCornerPill(dom.pillSplitB, dom.dotSplitB, dom.txtSplitB, t, bOff, 1, splitTier, true);
+
+  dom.hudSplitA.hidden = !showTrack;
+  dom.hudSplitB.hidden = !showTrack;
+  dom.hudSplitB.classList.remove("vf-hud-left");
+  dom.hudSplitB.classList.add("vf-hud-right");
+  if (showTrack) {
+    updateOneTrackingHud(dom.hudSplitA, t, aOff, splitCompact, true);
+    updateOneTrackingHud(dom.hudSplitB, t, bOff, splitCompact, true);
+  }
 }
 
 // ---- Uniform isotropic canvas backing-store sizing & dual/split/single compositor ----
@@ -2021,19 +2552,18 @@ function syncCanvasSize(canvas, maxDim = 1280) {
   return { w, h, cssW, cssH, dpr };
 }
 
-function renderOnePane(canvas, sceneBuf, t, sOff, side, alignRight = false, compact = false) {
-  const { w, h, cssW, dpr } = syncCanvasSize(canvas);
+function renderOnePane(canvas, sceneBuf, t, sOff, side) {
+  const { w, h, dpr } = syncCanvasSize(canvas);
   renderOpticalScene(sceneBuf, w, h, t, sOff);
   const ctx = canvas.getContext("2d");
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.drawImage(sceneBuf, 0, 0);
   drawActiveOverlay(ctx, sceneBuf, w, h, dpr, t, sOff, side);
   drawCameraReticle(ctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
-  drawCornerHud(ctx, w, h, dpr, t, sOff, side, alignRight, compact || cssW < 420);
 }
 
 function renderSplitCanvas(canvas, t) {
-  const { w, h, cssW, dpr } = syncCanvasSize(canvas);
+  const { w, h, dpr } = syncCanvasSize(canvas);
   const aOff = TELEM_GLOBAL;
   const bOff = TELEM_GLOBAL + TELEM_SYS;
   const ctx = canvas.getContext("2d");
@@ -2047,14 +2577,12 @@ function renderSplitCanvas(canvas, t) {
     ctx.drawImage(buf, 0, 0);
     drawActiveOverlay(ctx, buf, w, h, dpr, t, sOff, side);
     drawCameraReticle(ctx, w, h, dpr, t, sOff, badgeInfo(t, sOff));
-    drawCornerHud(ctx, w, h, dpr, t, sOff, side, false, cssW < 420);
     return;
   }
 
   renderOpticalScene(sceneBufA, w, h, t, aOff);
   renderOpticalScene(sceneBufB, w, h, t, bOff);
   const splitX = Math.round(clamp(state.splitRatio, 0.1, 0.9) * w);
-  const compact = cssW < 540;
 
   ctx.save();
   ctx.beginPath();
@@ -2073,9 +2601,6 @@ function renderSplitCanvas(canvas, t) {
   drawActiveOverlay(ctx, sceneBufB, w, h, dpr, t, bOff, 1, [splitX, w]);
   drawCameraReticle(ctx, w, h, dpr, t, bOff, badgeInfo(t, bOff));
   ctx.restore();
-
-  drawCornerHud(ctx, w, h, dpr, t, aOff, 0, false, compact);
-  drawCornerHud(ctx, w, h, dpr, t, bOff, 1, true, compact);
 
   // Split curtain line + 48 px tactile handle.
   const handleY = Math.round(h * 0.54);
@@ -2124,8 +2649,8 @@ function renderViewfinders() {
   if (!state.wasm) return;
   const t = telemView();
   if (state.viewMode === "dual") {
-    renderOnePane(dom.vfA, sceneBufA, t, TELEM_GLOBAL, 0, false, false);
-    renderOnePane(dom.vfB, sceneBufB, t, TELEM_GLOBAL + TELEM_SYS, 1, false, false);
+    renderOnePane(dom.vfA, sceneBufA, t, TELEM_GLOBAL, 0);
+    renderOnePane(dom.vfB, sceneBufB, t, TELEM_GLOBAL + TELEM_SYS, 1);
   } else {
     renderSplitCanvas(dom.vfSplit, t);
   }
@@ -2153,20 +2678,34 @@ function syncLiveReadouts(t) {
         : SCENES[state.sceneIdx].short;
 
   const modeWord = MODE_NAMES[state.modeIdx];
+  const narrowPhone = window.innerWidth <= 430;
   dom.lblExposure.textContent = phone
-    ? tapActive || afLocked
+    ? tapActive || afLocked || (narrowPhone && state.modeIdx === 1)
       ? fmtF(ap)
       : `${fmtF(ap)} · ${modeWord}`
     : `${fmtF(ap)} · ${lightWord(ev)} · ${modeWord}`;
 
   const ovShort = OVERLAY_META[state.overlay].short;
+  const ovCompact =
+    {
+      off: "Overlay",
+      mask: "Mask",
+      tracker: "Tracker",
+      phase: "Phase",
+      peaking: "Peaking",
+      curve: "Curve",
+    }[state.overlay] || ovShort;
   dom.lblOverlay.textContent = phone
-    ? state.overlay === "off"
-      ? "Overlay"
-      : ovShort
+    ? narrowPhone
+      ? ovCompact
+      : state.overlay === "off"
+        ? "Overlay"
+        : ovShort
     : `Overlay: ${ovShort}`;
 
+  dom.btnTracking.setAttribute("aria-pressed", String(state.modeIdx === 3));
   dom.btnAuto.hidden = !(tapActive || afLocked);
+  syncViewfinderHuds(t);
 
   if (OVERLAY_META[state.overlay].legend) {
     dom.legend.textContent = OVERLAY_META[state.overlay].legend;
@@ -2211,14 +2750,27 @@ function describeWhy(t, sOff) {
   const focus = fmtDist(t[sOff]);
   const targetM = fmtDist(t[45]);
   const targetLayer = LAYER_NAMES[Math.round(t[46])] || "target";
-  const src = SOURCE_NAMES[Math.round(t[sOff + 69])] || "optical focus";
-  const tkind = TARGET_NAMES[Math.round(t[sOff + 50])] || "focus area";
+  const rawSrc = SOURCE_NAMES[Math.round(t[sOff + 69])] || "optical focus";
+  const targetCode = Math.round(t[sOff + 50]);
+  const src =
+    targetCode === 0 ? rawSrc.replace("subject-masked ", "unmasked zone ") : rawSrc;
+  const tkind = TARGET_NAMES[targetCode] || "focus area";
   const ign = Math.round(clamp(t[sOff + 59], 0, 1) * 100);
-  const lockMs = t[sOff + 19];
+  const idMs = t[sOff + 106];
+  const settleMs = t[sOff + 107];
   const code = Math.round(t[sOff + 18]);
+  const trackState = Math.round(t[sOff + 49]);
 
+  if (trackState === TRACK_STATE_COASTING && (state.modeIdx === 3 || state.modeIdx === 1)) {
+    return `Holding tracked trajectory at ${focus} across foreground occlusion (no identity swap).`;
+  }
   if (code === 2) {
-    const timeStr = lockMs >= 0 ? ` in ${Math.round(lockMs)} ms` : "";
+    const timeStr =
+      idMs > 0 && settleMs > 0
+        ? ` (ID ${fmtMs(idMs)}, settled in ${fmtMs(settleMs)})`
+        : settleMs > 0
+          ? ` (settled in ${fmtMs(settleMs)})`
+          : "";
     const ignStr = ign >= 5 ? `, ignoring ${ign}% foreground clutter` : "";
     return `Locked sharply on ${tkind.toLowerCase()} at ${focus}${timeStr} using ${src}${ignStr}.`;
   }
@@ -2232,13 +2784,15 @@ function describeWhy(t, sOff) {
       : `Honest refusal: surface lacks enough detail to confirm focus (no false green lock).`;
   }
   if (code === 5) {
-    return `Instant snap focus at ${focus} (${fmtPct(t[sOff + 3])} sharp on ${targetLayer}).`;
+    const stStr = settleMs > 0 ? ` in ${fmtMs(settleMs)}` : "";
+    return `Snap focus settled at ${focus}${stStr} (${fmtPct(t[sOff + 3])} sharp on ${targetLayer}).`;
   }
   if (code === 6) {
-    return `Holding subject trajectory at ${focus} while foreground pole passes across view.`;
+    return `Holding subject trajectory at ${focus} across foreground occlusion.`;
   }
   if (code === 1) {
-    return `Focusing toward ${targetLayer} (currently ${focus}) via ${src}.`;
+    const idStr = idMs > 0 ? ` (ID ${fmtMs(idMs)}, motor in transit)` : "";
+    return `Focusing toward ${targetLayer}${idStr}, currently ${focus} via ${src}.`;
   }
   return `${binfo.word} at ${focus}. Hold the shutter or tap anywhere to focus.`;
 }
@@ -2280,6 +2834,11 @@ function renderInspectTab(t) {
 
   renderDofRuler(t, aOff, bOff);
   renderTimelineChart();
+  const showTrack = isTrackingHudVisible();
+  dom.inspectTrackBlock.hidden = !showTrack;
+  if (showTrack) {
+    renderTrackHealthChart(t, aOff, bOff);
+  }
 
   const fmtShiftCell = (off) => {
     const m = Math.round(t[off + 26]);
@@ -2291,7 +2850,102 @@ function renderInspectTab(t) {
     return "0 µm";
   };
 
+  const aId = t[aOff + 106];
+  const bId = t[bOff + 106];
+  const aSettle = t[aOff + 107];
+  const bSettle = t[bOff + 107];
+  const aReId = t[aOff + 108];
+  const bReId = t[bOff + 108];
+  const aReSettle = t[aOff + 109];
+  const bReSettle = t[bOff + 109];
+  const hasRecovery = aReId > 0 || bReId > 0 || aReSettle > 0 || bReSettle > 0;
+  const fmtRecovery = (rid, rst) => {
+    if (!(rid > 0) && !(rst > 0)) return "—";
+    return `${fmtMs(rid)} / ${fmtMs(rst)}`;
+  };
+
+  const winLowerMs = (va, vb, tol, aMissed = true, bMissed = true) => {
+    const ha = Number.isFinite(va) && va > 0;
+    const hb = Number.isFinite(vb) && vb > 0;
+    if (ha && hb) return vb + tol < va ? 1 : va + tol < vb ? -1 : 0;
+    if (hb && !ha && aMissed) return 1;
+    if (ha && !hb && bMissed) return -1;
+    return 0;
+  };
+
   const rows = [
+    ["ID time", fmtMs(aId), fmtMs(bId), winLowerMs(aId, bId, 1)],
+    ["Focus settle", fmtMs(aSettle), fmtMs(bSettle), winLowerMs(aSettle, bSettle, 2)],
+    ["Optical & motor delta", fmtDeltaMs(aId, aSettle), fmtDeltaMs(bId, bSettle), 0],
+  ];
+
+  if (showTrack || hasRecovery) {
+    const aHadDrop = Math.round(t[aOff + 113] || 0) > 0;
+    const bHadDrop = Math.round(t[bOff + 113] || 0) > 0;
+    rows.push([
+      "Re-ID / Re-settle",
+      fmtRecovery(aReId, aReSettle),
+      fmtRecovery(bReId, bReSettle),
+      winLowerMs(aReSettle, bReSettle, 5, aHadDrop, bHadDrop),
+    ]);
+  }
+
+  if (showTrack) {
+    const aHeld = t[aOff + 111];
+    const bHeld = t[bOff + 111];
+    const aSharpTrk = t[aOff + 112];
+    const bSharpTrk = t[bOff + 112];
+    const aDrops = Math.round(Math.max(0, t[aOff + 113] || 0));
+    const bDrops = Math.round(Math.max(0, t[bOff + 113] || 0));
+    const aSwaps = Math.round(Math.max(0, t[aOff + 114] || 0));
+    const bSwaps = Math.round(Math.max(0, t[bOff + 114] || 0));
+    const aMeanRelock = t[aOff + 110];
+    const bMeanRelock = t[bOff + 110];
+    const aErrLive = t[aOff + 115];
+    const bErrLive = t[bOff + 115];
+    const aErrAvg = t[aOff + 116];
+    const bErrAvg = t[bOff + 116];
+    rows.push(
+      [
+        "Target held",
+        fmtPct(aHeld),
+        fmtPct(bHeld),
+        bHeld > aHeld + 1 ? 1 : aHeld > bHeld + 1 ? -1 : 0,
+      ],
+      [
+        "Sharp while tracking",
+        fmtPct(aSharpTrk),
+        fmtPct(bSharpTrk),
+        bSharpTrk > aSharpTrk + 1 ? 1 : aSharpTrk > bSharpTrk + 1 ? -1 : 0,
+      ],
+      [
+        "Drops / swaps",
+        `${aDrops} / ${aSwaps}`,
+        `${bDrops} / ${bSwaps}`,
+        bDrops + bSwaps < aDrops + aSwaps ? 1 : aDrops + aSwaps < bDrops + bSwaps ? -1 : 0,
+      ],
+      [
+        "Mean re-lock time",
+        fmtMs(aMeanRelock),
+        fmtMs(bMeanRelock),
+        winLowerMs(aMeanRelock, bMeanRelock, 5, aDrops > 0, bDrops > 0),
+      ],
+      [
+        "Focus error (live / spread)",
+        `${fmtCm(aErrLive)} / ${fmtCm(aErrAvg)}`,
+        `${fmtCm(bErrLive)} / ${fmtCm(bErrAvg)}`,
+        aErrAvg >= 0 && bErrAvg >= 0
+          ? bErrAvg + 2 < aErrAvg
+            ? 1
+            : aErrAvg + 2 < bErrAvg
+              ? -1
+              : 0
+          : 0,
+      ]
+    );
+  }
+
+  rows.push(
     ["Focused distance", fmtDist(t[aOff]), fmtDist(t[bOff]), 0],
     ["Target distance", fmtDist(t[45]), fmtDist(t[45]), 0],
     [
@@ -2313,12 +2967,6 @@ function renderInspectTab(t) {
       0,
     ],
     [
-      "Lock time",
-      fmtMs(t[aOff + 19]),
-      fmtMs(t[bOff + 19]),
-      t[aOff + 19] >= 0 && t[bOff + 19] >= 0 && t[bOff + 19] + 2 < t[aOff + 19] ? 1 : 0,
-    ],
-    [
       "Visible hunting",
       (Math.round(t[aOff + 84]) & 2) !== 0 ? "Yes" : "None",
       (Math.round(t[bOff + 84]) & 2) !== 0 ? "Yes" : "None",
@@ -2329,12 +2977,12 @@ function renderInspectTab(t) {
     ["Shots per charge", `${Math.round(t[aOff + 34])}`, `${Math.round(t[bOff + 34])}`, 0],
     [
       "Exposure & sensitivity",
-      `${t[aOff + 77].toFixed(0)} ms · ${Math.round(t[aOff + 76] || 100)}`,
-      `${t[bOff + 77].toFixed(0)} ms · ${Math.round(t[bOff + 76] || 100)}`,
+      `${t[aOff + 77].toFixed(0)} ms · gain ${Math.round(t[aOff + 76] || 100)}`,
+      `${t[bOff + 77].toFixed(0)} ms · gain ${Math.round(t[bOff + 76] || 100)}`,
       0,
     ],
-    ["Safety issues", `${Math.round(t[aOff + 85])}`, `${Math.round(t[bOff + 85])}`, 0],
-  ];
+    ["Safety issues", `${Math.round(t[aOff + 85])}`, `${Math.round(t[bOff + 85])}`, 0]
+  );
 
   dom.inspectTbody.replaceChildren(
     ...rows.map(([name, va, vb, win]) => {
@@ -2367,6 +3015,63 @@ function chartPalette() {
     ok: dark ? "#3ad084" : "#0d7344",
     shift: dark ? "#f5b449" : "#9a5b00",
   };
+}
+
+function renderTrackHealthChart(t, aOff, bOff) {
+  const c = dom.trackHealthCanvas;
+  if (!c) return;
+  const { w, h, dpr } = syncCanvasSize(c, 1024);
+  const ctx = c.getContext("2d");
+  const pal = chartPalette();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = pal.bg;
+  ctx.fillRect(0, 0, w, h);
+
+  const fontPx = cssFontPx(12, dpr);
+  ctx.font = `600 ${fontPx}px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`;
+  ctx.textBaseline = "middle";
+
+  const metrics = [
+    ["Held", clamp(t[aOff + 111] || 0, 0, 100), clamp(t[bOff + 111] || 0, 0, 100)],
+    ["Sharp", clamp(t[aOff + 112] || 0, 0, 100), clamp(t[bOff + 112] || 0, 0, 100)],
+  ];
+  const labelW = Math.round(52 * dpr);
+  const rightW = Math.round(88 * dpr);
+  const barX = labelW;
+  const barW = Math.max(40, w - labelW - rightW);
+  const barH = Math.max(6, Math.round(8 * dpr));
+
+  metrics.forEach(([name, va, vb], idx) => {
+    const cy = Math.round(h * (idx === 0 ? 0.3 : 0.72));
+    ctx.fillStyle = pal.ink;
+    ctx.textAlign = "left";
+    ctx.fillText(name, Math.round(10 * dpr), cy);
+
+    ctx.fillStyle = pal.grid;
+    ctx.fillRect(barX, cy - barH - 1, barW, barH);
+    ctx.fillRect(barX, cy + 2, barW, barH);
+
+    ctx.fillStyle = pal.a;
+    ctx.fillRect(barX, cy - barH - 1, Math.round((barW * va) / 100), barH);
+    ctx.fillStyle = pal.b;
+    ctx.fillRect(barX, cy + 2, Math.round((barW * vb) / 100), barH);
+
+    ctx.fillStyle = pal.muted;
+    ctx.textAlign = "right";
+    ctx.fillText(
+      `${Math.round(va)}% / ${Math.round(vb)}%`,
+      w - Math.round(10 * dpr),
+      cy
+    );
+  });
+
+  const visN = Math.round(Math.max(0, t[bOff + 117] || 0));
+  const bDrops = Math.round(Math.max(0, t[bOff + 113] || 0));
+  const bSwaps = Math.round(Math.max(0, t[bOff + 114] || 0));
+  const aSwaps = Math.round(Math.max(0, t[aOff + 114] || 0));
+  const bRelock = fmtMs(t[bOff + 109] > 0 ? t[bOff + 109] : t[bOff + 110]);
+  dom.trackHealthSummary.textContent =
+    `Gray = A · Blue = B (${visN} frames) · B: ${bDrops} drops, ${bSwaps} swaps, re-lock ${bRelock} (A: ${aSwaps} swaps)`;
 }
 
 function renderDofRuler(t, aOff, bOff) {
@@ -2549,11 +3254,20 @@ function buildCameraList() {
     if (!groups.has(v)) groups.set(v, []);
     groups.get(v).push(cam);
   }
+  let camGrpIdx = 0;
   for (const [vendor, list] of groups.entries()) {
+    const groupEl = document.createElement("div");
+    groupEl.className = "list-group";
+    groupEl.setAttribute("role", "group");
+    const headId = `cam-group-${camGrpIdx++}`;
+    groupEl.setAttribute("aria-labelledby", headId);
+
     const heading = document.createElement("div");
     heading.className = "vendor-heading";
+    heading.id = headId;
+    heading.setAttribute("role", "presentation");
     heading.textContent = vendor;
-    dom.camList.append(heading);
+    groupEl.append(heading);
     for (const cam of list) {
       const btn = document.createElement("button");
       btn.type = "button";
@@ -2587,33 +3301,53 @@ function buildCameraList() {
         selectCamera(cam.index);
         closePopovers();
       });
-      dom.camList.append(btn);
+      groupEl.append(btn);
     }
+    dom.camList.append(groupEl);
   }
 }
 
 function buildSceneList() {
   dom.sceneList.replaceChildren();
-  for (const sc of SCENES) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "scene-item";
-    btn.setAttribute("role", "option");
-    btn.dataset.sceneIdx = String(sc.idx);
-    btn.setAttribute("aria-selected", String(sc.idx === state.sceneIdx));
+  let scGrpIdx = 0;
+  for (const grp of SCENE_GROUPS) {
+    const groupEl = document.createElement("div");
+    groupEl.className = "list-group";
+    groupEl.setAttribute("role", "group");
+    const headId = `scene-group-${scGrpIdx++}`;
+    groupEl.setAttribute("aria-labelledby", headId);
 
-    const nm = document.createElement("span");
-    nm.className = "item-name";
-    nm.textContent = sc.name;
-    const sub = document.createElement("span");
-    sub.className = "item-sub";
-    sub.textContent = sc.desc;
-    btn.append(nm, sub);
-    btn.addEventListener("click", () => {
-      selectScene(sc.idx);
-      if (sc.idx !== 7) closePopovers();
-    });
-    dom.sceneList.append(btn);
+    const head = document.createElement("div");
+    head.className = "vendor-heading";
+    head.id = headId;
+    head.setAttribute("role", "presentation");
+    head.textContent = grp.heading;
+    groupEl.append(head);
+
+    for (const idx of grp.indices) {
+      const sc = SCENES[idx];
+      if (!sc) continue;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "scene-item";
+      btn.setAttribute("role", "option");
+      btn.dataset.sceneIdx = String(sc.idx);
+      btn.setAttribute("aria-selected", String(sc.idx === state.sceneIdx));
+
+      const nm = document.createElement("span");
+      nm.className = "item-name";
+      nm.textContent = sc.name;
+      const sub = document.createElement("span");
+      sub.className = "item-sub";
+      sub.textContent = sc.desc;
+      btn.append(nm, sub);
+      btn.addEventListener("click", () => {
+        selectScene(sc.idx);
+        if (sc.idx !== 7) closePopovers();
+      });
+      groupEl.append(btn);
+    }
+    dom.sceneList.append(groupEl);
   }
 }
 
@@ -2653,7 +3387,8 @@ function syncSceneControls() {
   for (const btn of dom.patternBlock.querySelectorAll("[data-pattern]")) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.pattern) === state.patternIdx));
   }
-  dom.chipObsPole.hidden = state.sceneIdx !== 4;
+  dom.chipObsPole.hidden = state.sceneIdx !== 4 && state.sceneIdx !== 8;
+  dom.chipObsPole.textContent = state.sceneIdx === 8 ? "Stone Pillar" : "Passing Pole";
   for (const btn of dom.popScene.querySelectorAll("[data-obs]")) {
     const bit = Number(btn.dataset.obs);
     btn.setAttribute("aria-pressed", String((state.obstacleBits & bit) !== 0));
@@ -2683,7 +3418,7 @@ function selectCamera(idx) {
   renderViewfinders();
 }
 
-function selectScene(idx) {
+function selectScene(idx, forcedMode = null) {
   cancelBatchIfRunning();
   stopCustomMedia(false);
   state.sceneIdx = clamp(idx, 0, SCENES.length - 1);
@@ -2691,9 +3426,19 @@ function selectScene(idx) {
   state.panX = 0;
   state.panY = 0;
   state.wasm.lab_set_scene(state.sceneIdx);
-  const autoMode = state.sceneIdx === 4 ? 1 : 0;
-  if (state.modeIdx !== autoMode) {
-    setFocusMode(autoMode);
+  const sc = SCENES[state.sceneIdx];
+  const nextMode =
+    forcedMode !== null
+      ? forcedMode
+      : state.modeIdx === 3
+        ? 3
+        : sc?.dedicatedTracking
+          ? 3
+          : state.sceneIdx === 4
+            ? 1
+            : 0;
+  if (state.modeIdx !== nextMode) {
+    applyFocusMode(nextMode);
   }
   state.timeline.length = 0;
   syncSceneControls();
@@ -2720,13 +3465,61 @@ function setLightOverride(evOrNull) {
   renderViewfinders();
 }
 
-function setFocusMode(mode) {
-  state.modeIdx = clamp(mode, 0, 2);
+function applyFocusMode(mode) {
+  state.modeIdx = clamp(mode, 0, 3);
   state.wasm.lab_set_shooting_mode(state.modeIdx);
   for (const btn of dom.popExposure.querySelectorAll("[data-mode]")) {
     btn.setAttribute("aria-pressed", String(Number(btn.dataset.mode) === state.modeIdx));
   }
+  dom.btnTracking.setAttribute("aria-pressed", String(state.modeIdx === 3));
+}
+
+function setFocusMode(mode) {
+  const next = clamp(mode, 0, 3);
+  if (next === 3) {
+    if (!state.playing) setPlaying(true);
+    if (!state.customMediaKind && !SCENES[state.sceneIdx]?.dynamic) {
+      selectScene(FLAGSHIP_TRACKING_SCENE, 3);
+      return;
+    }
+  }
+  applyFocusMode(next);
+  state.timeline.length = 0;
   renderViewfinders();
+}
+
+function toggleTrackingMode() {
+  if (state.modeIdx === 3) {
+    setFocusMode(0);
+    showToast("Tracking off · Single focus");
+  } else {
+    setFocusMode(3);
+    showToast(`Tracking · ${SCENES[state.sceneIdx].short}`);
+  }
+}
+
+function setPlaying(playing) {
+  state.playing = Boolean(playing);
+  dom.btnPlay.textContent = state.playing ? "Pause" : "Play";
+  dom.btnPlay.setAttribute("aria-pressed", String(state.playing));
+  if (dom.btnExpPause) {
+    dom.btnExpPause.textContent = state.playing ? "Pause" : "Resume";
+    dom.btnExpPause.setAttribute("aria-pressed", String(!state.playing));
+  }
+}
+
+function setMotionSpeed(speed) {
+  const allowed = [0.25, 0.5, 1, 1.5];
+  const picked = allowed.reduce((best, s) =>
+    Math.abs(s - speed) < Math.abs(best - speed) ? s : best
+  );
+  state.motionSpeed = picked;
+  for (const btn of document.querySelectorAll("[data-speed]")) {
+    btn.setAttribute(
+      "aria-pressed",
+      String(Math.abs(Number(btn.dataset.speed) - picked) < 0.01)
+    );
+  }
 }
 
 function applyHardwareOverrides() {
@@ -2916,8 +3709,10 @@ function openCaptureLoupe() {
   const biB = badgeInfo(t, bOff);
   const nameA = PRESET_SHORT[state.presetA] || "System A";
   const nameB = PRESET_SHORT[state.presetB] || "System B";
-  dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
-  dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
+  const latA = `ID ${fmtMs(t[aOff + 106])} · Settle ${fmtMs(t[aOff + 107])}`;
+  const latB = `ID ${fmtMs(t[bOff + 106])} · Settle ${fmtMs(t[bOff + 107])}`;
+  dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
+  dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
 
   const tapped = t[42] > 0.5;
   const layer = LAYER_NAMES[Math.round(t[46])] || "target";
@@ -3084,10 +3879,14 @@ function attachViewfinderGestures(canvas, isSplitCanvas) {
   }
 }
 
-// ---- Non-blocking chunked 100-Shot benchmark ----
+// ---- Non-blocking chunked 100-Shot benchmark (Current, All 12 Scenes, Tracking Stress) ----
+function batchRunButtonLabel() {
+  return state.batchScope === 2 ? "Run Tracking Stress" : "Run 100-Shot Test";
+}
+
 function startBatch() {
   if (!state.wasm || state.batchRunning) return;
-  state.batchTotal = state.wasm.lab_batch_begin(100, state.batchAllScenes ? 1 : 0, state.batchSeed);
+  state.batchTotal = state.wasm.lab_batch_begin(100, state.batchScope, state.batchSeed);
   state.batchDone = 0;
   state.batchRunning = true;
   dom.btnBatchRun.textContent = "Running…";
@@ -3096,13 +3895,13 @@ function startBatch() {
   dom.batchProgressWrap.hidden = false;
   dom.batchProgress.max = state.batchTotal;
   dom.batchProgress.value = 0;
-  dom.batchProgressText.textContent = `Running 0 of ${state.batchTotal} paired shots…`;
+  dom.batchProgressText.textContent = `Running 0 of ${state.batchTotal} paired trials…`;
 }
 
 function cancelBatchIfRunning() {
   if (!state.batchRunning) return;
   state.batchRunning = false;
-  dom.btnBatchRun.textContent = "Run 100-Shot Test";
+  dom.btnBatchRun.textContent = batchRunButtonLabel();
   dom.btnBatchRun.disabled = false;
   dom.btnBatchCancel.hidden = true;
   dom.batchProgressWrap.hidden = true;
@@ -3110,10 +3909,11 @@ function cancelBatchIfRunning() {
 
 function stepBatchChunk() {
   if (!state.batchRunning) return;
-  const done = state.wasm.lab_batch_step(5);
+  const chunk = state.batchScope === 2 ? 3 : 5;
+  const done = state.wasm.lab_batch_step(chunk);
   state.batchDone = done;
   dom.batchProgress.value = done;
-  dom.batchProgressText.textContent = `Running ${done} of ${state.batchTotal} paired shots…`;
+  dom.batchProgressText.textContent = `Running ${done} of ${state.batchTotal} paired trials…`;
   if (done >= state.batchTotal) {
     const jsonLen = state.wasm.lab_batch_finish();
     cancelBatchIfRunning();
@@ -3125,21 +3925,42 @@ function renderBatchReport(rep) {
   const { a, b } = rep;
   dom.batchResults.hidden = false;
 
-  const scopeWord = rep.allScenes ? "all 8 scenes" : SCENES[state.sceneIdx].name;
-  const deltaSharp = b.sharpPer100 - a.sharpPer100;
-  const sign = deltaSharp >= 0 ? "+" : "";
-  const fgCount = Math.round(b.falseGreenPer100);
-  const fgWord = fgCount === 1 ? "false green lock" : "false green locks";
-  dom.batchSummary.textContent =
-    `Across ${rep.trials} paired shots on ${scopeWord}, System B delivered ` +
-    `${b.sharpPer100.toFixed(0)} sharp photos vs ${a.sharpPer100.toFixed(0)} for System A ` +
-    `(${sign}${deltaSharp.toFixed(0)}), with ${fgCount} ${fgWord} ` +
-    `and ~${Math.round(b.estShots)} shots per charge (${b.safetyViolations} safety issues).`;
+  const scopeWord = rep.trackingStress
+    ? "all 6 dynamic tracking scenes"
+    : rep.allScenes
+      ? "all 12 scenes"
+      : SCENES[state.sceneIdx].name;
+  const bIdText = b.medianIdMs !== null && b.medianIdMs > 0 ? `ID ${fmtMs(b.medianIdMs)}, ` : "";
+  const bSettleText =
+    b.medianSettleMs !== null && b.medianSettleMs > 0
+      ? `settle ${fmtMs(b.medianSettleMs)}`
+      : `settle —`;
+  const aSettleText =
+    a.medianSettleMs !== null && a.medianSettleMs > 0 ? fmtMs(a.medianSettleMs) : "—";
 
-  const optRow = (label, va, vb, lowerBetter) => {
+  if (rep.trackingStress && b.heldPct !== null && a.heldPct !== null) {
+    dom.batchSummary.textContent =
+      `Across ${rep.trials} paired tracking runs on ${scopeWord}, System B held the target ` +
+      `${Math.round(b.heldPct)}% of frames (${Math.round(b.trackingSharpPct ?? 0)}% sharp, ` +
+      `${Math.round(b.swapsPer100 ?? 0)} swaps/100; ${bIdText}${bSettleText}) vs System A at ` +
+      `${Math.round(a.heldPct)}% held (${Math.round(a.trackingSharpPct ?? 0)}% sharp, ` +
+      `${Math.round(a.swapsPer100 ?? 0)} swaps/100, settle ${aSettleText}; ${b.safetyViolations} safety issues).`;
+  } else {
+    const deltaSharp = b.sharpPer100 - a.sharpPer100;
+    const sign = deltaSharp >= 0 ? "+" : "";
+    const fgCount = Math.round(b.falseGreenPer100);
+    const fgWord = fgCount === 1 ? "false green lock" : "false green locks";
+    dom.batchSummary.textContent =
+      `Across ${rep.trials} paired shots on ${scopeWord}, System B delivered ` +
+      `${b.sharpPer100.toFixed(0)} sharp photos vs ${a.sharpPer100.toFixed(0)} for System A ` +
+      `(${sign}${deltaSharp.toFixed(0)}), typical ${bIdText}${bSettleText} (vs ${aSettleText}), ` +
+      `${fgCount} ${fgWord}, and ~${Math.round(b.estShots)} shots per charge (${b.safetyViolations} safety issues).`;
+  }
+
+  const optRow = (label, va, vb, lowerBetter, suffix = "") => {
     if (va === null && vb === null) return null;
-    const fa = va === null ? "—" : `${va.toFixed(1)}`;
-    const fb = vb === null ? "—" : `${vb.toFixed(1)}`;
+    const fa = va === null ? "—" : `${va.toFixed(1)}${suffix}`;
+    const fb = vb === null ? "—" : `${vb.toFixed(1)}${suffix}`;
     let win = 0;
     if (va !== null && vb !== null && Math.abs(vb - va) > 0.4) {
       win = lowerBetter ? (vb < va ? 1 : -1) : vb > va ? 1 : -1;
@@ -3147,7 +3968,60 @@ function renderBatchReport(rep) {
     return [label, fa, fb, win];
   };
 
+  const msRow = (label, va, vb, tol = 2) => {
+    const ha = va !== null && va !== undefined && Number.isFinite(va) && va > 0;
+    const hb = vb !== null && vb !== undefined && Number.isFinite(vb) && vb > 0;
+    let win = 0;
+    if (ha && hb && Math.abs(vb - va) > tol) win = vb < va ? 1 : -1;
+    else if (hb && !ha) win = 1;
+    else if (ha && !hb) win = -1;
+    return [label, ha ? fmtMs(va) : "—", hb ? fmtMs(vb) : "—", win];
+  };
+
+  const sumDropsSwapsA = (a.dropsPer100 ?? 0) + (a.swapsPer100 ?? 0);
+  const sumDropsSwapsB = (b.dropsPer100 ?? 0) + (b.swapsPer100 ?? 0);
+  const dropsSwapsWin =
+    Math.abs(sumDropsSwapsB - sumDropsSwapsA) > 0.5
+      ? sumDropsSwapsB < sumDropsSwapsA
+        ? 1
+        : -1
+      : 0;
+
+  const trackingRows =
+    a.heldPct !== null || b.heldPct !== null
+      ? [
+          optRow("Target held (mean)", a.heldPct, b.heldPct, false, "%"),
+          optRow("Sharp while tracking", a.trackingSharpPct, b.trackingSharpPct, false, "%"),
+          [
+            "Drops / swaps (per 100)",
+            `${(a.dropsPer100 ?? 0).toFixed(0)} / ${(a.swapsPer100 ?? 0).toFixed(0)}`,
+            `${(b.dropsPer100 ?? 0).toFixed(0)} / ${(b.swapsPer100 ?? 0).toFixed(0)}`,
+            dropsSwapsWin,
+          ],
+          msRow("Post-occlusion re-lock", a.medianRelockMs, b.medianRelockMs, 4),
+          a.rmsErrCm !== null || b.rmsErrCm !== null
+            ? [
+                "Tracking distance error",
+                fmtCm(a.rmsErrCm),
+                fmtCm(b.rmsErrCm),
+                a.rmsErrCm !== null && b.rmsErrCm !== null
+                  ? b.rmsErrCm + 2 < a.rmsErrCm
+                    ? 1
+                    : a.rmsErrCm + 2 < b.rmsErrCm
+                      ? -1
+                      : 0
+                  : 0,
+              ]
+            : null,
+        ]
+      : [];
+
   const rows = [
+    msRow("Target ID time (median)", a.medianIdMs, b.medianIdMs, 1),
+    msRow("Target ID time (slowest 5%)", a.slowIdMs, b.slowIdMs, 2),
+    msRow("Focus settle time (median)", a.medianSettleMs, b.medianSettleMs, 3),
+    msRow("Focus settle time (slowest 5%)", a.slowSettleMs, b.slowSettleMs, 5),
+    ...trackingRows,
     optRow("Sharp photos (per 100)", a.sharpPer100, b.sharpPer100, false),
     optRow("Pin-sharp photos (per 100)", a.pinSharpPer100, b.pinSharpPer100, false),
     optRow("False green locks (per 100)", a.falseGreenPer100, b.falseGreenPer100, true),
@@ -3155,18 +4029,6 @@ function renderBatchReport(rep) {
     optRow("Wrong-way starts (per 100)", a.wrongFirstStepPer100, b.wrongFirstStepPer100, true),
     optRow("Obstacle grabs (per 100)", a.obstacleSnapsPer100, b.obstacleSnapsPer100, true),
     optRow("Honest refusals (%)", a.honestFallbackPer100, b.honestFallbackPer100, false),
-    [
-      "Typical lock time",
-      `${Math.round(a.medianLockMs)} ms`,
-      `${Math.round(b.medianLockMs)} ms`,
-      b.medianLockMs + 3 < a.medianLockMs ? 1 : a.medianLockMs + 3 < b.medianLockMs ? -1 : 0,
-    ],
-    [
-      "Slowest 5% lock time",
-      `${Math.round(a.slowLockMs)} ms`,
-      `${Math.round(b.slowLockMs)} ms`,
-      b.slowLockMs + 5 < a.slowLockMs ? 1 : a.slowLockMs + 5 < b.slowLockMs ? -1 : 0,
-    ],
     [
       "Energy per photo",
       `${a.totalMj.toFixed(1)} mJ`,
@@ -3345,6 +4207,14 @@ function bindControls() {
   let shutterPointer = null;
   let shutterHoldTimer = 0;
   let shutterHalfArmed = false;
+  cancelPendingShutter = () => {
+    clearTimeout(shutterHoldTimer);
+    shutterHoldTimer = 0;
+    shutterHalfArmed = false;
+    state.shutterHolding = false;
+    shutterPointer = null;
+    dom.btnShutter.classList.remove("is-half");
+  };
   dom.btnShutter.addEventListener("pointerdown", (e) => {
     if (e.button !== 0 && e.pointerType === "mouse") return;
     closePopovers();
@@ -3390,7 +4260,7 @@ function bindControls() {
     if (!cancelled && heldMs < CLICK_SHUTTER_MS) {
       triggerFullShutter();
     } else {
-      if (!wasArmed) state.wasm.lab_half_press(1);
+      if (!cancelled && !wasArmed) state.wasm.lab_half_press(1);
       state.wasm.lab_half_press(0);
       renderViewfinders();
     }
@@ -3474,8 +4344,18 @@ function bindControls() {
       setLightOverride(v === "scene" ? null : Number(v));
     });
   }
+  dom.btnTracking.addEventListener("click", () => {
+    closePopovers();
+    toggleTrackingMode();
+  });
   for (const btn of dom.popExposure.querySelectorAll("[data-mode]")) {
     btn.addEventListener("click", () => setFocusMode(Number(btn.dataset.mode)));
+  }
+  for (const btn of document.querySelectorAll("[data-speed]")) {
+    btn.addEventListener("click", () => setMotionSpeed(Number(btn.dataset.speed)));
+  }
+  if (dom.btnExpPause) {
+    dom.btnExpPause.addEventListener("click", () => setPlaying(!state.playing));
   }
 
   for (const btn of dom.popOverlay.querySelectorAll("[data-overlay]")) {
@@ -3538,25 +4418,18 @@ function bindControls() {
     renderViewfinders();
   });
 
-  dom.btnPlay.addEventListener("click", () => {
-    state.playing = !state.playing;
-    dom.btnPlay.textContent = state.playing ? "Pause" : "Play";
-    dom.btnPlay.setAttribute("aria-pressed", String(state.playing));
-  });
-  dom.btnSlowmo.addEventListener("click", () => {
-    state.slowMo = !state.slowMo;
-    dom.btnSlowmo.setAttribute("aria-pressed", String(state.slowMo));
-  });
+  dom.btnPlay.addEventListener("click", () => setPlaying(!state.playing));
   dom.btnResetAll.addEventListener("click", resetSession);
 
   for (const btn of dom.drawer.querySelectorAll("[data-batch-scope]")) {
     btn.addEventListener("click", () => {
-      state.batchAllScenes = btn.dataset.batchScope === "all";
+      const key = btn.dataset.batchScope;
+      state.batchScope = key === "tracking" ? 2 : key === "all" ? 1 : 0;
       for (const b of dom.drawer.querySelectorAll("[data-batch-scope]")) {
-        b.setAttribute(
-          "aria-pressed",
-          String((b.dataset.batchScope === "all") === state.batchAllScenes)
-        );
+        b.setAttribute("aria-pressed", String(b.dataset.batchScope === key));
+      }
+      if (!state.batchRunning) {
+        dom.btnBatchRun.textContent = batchRunButtonLabel();
       }
     });
   }
@@ -3643,7 +4516,7 @@ function bindControls() {
     } else if (k === "r") {
       resetSession();
     } else if (k === "t") {
-      setTheme(state.theme === "dark" ? "light" : "dark", true);
+      toggleTrackingMode();
     } else if (k >= "1" && k <= "6") {
       setOverlay(OVERLAY_KEYS[Number(k) - 1]);
     }
@@ -3659,11 +4532,15 @@ function bindControls() {
   });
 }
 
+let cancelPendingShutter = () => {};
+
 function resetSession() {
   cancelBatchIfRunning();
+  cancelPendingShutter();
   state.panX = 0;
   state.panY = 0;
   state.lightOverride = null;
+  setMotionSpeed(1.0);
   state.wasm.lab_set_af_lock(0);
   state.wasm.lab_set_ev(0, 0);
   state.wasm.lab_reset();
@@ -3695,9 +4572,9 @@ function onFrame(now) {
   }
 
   if (state.playing && !state.loupeOpen) {
-    state.simAccumMs += wallDt * (state.slowMo ? 0.25 : 1.0);
+    state.simAccumMs += wallDt * state.motionSpeed;
     let steps = 0;
-    while (state.simAccumMs >= PHYSICS_DT_MS && steps < 3) {
+    while (state.simAccumMs >= PHYSICS_DT_MS && steps < 4) {
       state.wasm.lab_step(PHYSICS_DT_MS);
       state.simAccumMs -= PHYSICS_DT_MS;
       state.frameCount += 1;

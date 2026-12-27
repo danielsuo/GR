@@ -30,6 +30,7 @@ fn base_req(camera_idx: usize, scene: SceneKind) -> BatchRequest {
         base_obstacles: scene.default_obstacles(),
         ev_override: None,
         all_scenes: false,
+        tracking_stress: false,
         cfg_a: AfSystemConfig::for_preset(AfPreset::StockCamera),
         cfg_b: AfSystemConfig::for_preset(AfPreset::FullWholeSystem),
         shooting_mode: ShootingMode::SingleShot,
@@ -42,7 +43,9 @@ fn base_req(camera_idx: usize, scene: SceneKind) -> BatchRequest {
 #[test]
 fn all_eight_cameras_and_all_eight_scenes_run_with_zero_violations() {
     assert_eq!(profiles::ALL.len(), 8);
-    assert_eq!(SceneKind::ALL.len(), 8);
+    assert_eq!(SceneKind::ALL.len(), 12);
+    assert_eq!(SceneKind::STILL.len(), 6);
+    assert_eq!(SceneKind::DYNAMIC.len(), 6);
 
     let mut lab = DualAfLab::new();
     let catalog = lab.write_catalog_json().to_string();
@@ -1692,4 +1695,576 @@ fn panasonic_gm1_gm5_240hz_contrast_profiles_catalog_clamp_energy_and_tap_conver
         );
         assert_eq!(wall_lab.sys_b.total_safety_violations(), 0);
     }
+}
+
+#[test]
+fn split_id_and_physical_settle_ms_invariants_hold_across_all_cameras_and_modes() {
+    let a_off = TELEM_GLOBAL_F32S;
+    let b_off = TELEM_GLOBAL_F32S + TELEM_SYS_F32S;
+    let dt = 1000.0 / 60.0;
+
+    // 1. All 11 cameras (incl. 240 Hz Panasonic GM1/GM5 #7..#10) × all 4 focus modes:
+    //    - Stock (no tracker) always reports `id_ms = None` (`NaN` in telem, never `-1` or `0`);
+    //    - Whole-System + Shift reports `0 < id_ms <= settle_ms` on every settled lock;
+    //    - `settle_ms` never latches while `lens.is_in_transit()` or `shift.is_axial_in_transit()`;
+    //    - zero safety/slew/stroke/duty violations.
+    for cam_idx in 0..LAB_CAMERA_PROFILES.len() {
+        for mode in ShootingMode::ALL {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(cam_idx);
+            lab.set_scene(SceneKind::DaylightStreetPortrait);
+            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+            lab.set_shooting_mode(mode);
+
+            if matches!(mode, ShootingMode::FullPressSnap) {
+                lab.full_press_shutter();
+            }
+            let mut prev_st_a: Option<f64> = None;
+            let mut prev_st_b: Option<f64> = None;
+            for fi in 0..96 {
+                if fi > 0 || !matches!(mode, ShootingMode::FullPressSnap) {
+                    lab.tick(dt);
+                }
+                let t = lab.telemetry();
+                // Stock Camera has no target ID in any mode — strictly None / NaN (never -1 or 0).
+                assert!(lab.sys_a.id_ms.is_none(), "cam {cam_idx} {mode:?} A id_ms");
+                assert!(t[a_off + 106].is_nan(), "cam {cam_idx} {mode:?} A telem id");
+                // Never latch settle_ms on a frame where lens or axial shift is still in transit.
+                if matches!(mode, ShootingMode::SingleShot | ShootingMode::FullPressSnap) {
+                    if prev_st_a.is_none() && lab.sys_a.settle_ms.is_some() {
+                        assert!(
+                            lab.sys_a.is_optically_arrived(),
+                            "cam {cam_idx} {mode:?} A latched settle_ms while still in transit"
+                        );
+                    }
+                    if prev_st_b.is_none() && lab.sys_b.settle_ms.is_some() {
+                        assert!(
+                            lab.sys_b.is_optically_arrived(),
+                            "cam {cam_idx} {mode:?} B latched settle_ms while still in transit"
+                        );
+                    }
+                }
+                prev_st_a = lab.sys_a.settle_ms;
+                prev_st_b = lab.sys_b.settle_ms;
+                if lab.sys_a.settle_ms.is_none() {
+                    assert!(t[a_off + 107].is_nan());
+                    assert!(t[a_off + 19].is_nan());
+                }
+                if lab.sys_b.settle_ms.is_none() {
+                    assert!(t[b_off + 107].is_nan());
+                    assert!(t[b_off + 19].is_nan());
+                }
+                // Check zero `-1.0` sentinel leakage across all split-latency slots.
+                for off in [a_off, b_off] {
+                    for slot in [19usize, 106, 107, 108, 109, 110] {
+                        let v = t[off + slot];
+                        assert!(
+                            v.is_nan() || (v.is_finite() && v > 0.0),
+                            "cam {cam_idx} {mode:?} slot {slot} invalid latency {v}"
+                        );
+                    }
+                }
+                if let (Some(id), Some(st)) = (lab.sys_b.id_ms, lab.sys_b.settle_ms) {
+                    assert!(
+                        id > 0.0 && st >= id && id.is_finite() && st.is_finite(),
+                        "cam {cam_idx} {mode:?}: expected 0 < id_ms ({id:.2}) <= settle_ms ({st:.2})"
+                    );
+                }
+            }
+            let id_b = lab
+                .sys_b
+                .id_ms
+                .unwrap_or_else(|| panic!("cam {cam_idx} {mode:?}: B never latched id_ms"));
+            let st_b = lab
+                .sys_b
+                .settle_ms
+                .unwrap_or_else(|| panic!("cam {cam_idx} {mode:?}: B never latched settle_ms"));
+            assert!(
+                id_b > 0.0 && id_b < st_b,
+                "cam {cam_idx} {mode:?}: expected 0 < id ({id_b:.2}) < settle ({st_b:.2})"
+            );
+            // 240 Hz Panasonic GM1/GM5 (#7..=10) achieve sub-10 ms target ID + honest physical CDAF settle.
+            if (7..=10).contains(&cam_idx) {
+                assert!(
+                    id_b < 10.0 && id_b > 1.0,
+                    "240 Hz Panasonic cam {cam_idx} {mode:?}: expected sub-10 ms id_ms, got {id_b:.2}"
+                );
+            }
+            assert_eq!(lab.sys_a.total_safety_violations(), 0);
+            assert_eq!(lab.sys_b.total_safety_violations(), 0);
+        }
+    }
+
+    // 2. MoveAndFinish (`UpgradedFocusLoopOnly` BayesAfController) and `FullPressSnap` with a long
+    //    motor jump MUST hold `settle_ms == None` while `lens.is_in_transit()` and include true
+    //    physical motor + backlash pullback transit time.
+    let mut mf_lab = DualAfLab::new();
+    mf_lab.set_camera(0);
+    mf_lab.set_scene(SceneKind::MacroToStreetJump);
+    mf_lab.hw.motor_speed_scale = 0.45; // slow actuator so transit spans multiple frames
+    mf_lab.set_preset(0, AfPreset::UpgradedFocusLoopOnly);
+    mf_lab.set_preset(1, AfPreset::FullWholeSystem);
+    mf_lab.set_shooting_mode(ShootingMode::FullPressSnap);
+    mf_lab.full_press_shutter();
+    assert!(
+        mf_lab.sys_b.lens.is_in_transit(),
+        "slow-motor macro->snap jump must still be in physical transit after 1 frame"
+    );
+    assert!(
+        mf_lab.sys_b.id_ms.is_some() && mf_lab.sys_b.settle_ms.is_none(),
+        "FullPressSnap must NOT latch settle_ms while lens is still in transit: id={:?} settle={:?}",
+        mf_lab.sys_b.id_ms,
+        mf_lab.sys_b.settle_ms
+    );
+    let mut transit_frames = 1u32;
+    for _ in 0..30 {
+        mf_lab.tick(dt);
+        transit_frames += 1;
+        if !mf_lab.sys_b.lens.is_in_transit() {
+            break;
+        }
+        assert!(
+            mf_lab.sys_b.settle_ms.is_none(),
+            "settle_ms latched early while lens still slewing at frame {transit_frames}"
+        );
+    }
+    let snap_settle = mf_lab.sys_b.settle_ms.expect("snap settled upon arrival");
+    assert!(
+        snap_settle >= f64::from(transit_frames - 1) * dt,
+        "snap settle_ms ({snap_settle:.1}) shorter than physical motor transit ({} frames)",
+        transit_frames
+    );
+
+    // BayesAfController MoveAndFinish on slow motor: never latches settle_ms before physical arrival.
+    mf_lab.set_shooting_mode(ShootingMode::SingleShot);
+    for fi in 0..60 {
+        mf_lab.tick(dt);
+        if mf_lab.sys_a.lens.is_in_transit() {
+            assert!(
+                mf_lab.sys_a.settle_ms.is_none(),
+                "MoveAndFinish latched settle_ms while in transit on frame {fi}"
+            );
+        }
+    }
+    assert!(
+        mf_lab.sys_a.settle_ms.unwrap_or(0.0) > 40.0,
+        "slow-motor macro->street settle_ms must include true motor transit: {:?}",
+        mf_lab.sys_a.settle_ms
+    );
+
+    // 3. Honest refusal (`None` / `NaN` -> `—`) on featureless Blank Wall across Single, Continuous, Tracking.
+    for mode in [
+        ShootingMode::SingleShot,
+        ShootingMode::Continuous,
+        ShootingMode::Tracking,
+    ] {
+        let mut wall = DualAfLab::new();
+        wall.set_camera(0);
+        wall.set_scene(SceneKind::FlatBlindsAndStripes);
+        wall.world.pattern = PatternVariant::FlatWall;
+        wall.set_preset(0, AfPreset::StockCamera);
+        wall.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        wall.set_shooting_mode(mode);
+        for _ in 0..48 {
+            wall.tick(dt);
+        }
+        assert!(wall.sys_a.id_ms.is_none() && wall.sys_a.settle_ms.is_none());
+        assert!(
+            wall.sys_b.id_ms.is_none() && wall.sys_b.settle_ms.is_none(),
+            "FlatWall {mode:?} must report honest None: id={:?} settle={:?}",
+            wall.sys_b.id_ms,
+            wall.sys_b.settle_ms
+        );
+    }
+
+    // 4. Tap-anywhere + half-press restart re-zero shared `t = 0` and latch `0 < id_ms <= settle_ms`.
+    let mut tap_lab = DualAfLab::new();
+    tap_lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    for _ in 0..20 {
+        tap_lab.tick(dt);
+    }
+    // Tap midground storefront (LandmarkTap) and near bistro cup (LandmarkTap/SpotTap).
+    for [tx, ty] in [[0.82, 0.56], [0.14, 0.86]] {
+        tap_lab.tap_focus(tx, ty);
+        assert!(tap_lab.sys_b.id_ms.is_none() && tap_lab.sys_b.settle_ms.is_none());
+        for _ in 0..36 {
+            tap_lab.tick(dt);
+        }
+        let id = tap_lab.sys_b.id_ms.expect("tap id_ms");
+        let st = tap_lab.sys_b.settle_ms.expect("tap settle_ms");
+        assert!(
+            id > 0.0 && id <= st,
+            "tap ({tx},{ty}) id={id:.2} st={st:.2}"
+        );
+    }
+
+    // 5. Batch JSON emits `null` for untracked Stock `medianIdMs`/`slowIdMs` and valid positive
+    //    `medianIdMs <= medianSettleMs` & `slowIdMs <= slowSettleMs` for tracked System B.
+    let rep = tap_lab.run_batch_scoped(24, 1, 20_261_227);
+    assert!(rep.system_a.median_id_ms.is_none() && rep.system_a.slow_p95_id_ms.is_none());
+    let b_mid_id = rep.system_b.median_id_ms.expect("B median_id_ms");
+    let b_p95_id = rep.system_b.slow_p95_id_ms.expect("B slow_p95_id_ms");
+    let b_mid_st = rep.system_b.median_settle_ms.expect("B median_settle_ms");
+    let b_p95_st = rep
+        .system_b
+        .slow_p95_settle_ms
+        .expect("B slow_p95_settle_ms");
+    assert!(b_mid_id > 0.0 && b_mid_id <= b_mid_st);
+    assert!(b_p95_id >= b_mid_id && b_p95_id <= b_p95_st);
+    let json = rep.to_json();
+    assert!(json.contains("\"medianIdMs\":null") && !json.contains(":-1"));
+}
+
+#[test]
+fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
+    let dt = 1000.0 / 60.0;
+
+    // 1. All 6 dynamic scenes × Tracking mode over 480 frames (8.0 s, >= 1.5 full multi-event loops):
+    //    System B (`FullWholeSystemSensorShift`) must materially outperform System A (`StockCamera`)
+    //    using 100% causal observations, with 0 safety violations.
+    for &kind in &SceneKind::DYNAMIC {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(0); // Ricoh GR IV 28mm f/2.8
+        lab.set_preset(0, AfPreset::StockCamera);
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.set_scene(kind);
+        lab.set_shooting_mode(ShootingMode::Tracking);
+
+        for _ in 0..480 {
+            lab.tick(dt);
+        }
+        let aa = &lab.sys_a.audit;
+        let ab = &lab.sys_b.audit;
+        let held_a = aa.held_pct().unwrap_or(0.0);
+        let held_b = ab.held_pct().unwrap_or(0.0);
+        let sharp_a = aa.sharp_pct().unwrap_or(0.0);
+        let sharp_b = ab.sharp_pct().unwrap_or(0.0);
+        let err_a = aa.rms_err_cm().unwrap_or(999.0);
+        let err_b = ab.rms_err_cm().unwrap_or(999.0);
+        assert!(
+            err_b < err_a,
+            "{kind:?}: err_b={err_b:.1} vs err_a={err_a:.1}"
+        );
+        if let (Some(rid), Some(rst)) = (ab.last_re_id_ms, ab.last_re_settle_ms) {
+            assert!(
+                rid > 0.0 && rid <= rst,
+                "{kind:?}: expected 0 < re_id_ms ({rid:.2}) <= re_settle_ms ({rst:.2})"
+            );
+        }
+        assert_eq!(lab.sys_a.total_safety_violations(), 0);
+        assert_eq!(lab.sys_b.total_safety_violations(), 0);
+        assert!(
+            held_b > held_a && sharp_b > sharp_a + 12.0 && held_b >= 80.0 && sharp_b >= 72.0,
+            "{kind:?}: B (held={held_b:.1}%, sharp={sharp_b:.1}%) did not materially beat A (held={held_a:.1}%, sharp={sharp_a:.1}%)"
+        );
+        if let (Some(rla), Some(rlb)) = (aa.mean_relock_ms(), ab.mean_relock_ms()) {
+            assert!(
+                rlb < rla,
+                "{kind:?}: B mean relock ({rlb:.1} ms) must beat A ({rla:.1} ms)"
+            );
+        }
+        assert!(
+            ab.drops <= aa.drops && ab.swaps <= aa.swaps && err_b < err_a,
+            "{kind:?}: B drops={}/swaps={}/err={err_b:.1} vs A drops={}/swaps={}/err={err_a:.1}",
+            ab.drops,
+            ab.swaps,
+            aa.drops,
+            aa.swaps
+        );
+    }
+
+    // 2. Pillar & Crowd Crossover: tap Person 1 vs tap Person 2 -> B binds via causal SemanticTap
+    //    and tracks the EXACT tapped person across crossover & pillar with 0 swaps, then `Auto`
+    //    cleanly resets session counters and returns to primary subject.
+    let mut xlab = DualAfLab::new();
+    xlab.set_camera(0);
+    xlab.set_preset(0, AfPreset::StockCamera);
+    xlab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    xlab.set_scene(SceneKind::PillarAndCrowdCrossover);
+    xlab.set_shooting_mode(ShootingMode::Tracking);
+    // Advance until Person 2 (burgundy coat, ~1.6 m) has walked smoothly in from the right edge
+    // and both walkers are clearly separated (`|x1 - x2| > 0.22`) and unoccluded, then tap Person 2!
+    for _ in 0..90 {
+        xlab.tick(dt);
+        if xlab.last_scene.distractor_present
+            && (0.18..=0.82).contains(&xlab.last_scene.distractor_xy[0])
+            && !xlab.last_scene.pole_occluding
+            && !xlab.last_scene.distractor_occluding_primary
+            && (xlab.last_scene.subject_xy[0] - xlab.last_scene.distractor_xy[0]).abs() > 0.22
+        {
+            break;
+        }
+    }
+    assert!(xlab.last_scene.distractor_present);
+    assert!(
+        (xlab.last_scene.subject_xy[0] - xlab.last_scene.distractor_xy[0]).abs() > 0.22,
+        "Person 2 and Person 1 must be cleanly separated at tap"
+    );
+    let p2_xy = xlab.last_scene.distractor_xy;
+    xlab.tap_focus(p2_xy[0], p2_xy[1]);
+    assert_eq!(xlab.sys_b.audit.visible_frames, 0, "tap resets audit");
+    assert_eq!(xlab.telemetry()[58].round() as u8, 2, "bound to Person 2");
+    for _ in 0..360 {
+        xlab.tick(dt);
+    }
+    let p2_held = xlab.sys_b.audit.held_pct().unwrap_or(0.0);
+    let p2_sharp = xlab.sys_b.audit.sharp_pct().unwrap_or(0.0);
+    let p2_swaps = xlab.sys_b.audit.swaps;
+    assert_eq!(p2_swaps, 0, "B must have 0 swaps tracking tapped Person 2");
+    assert!(
+        p2_held >= 85.0 && p2_sharp >= 80.0,
+        "B must hold tapped Person 2 cleanly: held={p2_held:.1}% sharp={p2_sharp:.1}%"
+    );
+
+    // Now wait until Person 1 and Person 2 are well separated and unoccluded, then tap Person 1!
+    for _ in 0..90 {
+        if !xlab.last_scene.pole_occluding
+            && !xlab.last_scene.distractor_occluding_primary
+            && (xlab.last_scene.subject_xy[0] - xlab.last_scene.distractor_xy[0]).abs() > 0.22
+        {
+            break;
+        }
+        xlab.tick(dt);
+    }
+    let p1_xy = xlab.last_scene.subject_xy;
+    xlab.tap_focus(p1_xy[0], p1_xy[1]);
+    assert_eq!(xlab.sys_b.audit.visible_frames, 0, "new tap resets audit");
+    assert_eq!(xlab.telemetry()[58].round() as u8, 1, "bound to Person 1");
+    for _ in 0..360 {
+        xlab.tick(dt);
+    }
+    let p1_held = xlab.sys_b.audit.held_pct().unwrap_or(0.0);
+    let p1_sharp = xlab.sys_b.audit.sharp_pct().unwrap_or(0.0);
+    let p1_swaps = xlab.sys_b.audit.swaps;
+    assert_eq!(p1_swaps, 0, "B must have 0 swaps tracking tapped Person 1");
+    assert!(
+        p1_held >= 85.0 && p1_sharp >= 80.0,
+        "B must hold tapped Person 1 cleanly: held={p1_held:.1}% sharp={p1_sharp:.1}%"
+    );
+
+    // Return cleanly to Auto (clears tap + resets session counters).
+    xlab.tap_focus(-1.0, -1.0);
+    assert_eq!(xlab.sys_b.audit.visible_frames, 0);
+    assert_eq!(xlab.telemetry()[42].round() as u8, 0);
+    assert_eq!(xlab.telemetry()[58].round() as u8, 0);
+    for _ in 0..60 {
+        xlab.tick(dt);
+    }
+    assert!(xlab.sys_b.id_ms.is_some() && xlab.sys_b.settle_ms.is_some());
+
+    // 3. All 11 cameras × Tracking Stress batch (scope=2, all 6 dynamic scenes): 0 violations, B > A.
+    for cam_idx in 0..LAB_CAMERA_PROFILES.len() {
+        let mut blab = DualAfLab::new();
+        blab.set_camera(cam_idx);
+        blab.set_preset(0, AfPreset::StockCamera);
+        blab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        let trials = if cam_idx == 0 { 18 } else { 6 };
+        let rep = blab.run_batch_scoped(trials, 2, 20_261_227);
+        assert!(rep.tracking_stress);
+        assert_eq!(rep.system_a.total_violations(), 0, "cam {cam_idx} A viol");
+        assert_eq!(rep.system_b.total_violations(), 0, "cam {cam_idx} B viol");
+        assert!(rep.system_a.median_id_ms.is_none());
+        let bid = rep.system_b.median_id_ms.expect("tracking stress B id_ms");
+        let bst = rep
+            .system_b
+            .median_settle_ms
+            .expect("tracking stress B settle_ms");
+        assert!(bid > 0.0 && bid <= bst, "cam {cam_idx} id={bid} st={bst}");
+        let min_sharp_margin = if matches!(cam_idx, 7..=10) { 3.5 } else { 10.0 };
+        assert!(
+            rep.system_b.mean_tracking_sharp_pct.unwrap_or(0.0)
+                > rep.system_a.mean_tracking_sharp_pct.unwrap_or(0.0) + min_sharp_margin
+                && (trials < 18
+                    || rep.system_b.mean_held_pct.unwrap_or(0.0)
+                        > rep.system_a.mean_held_pct.unwrap_or(0.0) + 15.0),
+            "cam {cam_idx} Tracking Stress: B held={:?}/sharp={:?} vs A held={:?}/sharp={:?}",
+            rep.system_b.mean_held_pct,
+            rep.system_b.mean_tracking_sharp_pct,
+            rep.system_a.mean_held_pct,
+            rep.system_a.mean_tracking_sharp_pct
+        );
+        // Zero `-1.0`, `NaN`, or `Infinity` anywhere in serialized batch JSON.
+        let js = rep.to_json();
+        for bad in ["NaN", "Infinity", "-1.0", ":-1"] {
+            assert!(
+                !js.contains(bad),
+                "cam {cam_idx} bad JSON token {bad}: {js}"
+            );
+        }
+    }
+
+    // 4. Session reset invariants: reset, scene switch, camera switch, mode switch, tap & clear_tap
+    //    all zero tracking session counters and re-arm split `id_ms` / `settle_ms` from fresh t=0.
+    let mut rlab = DualAfLab::new();
+    rlab.set_scene(SceneKind::PillarAndCrowdCrossover);
+    rlab.set_shooting_mode(ShootingMode::Tracking);
+    for _ in 0..90 {
+        rlab.tick(dt);
+    }
+    assert!(rlab.sys_b.audit.visible_frames > 40);
+    let assert_zeroed = |l: &DualAfLab, why: &str| {
+        for (tag, s) in [("A", &l.sys_a), ("B", &l.sys_b)] {
+            assert_eq!(s.audit.visible_frames, 0, "{why} {tag} vis");
+            assert_eq!(s.audit.drops, 0, "{why} {tag} drops");
+            assert_eq!(s.audit.swaps, 0, "{why} {tag} swaps");
+            assert!(s.audit.held_pct().is_none(), "{why} {tag} held");
+            assert!(s.audit.last_re_id_ms.is_none(), "{why} {tag} re_id");
+            assert!(s.audit.last_re_settle_ms.is_none(), "{why} {tag} re_settle");
+            assert!(s.id_ms.is_none(), "{why} {tag} id_ms");
+            assert!(s.settle_ms.is_none(), "{why} {tag} settle_ms");
+        }
+    };
+    rlab.tap_focus(0.52, 0.36);
+    assert_zeroed(&rlab, "tap_focus");
+    for _ in 0..20 {
+        rlab.tick(dt);
+    }
+    rlab.tap_focus(-1.0, -1.0);
+    assert_zeroed(&rlab, "clear_tap");
+    for _ in 0..20 {
+        rlab.tick(dt);
+    }
+    rlab.rebuild_systems(true);
+    assert_zeroed(&rlab, "reset");
+    for _ in 0..20 {
+        rlab.tick(dt);
+    }
+    rlab.set_scene(SceneKind::ErraticSprintAndStop);
+    assert_zeroed(&rlab, "set_scene");
+    for _ in 0..20 {
+        rlab.tick(dt);
+    }
+    rlab.set_camera(9); // Panasonic GM5 240 Hz
+    assert_zeroed(&rlab, "set_camera");
+    for _ in 0..20 {
+        rlab.tick(dt);
+    }
+    rlab.set_shooting_mode(ShootingMode::Tracking);
+    assert_zeroed(&rlab, "set_shooting_mode");
+
+    // 5. 600-frame ErraticSprintAndStop dead-stop accuracy (zero stop-overshoot at 0.95, 2.95, & 4.20 m).
+    let mut slab = DualAfLab::new();
+    slab.set_scene(SceneKind::ErraticSprintAndStop);
+    slab.set_shooting_mode(ShootingMode::Tracking);
+    let (prof0, ap0) = crate::plant::resolve_camera_profile(0, &slab.hw);
+    for f in 1..=600u32 {
+        slab.tick(dt);
+        let t_s = f as f64 * dt * 1e-3;
+        let phase = t_s.rem_euclid(5.20);
+        let fm = slab.sys_b.focused_distance_m(&prof0, ap0);
+        if (1.72..2.24).contains(&phase) {
+            assert!(
+                (fm - 0.95).abs() < 0.12,
+                "near 0.95m stop overshoot at f={f} (p={phase:.2}s): focus={fm:.3}m"
+            );
+        } else if (3.20..3.44).contains(&phase) {
+            assert!(
+                (fm - 2.95).abs() < 0.35,
+                "mid 2.95m stop overshoot at f={f} (p={phase:.2}s): focus={fm:.3}m"
+            );
+        } else if t_s > 5.0 && (0.14..0.35).contains(&phase) {
+            assert!(
+                (fm - 4.20).abs() < 0.70,
+                "far 4.20m stop overshoot at f={f} (p={phase:.2}s): focus={fm:.3}m"
+            );
+        }
+    }
+    assert_eq!(slab.sys_b.audit.drops, 0);
+    assert_eq!(slab.sys_b.audit.swaps, 0);
+    assert!(slab.sys_b.audit.sharp_pct().unwrap_or(0.0) >= 92.0);
+
+    // 6. R1 regression checks:
+    // (a) Zero-lens-slew axial vernier FullPressSnap includes positive `coil_ms > 0` in `settle_ms`
+    //     (strictly `settle_ms > id_ms + stage34_ms`, proving `freeze_post_lock` never erases coil time).
+    let mut vlab = DualAfLab::new();
+    vlab.set_camera(0);
+    vlab.set_scene(SceneKind::DaylightStreetPortrait);
+    vlab.set_preset(0, AfPreset::FullWholeSystem);
+    vlab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+    vlab.set_shooting_mode(ShootingMode::FullPressSnap);
+    vlab.full_press_shutter();
+    let v_id = vlab.sys_b.id_ms.expect("vernier snap id_ms");
+    let v_st = vlab.sys_b.settle_ms.expect("vernier snap settle_ms");
+    let v_stage34 =
+        (f64::from(vlab.sys_b.xray.frame_cpu_ms) - vlab.sys_b.stage2_id_cpu_ms).max(0.18);
+    assert!(
+        vlab.sys_b.shift.z_um.abs() > 5.0,
+        "expected vernier trim displacement, got {:.2} um",
+        vlab.sys_b.shift.z_um
+    );
+    assert!(
+        v_st > v_id + v_stage34 + 0.05,
+        "vernier snap settle ({v_st:.3} ms) must include positive axial coil move beyond id ({v_id:.3}) + stage34 ({v_stage34:.3})"
+    );
+
+    // (b) FullPressSnap on WalkBehindFence (where face ID would otherwise take ~55 ms) never has
+    //     its locked physical `settle_ms` wiped by a late post-snap tracker ID, and records
+    //     `id_ms == None` with valid `settle_ms > 0`.
+    let mut fsnap = DualAfLab::new();
+    fsnap.set_camera(0);
+    fsnap.set_scene(SceneKind::WalkBehindFence);
+    fsnap.set_shooting_mode(ShootingMode::FullPressSnap);
+    fsnap.full_press_shutter();
+    for _ in 0..30 {
+        fsnap.tick(dt);
+    }
+    let fst = fsnap
+        .sys_b
+        .settle_ms
+        .expect("WalkBehindFence FullPressSnap must preserve settle_ms across post-snap ticks");
+    assert!(fst > 0.0 && fsnap.sys_b.id_ms.is_none());
+
+    // (c) Static SingleShot batch omits tracking-only retention stats (`mean_held_pct == None`).
+    let mut sbatch = DualAfLab::new();
+    sbatch.set_scene(SceneKind::DaylightStreetPortrait);
+    sbatch.set_shooting_mode(ShootingMode::SingleShot);
+    let srep = sbatch.run_batch_scoped(6, 0, 20_261_227);
+    assert!(!srep.tracking_stress);
+    assert!(srep.system_a.mean_held_pct.is_none() && srep.system_b.mean_held_pct.is_none());
+    assert!(srep.system_b.median_id_ms.is_some() && srep.system_b.median_settle_ms.is_some());
+
+    // (d) 240 Hz Panasonic GM5 SingleShot sub-tick precision: when `sub_i == 0` commands a final
+    //     `MoveAndFinish` that takes ~5..11 ms, remaining 4.17 ms sub-ticks (`sub_i = 1, 2, 3`)
+    //     keep advancing the lens within the SAME 16.67 ms display frame (`settle_ms` latches on
+    //     the very same frame `terminal_status` triggers instead of dropping 8.33 ms to next frame).
+    let mut gm5 = DualAfLab::new();
+    gm5.set_camera(9);
+    gm5.set_scene(SceneKind::DaylightStreetPortrait);
+    gm5.set_shooting_mode(ShootingMode::SingleShot);
+    let mut done_frame: Option<u32> = None;
+    let mut settled_frame: Option<u32> = None;
+    for f in 1..=60u32 {
+        gm5.tick(dt);
+        if done_frame.is_none() && gm5.sys_a.lock_time_ms.is_some() {
+            done_frame = Some(f);
+        }
+        if settled_frame.is_none() && gm5.sys_a.settle_ms.is_some() {
+            assert!(gm5.sys_a.is_optically_arrived());
+            settled_frame = Some(f);
+        }
+    }
+    let gm5_st_a = gm5.sys_a.settle_ms.expect("gm5 A settle_ms");
+    let gm5_id_b = gm5.sys_b.id_ms.expect("gm5 B id_ms");
+    let gm5_st_b = gm5.sys_b.settle_ms.expect("gm5 B settle_ms");
+    assert_eq!(done_frame, settled_frame);
+    assert!(gm5_st_a > 0.0 && gm5_id_b > 0.0 && gm5_id_b <= gm5_st_b);
+    // Also prove direct sub-tick motor advance after `sub_i == 0` finish finishes a 7 ms move in-frame:
+    let (gm5_prof, _) = crate::plant::resolve_camera_profile(9, &gm5.hw);
+    let dp_7ms =
+        ((f64::from(gm5_prof.lens.actuator.max_velocity_sps) * 0.007).round() as i32).max(2);
+    let mut gm5_sub = DualAfLab::new();
+    gm5_sub.set_camera(9);
+    gm5_sub.set_scene(SceneKind::DaylightStreetPortrait);
+    gm5_sub.set_shooting_mode(ShootingMode::SingleShot);
+    gm5_sub.sys_a.arm_pending_move_for_test(&gm5_prof, dp_7ms);
+    gm5_sub.tick(dt);
+    let sub_st = gm5_sub
+        .sys_a
+        .settle_ms
+        .expect("7ms move on 240Hz GM5 must finish inside frame 0");
+    assert!(
+        (5.5..9.5).contains(&sub_st) && gm5_sub.sys_a.is_optically_arrived(),
+        "expected ~7ms sub-frame settle inside frame 0 (not >=16.7ms), got {sub_st:.2}ms"
+    );
 }

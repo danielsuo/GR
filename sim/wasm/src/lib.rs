@@ -40,10 +40,10 @@ use system::{
 #[cfg(target_arch = "wasm32")]
 const MAX_UPLOAD_BYTES: usize = 196_608;
 /// Shared global telemetry `f32` header length.
-pub const TELEM_GLOBAL_F32S: usize = 48;
-/// Per-system telemetry `f32` block length (System A at `48..154`, System B at `154..260`).
-pub const TELEM_SYS_F32S: usize = 106;
-/// Total packed `f32` telemetry count (`48 + 2 * 106 = 260` floats = `1,040 B`, zero GC per frame).
+pub const TELEM_GLOBAL_F32S: usize = 64;
+/// Per-system telemetry `f32` block length (System A at `64..186`, System B at `186..308`).
+pub const TELEM_SYS_F32S: usize = 122;
+/// Total packed `f32` telemetry count (`64 + 2 * 122 = 308` floats = `1,232 B`, zero GC per frame).
 pub const TELEM_TOTAL_F32S: usize = TELEM_GLOBAL_F32S + 2 * TELEM_SYS_F32S;
 /// Packed `16×16` mask byte buffer (`[subj_a(256), obs_a(256), subj_b(256), obs_b(256)] = 1,024 B`).
 pub const MASK_BUF_BYTES: usize = ROI_GRID_CELLS * 4;
@@ -195,6 +195,7 @@ impl DualAfLab {
     /// Rebuilds both System A and System B cleanly from identical initial state & stimulus seed.
     pub fn rebuild_systems(&mut self, reset_clock: bool) {
         let (profile, aperture_f) = resolve_camera_profile(self.camera_idx, &self.hw);
+        self.world.tracking_motion = matches!(self.shooting_mode, ShootingMode::Tracking);
         if reset_clock {
             self.frame_idx = 0;
             self.timestamp_ms = 0.0;
@@ -311,15 +312,26 @@ impl DualAfLab {
             self.tick(1000.0 / 60.0);
         } else if !self.s1_held {
             self.half_press(true);
-            for _ in 0..18 {
+            for _ in 0..24 {
                 self.tick(1000.0 / 60.0);
-                if self.sys_a.terminal_status.is_some() && self.sys_b.terminal_status.is_some() {
+                if self.sys_a.terminal_status.is_some()
+                    && self.sys_b.terminal_status.is_some()
+                    && self.sys_a.is_optically_arrived()
+                    && self.sys_b.is_optically_arrived()
+                {
                     break;
                 }
             }
         } else {
             self.pack_telemetry();
         }
+    }
+
+    pub fn set_shooting_mode(&mut self, mode: ShootingMode) {
+        self.shooting_mode = mode;
+        self.world.tracking_motion = matches!(mode, ShootingMode::Tracking);
+        self.s1_held = true;
+        self.rebuild_systems(true);
     }
 
     pub fn tap_focus(&mut self, nx: f64, ny: f64) {
@@ -331,6 +343,8 @@ impl DualAfLab {
                 let prev = self.last_scene;
                 self.world.set_tap_on_frame([nx, ny], &prev);
             }
+            self.sys_a.reset_tracking_audit();
+            self.sys_b.reset_tracking_audit();
             let (profile, _) = resolve_camera_profile(self.camera_idx, &self.hw);
             self.last_scene = self.world.evaluate_with_fov(
                 self.timestamp_ms,
@@ -353,14 +367,22 @@ impl DualAfLab {
             1000.0 / 60.0
         };
         let (profile, aperture_f) = resolve_camera_profile(self.camera_idx, &self.hw);
+        self.world.tracking_motion = matches!(self.shooting_mode, ShootingMode::Tracking);
         let sf =
             self.world
                 .evaluate_with_fov(self.timestamp_ms, dt, self.seed, profile_fov(&profile));
-        // Re-render `128×96` RGB frame every other tick (30 Hz, faster than 10–15 Hz tracker rate)
-        // and immediately on frame 0 or custom/tap changes — identical bytes passed to A and B!
+        // Re-render `128×96` RGB frame every tick during Tracking / dynamic scenes (60 Hz) and
+        // every other tick on static scenes — bit-identical bytes passed to System A and System B!
         let tap_dirty = sf.tap_seq != self.last_scene.tap_seq;
         let ev_dirty = (sf.ev - self.last_scene.ev).abs() > 1e-4;
-        if self.frame_idx == 0 || tap_dirty || ev_dirty || self.frame_idx.is_multiple_of(2) {
+        let full_rate_rgb =
+            matches!(self.shooting_mode, ShootingMode::Tracking) || sf.kind.is_dynamic();
+        if self.frame_idx == 0
+            || tap_dirty
+            || ev_dirty
+            || full_rate_rgb
+            || self.frame_idx.is_multiple_of(2)
+        {
             sf.render_live_view_rgb(self.world.custom_rgb_slice(), &mut self.lv_rgb);
         }
         let s2 = self.pending_s2;
@@ -411,7 +433,7 @@ impl DualAfLab {
         self.pack_telemetry();
     }
 
-    fn make_batch_request(&self, trials: u32, all_scenes: bool, seed: u64) -> BatchRequest {
+    fn make_batch_request(&self, trials: u32, scope: u8, seed: u64) -> BatchRequest {
         BatchRequest {
             camera_idx: self.camera_idx,
             hw: self.hw,
@@ -419,7 +441,8 @@ impl DualAfLab {
             base_pattern: self.world.pattern,
             base_obstacles: self.world.obstacles,
             ev_override: self.world.ev_override,
-            all_scenes,
+            all_scenes: scope == 1,
+            tracking_stress: scope == 2,
             cfg_a: self.cfg_a,
             cfg_b: self.cfg_b,
             shooting_mode: self.shooting_mode,
@@ -431,15 +454,20 @@ impl DualAfLab {
 
     /// Runs the seeded paired 100-shot benchmark for the current camera, settings, and systems.
     pub fn run_batch(&mut self, trials: u32, all_scenes: bool, seed: u64) -> BatchReport {
-        let req = self.make_batch_request(trials, all_scenes, seed);
+        self.run_batch_scoped(trials, u8::from(all_scenes), seed)
+    }
+
+    /// Runs the seeded paired 100-shot benchmark with `scope` (`0=scene, 1=all 12, 2=tracking stress`).
+    pub fn run_batch_scoped(&mut self, trials: u32, scope: u8, seed: u64) -> BatchReport {
+        let req = self.make_batch_request(trials, scope, seed);
         let report = run_paired_batch(&req, self.world.custom_rgb_slice());
         self.json_buf = report.to_json();
         report
     }
 
     /// Begins an incremental non-blocking paired 100-shot run and returns total trial count.
-    pub fn batch_begin(&mut self, trials: u32, all_scenes: bool, seed: u64) -> u32 {
-        let req = self.make_batch_request(trials.clamp(1, 200), all_scenes, seed);
+    pub fn batch_begin(&mut self, trials: u32, scope: u8, seed: u64) -> u32 {
+        let req = self.make_batch_request(trials.clamp(1, 200), scope, seed);
         let runner = BatchRunner::new(req);
         let total = runner.total();
         self.active_batch = Some(runner);
@@ -625,6 +653,25 @@ impl DualAfLab {
         g[45] = eval_sp.distance_m as f32;
         g[46] = f32::from(eval_sp.layer as u8);
         g[47] = sf.foreground_distance_m as f32;
+        // [48..64]: Crossing second-person geometry (single source of truth w/ lab.js) & Tracking mode.
+        let at = sf.audit_target();
+        g[48] = f32::from(u8::from(sf.distractor_present));
+        g[49] = sf.distractor_distance_m as f32;
+        if sf.distractor_present {
+            g[50] = sf.distractor_face_box[0] as f32;
+            g[51] = sf.distractor_face_box[1] as f32;
+            g[52] = (sf.distractor_face_box[2] - sf.distractor_face_box[0]).max(0.01) as f32;
+            g[53] = (sf.distractor_face_box[3] - sf.distractor_face_box[1]).max(0.01) as f32;
+            g[54] = sf.distractor_torso_box[0] as f32;
+            g[55] = sf.distractor_torso_box[1] as f32;
+            g[56] = (sf.distractor_torso_box[2] - sf.distractor_torso_box[0]).max(0.01) as f32;
+            g[57] = (sf.distractor_torso_box[3] - sf.distractor_torso_box[1]).max(0.01) as f32;
+            g[62] = (sf.distractor_distance_m + 0.09) as f32;
+        }
+        g[58] = f32::from(at.binding_code);
+        g[59] = f32::from(u8::from(at.occluded));
+        g[60] = f32::from(self.shooting_mode as u8);
+        g[61] = f32::from(u8::from(sf.kind.is_dynamic()));
 
         pack_one_system(
             &mut self.telem[TELEM_GLOBAL_F32S..TELEM_GLOBAL_F32S + TELEM_SYS_F32S],
@@ -714,8 +761,20 @@ fn pack_one_system(
         system::LockBadge::SnapFallback => 5,
         system::LockBadge::Coasting => 6,
     };
+    let opt_ms = |v: Option<f64>| -> f32 {
+        match v {
+            Some(x) if x.is_finite() && x > 0.0 => x as f32,
+            _ => f32::NAN,
+        }
+    };
+    let opt_nonneg = |v: Option<f64>| -> f32 {
+        match v {
+            Some(x) if x.is_finite() && x >= 0.0 => x as f32,
+            _ => f32::NAN,
+        }
+    };
     out[18] = f32::from(ui_badge);
-    out[19] = sys.lock_time_ms.unwrap_or(-1.0) as f32;
+    out[19] = opt_ms(sys.settle_ms);
 
     // [20..36]: Sensor-shift mechanics, energy breakdown, battery, safety & stage codes.
     out[20] = sys.shift.z_um as f32;
@@ -815,6 +874,33 @@ fn pack_one_system(
     // [104..106]: Near-foreground plane blur px & canonical format standard CoC (`µm`).
     out[104] = vf_blur(sf.foreground_distance_m);
     out[105] = standard_coc_um(profile) as f32;
+    // [106..122]: Split causal `id_ms` / physical `settle_ms` + post-hoc live Tracking HUD audit
+    // (absent/unresolved values are encoded strictly as `NaN`, never `-1` or fake `0 ms`).
+    let au = &sys.audit;
+    out[106] = opt_ms(sys.id_ms);
+    out[107] = opt_ms(sys.settle_ms);
+    out[108] = opt_ms(au.last_re_id_ms);
+    out[109] = opt_ms(au.last_re_settle_ms);
+    out[110] = opt_ms(au.mean_relock_ms());
+    out[111] = opt_nonneg(au.held_pct());
+    out[112] = opt_nonneg(au.sharp_pct());
+    out[113] = au.drops as f32;
+    out[114] = au.swaps as f32;
+    out[115] = opt_nonneg(au.live_err_cm);
+    out[116] = opt_nonneg(au.rms_err_cm());
+    out[117] = au.visible_frames as f32;
+    out[118] = au.relock_count as f32;
+    out[119] = if sf.distractor_present {
+        vf_blur(sf.distractor_distance_m)
+    } else {
+        0.0
+    };
+    out[120] = if sf.distractor_present {
+        vf_blur(sf.distractor_distance_m + 0.09)
+    } else {
+        0.0
+    };
+    out[121] = f32::from(au.live_frame_state);
 }
 
 // =============================================================================
@@ -1027,9 +1113,7 @@ mod wasm_ffi {
     #[no_mangle]
     pub extern "C" fn lab_set_shooting_mode(mode: u32) {
         with_lab((), |lab| {
-            lab.shooting_mode = ShootingMode::from_u8(mode.min(255) as u8);
-            lab.s1_held = true;
-            lab.rebuild_systems(true);
+            lab.set_shooting_mode(ShootingMode::from_u8(mode.min(255) as u8));
         });
     }
 
@@ -1216,27 +1300,27 @@ mod wasm_ffi {
     }
 
     #[no_mangle]
-    pub extern "C" fn lab_run_batch(trials: u32, all_scenes: u32, seed: u32) -> usize {
+    pub extern "C" fn lab_run_batch(trials: u32, scope: u32, seed: u32) -> usize {
         with_lab(0, |lab| {
             let s = if seed == 0 {
                 DEFAULT_LAB_SEED
             } else {
                 u64::from(seed)
             };
-            let _ = lab.run_batch(trials.clamp(1, 200), all_scenes != 0, s);
+            let _ = lab.run_batch_scoped(trials.clamp(1, 200), scope.min(2) as u8, s);
             lab.json_buf.len()
         })
     }
 
     #[no_mangle]
-    pub extern "C" fn lab_batch_begin(trials: u32, all_scenes: u32, seed: u32) -> u32 {
+    pub extern "C" fn lab_batch_begin(trials: u32, scope: u32, seed: u32) -> u32 {
         with_lab(0, |lab| {
             let s = if seed == 0 {
                 DEFAULT_LAB_SEED
             } else {
                 u64::from(seed)
             };
-            lab.batch_begin(trials.clamp(1, 200), all_scenes != 0, s)
+            lab.batch_begin(trials.clamp(1, 200), scope.min(2) as u8, s)
         })
     }
 

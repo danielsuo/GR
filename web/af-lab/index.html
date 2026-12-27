@@ -36,9 +36,19 @@
       <div class="dual-grid" id="dual-grid">
         <div class="vf-frame" id="frame-a">
           <canvas id="vf-a" class="vf-canvas" width="960" height="720" role="img" aria-label="System A live viewfinder. Tap anywhere to focus, drag to reframe, hold to lock focus, double-tap for automatic focus."></canvas>
+          <div class="vf-pill vf-pill-left" id="pill-dual-a" aria-label="System A focus latency">
+            <span class="vf-dot dot-idle" id="dot-dual-a" aria-hidden="true"></span>
+            <span class="vf-pill-text" id="txt-dual-a">A · Stock · Focusing…</span>
+          </div>
+          <div class="vf-track-hud vf-hud-left" id="hud-dual-a" aria-label="System A tracking metrics" hidden></div>
         </div>
         <div class="vf-frame" id="frame-b">
           <canvas id="vf-b" class="vf-canvas" width="960" height="720" role="img" aria-label="System B live viewfinder. Tap anywhere to focus, drag to reframe, hold to lock focus, double-tap for automatic focus."></canvas>
+          <div class="vf-pill vf-pill-left" id="pill-dual-b" aria-label="System B focus latency">
+            <span class="vf-dot dot-idle" id="dot-dual-b" aria-hidden="true"></span>
+            <span class="vf-pill-text" id="txt-dual-b">B · Whole-System + Shift · Focusing…</span>
+          </div>
+          <div class="vf-track-hud vf-hud-left" id="hud-dual-b" aria-label="System B tracking metrics" hidden></div>
         </div>
       </div>
 
@@ -46,6 +56,16 @@
       <div class="single-wrap" id="single-wrap" hidden>
         <div class="vf-frame vf-frame-full" id="frame-split">
           <canvas id="vf-split" class="vf-canvas" width="960" height="720" tabindex="0" role="slider" aria-label="Split comparison viewfinder. Tap anywhere to focus, drag the center handle or press Left and Right arrows to compare System A and System B." aria-valuemin="10" aria-valuemax="90" aria-valuenow="50"></canvas>
+          <div class="vf-pill vf-pill-left" id="pill-split-a" aria-label="System A focus latency">
+            <span class="vf-dot dot-idle" id="dot-split-a" aria-hidden="true"></span>
+            <span class="vf-pill-text" id="txt-split-a">A · Focusing…</span>
+          </div>
+          <div class="vf-pill vf-pill-right" id="pill-split-b" aria-label="System B focus latency">
+            <span class="vf-dot dot-idle" id="dot-split-b" aria-hidden="true"></span>
+            <span class="vf-pill-text" id="txt-split-b">B · Focusing…</span>
+          </div>
+          <div class="vf-track-hud vf-hud-left" id="hud-split-a" aria-label="System A tracking metrics" hidden></div>
+          <div class="vf-track-hud vf-hud-right" id="hud-split-b" aria-label="System B tracking metrics" hidden></div>
         </div>
       </div>
 
@@ -59,7 +79,7 @@
       <div class="status-toast" id="status-toast" role="status" aria-live="polite" hidden></div>
     </main>
 
-    <!-- Bottom camera dock: 3 controls on load (+ conditional Auto release pill when tapped/locked) -->
+    <!-- Bottom camera dock: 4 controls on load (+ conditional Auto release pill when tapped/locked) -->
     <footer class="dock" aria-label="Optics, shutter, and overlay controls">
       <div class="dock-side dock-left">
         <button type="button" class="pill-btn dock-pill" id="btn-exposure" aria-haspopup="dialog" aria-expanded="false" aria-controls="pop-exposure">
@@ -78,6 +98,10 @@
       </div>
 
       <div class="dock-side dock-right">
+        <button type="button" class="pill-btn dock-pill track-pill" id="btn-tracking" aria-pressed="false" aria-label="Toggle continuous Tracking mode (shortcut T)">
+          <span class="track-dot" aria-hidden="true"></span>
+          <span class="pill-label">Tracking</span>
+        </button>
         <button type="button" class="pill-btn dock-pill" id="btn-overlay" aria-haspopup="dialog" aria-expanded="false" aria-controls="pop-overlay">
           <span class="pill-label" id="lbl-overlay">Overlay: Off</span>
           <span class="chev" aria-hidden="true">▾</span>
@@ -132,7 +156,7 @@
     </div>
   </section>
 
-  <!-- 2. Scene popover: all 8 scenes, surface pattern, foreground obstacles, pan/reset, local photo/webcam -->
+  <!-- 2. Scene popover: all 12 scenes (Still & Obstacles + Dynamic Tracking), pattern, obstacles, pan/reset, local media -->
   <section class="popover pop-top pop-center" id="pop-scene" role="dialog" aria-modal="false" aria-labelledby="title-scene" hidden>
     <div class="pop-head">
       <h2 class="pop-title" id="title-scene">Scene</h2>
@@ -215,10 +239,24 @@
 
       <div class="field">
         <div class="sub-label">Focus mode</div>
-        <div class="seg-row" role="group" aria-label="Focus mode">
+        <div class="seg-row seg-grid-2" role="group" aria-label="Focus mode">
           <button type="button" class="seg-btn" data-mode="0" aria-pressed="true">Single</button>
           <button type="button" class="seg-btn" data-mode="1" aria-pressed="false">Continuous</button>
+          <button type="button" class="seg-btn" data-mode="3" aria-pressed="false">Tracking</button>
           <button type="button" class="seg-btn" data-mode="2" aria-pressed="false">Snap</button>
+        </div>
+      </div>
+
+      <div class="field" id="motion-speed-field">
+        <div class="field-row">
+          <span class="sub-label">Motion speed</span>
+          <button type="button" class="chip-btn chip-compact" id="btn-exp-pause" aria-pressed="false">Pause</button>
+        </div>
+        <div class="seg-row" role="group" aria-label="Scene motion speed">
+          <button type="button" class="seg-btn" data-speed="0.25" aria-pressed="false">0.25×</button>
+          <button type="button" class="seg-btn" data-speed="0.5" aria-pressed="false">0.5×</button>
+          <button type="button" class="seg-btn" data-speed="1" aria-pressed="true">1×</button>
+          <button type="button" class="seg-btn" data-speed="1.5" aria-pressed="false">1.5×</button>
         </div>
       </div>
     </div>
@@ -320,11 +358,16 @@
         </div>
 
         <div class="field">
-          <div class="sub-label">Playback</div>
+          <div class="sub-label">Playback &amp; speed</div>
           <div class="seg-row" role="group" aria-label="Simulation playback">
             <button type="button" class="seg-btn" id="btn-play" aria-pressed="true">Pause</button>
-            <button type="button" class="seg-btn" id="btn-slowmo" aria-pressed="false">0.25× Slow</button>
             <button type="button" class="seg-btn" id="btn-reset-all">Reset</button>
+          </div>
+          <div class="seg-row mt-gap" role="group" aria-label="Simulation motion speed">
+            <button type="button" class="seg-btn" data-speed="0.25" aria-pressed="false">0.25×</button>
+            <button type="button" class="seg-btn" data-speed="0.5" aria-pressed="false">0.5×</button>
+            <button type="button" class="seg-btn" data-speed="1" aria-pressed="true">1×</button>
+            <button type="button" class="seg-btn" data-speed="1.5" aria-pressed="false">1.5×</button>
           </div>
         </div>
 
@@ -426,6 +469,12 @@
           <p class="chart-legend">Dashed = target · Gray = System A · Blue = System B · Gold = sensor shift</p>
         </div>
 
+        <div class="sub-block" id="inspect-track-block" hidden>
+          <div class="sub-label">Tracking retention (System A vs System B)</div>
+          <canvas id="track-health-canvas" class="chart-canvas chart-canvas-compact" width="680" height="112" role="img" aria-label="Horizontal comparison bars of target held percentage and sharp tracking percentage for System A and System B"></canvas>
+          <p class="chart-legend" id="track-health-summary">Live retention and post-occlusion recovery across the active tracking session.</p>
+        </div>
+
         <div class="sub-block">
           <div class="sub-label">Live measurements</div>
           <table class="metric-table" aria-label="Live System A versus System B measurements">
@@ -444,8 +493,9 @@
         <div class="field">
           <div class="sub-label">Test scope</div>
           <div class="seg-row" role="group" aria-label="100-shot test scope">
-            <button type="button" class="seg-btn" data-batch-scope="scene" aria-pressed="true">Current Scene</button>
-            <button type="button" class="seg-btn" data-batch-scope="all" aria-pressed="false">All 8 Scenes</button>
+            <button type="button" class="seg-btn" data-batch-scope="scene" aria-pressed="true">Current</button>
+            <button type="button" class="seg-btn" data-batch-scope="all" aria-pressed="false">All 12 Scenes</button>
+            <button type="button" class="seg-btn" data-batch-scope="tracking" aria-pressed="false">Tracking Stress</button>
           </div>
         </div>
 
@@ -496,6 +546,7 @@
           <dl class="shortcut-list">
             <div class="stage-row"><dt>Space (hold)</dt><dd>Half-press shutter to focus</dd></div>
             <div class="stage-row"><dt>Enter</dt><dd>Capture &amp; open sharpness loupe</dd></div>
+            <div class="stage-row"><dt>T</dt><dd>Toggle Tracking mode &amp; live metrics</dd></div>
             <div class="stage-row"><dt>A / Double-tap</dt><dd>Automatic subject focus</dd></div>
             <div class="stage-row"><dt>V</dt><dd>Cycle A | B, Split, Single</dd></div>
             <div class="stage-row"><dt>1 – 6</dt><dd>Select overlay lens</dd></div>

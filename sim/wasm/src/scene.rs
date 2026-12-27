@@ -1,12 +1,14 @@
-//! Interactive 8-scenario real-world video world + optional 100%-local custom photo/webcam source.
+//! Interactive 12-scenario real-world video world (6 still & obstacle + 6 dynamic tracking) plus
+//! optional 100%-local custom photo/webcam source.
 //!
 //! Produces identical per-frame stimulus for System A and System B:
 //! - Deterministic `128×96` RGB live-view pixel buffer fed directly into `gr-af-vision`'s
 //!   `SubjectTracker` + `ClassicalMaskBackend` (and optional `PersonHead-Nano` / `MaskEmbedHead`).
-//! - Physical multi-plane scene layers (subject eye/face/torso, street/bar/blind background,
-//!   individually toggleable foreground glasses/chain-link fence/branches/window glare, sweeping
-//!   passing pole, and ego-motion gyro rotation + whip-pan) used strictly inside the forward
-//!   optics plant and never exposed to causal controllers.
+//! - Physical multi-plane scene layers (primary subject eye/face/torso, optional crossing second
+//!   person at an independent depth, street/cafe/bar/blind background, individually toggleable
+//!   foreground glasses/chain-link fence/branches/window glare, foreground pillar / passing pole,
+//!   and ego-motion gyro rotation + whip-pan) used strictly inside the forward optics plant and
+//!   post-hoc audit and never exposed to causal controllers.
 
 /// Live-view width matching `gr-af-vision` (`128 px`).
 pub const LV_WIDTH: usize = 128;
@@ -15,7 +17,8 @@ pub const LV_HEIGHT: usize = 96;
 /// Packed RGB24 byte length (`128 * 96 * 3 = 36,864 B`).
 pub const LV_RGB_BYTES: usize = LV_WIDTH * LV_HEIGHT * 3;
 
-/// The 8 built-in real-world autofocus scenarios.
+/// The 12 built-in real-world autofocus scenarios (preserving wire IDs `0..=7` and adding four
+/// purpose-built dynamic tracking scenarios `8..=11`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SceneKind {
@@ -28,18 +31,28 @@ pub enum SceneKind {
     OuterCornerPhaseBlind = 2,
     /// 4. Foreground clutter: individually toggleable glasses, chain-link fence, branches, glare.
     ClutterAndObstacles = 3,
-    /// 5. Walking subject approaching camera with a passing street-pole occlusion.
+    /// 5. Approaching walker passing behind a close streetlamp pole (continuous weave in Tracking).
     WalkingAndPoleOcclusion = 4,
-    /// 6. Focus-and-reframe pan followed by an optional high-rate gyro whip-pan to a new subject.
+    /// 6. Handheld reframe pan into outer phase-blind zone plus high-rate gyro whip-pan recovery.
     ReframeAndWhipPan = 5,
     /// 7. Dim bar & night street with handheld micro-tremor and bright background neon.
     DimBarAndNight = 6,
     /// 8. Horizontal window blinds, repeating architectural stripes, and low-texture flat wall.
     FlatBlindsAndStripes = 7,
+    /// 9. Flagship Tracking scene: continuous lateral walk behind a solid foreground pillar while
+    ///    crossing paths with a second distinct person walking the opposite way at a closer depth.
+    PillarAndCrowdCrossover = 8,
+    /// 10. Fast lateral zig-zag + sudden depth sprints (`4.2 m <-> 0.95 m`) + abrupt dead stops.
+    ErraticSprintAndStop = 9,
+    /// 11. Continuous lateral + depth walk (`3.4 m <-> 1.5 m`) behind foreground chain-link fence
+    ///     (optional overhanging branches toggleable in `Scene`).
+    WalkBehindFence = 10,
+    /// 12. Dim cafe walk (`EV +0.5`) with lateral + depth motion and warm background bokeh lights.
+    DimCafeWalk = 11,
 }
 
 impl SceneKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 12] = [
         Self::DaylightStreetPortrait,
         Self::MacroToStreetJump,
         Self::OuterCornerPhaseBlind,
@@ -48,6 +61,30 @@ impl SceneKind {
         Self::ReframeAndWhipPan,
         Self::DimBarAndNight,
         Self::FlatBlindsAndStripes,
+        Self::PillarAndCrowdCrossover,
+        Self::ErraticSprintAndStop,
+        Self::WalkBehindFence,
+        Self::DimCafeWalk,
+    ];
+
+    /// The 6 still & obstacle scenarios.
+    pub const STILL: [Self; 6] = [
+        Self::DaylightStreetPortrait,
+        Self::MacroToStreetJump,
+        Self::OuterCornerPhaseBlind,
+        Self::ClutterAndObstacles,
+        Self::DimBarAndNight,
+        Self::FlatBlindsAndStripes,
+    ];
+
+    /// The 6 dynamic multi-event tracking scenarios (flagship first).
+    pub const DYNAMIC: [Self; 6] = [
+        Self::PillarAndCrowdCrossover,
+        Self::ErraticSprintAndStop,
+        Self::WalkBehindFence,
+        Self::DimCafeWalk,
+        Self::WalkingAndPoleOcclusion,
+        Self::ReframeAndWhipPan,
     ];
 
     pub const fn from_u8(v: u8) -> Self {
@@ -59,8 +96,25 @@ impl SceneKind {
             5 => Self::ReframeAndWhipPan,
             6 => Self::DimBarAndNight,
             7 => Self::FlatBlindsAndStripes,
+            8 => Self::PillarAndCrowdCrossover,
+            9 => Self::ErraticSprintAndStop,
+            10 => Self::WalkBehindFence,
+            11 => Self::DimCafeWalk,
             _ => Self::DaylightStreetPortrait,
         }
+    }
+
+    /// True when this scenario features continuous subject or camera-operator motion.
+    pub const fn is_dynamic(self) -> bool {
+        matches!(
+            self,
+            Self::WalkingAndPoleOcclusion
+                | Self::ReframeAndWhipPan
+                | Self::PillarAndCrowdCrossover
+                | Self::ErraticSprintAndStop
+                | Self::WalkBehindFence
+                | Self::DimCafeWalk
+        )
     }
 
     pub const fn default_ev(self) -> f64 {
@@ -73,6 +127,10 @@ impl SceneKind {
             Self::ReframeAndWhipPan => 9.5,
             Self::DimBarAndNight => -1.5,
             Self::FlatBlindsAndStripes => 8.5,
+            Self::PillarAndCrowdCrossover => 10.5,
+            Self::ErraticSprintAndStop => 11.0,
+            Self::WalkBehindFence => 10.5,
+            Self::DimCafeWalk => 0.5,
         }
     }
 
@@ -85,12 +143,19 @@ impl SceneKind {
                 glare: false,
                 pole: false,
             },
-            Self::WalkingAndPoleOcclusion => ObstacleFlags {
+            Self::WalkingAndPoleOcclusion | Self::PillarAndCrowdCrossover => ObstacleFlags {
                 glasses: false,
                 fence: false,
                 branches: false,
                 glare: false,
                 pole: true,
+            },
+            Self::WalkBehindFence => ObstacleFlags {
+                glasses: false,
+                fence: true,
+                branches: false,
+                glare: false,
+                pole: false,
             },
             _ => ObstacleFlags::NONE,
         }
@@ -107,6 +172,10 @@ impl SceneKind {
             Self::ReframeAndWhipPan => 4.8,
             Self::DimBarAndNight => 4.5,
             Self::FlatBlindsAndStripes => 0.92,
+            Self::PillarAndCrowdCrossover => 4.4,
+            Self::ErraticSprintAndStop => 2.2,
+            Self::WalkBehindFence => 1.15,
+            Self::DimCafeWalk => 4.6,
         }
     }
 
@@ -120,6 +189,10 @@ impl SceneKind {
             Self::ReframeAndWhipPan => 2.15,
             Self::DimBarAndNight => 2.00,
             Self::FlatBlindsAndStripes => 2.25,
+            Self::PillarAndCrowdCrossover => 2.65,
+            Self::ErraticSprintAndStop => 4.20,
+            Self::WalkBehindFence => 2.85,
+            Self::DimCafeWalk => 2.45,
         }
     }
 
@@ -128,14 +201,17 @@ impl SceneKind {
             Self::OuterCornerPhaseBlind => [0.85, 0.115],
             Self::ReframeAndWhipPan => [0.50, 0.38],
             Self::FlatBlindsAndStripes => [0.50, 0.46],
+            Self::PillarAndCrowdCrossover => [0.47, 0.35],
+            Self::WalkBehindFence | Self::DimCafeWalk => [0.50, 0.38],
             _ => [0.50, 0.37],
         }
     }
 
     pub const fn default_bg_distance_m(self) -> f64 {
         match self {
-            Self::DimBarAndNight => 8.5,
+            Self::DimBarAndNight | Self::DimCafeWalk => 8.5,
             Self::FlatBlindsAndStripes => 11.0,
+            Self::PillarAndCrowdCrossover => 13.5,
             _ => 12.5,
         }
     }
@@ -215,6 +291,8 @@ pub enum SurfaceLayer {
     Pole = 6,
     Midground = 7,
     Foreground = 8,
+    /// Crossing second person at an independent depth plane (`PillarAndCrowdCrossover`).
+    Distractor = 9,
 }
 
 impl SurfaceLayer {
@@ -229,6 +307,59 @@ impl SurfaceLayer {
         )
     }
 }
+
+/// Active post-hoc evaluation/audit target identity (never exposed to causal controllers).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum TapTargetBinding {
+    /// Automatic subject focus (evaluates against the primary subject).
+    #[default]
+    Auto,
+    /// User tapped on the primary subject (`[dx, dy]` offset from `subject_xy`).
+    PrimarySubject([f64; 2]),
+    /// User tapped on the crossing second person (`[dx, dy]` offset from `distractor_xy`).
+    SecondarySubject([f64; 2]),
+    /// User tapped on a static world surface or landmark (`[x, y]` at `tap_pan_origin`).
+    WorldPoint([f64; 2]),
+}
+
+impl TapTargetBinding {
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Auto => 0,
+            Self::PrimarySubject(_) => 1,
+            Self::SecondarySubject(_) => 2,
+            Self::WorldPoint(_) => 3,
+        }
+    }
+}
+
+/// Post-hoc per-frame tracking ground truth (read strictly by post-hoc `TrackingAudit` and UI
+/// telemetry packing — NEVER read by any live AF controller or Stage-2 tracker!).
+#[derive(Debug, Clone, Copy)]
+pub struct AuditTarget {
+    pub binding_code: u8,
+    pub is_person: bool,
+    pub target_xy: [f64; 2],
+    pub face_box: [f64; 4],
+    pub torso_box: [f64; 4],
+    pub distance_m: f64,
+    pub radial_vel_m_s: f64,
+    pub occluded: bool,
+    pub unfocusable: bool,
+    /// Competing second person `(face_box, torso_box, distance_m)` when present in scene.
+    pub other_person: Option<([f64; 4], [f64; 4], f64)>,
+}
+
+/// Shared warm background cafe bokeh lights (`[wx, wy, radius]`) for `DimCafeWalk`, mirrored 1:1
+/// in `web/af-lab/lab.js`.
+pub const CAFE_BOKEH_LIGHTS: [[f64; 3]; 6] = [
+    [0.16, 0.20, 0.030],
+    [0.31, 0.16, 0.026],
+    [0.48, 0.22, 0.032],
+    [0.64, 0.17, 0.028],
+    [0.79, 0.21, 0.034],
+    [0.88, 0.30, 0.025],
+];
 
 /// Smooth, strictly monotonic scene tone response across `EV -4..+15` (shared 1:1 with `web/af-lab/`).
 /// Avoids any daylight saturation plateau or sudden day-to-night cliff.
@@ -294,6 +425,15 @@ pub struct SceneFrame {
     pub foreground_distance_m: f64,
     pub midground_distance_m: f64,
     pub subject_radial_vel_m_s: f64,
+    /// Optional crossing second person (`PillarAndCrowdCrossover`, plant & post-hoc audit only).
+    pub distractor_present: bool,
+    pub distractor_xy: [f64; 2],
+    pub distractor_face_box: [f64; 4],
+    pub distractor_eye_box: [f64; 4],
+    pub distractor_torso_box: [f64; 4],
+    pub distractor_distance_m: f64,
+    pub distractor_radial_vel_m_s: f64,
+    pub distractor_occluding_primary: bool,
     /// Background and active foreground obstacle plane distances (`m`).
     pub bg_distance_m: f64,
     pub fence_distance_m: f64,
@@ -306,6 +446,7 @@ pub struct SceneFrame {
     pub pole_half_w: f64,
     /// True when the passing pole covers >= 55% of the primary target.
     pub pole_occluding: bool,
+    pub pole_occluding_distractor: bool,
     /// Camera pan offset `[pan_x, pan_y]` (normalized frame shift) and rotation rates `[yaw, pitch]` (`rad/s`).
     pub pan_xy: [f64; 2],
     pub gyro_rad_s: [f64; 2],
@@ -318,8 +459,9 @@ pub struct SceneFrame {
     /// Optional user tap-to-focus point `[x, y]` in `[0, 1]^2` and monotonic selection counter.
     pub user_tap: Option<[f64; 2]>,
     pub tap_seq: u32,
-    /// Post-hoc evaluation coordinate for an active tap (follows a tapped subject across motion /
-    /// reframe or follows a tapped world object across camera pan; never read by controllers).
+    /// Post-hoc evaluation target binding & coordinate for an active tap (follows a tapped person
+    /// across motion/crossover or follows a tapped world object across camera pan; never read by controllers).
+    tap_binding: TapTargetBinding,
     tap_eval_xy: Option<[f64; 2]>,
     /// Derived spatial stats of custom local photo/webcam inside subject box.
     pub custom_hv_ratio: f64,
@@ -362,15 +504,20 @@ impl SceneFrame {
         let py = self.pan_xy[1] * 0.88;
         let base = match self.kind {
             SceneKind::OuterCornerPhaseBlind => [0.10, 0.42, 0.38, 0.84],
-            SceneKind::DimBarAndNight => [0.06, 0.44, 0.32, 0.86],
+            SceneKind::DimBarAndNight | SceneKind::DimCafeWalk => [0.06, 0.44, 0.32, 0.86],
             _ => [0.70, 0.40, 0.97, 0.84],
         };
         Some([base[0] + px, base[1] + py, base[2] + px, base[3] + py])
     }
 
-    /// Backlit evening signboard (`[x0, y0, x1, y1]`) in `DimBarAndNight`, mirrored in `lab.js`.
+    /// Backlit evening signboard (`[x0, y0, x1, y1]`) in `DimBarAndNight` / `DimCafeWalk`, mirrored in `lab.js`.
     pub fn neon_rect(&self) -> Option<[f64; 4]> {
-        if self.custom_source || !matches!(self.kind, SceneKind::DimBarAndNight) {
+        if self.custom_source
+            || !matches!(
+                self.kind,
+                SceneKind::DimBarAndNight | SceneKind::DimCafeWalk
+            )
+        {
             return None;
         }
         let px = self.pan_xy[0] * 0.80;
@@ -378,22 +525,181 @@ impl SceneFrame {
         Some([0.68 + px, 0.16 + py, 0.86 + px, 0.30 + py])
     }
 
+    /// True if `(nx, ny)` hits one of the warm background cafe string lights in `DimCafeWalk`.
+    pub fn in_cafe_bokeh(&self, nx: f64, ny: f64) -> bool {
+        if self.custom_source || !matches!(self.kind, SceneKind::DimCafeWalk) {
+            return false;
+        }
+        let px = self.pan_xy[0] * 0.80;
+        let py = self.pan_xy[1] * 0.80;
+        // Account for 4:3 frame aspect so bulbs stay circular in pixel space.
+        for &[lx, ly, lr] in &CAFE_BOKEH_LIGHTS {
+            let dx = nx - (lx + px);
+            let dy = (ny - (ly + py)) * 0.75;
+            if dx * dx + dy * dy <= lr * lr {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns the active evaluation target `([nx, ny], SurfacePoint, unfocusable_target)` —
-    /// evaluating strictly against the **tapped world plane** when a user tap is active, or the
-    /// primary subject plane in automatic AF. Used strictly for post-hoc telemetry/sharpness.
+    /// evaluating strictly against the **tapped person or world plane** when a user tap is active,
+    /// or the primary subject plane in automatic AF. Used strictly for post-hoc telemetry/sharpness.
     pub fn eval_target(&self) -> ([f64; 2], SurfacePoint, bool) {
-        if let Some([tx, ty]) = self.tap_eval_xy.or(self.user_tap) {
-            let sp = self.sample_underlying_point(tx, ty);
-            let unfocus = self.ev <= -3.75 || sp.contrast < 0.04;
-            ([tx, ty], sp, unfocus)
-        } else {
-            let sp = self.sample_underlying_point(self.subject_xy[0], self.subject_xy[1]);
-            let primary = SurfacePoint {
-                distance_m: self.subject_distance_m,
-                layer: SurfaceLayer::Subject,
-                ..sp
-            };
-            (self.subject_xy, primary, self.unfocusable)
+        match self.tap_binding {
+            TapTargetBinding::PrimarySubject(_) => {
+                let xy = self.tap_eval_xy.unwrap_or(self.subject_xy);
+                let sp = SurfacePoint {
+                    layer: SurfaceLayer::Subject,
+                    distance_m: self.subject_distance_m,
+                    contrast: 1.24,
+                    hv_ratio: 0.65,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: 0.52,
+                };
+                (xy, sp, self.unfocusable)
+            }
+            TapTargetBinding::SecondarySubject(_) if self.distractor_present => {
+                let xy = self.tap_eval_xy.unwrap_or(self.distractor_xy);
+                let sp = SurfacePoint {
+                    layer: SurfaceLayer::Distractor,
+                    distance_m: self.distractor_distance_m,
+                    contrast: 1.24,
+                    hv_ratio: 0.65,
+                    periodic_alias: 0.0,
+                    alias_offset_um: 0.0,
+                    clipped: 0.0,
+                    luma: 0.54,
+                };
+                (xy, sp, self.ev <= -3.75)
+            }
+            TapTargetBinding::WorldPoint(_) | TapTargetBinding::SecondarySubject(_) => {
+                if let Some([tx, ty]) = self.tap_eval_xy.or(self.user_tap) {
+                    let sp = self.sample_underlying_point(tx, ty);
+                    let unfocus = self.ev <= -3.75 || sp.contrast < 0.04;
+                    ([tx, ty], sp, unfocus)
+                } else {
+                    (
+                        self.subject_xy,
+                        SurfacePoint {
+                            layer: SurfaceLayer::Subject,
+                            distance_m: self.subject_distance_m,
+                            ..self.sample_underlying_point(self.subject_xy[0], self.subject_xy[1])
+                        },
+                        self.unfocusable,
+                    )
+                }
+            }
+            TapTargetBinding::Auto => {
+                if let Some([tx, ty]) = self.tap_eval_xy.or(self.user_tap) {
+                    let sp = self.sample_underlying_point(tx, ty);
+                    let unfocus = self.ev <= -3.75 || sp.contrast < 0.04;
+                    ([tx, ty], sp, unfocus)
+                } else {
+                    let sp = self.sample_underlying_point(self.subject_xy[0], self.subject_xy[1]);
+                    let primary = SurfacePoint {
+                        distance_m: self.subject_distance_m,
+                        layer: SurfaceLayer::Subject,
+                        ..sp
+                    };
+                    (self.subject_xy, primary, self.unfocusable)
+                }
+            }
+        }
+    }
+
+    /// Returns the complete post-hoc tracking audit target for this frame (strictly post-hoc HUD
+    /// & benchmark evaluation; NEVER read by any causal controller or tracker!).
+    pub fn audit_target(&self) -> AuditTarget {
+        match self.tap_binding {
+            TapTargetBinding::SecondarySubject(_) if self.distractor_present => {
+                let xy = self.tap_eval_xy.unwrap_or(self.distractor_xy);
+                let primary_in_front = self.has_portrait
+                    && self.subject_distance_m + 0.05 < self.distractor_distance_m
+                    && box_horiz_occluded(self.distractor_face_box, self.face_box);
+                AuditTarget {
+                    binding_code: 2,
+                    is_person: true,
+                    target_xy: xy,
+                    face_box: self.distractor_face_box,
+                    torso_box: self.distractor_torso_box,
+                    distance_m: self.distractor_distance_m,
+                    radial_vel_m_s: self.distractor_radial_vel_m_s,
+                    occluded: self.pole_occluding_distractor
+                        || primary_in_front
+                        || self.whip_pan_active,
+                    unfocusable: self.ev <= -3.75,
+                    other_person: self.has_portrait.then_some((
+                        self.face_box,
+                        self.torso_box,
+                        self.subject_distance_m,
+                    )),
+                }
+            }
+            TapTargetBinding::WorldPoint(_) => {
+                let (xy, sp, unfocus) = self.eval_target();
+                let box_r = clamp_box([xy[0] - 0.07, xy[1] - 0.07, xy[0] + 0.07, xy[1] + 0.07]);
+                let pole_hit =
+                    self.obstacles.pole && (xy[0] - self.pole_x).abs() <= self.pole_half_w;
+                AuditTarget {
+                    binding_code: 3,
+                    is_person: false,
+                    target_xy: xy,
+                    face_box: box_r,
+                    torso_box: box_r,
+                    distance_m: sp.distance_m,
+                    radial_vel_m_s: 0.0,
+                    occluded: pole_hit || self.whip_pan_active,
+                    unfocusable: unfocus,
+                    other_person: None,
+                }
+            }
+            TapTargetBinding::PrimarySubject(_)
+            | TapTargetBinding::Auto
+            | TapTargetBinding::SecondarySubject(_) => {
+                let code = if matches!(self.tap_binding, TapTargetBinding::PrimarySubject(_)) {
+                    1
+                } else {
+                    0
+                };
+                if matches!(self.tap_binding, TapTargetBinding::Auto) && self.user_tap.is_some() {
+                    let (xy, sp, unfocus) = self.eval_target();
+                    let box_r = clamp_box([xy[0] - 0.07, xy[1] - 0.07, xy[0] + 0.07, xy[1] + 0.07]);
+                    return AuditTarget {
+                        binding_code: 3,
+                        is_person: false,
+                        target_xy: xy,
+                        face_box: box_r,
+                        torso_box: box_r,
+                        distance_m: sp.distance_m,
+                        radial_vel_m_s: 0.0,
+                        occluded: self.whip_pan_active,
+                        unfocusable: unfocus,
+                        other_person: None,
+                    };
+                }
+                AuditTarget {
+                    binding_code: code,
+                    is_person: self.has_portrait,
+                    target_xy: self.tap_eval_xy.unwrap_or(self.subject_xy),
+                    face_box: self.face_box,
+                    torso_box: self.torso_box,
+                    distance_m: self.subject_distance_m,
+                    radial_vel_m_s: self.subject_radial_vel_m_s,
+                    occluded: self.pole_occluding
+                        || self.distractor_occluding_primary
+                        || self.whip_pan_active,
+                    unfocusable: self.unfocusable,
+                    other_person: self.distractor_present.then_some((
+                        self.distractor_face_box,
+                        self.distractor_torso_box,
+                        self.distractor_distance_m,
+                    )),
+                }
+            }
         }
     }
 
@@ -508,7 +814,7 @@ impl SceneFrame {
 
         // 5b. Near-foreground café table & ceramic cup (distinct close-focus plane, `~0.56–0.68 m`).
         if let Some(fg) = self.foreground_rect() {
-            if in_rect(x, y, fg) && !self.is_on_subject(x, y) {
+            if in_rect(x, y, fg) && !self.is_on_subject(x, y) && !self.is_on_distractor(x, y) {
                 return SurfacePoint {
                     layer: SurfaceLayer::Foreground,
                     distance_m: self.foreground_distance_m,
@@ -517,7 +823,10 @@ impl SceneFrame {
                     periodic_alias: 0.0,
                     alias_offset_um: 0.0,
                     clipped: 0.0,
-                    luma: if matches!(self.kind, SceneKind::DimBarAndNight) {
+                    luma: if matches!(
+                        self.kind,
+                        SceneKind::DimBarAndNight | SceneKind::DimCafeWalk
+                    ) {
                         0.26
                     } else {
                         0.58
@@ -579,8 +888,15 @@ impl SceneFrame {
             };
         }
 
+        // 6a. Crossing second person when physically nearer than the primary subject (z-buffered).
+        let dist_hit = self.is_on_distractor(x, y);
+        let subj_hit = self.is_on_subject(x, y);
+        if dist_hit && (!subj_hit || self.distractor_distance_m < self.subject_distance_m) {
+            return self.sample_distractor_point(x, y);
+        }
+
         // 6b. Primary portrait subject (head/eye + connected neck & torso).
-        if self.is_on_subject(x, y) {
+        if subj_hit {
             let in_eye = in_rect(x, y, self.eye_box);
             let in_face = in_rect(x, y, self.face_box);
             // Iris & face sit on primary subject plane; outer shoulders sit slightly deeper so wide
@@ -606,12 +922,19 @@ impl SceneFrame {
                 periodic_alias: 0.0,
                 alias_offset_um: 0.0,
                 clipped: 0.0,
-                luma: if matches!(self.kind, SceneKind::DimBarAndNight) {
-                    0.30
+                luma: if matches!(
+                    self.kind,
+                    SceneKind::DimBarAndNight | SceneKind::DimCafeWalk
+                ) {
+                    0.32
                 } else {
                     0.56
                 },
             };
+        }
+
+        if dist_hit {
+            return self.sample_distractor_point(x, y);
         }
 
         // 7. Midground café storefront & awning (distinct intermediate depth plane `~3.4–4.6 m`).
@@ -625,8 +948,11 @@ impl SceneFrame {
                     periodic_alias: 0.0,
                     alias_offset_um: 0.0,
                     clipped: 0.0,
-                    luma: if matches!(self.kind, SceneKind::DimBarAndNight) {
-                        0.28
+                    luma: if matches!(
+                        self.kind,
+                        SceneKind::DimBarAndNight | SceneKind::DimCafeWalk
+                    ) {
+                        0.30
                     } else {
                         0.50
                     },
@@ -634,16 +960,17 @@ impl SceneFrame {
             }
         }
 
-        // 8. Distant architectural facade & sky plane (plus backlit night signboard in Scene 7).
+        // 8. Distant architectural facade & sky plane (plus backlit night sign & cafe bokeh bulbs).
         let is_neon = self.neon_rect().is_some_and(|nr| in_rect(x, y, nr));
+        let is_bokeh = self.in_cafe_bokeh(x, y);
         let bx = x - self.pan_xy[0] * 0.80;
         let by = y - self.pan_xy[1] * 0.80;
-        let open_sky = !is_neon && (0.35..0.67).contains(&bx) && by < 0.21;
+        let open_sky = !is_neon && !is_bokeh && (0.35..0.67).contains(&bx) && by < 0.21;
         let night = ev_night_blend(self.ev);
         SurfacePoint {
             layer: SurfaceLayer::Background,
             distance_m: self.bg_distance_m,
-            contrast: if is_neon {
+            contrast: if is_neon || is_bokeh {
                 2.05
             } else if open_sky {
                 0.006
@@ -653,8 +980,14 @@ impl SceneFrame {
             hv_ratio: 0.68,
             periodic_alias: 0.0,
             alias_offset_um: 0.0,
-            clipped: if is_neon { 0.68 } else { 0.0 },
-            luma: if is_neon {
+            clipped: if is_neon {
+                0.68
+            } else if is_bokeh {
+                0.62
+            } else {
+                0.0
+            },
+            luma: if is_neon || is_bokeh {
                 0.92
             } else if open_sky {
                 (0.68 * (1.0 - night) + 0.10 * night).clamp(0.08, 0.82)
@@ -664,39 +997,43 @@ impl SceneFrame {
         }
     }
 
+    fn sample_distractor_point(&self, x: f64, y: f64) -> SurfacePoint {
+        let in_eye = in_rect(x, y, self.distractor_eye_box);
+        let in_face = in_rect(x, y, self.distractor_face_box);
+        let d = if in_eye || in_face || (x - self.distractor_xy[0]).abs() <= 0.11 {
+            self.distractor_distance_m
+        } else {
+            self.distractor_distance_m + 0.09
+        };
+        SurfacePoint {
+            layer: SurfaceLayer::Distractor,
+            distance_m: d,
+            contrast: if in_eye {
+                1.46
+            } else if in_face {
+                1.26
+            } else {
+                1.18
+            },
+            hv_ratio: 0.68,
+            periodic_alias: 0.0,
+            alias_offset_um: 0.0,
+            clipped: 0.0,
+            luma: 0.58,
+        }
+    }
+
     pub fn is_on_subject(&self, x: f64, y: f64) -> bool {
         if self.custom_source || matches!(self.kind, SceneKind::FlatBlindsAndStripes) {
             return in_rect(x, y, self.face_box);
         }
-        // Elliptical head + grounded neck bridge + rounded-shoulder torso (never detached).
-        let [fx0, fy0, fx1, fy1] = self.face_box;
-        let fcx = 0.5 * (fx0 + fx1);
-        let fcy = 0.5 * (fy0 + fy1);
-        let frx = (0.5 * (fx1 - fx0)).max(0.01);
-        let fry = (0.5 * (fy1 - fy0)).max(0.01);
-        let head_d2 = ((x - fcx) / frx).powi(2) + ((y - fcy) / fry).powi(2);
-        if head_d2 <= 1.0 {
-            return true;
-        }
-        let [tx0, ty0, tx1, ty1] = self.torso_box;
-        let tcx = 0.5 * (tx0 + tx1);
-        // Neck seamlessly joins chin to collar center even when shoulders angle inward (Scene 3).
-        let neck_y0 = fy1 - 0.22 * fry;
-        let neck_y1 = ty0 + 0.26 * fry;
-        if y >= neck_y0 && y <= neck_y1 {
-            let nt = ((y - neck_y0) / (neck_y1 - neck_y0).max(1e-3)).clamp(0.0, 1.0);
-            let ncx = fcx + 0.35 * nt * (tcx - fcx);
-            if (x - ncx).abs() <= frx * 0.42 {
-                return true;
-            }
-        }
-        if x >= tx0 && x <= tx1 && y >= ty0 && y <= ty1 {
-            let trx = (0.5 * (tx1 - tx0)).max(0.01);
-            let shoulder_t = ((y - ty0) / (ty1 - ty0).max(0.01)).clamp(0.0, 1.0);
-            let max_nx = (0.74 + 0.34 * shoulder_t).min(1.0);
-            return ((x - tcx) / trx).abs() <= max_nx;
-        }
-        false
+        is_on_portrait_body(x, y, self.face_box, self.torso_box)
+    }
+
+    pub fn is_on_distractor(&self, x: f64, y: f64) -> bool {
+        self.distractor_present
+            && !self.custom_source
+            && is_on_portrait_body(x, y, self.distractor_face_box, self.distractor_torso_box)
     }
 
     /// Renders a deterministic causal `128×96` RGB24 live-view frame from the exact same scene
@@ -756,6 +1093,7 @@ impl SceneFrame {
                         b = scale_u8(33, ev_gain);
                     }
                     SurfaceLayer::Subject
+                    | SurfaceLayer::Distractor
                     | SurfaceLayer::Background
                     | SurfaceLayer::Midground
                     | SurfaceLayer::Foreground => {}
@@ -789,7 +1127,8 @@ impl SceneFrame {
 
         // Near-foreground bistro table & ceramic espresso cup (distinct close landmark, cool palette).
         if let Some(fg) = self.foreground_rect() {
-            if in_rect(nx, ny, fg) && !self.is_on_subject(nx, ny) {
+            if in_rect(nx, ny, fg) && !self.is_on_subject(nx, ny) && !self.is_on_distractor(nx, ny)
+            {
                 let u = ((nx - fg[0]) / (fg[2] - fg[0]).max(0.01)).clamp(0.0, 1.0);
                 let v = ((ny - fg[1]) / (fg[3] - fg[1]).max(0.01)).clamp(0.0, 1.0);
                 if (0.28..=0.68).contains(&u) && (0.08..=0.52).contains(&v) {
@@ -808,100 +1147,45 @@ impl SceneFrame {
             }
         }
 
-        // Primary portrait subject (hair, brows, eyes with catchlight, skin, neck, terracotta coat).
-        // Evening street/bar scenes keep gentle practical key-light on the portrait while still
-        // scaling monotonically across every 0.5-EV step.
-        let subj_gain = (ev_gain + 0.12 * night).clamp(0.24, 1.12);
-        if self.has_portrait {
-            let [fx0, fy0, fx1, fy1] = self.face_box;
-            let fw = (fx1 - fx0).max(0.01);
-            let fh = (fy1 - fy0).max(0.01);
-            let u = (nx - fx0) / fw;
-            let v = (ny - fy0) / fh;
-            let head_d2 = ((u - 0.5) / 0.5).powi(2) + ((v - 0.5) / 0.5).powi(2);
-            if head_d2 <= 1.0 {
-                if v < 0.24 || (v < 0.42 && !(0.14..=0.86).contains(&u)) {
-                    return [
-                        scale_u8(44, subj_gain),
-                        scale_u8(34, subj_gain),
-                        scale_u8(28, subj_gain),
-                    ];
-                }
-                if (0.33..0.38).contains(&v)
-                    && ((0.22..0.42).contains(&u) || (0.58..0.78).contains(&u))
-                {
-                    return [
-                        scale_u8(52, subj_gain),
-                        scale_u8(38, subj_gain),
-                        scale_u8(30, subj_gain),
-                    ];
-                }
-                for ecx in [0.33_f64, 0.67_f64] {
-                    let edx = (u - ecx) / 0.105;
-                    let edy = (v - 0.45) / 0.068;
-                    if edx * edx + edy * edy <= 1.0 {
-                        let ir = ((u - ecx) / 0.055).powi(2) + ((v - 0.45) / 0.055).powi(2);
-                        if ir <= 1.0 {
-                            if u > ecx + 0.01 && v < 0.445 {
-                                return [242, 242, 245];
-                            }
-                            return [
-                                scale_u8(24, subj_gain),
-                                scale_u8(22, subj_gain),
-                                scale_u8(20, subj_gain),
-                            ];
-                        }
-                        return [
-                            scale_u8(232, subj_gain),
-                            scale_u8(230, subj_gain),
-                            scale_u8(226, subj_gain),
-                        ];
-                    }
-                }
-                if (0.74..0.80).contains(&v) && (0.38..0.62).contains(&u) {
-                    return [
-                        scale_u8(172, subj_gain),
-                        scale_u8(102, subj_gain),
-                        scale_u8(94, subj_gain),
-                    ];
-                }
-                let shade = (1.0 - 0.14 * (u - 0.5).abs() - 0.08 * (v - 0.5).abs()).clamp(0.8, 1.0);
-                return [
-                    scale_u8((216.0 * shade) as u8, subj_gain),
-                    scale_u8((166.0 * shade) as u8, subj_gain),
-                    scale_u8((132.0 * shade) as u8, subj_gain),
-                ];
+        // Depth-ordered portraits (primary navy-coat walker + optional crossing burgundy walker).
+        let ptone = PortraitTone {
+            subj_gain: (ev_gain + 0.12 * night).clamp(0.24, 1.12),
+            ev_gain,
+            night,
+        };
+        let dist_closer =
+            self.distractor_present && self.distractor_distance_m < self.subject_distance_m;
+        if dist_closer {
+            if let Some(px) = render_portrait_pixel(
+                [nx, ny],
+                self.distractor_face_box,
+                self.distractor_torso_box,
+                &SECONDARY_PORTRAIT_PALETTE,
+                ptone,
+            ) {
+                return px;
             }
-            if self.is_on_subject(nx, ny) {
-                let [_, ty0, _, _] = self.torso_box;
-                // Grounded neck directly under chin (shaded softly below jawline).
-                if ny < ty0 + 0.014 && (nx - 0.5 * (fx0 + fx1)).abs() <= fw * 0.17 {
-                    return [
-                        scale_u8(178, ev_gain),
-                        scale_u8(136, ev_gain),
-                        scale_u8(108, ev_gain),
-                    ];
-                }
-                // Warm tan wool collar right under the chin (`rel_y < 0.29`, keeps small distant
-                // 3.4 m street heads solidly above classical detection threshold) over a deep
-                // navy-charcoal wool coat (`R < G < B`, zero skin-chroma spillover onto the torso
-                // so face boxes frame only the head/face cleanly; matched 1:1 in lab.js).
-                let coat_gain = (ev_gain * (1.0 - 0.30 * night)).clamp(0.11, 1.08);
-                let weave = ((nx * 90.0).sin() * 6.0 + (ny * 70.0).cos() * 5.0) as i32;
-                let (rc, gc, bc) =
-                    if ny < ty0 + 0.036 && (nx - 0.5 * (fx0 + fx1)).abs() <= fw * 0.42 {
-                        (148, 108, 82)
-                    } else {
-                        (48, 60, 78)
-                    };
-                let r_coat = lerp_u8((rc + weave).clamp(16, 228) as u8, 44, night * 0.50);
-                let g_coat = lerp_u8((gc + weave).clamp(16, 228) as u8, 56, night * 0.50);
-                let b_coat = lerp_u8((bc + weave).clamp(18, 228) as u8, 74, night * 0.50);
-                return [
-                    scale_u8(r_coat, coat_gain),
-                    scale_u8(g_coat, coat_gain),
-                    scale_u8(b_coat, coat_gain),
-                ];
+        }
+        if self.has_portrait {
+            if let Some(px) = render_portrait_pixel(
+                [nx, ny],
+                self.face_box,
+                self.torso_box,
+                &PRIMARY_PORTRAIT_PALETTE,
+                ptone,
+            ) {
+                return px;
+            }
+        }
+        if self.distractor_present && !dist_closer {
+            if let Some(px) = render_portrait_pixel(
+                [nx, ny],
+                self.distractor_face_box,
+                self.distractor_torso_box,
+                &SECONDARY_PORTRAIT_PALETTE,
+                ptone,
+            ) {
+                return px;
             }
         }
 
@@ -937,18 +1221,27 @@ impl SceneFrame {
             }
         }
 
-        // Backlit evening signboard in Scene 7 (exact neon_rect shared with sample_point & lab.js).
+        // Backlit evening signboard & warm cafe string-light bokeh (shared 1:1 with lab.js).
         if let Some(nr) = self.neon_rect() {
             if in_rect(nx, ny, nr) {
                 let u = ((nx - nr[0]) / (nr[2] - nr[0]).max(0.01)).clamp(0.0, 1.0);
                 let v = ((ny - nr[1]) / (nr[3] - nr[1]).max(0.01)).clamp(0.0, 1.0);
                 let border = !(0.08..=0.92).contains(&u) || !(0.12..=0.88).contains(&v);
-                return if border {
+                return if matches!(self.kind, SceneKind::DimCafeWalk) {
+                    if border {
+                        [252, 246, 192]
+                    } else {
+                        [78, 126, 118]
+                    }
+                } else if border {
                     [168, 232, 252]
                 } else {
                     [68, 164, 232]
                 };
             }
+        }
+        if self.in_cafe_bokeh(nx, ny) {
+            return [252, 246, 188];
         }
 
         // Distant architectural street facade, sky gradient, and stone pavement (shared w/ lab.js).
@@ -1097,6 +1390,296 @@ fn in_glasses_rim(x: f64, y: f64, face: [f64; 4]) -> bool {
     (0.45..=0.55).contains(&u) && (v - 0.43).abs() < 0.026
 }
 
+/// Single-source-of-truth portrait appearance palette shared 1:1 with `web/af-lab/lab.js`.
+struct PortraitPalette {
+    hair: [u8; 3],
+    brow: [u8; 3],
+    skin: [u8; 3],
+    neck: [u8; 3],
+    lip: [u8; 3],
+    collar: [u8; 3],
+    coat: [u8; 3],
+    coat_night: [u8; 3],
+}
+
+/// Primary subject: dark espresso hair, warm fair skin, tan wool collar, deep navy coat.
+const PRIMARY_PORTRAIT_PALETTE: PortraitPalette = PortraitPalette {
+    hair: [44, 34, 28],
+    brow: [52, 38, 30],
+    skin: [216, 166, 132],
+    neck: [178, 136, 108],
+    lip: [172, 102, 94],
+    collar: [148, 108, 82],
+    coat: [48, 60, 78],
+    coat_night: [44, 56, 74],
+};
+
+/// Secondary crossing walker: light silver-sand hair, deeper bronze skin, cool ice scarf, rich
+/// burgundy-crimson coat (maximally distinct YCbCr appearance from primary navy-coat walker;
+/// `Cb > -4` on coat gives zero skin-chroma bleed onto torso; shared 1:1 with `web/af-lab/lab.js`).
+const SECONDARY_PORTRAIT_PALETTE: PortraitPalette = PortraitPalette {
+    hair: [222, 216, 202],
+    brow: [76, 62, 50],
+    skin: [176, 126, 94],
+    neck: [148, 106, 78],
+    lip: [146, 84, 78],
+    collar: [204, 224, 232],
+    coat: [152, 34, 74],
+    coat_night: [118, 28, 60],
+};
+
+#[inline]
+fn is_on_portrait_body(x: f64, y: f64, face_box: [f64; 4], torso_box: [f64; 4]) -> bool {
+    // Elliptical head + grounded neck bridge + rounded-shoulder torso (never detached).
+    let [fx0, fy0, fx1, fy1] = face_box;
+    let fcx = 0.5 * (fx0 + fx1);
+    let fcy = 0.5 * (fy0 + fy1);
+    let frx = (0.5 * (fx1 - fx0)).max(0.01);
+    let fry = (0.5 * (fy1 - fy0)).max(0.01);
+    let head_d2 = ((x - fcx) / frx).powi(2) + ((y - fcy) / fry).powi(2);
+    if head_d2 <= 1.0 {
+        return true;
+    }
+    let [tx0, ty0, tx1, ty1] = torso_box;
+    let tcx = 0.5 * (tx0 + tx1);
+    let neck_y0 = fy1 - 0.22 * fry;
+    let neck_y1 = ty0 + 0.26 * fry;
+    if y >= neck_y0 && y <= neck_y1 {
+        let nt = ((y - neck_y0) / (neck_y1 - neck_y0).max(1e-3)).clamp(0.0, 1.0);
+        let ncx = fcx + 0.35 * nt * (tcx - fcx);
+        if (x - ncx).abs() <= frx * 0.42 {
+            return true;
+        }
+    }
+    if x >= tx0 && x <= tx1 && y >= ty0 && y <= ty1 {
+        let trx = (0.5 * (tx1 - tx0)).max(0.01);
+        let shoulder_t = ((y - ty0) / (ty1 - ty0).max(0.01)).clamp(0.0, 1.0);
+        let max_nx = (0.74 + 0.34 * shoulder_t).min(1.0);
+        return ((x - tcx) / trx).abs() <= max_nx;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PortraitTone {
+    subj_gain: f64,
+    ev_gain: f64,
+    night: f64,
+}
+
+fn render_portrait_pixel(
+    [nx, ny]: [f64; 2],
+    face_box: [f64; 4],
+    torso_box: [f64; 4],
+    pal: &PortraitPalette,
+    ptone: PortraitTone,
+) -> Option<[u8; 3]> {
+    let PortraitTone {
+        subj_gain,
+        ev_gain,
+        night,
+    } = ptone;
+    let [fx0, fy0, fx1, fy1] = face_box;
+    let fw = (fx1 - fx0).max(0.01);
+    let fh = (fy1 - fy0).max(0.01);
+    let u = (nx - fx0) / fw;
+    let v = (ny - fy0) / fh;
+    let head_d2 = ((u - 0.5) / 0.5).powi(2) + ((v - 0.5) / 0.5).powi(2);
+    if head_d2 <= 1.0 {
+        if v < 0.24 || (v < 0.42 && !(0.14..=0.86).contains(&u)) {
+            return Some([
+                scale_u8(pal.hair[0], subj_gain),
+                scale_u8(pal.hair[1], subj_gain),
+                scale_u8(pal.hair[2], subj_gain),
+            ]);
+        }
+        if (0.33..0.38).contains(&v) && ((0.22..0.42).contains(&u) || (0.58..0.78).contains(&u)) {
+            return Some([
+                scale_u8(pal.brow[0], subj_gain),
+                scale_u8(pal.brow[1], subj_gain),
+                scale_u8(pal.brow[2], subj_gain),
+            ]);
+        }
+        for ecx in [0.33_f64, 0.67_f64] {
+            let edx = (u - ecx) / 0.105;
+            let edy = (v - 0.45) / 0.068;
+            if edx * edx + edy * edy <= 1.0 {
+                let ir = ((u - ecx) / 0.055).powi(2) + ((v - 0.45) / 0.055).powi(2);
+                if ir <= 1.0 {
+                    if u > ecx + 0.01 && v < 0.445 {
+                        return Some([242, 242, 245]);
+                    }
+                    return Some([
+                        scale_u8(24, subj_gain),
+                        scale_u8(22, subj_gain),
+                        scale_u8(20, subj_gain),
+                    ]);
+                }
+                return Some([
+                    scale_u8(232, subj_gain),
+                    scale_u8(230, subj_gain),
+                    scale_u8(226, subj_gain),
+                ]);
+            }
+        }
+        if (0.74..0.80).contains(&v) && (0.38..0.62).contains(&u) {
+            return Some([
+                scale_u8(pal.lip[0], subj_gain),
+                scale_u8(pal.lip[1], subj_gain),
+                scale_u8(pal.lip[2], subj_gain),
+            ]);
+        }
+        let shade = (1.0 - 0.14 * (u - 0.5).abs() - 0.08 * (v - 0.5).abs()).clamp(0.8, 1.0);
+        return Some([
+            scale_u8((f64::from(pal.skin[0]) * shade) as u8, subj_gain),
+            scale_u8((f64::from(pal.skin[1]) * shade) as u8, subj_gain),
+            scale_u8((f64::from(pal.skin[2]) * shade) as u8, subj_gain),
+        ]);
+    }
+    if is_on_portrait_body(nx, ny, face_box, torso_box) {
+        let [_, ty0, _, _] = torso_box;
+        if ny < ty0 + 0.014 && (nx - 0.5 * (fx0 + fx1)).abs() <= fw * 0.17 {
+            return Some([
+                scale_u8(pal.neck[0], ev_gain),
+                scale_u8(pal.neck[1], ev_gain),
+                scale_u8(pal.neck[2], ev_gain),
+            ]);
+        }
+        let coat_gain = (ev_gain * (1.0 - 0.30 * night)).clamp(0.11, 1.08);
+        let weave = ((nx * 90.0).sin() * 6.0 + (ny * 70.0).cos() * 5.0) as i32;
+        let base = if ny < ty0 + 0.036 && (nx - 0.5 * (fx0 + fx1)).abs() <= fw * 0.42 {
+            pal.collar
+        } else {
+            pal.coat
+        };
+        let r_c = lerp_u8(
+            (i32::from(base[0]) + weave).clamp(14, 232) as u8,
+            pal.coat_night[0],
+            night * 0.50,
+        );
+        let g_c = lerp_u8(
+            (i32::from(base[1]) + weave).clamp(14, 232) as u8,
+            pal.coat_night[1],
+            night * 0.50,
+        );
+        let b_c = lerp_u8(
+            (i32::from(base[2]) + weave).clamp(16, 232) as u8,
+            pal.coat_night[2],
+            night * 0.50,
+        );
+        return Some([
+            scale_u8(r_c, coat_gain),
+            scale_u8(g_c, coat_gain),
+            scale_u8(b_c, coat_gain),
+        ]);
+    }
+    None
+}
+
+#[inline]
+fn box_horiz_occluded(target: [f64; 4], occluder: [f64; 4]) -> bool {
+    let ox0 = target[0].max(occluder[0]);
+    let ox1 = target[2].min(occluder[2]);
+    let oy0 = target[1].max(occluder[1]);
+    let oy1 = target[3].min(occluder[3]);
+    let area = (ox1 - ox0).max(0.0) * (oy1 - oy0).max(0.0);
+    let t_area = ((target[2] - target[0]).max(0.01)) * ((target[3] - target[1]).max(0.01));
+    area >= 0.45 * t_area
+}
+
+#[inline]
+fn build_portrait_boxes(
+    center_xy: [f64; 2],
+    dist_m: f64,
+    inward_shift: f64,
+) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let scale = (2.10 / dist_m.clamp(0.65, 8.0)).clamp(0.45, 1.65);
+    let hw = 0.075 * scale;
+    let hh = 0.112 * scale;
+    let fb = clamp_box([
+        center_xy[0] - hw,
+        center_xy[1] - hh,
+        center_xy[0] + hw,
+        center_xy[1] + hh,
+    ]);
+    let ex = fb[0] + 0.33 * (fb[2] - fb[0]);
+    let ey = fb[1] + 0.45 * (fb[3] - fb[1]);
+    let eb = clamp_box([
+        ex - 0.024 * scale,
+        ey - 0.020 * scale,
+        ex + 0.024 * scale,
+        ey + 0.020 * scale,
+    ]);
+    let tcx = (center_xy[0] + inward_shift).clamp(0.10, 0.90);
+    let tb = clamp_box([
+        tcx - 0.155 * scale,
+        (fb[3] - 0.01).clamp(0.05, 0.92),
+        tcx + 0.155 * scale,
+        (fb[3] + 0.34 * scale).clamp(0.12, 0.98),
+    ]);
+    (fb, eb, tb)
+}
+
+/// Evaluates a smooth cosine ease segment `a -> b` on `t in [t0, t1]` returning `(value, dval/dt)`.
+#[inline]
+fn smooth_seg(t: f64, t0: f64, t1: f64, a: f64, b: f64) -> (f64, f64) {
+    let dur = (t1 - t0).max(1e-4);
+    let u = ((t - t0) / dur).clamp(0.0, 1.0);
+    let s = 0.5 - 0.5 * (core::f64::consts::PI * u).cos();
+    let ds = if t > t0 && t < t1 {
+        0.5 * core::f64::consts::PI * (core::f64::consts::PI * u).sin() / dur
+    } else {
+        0.0
+    };
+    (a + (b - a) * s, (b - a) * ds)
+}
+
+/// Erratic Sprint & Stop trajectory (`5.2 s` seamless loop): lateral zig-zag + sudden depth sprints
+/// `4.20 m <-> 0.95 m` + crisp dead-still stops (`v_z == 0`) returning `(x, y, dist_m, vel_m_s)`.
+fn eval_sprint_and_stop(t_s: f64) -> (f64, f64, f64, f64) {
+    let p = t_s.rem_euclid(5.20);
+    let (x, d, v) = if p < 0.36 {
+        // Initial poised stance at 4.20 m (clean t=0 ID + focus settle).
+        (0.50, 4.20, 0.0)
+    } else if p < 0.96 {
+        // Zig left while accelerating fast toward camera (4.20 m -> 2.15 m).
+        let (x, _) = smooth_seg(p, 0.36, 0.96, 0.50, 0.25);
+        let (d, v) = smooth_seg(p, 0.36, 0.96, 4.20, 2.15);
+        (x, d, v)
+    } else if p < 1.56 {
+        // Sharp zag right + close-up burst (2.15 m -> 0.95 m).
+        let (x, _) = smooth_seg(p, 0.96, 1.56, 0.25, 0.70);
+        let (d, v) = smooth_seg(p, 0.96, 1.56, 2.15, 0.95);
+        (x, d, v)
+    } else if p < 2.26 {
+        // Abrupt close-range dead stop at 0.95 m (zero stop-overshoot test!).
+        (0.70, 0.95, 0.0)
+    } else if p < 3.05 {
+        // Fast diagonal cut back to mid-street (0.95 m -> 2.95 m).
+        let (x, _) = smooth_seg(p, 2.26, 3.05, 0.70, 0.26);
+        let (d, v) = smooth_seg(p, 2.26, 3.05, 0.95, 2.95);
+        (x, d, v)
+    } else if p < 3.45 {
+        // Brief mid-street hesitation stop.
+        (0.26, 2.95, 0.0)
+    } else if p < 4.05 {
+        // Sudden close fake-out burst (2.95 m -> 1.30 m) across center-right.
+        let (x, _) = smooth_seg(p, 3.45, 4.05, 0.26, 0.74);
+        let (d, v) = smooth_seg(p, 3.45, 4.05, 2.95, 1.30);
+        (x, d, v)
+    } else if p < 4.80 {
+        // Rapid retreat sprint back to 4.20 m.
+        let (x, _) = smooth_seg(p, 4.05, 4.80, 0.74, 0.50);
+        let (d, v) = smooth_seg(p, 4.05, 4.80, 1.30, 4.20);
+        (x, d, v)
+    } else {
+        // Abrupt far dead stop at 4.20 m.
+        (0.50, 4.20, 0.0)
+    };
+    let y = 0.37 + 0.015 * (p * 3.6).sin();
+    (x, y, d, v)
+}
+
 /// Mutable interactive scene controller holding user manipulations and custom local pixels.
 #[derive(Debug, Clone)]
 pub struct SceneWorld {
@@ -1112,7 +1695,7 @@ pub struct SceneWorld {
     prev_pan_xy: [f64; 2],
     pub user_tap: Option<[f64; 2]>,
     pub tap_seq: u32,
-    tap_subject_delta: Option<[f64; 2]>,
+    tap_binding: TapTargetBinding,
     tap_pan_origin: [f64; 2],
     whip_pan_until_ms: f64,
     whip_pan_completed: bool,
@@ -1126,6 +1709,9 @@ pub struct SceneWorld {
     pub walk_speed_m_s: f64,
     pub pole_start_ms: f64,
     pub batch_mode: bool,
+    /// Enables continuous multi-event Tracking trajectories on `WalkingAndPoleOcclusion` and
+    /// `ReframeAndWhipPan` while preserving their classic single-shot/AF-C benchmark behavior.
+    pub tracking_motion: bool,
 }
 
 impl Default for SceneWorld {
@@ -1149,7 +1735,7 @@ impl SceneWorld {
             prev_pan_xy: [0.0, 0.0],
             user_tap: None,
             tap_seq: 0,
-            tap_subject_delta: None,
+            tap_binding: TapTargetBinding::Auto,
             tap_pan_origin: [0.0, 0.0],
             whip_pan_until_ms: -1.0,
             whip_pan_completed: false,
@@ -1162,6 +1748,7 @@ impl SceneWorld {
             walk_speed_m_s: 1.05,
             pole_start_ms: 420.0,
             batch_mode: false,
+            tracking_motion: false,
         };
         s.reset_motion();
         s
@@ -1178,7 +1765,7 @@ impl SceneWorld {
         self.manual_distance = false;
         self.manual_position = false;
         self.user_tap = None;
-        self.tap_subject_delta = None;
+        self.tap_binding = TapTargetBinding::Auto;
         self.tap_pan_origin = [0.0, 0.0];
         self.tap_seq = self.tap_seq.wrapping_add(1);
         self.distance_scale = 1.0;
@@ -1194,7 +1781,7 @@ impl SceneWorld {
         self.whip_pan_completed = false;
         if self.user_tap.is_some() {
             self.user_tap = None;
-            self.tap_subject_delta = None;
+            self.tap_binding = TapTargetBinding::Auto;
             self.tap_pan_origin = [0.0, 0.0];
             self.tap_seq = self.tap_seq.wrapping_add(1);
             if self.custom_source {
@@ -1207,7 +1794,10 @@ impl SceneWorld {
     /// identical coordinate re-tap) and refreshing custom local photo/webcam gradient stats.
     pub fn set_tap(&mut self, tap: Option<[f64; 2]>) {
         self.user_tap = tap.map(|[x, y]| [x.clamp(0.03, 0.97), y.clamp(0.03, 0.97)]);
-        self.tap_subject_delta = None;
+        self.tap_binding = match self.user_tap {
+            Some(xy) => TapTargetBinding::WorldPoint(xy),
+            None => TapTargetBinding::Auto,
+        };
         self.tap_pan_origin = self.pan_xy;
         self.tap_seq = self.tap_seq.wrapping_add(1);
         if self.custom_source {
@@ -1215,22 +1805,34 @@ impl SceneWorld {
         }
     }
 
-    /// Sets a manual touch-AF target against `frame`, recording whether the tapped surface lies on
-    /// the portrait subject (for post-hoc `eval_target()` scoring across walk/reframe motion).
+    /// Sets a manual touch-AF target against `frame`, recording whether the tapped visible surface
+    /// lies on Person 1 (primary subject), Person 2 (crossing walker), or a static world landmark
+    /// (used strictly for post-hoc `eval_target()` & Tracking HUD scoring — never read by controllers!).
     pub fn set_tap_on_frame(&mut self, xy: [f64; 2], frame: &SceneFrame) {
         let clamped = [xy[0].clamp(0.03, 0.97), xy[1].clamp(0.03, 0.97)];
         self.user_tap = Some(clamped);
         self.tap_pan_origin = frame.pan_xy;
-        self.tap_subject_delta = if !frame.custom_source
+        let on_primary = !frame.custom_source
             && frame.has_portrait
-            && frame.is_on_subject(clamped[0], clamped[1])
+            && frame.is_on_subject(clamped[0], clamped[1]);
+        let on_secondary = !frame.custom_source
+            && frame.distractor_present
+            && frame.is_on_distractor(clamped[0], clamped[1]);
+        // Respect physical depth ordering when both people overlap at the tapped pixel.
+        self.tap_binding = if on_secondary
+            && (!on_primary || frame.distractor_distance_m < frame.subject_distance_m)
         {
-            Some([
+            TapTargetBinding::SecondarySubject([
+                clamped[0] - frame.distractor_xy[0],
+                clamped[1] - frame.distractor_xy[1],
+            ])
+        } else if on_primary {
+            TapTargetBinding::PrimarySubject([
                 clamped[0] - frame.subject_xy[0],
                 clamped[1] - frame.subject_xy[1],
             ])
         } else {
-            None
+            TapTargetBinding::WorldPoint(clamped)
         };
         self.tap_seq = self.tap_seq.wrapping_add(1);
         if self.custom_source {
@@ -1239,13 +1841,13 @@ impl SceneWorld {
     }
 
     /// Snapshots and restores active tap binding across `lab_refocus` shared-start replays.
-    pub fn save_tap_binding(&self) -> (Option<[f64; 2]>, Option<[f64; 2]>, [f64; 2]) {
-        (self.user_tap, self.tap_subject_delta, self.tap_pan_origin)
+    pub fn save_tap_binding(&self) -> (Option<[f64; 2]>, TapTargetBinding, [f64; 2]) {
+        (self.user_tap, self.tap_binding, self.tap_pan_origin)
     }
 
-    pub fn restore_tap_binding(&mut self, saved: (Option<[f64; 2]>, Option<[f64; 2]>, [f64; 2])) {
+    pub fn restore_tap_binding(&mut self, saved: (Option<[f64; 2]>, TapTargetBinding, [f64; 2])) {
         self.user_tap = saved.0;
-        self.tap_subject_delta = saved.1;
+        self.tap_binding = saved.1;
         self.tap_pan_origin = saved.2;
         if self.user_tap.is_some() {
             self.tap_seq = self.tap_seq.wrapping_add(1);
@@ -1416,61 +2018,231 @@ impl SceneWorld {
         };
         let ev = self.effective_ev();
         let mut base_dist = self.subject_distance_m * self.distance_scale;
+        let mut base_xy = self.subject_xy;
         let mut radial_vel = 0.0;
         let mut auto_pan = [0.0, 0.0];
         let mut gyro = [0.0, 0.0];
         let mut pole_x = -1.0;
-        let pole_half_w = 0.068;
+        let mut pole_half_w = 0.068;
+        let mut fixed_pole_d: Option<f64> = None;
+        let mut fixed_fence_d: Option<f64> = None;
+        let mut fixed_branch_d: Option<f64> = None;
         let mut whip_pan = false;
+        let mut distractor_kin: Option<([f64; 2], f64, f64)> = None;
+        let t_s = t_ms * 1e-3;
+        let tau = core::f64::consts::TAU;
 
-        // Dynamic scene kinematics.
+        // Dynamic scene kinematics (all 6 dynamic scenarios with analytical rates & depth).
         match self.kind {
             SceneKind::WalkingAndPoleOcclusion if !self.manual_distance => {
-                // Steady walking approach from ~3.4 m down to ~1.15 m (loops smoothly in live mode).
-                let cycle_s = if self.batch_mode {
-                    (t_ms * 1e-3).clamp(0.0, 2.1)
+                if self.tracking_motion {
+                    // Continuous approaching/returning walk with smooth lateral weave (4.4 s loop).
+                    let period = 4.4;
+                    let omega = tau / period;
+                    let phi = omega * t_s;
+                    let spd = (self.walk_speed_m_s / 1.05).clamp(0.65, 1.55);
+                    if !self.manual_position {
+                        base_xy[0] = 0.50 + 0.22 * (phi * spd).sin();
+                        base_xy[1] = 0.37 + 0.014 * (2.0 * phi * spd).sin();
+                    }
+                    let mid_d = (2.28 * self.distance_scale).clamp(1.5, 4.4);
+                    let amp_d = (1.10 * self.distance_scale).clamp(0.55, 1.65);
+                    base_dist = (mid_d + amp_d * (phi * spd).cos()).clamp(1.08, 5.8);
+                    radial_vel = -amp_d * omega * spd * (phi * spd).sin();
                 } else {
-                    let period = 2.6;
-                    let phase = (t_ms * 1e-3).rem_euclid(period);
-                    phase.min(2.15)
-                };
-                let start_d = (3.40 * self.distance_scale).clamp(1.8, 5.5);
-                base_dist = (start_d - self.walk_speed_m_s * cycle_s).clamp(1.05, 6.0);
-                radial_vel = if cycle_s < 2.12 {
-                    -self.walk_speed_m_s
+                    // Classic steady walking approach from ~3.4 m down to ~1.15 m.
+                    let cycle_s = if self.batch_mode {
+                        t_s.clamp(0.0, 2.1)
+                    } else {
+                        let period = 2.6;
+                        let phase = t_s.rem_euclid(period);
+                        phase.min(2.15)
+                    };
+                    let start_d = (3.40 * self.distance_scale).clamp(1.8, 5.5);
+                    base_dist = (start_d - self.walk_speed_m_s * cycle_s).clamp(1.05, 6.0);
+                    radial_vel = if cycle_s < 2.12 {
+                        -self.walk_speed_m_s
+                    } else {
+                        0.0
+                    };
+                }
+            }
+            SceneKind::ReframeAndWhipPan => {
+                if self.tracking_motion {
+                    // Periodic handheld operator loop (5.6 s): center lock -> smooth reframe into
+                    // outer upper-right phase-blind zone -> hold -> whip-pan recovery to new depth
+                    // -> smooth reframe into outer left zone -> whip-pan back to center.
+                    let p = t_s.rem_euclid(5.60);
+                    let (px, dpx, py, dpy, d_mul) = if p < 0.45 {
+                        (0.0, 0.0, 0.0, 0.0, 1.0)
+                    } else if p < 1.15 {
+                        let (x, vx) = smooth_seg(p, 0.45, 1.15, 0.0, 0.34);
+                        let (y, vy) = smooth_seg(p, 0.45, 1.15, 0.0, -0.18);
+                        (x, vx, y, vy, 1.0)
+                    } else if p < 2.10 {
+                        (0.34, 0.0, -0.18, 0.0, 1.0)
+                    } else if p < 2.28 {
+                        whip_pan = true;
+                        let (x, _) = smooth_seg(p, 2.10, 2.28, 0.34, -0.06);
+                        let (y, _) = smooth_seg(p, 2.10, 2.28, -0.18, 0.0);
+                        (x, 0.0, y, 0.0, 1.62)
+                    } else if p < 3.40 {
+                        (-0.06, 0.0, 0.0, 0.0, 1.62)
+                    } else if p < 4.15 {
+                        let (x, vx) = smooth_seg(p, 3.40, 4.15, -0.06, -0.34);
+                        let (y, vy) = smooth_seg(p, 3.40, 4.15, 0.0, -0.16);
+                        (x, vx, y, vy, 1.62)
+                    } else if p < 4.95 {
+                        (-0.34, 0.0, -0.16, 0.0, 1.62)
+                    } else if p < 5.13 {
+                        whip_pan = true;
+                        let (x, _) = smooth_seg(p, 4.95, 5.13, -0.34, 0.0);
+                        let (y, _) = smooth_seg(p, 4.95, 5.13, -0.16, 0.0);
+                        (x, 0.0, y, 0.0, 1.0)
+                    } else {
+                        (0.0, 0.0, 0.0, 0.0, 1.0)
+                    };
+                    auto_pan = [px, py];
+                    if whip_pan {
+                        gyro[0] += 3.35;
+                        gyro[1] += 0.45;
+                    } else {
+                        gyro[0] -= dpx * fov_x;
+                        gyro[1] += dpy * fov_y;
+                    }
+                    if !self.manual_distance {
+                        let theta = auto_pan[0] * 0.62;
+                        base_dist = (self.subject_distance_m * self.distance_scale * d_mul)
+                            / theta.cos().max(0.75);
+                    }
+                } else {
+                    // Controlled focus-and-reframe pan between 260 ms and 780 ms moving the locked
+                    // subject smoothly from center into the outer-right third (cosine geometry shift).
+                    let reframe_t = ((t_ms - 260.0) / 520.0).clamp(0.0, 1.0);
+                    let smooth = reframe_t * reframe_t * (3.0 - 2.0 * reframe_t);
+                    auto_pan[0] = 0.30 * smooth;
+                    if (260.0..=780.0).contains(&t_ms) {
+                        let d_smooth = 6.0 * reframe_t * (1.0 - reframe_t) / 0.52;
+                        gyro[0] -= 0.30 * d_smooth * fov_x;
+                    }
+                    let theta = auto_pan[0] * 0.62;
+                    base_dist /= theta.cos().max(0.75);
+                }
+            }
+            SceneKind::PillarAndCrowdCrossover => {
+                // Flagship multi-event tracking scene (5.2 s loop):
+                // - Primary walker (navy coat, ~2.28..2.76 m) starts near center (x=0.44) walking
+                //   right for unambiguous initial lock on every camera, then crosses directly
+                //   behind a closer passerby (burgundy coat, ~1.50..1.74 m) walking opposite,
+                //   crosses a second time heading left, and passes behind a solid foreground stone
+                //   pillar at x=0.30 (0.98 m) before re-emerging cleanly.
+                let period = 5.2;
+                let omega = tau / period;
+                let phi = omega * t_s - 0.16;
+                if !self.manual_position {
+                    base_xy = [0.49 + 0.30 * phi.sin(), 0.35];
+                }
+                if !self.manual_distance {
+                    let d1 = (2.52 + 0.24 * (phi + 0.35).cos()) * self.distance_scale;
+                    base_dist = d1.clamp(1.80, 5.2);
+                    radial_vel = -0.24 * omega * (phi + 0.35).sin() * self.distance_scale;
+                }
+                // Pure anti-phase opposite walker (burgundy coat, ~1.50..1.74 m): walks smoothly
+                // in from past the right edge over the first 0.42 s (no mid-frame pop-in, and t=0
+                // auto-AF always binds unambiguously to the central navy walker), then sweeps
+                // `0.32..0.86` continuously — crossing briskly in opposite directions at x~0.56
+                // twice per loop (well separated from the x=0.30 pillar) and grazing the pillar on
+                // the left turnaround so tapping EITHER walker exercises crossover + occlusion!
+                let entry_ease = if t_s < 0.42 {
+                    let u = 1.0 - t_s / 0.42;
+                    0.44 * u * u
                 } else {
                     0.0
                 };
-            }
-            SceneKind::ReframeAndWhipPan => {
-                // Controlled focus-and-reframe pan between 260 ms and 780 ms moving the locked
-                // subject smoothly from center into the outer-right third (cosine geometry shift).
-                let reframe_t = ((t_ms - 260.0) / 520.0).clamp(0.0, 1.0);
-                let smooth = reframe_t * reframe_t * (3.0 - 2.0 * reframe_t);
-                auto_pan[0] = 0.30 * smooth;
-                if (260.0..=780.0).contains(&t_ms) {
-                    let d_smooth = 6.0 * reframe_t * (1.0 - reframe_t) / 0.52;
-                    gyro[0] -= 0.30 * d_smooth * fov_x;
+                let x2 = 0.59 - 0.27 * phi.sin() + entry_ease;
+                let y2 = 0.42;
+                let d2 = ((1.62 - 0.12 * phi.cos()) * self.distance_scale).clamp(1.15, 3.6);
+                let v2 = 0.12 * omega * phi.sin() * self.distance_scale;
+                if x2 <= 0.94 {
+                    distractor_kin = Some(([x2, y2], d2, v2));
                 }
-                // Apply real perspective cosine distance factor on reframe.
-                let theta = auto_pan[0] * 0.62;
-                base_dist /= theta.cos().max(0.75);
+                pole_half_w = 0.048;
+                fixed_pole_d = Some(0.98);
+            }
+            SceneKind::ErraticSprintAndStop => {
+                // Fast lateral zig-zag + abrupt depth sprints 4.20 m <-> 0.95 m + dead stops.
+                let (sx, sy, sd, sv) = eval_sprint_and_stop(t_s);
+                if !self.manual_position {
+                    base_xy = [sx, sy];
+                }
+                if !self.manual_distance {
+                    let scale = if self.batch_mode {
+                        self.distance_scale.clamp(0.92, 1.12)
+                    } else {
+                        1.0
+                    };
+                    base_dist = (sd * scale).clamp(0.88, 6.0);
+                    radial_vel = sv * scale;
+                }
+            }
+            SceneKind::WalkBehindFence => {
+                // Continuous lateral + depth walk (3.40 m <-> 1.50 m) behind fixed foreground
+                // chain-link fence (0.96 m; branches at 1.16 m when optionally enabled).
+                let period = 5.0;
+                let omega = tau / period;
+                let phi = omega * t_s;
+                if !self.manual_position {
+                    base_xy = [0.50 + 0.25 * phi.sin(), 0.41 + 0.015 * (2.0 * phi).sin()];
+                }
+                if !self.manual_distance {
+                    let scale = if self.batch_mode {
+                        self.distance_scale.clamp(0.90, 1.14)
+                    } else {
+                        1.0
+                    };
+                    base_dist = ((2.45 - 0.95 * phi.sin()) * scale).clamp(1.35, 4.6);
+                    radial_vel = -0.95 * omega * phi.cos() * scale;
+                }
+                fixed_fence_d = Some(0.96);
+                fixed_branch_d = Some(1.16);
+            }
+            SceneKind::DimCafeWalk => {
+                // Low-light EV +0.5 lateral + depth walk (3.10 m <-> 1.45 m) with warm cafe bokeh.
+                let period = 5.4;
+                let omega = tau / period;
+                let phi = omega * t_s;
+                if !self.manual_position {
+                    base_xy = [0.50 + 0.23 * phi.sin(), 0.38 + 0.016 * (2.0 * phi).sin()];
+                }
+                if !self.manual_distance {
+                    let scale = if self.batch_mode {
+                        self.distance_scale.clamp(0.88, 1.16)
+                    } else {
+                        1.0
+                    };
+                    base_dist = ((2.28 + 0.82 * phi.cos()) * scale).clamp(1.30, 4.5);
+                    radial_vel = -0.82 * omega * phi.sin() * scale;
+                }
             }
             _ => {}
         }
 
-        // Passing pole sweep (active whenever `obstacles.pole` is enabled).
+        // Foreground architectural pillar (`PillarAndCrowdCrossover`) or sweeping street pole.
         if self.obstacles.pole {
-            let local_ms = if self.batch_mode {
-                t_ms
+            if matches!(self.kind, SceneKind::PillarAndCrowdCrossover) {
+                pole_x = 0.30 + (self.pan_xy[0] + auto_pan[0]) * 1.06;
             } else {
-                t_ms.rem_euclid(2_600.0)
-            };
-            let sweep_dur_ms = 420.0;
-            let rel = (local_ms - self.pole_start_ms) / sweep_dur_ms;
-            if (-0.35..=1.35).contains(&rel) {
-                let target_x = (self.subject_xy[0] + self.pan_xy[0] + auto_pan[0]).clamp(0.1, 0.9);
-                pole_x = (target_x - 0.24) + rel * 0.48;
+                let local_ms = if self.batch_mode && !self.tracking_motion {
+                    t_ms
+                } else {
+                    t_ms.rem_euclid(2_600.0)
+                };
+                let sweep_dur_ms = 420.0;
+                let rel = (local_ms - self.pole_start_ms) / sweep_dur_ms;
+                if (-0.35..=1.35).contains(&rel) {
+                    let target_x = (base_xy[0] + self.pan_xy[0] + auto_pan[0]).clamp(0.1, 0.9);
+                    pole_x = (target_x - 0.24) + rel * 0.48;
+                }
             }
         }
 
@@ -1533,52 +2305,32 @@ impl SceneWorld {
         };
 
         let subj_xy = [
-            (self.subject_xy[0] + total_pan[0]).clamp(0.06, 0.94),
-            (self.subject_xy[1] + total_pan[1]).clamp(0.07, 0.90),
+            (base_xy[0] + total_pan[0]).clamp(0.06, 0.94),
+            (base_xy[1] + total_pan[1]).clamp(0.07, 0.90),
         ];
 
         // Apparent head scale scales physically with subject distance (pinhole perspective).
-        let scale = (2.10 / base_dist.clamp(0.65, 8.0)).clamp(0.45, 1.65);
         let has_portrait =
             !self.custom_source && !matches!(self.kind, SceneKind::FlatBlindsAndStripes);
 
         let (face_box, eye_box, torso_box) = if has_portrait {
-            let hw = 0.075 * scale;
-            let hh = 0.112 * scale;
-            let fb = clamp_box([
-                subj_xy[0] - hw,
-                subj_xy[1] - hh,
-                subj_xy[0] + hw,
-                subj_xy[1] + hh,
-            ]);
-            let ex = fb[0] + 0.33 * (fb[2] - fb[0]);
-            let ey = fb[1] + 0.45 * (fb[3] - fb[1]);
-            let eb = clamp_box([
-                ex - 0.024 * scale,
-                ey - 0.020 * scale,
-                ex + 0.024 * scale,
-                ey + 0.020 * scale,
-            ]);
-            // For OuterCornerPhaseBlind, angle shoulders gently inward so connected upper torso
-            // bridges into the inner phase-detect rectangle (real cross-zone inner-phase link!).
-            let inward_shift =
-                if matches!(self.kind, SceneKind::OuterCornerPhaseBlind) && !self.manual_position {
-                    if subj_xy[0] > 0.5 {
-                        -0.095
-                    } else {
-                        0.095
-                    }
+            // For OuterCornerPhaseBlind (and deep outer-corner reframe), angle shoulders gently
+            // inward so connected upper torso bridges into the inner phase-detect rectangle.
+            let inward_shift = if (matches!(self.kind, SceneKind::OuterCornerPhaseBlind)
+                || (matches!(self.kind, SceneKind::ReframeAndWhipPan)
+                    && self.tracking_motion
+                    && !(0.20..=0.80).contains(&subj_xy[0])))
+                && !self.manual_position
+            {
+                if subj_xy[0] > 0.5 {
+                    -0.095
                 } else {
-                    0.0
-                };
-            let tcx = (subj_xy[0] + inward_shift).clamp(0.10, 0.90);
-            let tb = clamp_box([
-                tcx - 0.155 * scale,
-                (fb[3] - 0.01).clamp(0.05, 0.92),
-                tcx + 0.155 * scale,
-                (fb[3] + 0.34 * scale).clamp(0.12, 0.98),
-            ]);
-            (fb, eb, tb)
+                    0.095
+                }
+            } else {
+                0.0
+            };
+            build_portrait_boxes(subj_xy, base_dist, inward_shift)
         } else {
             // Keep target panel stationary in world coordinates; taps sample the tapped spot directly.
             let fb = clamp_box([
@@ -1590,12 +2342,38 @@ impl SceneWorld {
             (fb, fb, fb)
         };
 
-        let pole_occluding = self.obstacles.pole && {
-            let overlap_x0 = face_box[0].max(pole_x - pole_half_w);
-            let overlap_x1 = face_box[2].min(pole_x + pole_half_w);
-            let overlap = (overlap_x1 - overlap_x0).max(0.0);
-            overlap >= 0.52 * (face_box[2] - face_box[0]).max(0.01)
+        let (
+            distractor_present,
+            distractor_xy,
+            distractor_face_box,
+            distractor_eye_box,
+            distractor_torso_box,
+            distractor_distance_m,
+            distractor_radial_vel_m_s,
+        ) = if let (true, Some((dxy_raw, dd, dv))) = (has_portrait, distractor_kin) {
+            let dxy = [
+                (dxy_raw[0] + total_pan[0]).clamp(0.06, 0.94),
+                (dxy_raw[1] + total_pan[1]).clamp(0.08, 0.90),
+            ];
+            let (dfb, deb, dtb) = build_portrait_boxes(dxy, dd, 0.0);
+            (true, dxy, dfb, deb, dtb, dd, dv)
+        } else {
+            (false, [0.0; 2], [0.0; 4], [0.0; 4], [0.0; 4], 0.0, 0.0)
         };
+
+        let pole_covers = |fb: [f64; 4]| -> bool {
+            let overlap_x0 = fb[0].max(pole_x - pole_half_w);
+            let overlap_x1 = fb[2].min(pole_x + pole_half_w);
+            let overlap = (overlap_x1 - overlap_x0).max(0.0);
+            overlap >= 0.52 * (fb[2] - fb[0]).max(0.01)
+        };
+        let pole_occluding = self.obstacles.pole && pole_covers(face_box);
+        let pole_occluding_distractor =
+            self.obstacles.pole && distractor_present && pole_covers(distractor_face_box);
+        let distractor_occluding_primary = distractor_present
+            && distractor_distance_m + 0.05 < base_dist
+            && (box_horiz_occluded(face_box, distractor_face_box)
+                || box_horiz_occluded(face_box, distractor_torso_box));
 
         let unfocusable = ev <= -3.75
             || (!self.custom_source
@@ -1608,6 +2386,28 @@ impl SceneWorld {
             0.54
         } else {
             (subj_d * 0.32).clamp(0.48, 0.78)
+        };
+        let tap_eval_xy = match self.tap_binding {
+            TapTargetBinding::Auto => self.user_tap,
+            TapTargetBinding::PrimarySubject([dx, dy]) => Some([
+                (subj_xy[0] + dx).clamp(0.02, 0.98),
+                (subj_xy[1] + dy).clamp(0.02, 0.98),
+            ]),
+            TapTargetBinding::SecondarySubject([dx, dy]) => {
+                if distractor_present {
+                    Some([
+                        (distractor_xy[0] + dx).clamp(0.02, 0.98),
+                        (distractor_xy[1] + dy).clamp(0.02, 0.98),
+                    ])
+                } else {
+                    self.user_tap
+                }
+            }
+            TapTargetBinding::WorldPoint([tx, ty]) => {
+                let dpx = total_pan[0] - self.tap_pan_origin[0];
+                let dpy = total_pan[1] - self.tap_pan_origin[1];
+                Some([(tx + dpx).clamp(0.02, 0.98), (ty + dpy).clamp(0.02, 0.98)])
+            }
         };
         SceneFrame {
             kind: self.kind,
@@ -1627,16 +2427,25 @@ impl SceneWorld {
             foreground_distance_m: fg_d,
             midground_distance_m: (subj_d * 1.95).clamp(3.4, 6.2),
             subject_radial_vel_m_s: radial_vel,
+            distractor_present,
+            distractor_xy,
+            distractor_face_box,
+            distractor_eye_box,
+            distractor_torso_box,
+            distractor_distance_m,
+            distractor_radial_vel_m_s,
+            distractor_occluding_primary,
             bg_distance_m: self.kind.default_bg_distance_m().max(subj_d + 2.5),
-            fence_distance_m: (subj_d * 0.52).clamp(0.55, 1.45),
-            branch_distance_m: (subj_d * 0.60).clamp(0.65, 1.65),
+            fence_distance_m: fixed_fence_d.unwrap_or_else(|| (subj_d * 0.52).clamp(0.55, 1.45)),
+            branch_distance_m: fixed_branch_d.unwrap_or_else(|| (subj_d * 0.60).clamp(0.65, 1.65)),
             // Glasses frame sits ~7–14 cm forward in effective optical plane (rim + temple edge).
             glasses_distance_m: (subj_d - 0.18).max(0.14),
             glare_distance_m: (subj_d * 0.48).clamp(0.50, 1.35),
-            pole_distance_m: (subj_d * 0.46).clamp(0.65, 1.20),
+            pole_distance_m: fixed_pole_d.unwrap_or_else(|| (subj_d * 0.46).clamp(0.65, 1.20)),
             pole_x,
             pole_half_w,
             pole_occluding,
+            pole_occluding_distractor,
             pan_xy: total_pan,
             gyro_rad_s: gyro,
             whip_pan_active: whip_pan,
@@ -1644,18 +2453,8 @@ impl SceneWorld {
             unfocusable,
             user_tap: self.user_tap,
             tap_seq: self.tap_seq,
-            tap_eval_xy: self.user_tap.map(|[tx, ty]| {
-                if let Some([dx, dy]) = self.tap_subject_delta {
-                    [
-                        (subj_xy[0] + dx).clamp(0.02, 0.98),
-                        (subj_xy[1] + dy).clamp(0.02, 0.98),
-                    ]
-                } else {
-                    let dpx = total_pan[0] - self.tap_pan_origin[0];
-                    let dpy = total_pan[1] - self.tap_pan_origin[1];
-                    [(tx + dpx).clamp(0.02, 0.98), (ty + dpy).clamp(0.02, 0.98)]
-                }
-            }),
+            tap_binding: self.tap_binding,
+            tap_eval_xy,
             custom_hv_ratio: self.custom_stats.0,
             custom_contrast: self.custom_stats.1,
             custom_periodic: self.custom_stats.2,

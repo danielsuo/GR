@@ -18,14 +18,27 @@ use crate::system::{
 };
 use gr_af_core::AfStatus;
 
-/// Plain-English per-100-photos & battery summary for one AF system.
+/// Plain-English per-100-photos, split ID/settle latency, tracking retention, & battery summary.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BatchArmSummary {
     pub trials: u32,
     pub sharp_per_100: f64,
     pub pin_sharp_per_100: f64,
+    /// Median & slowest-5% causal target-ID time (`ms`); `None` when system has no target ID.
+    pub median_id_ms: Option<f64>,
+    pub slow_p95_id_ms: Option<f64>,
+    /// Median & slowest-5% true physical focus-settle time (`ms`); `None` when zero trials settled.
+    pub median_settle_ms: Option<f64>,
+    pub slow_p95_settle_ms: Option<f64>,
     pub median_lock_ms: f64,
     pub slow_p95_lock_ms: f64,
+    /// Tracking retention & recovery summary (populated across active dynamic / Tracking runs).
+    pub mean_held_pct: Option<f64>,
+    pub mean_tracking_sharp_pct: Option<f64>,
+    pub drops_per_100: f64,
+    pub swaps_per_100: f64,
+    pub median_relock_ms: Option<f64>,
+    pub mean_rms_err_cm: Option<f64>,
     pub false_green_per_100: f64,
     pub visible_hunts_per_100: f64,
     pub wrong_subject_per_100: f64,
@@ -64,6 +77,7 @@ impl BatchArmSummary {
 pub struct BatchReport {
     pub trials: u32,
     pub all_scenes: bool,
+    pub tracking_stress: bool,
     pub seed: u64,
     pub system_a: BatchArmSummary,
     pub system_b: BatchArmSummary,
@@ -79,6 +93,8 @@ pub struct BatchRequest {
     pub base_obstacles: ObstacleFlags,
     pub ev_override: Option<f64>,
     pub all_scenes: bool,
+    /// When `true`, sweeps all 6 dynamic scenes (`SceneKind::DYNAMIC`) in `ShootingMode::Tracking`.
+    pub tracking_stress: bool,
     pub cfg_a: AfSystemConfig,
     pub cfg_b: AfSystemConfig,
     pub shooting_mode: ShootingMode,
@@ -100,6 +116,13 @@ struct ArmAccum {
     unfocusable_trials: u32,
     honest_fallback: u32,
     sharpness_sum: f64,
+    held_pct_sum: f64,
+    track_sharp_pct_sum: f64,
+    track_trials: u32,
+    drops_sum: u32,
+    swaps_sum: u32,
+    rms_err_cm_sum: f64,
+    rms_err_trials: u32,
     motor_mj_sum: f64,
     cpu_mj_sum: f64,
     coil_mj_sum: f64,
@@ -111,6 +134,9 @@ struct ArmAccum {
     slew_v: u32,
     stroke_v: u32,
     duty_v: u32,
+    ids_ms: Vec<f64>,
+    settles_ms: Vec<f64>,
+    relocks_ms: Vec<f64>,
     locks_ms: Vec<f64>,
 }
 
@@ -194,6 +220,7 @@ impl BatchRunner {
         BatchReport {
             trials: n,
             all_scenes: self.req.all_scenes,
+            tracking_stress: self.req.tracking_stress,
             seed: self.req.seed,
             system_a: finalize_accum(self.acc_a, n, &self.bat, self.req.cfg_a.oracle_mask),
             system_b: finalize_accum(self.acc_b, n, &self.bat, self.req.cfg_b.oracle_mask),
@@ -206,30 +233,39 @@ impl BatchRunner {
         let aperture_f = self.aperture_f;
         let (std_coc, crit_coc, fl_coc) = (self.std_coc, self.crit_coc, self.fl_coc);
         let t_seed = splitmix64(req.seed ^ u64::from(ti).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let kind = if req.all_scenes {
+        let multi_scene = req.all_scenes || req.tracking_stress;
+        let eff_mode = if req.tracking_stress {
+            ShootingMode::Tracking
+        } else {
+            req.shooting_mode
+        };
+        let kind = if req.tracking_stress {
+            SceneKind::DYNAMIC[(ti as usize) % SceneKind::DYNAMIC.len()]
+        } else if req.all_scenes {
             SceneKind::ALL[(ti as usize) % SceneKind::ALL.len()]
         } else {
             req.base_scene
         };
         let mut world = SceneWorld::new(kind);
         world.batch_mode = true;
+        world.tracking_motion = matches!(eff_mode, ShootingMode::Tracking);
         if let Some(rgb) = custom_rgb {
-            if !req.all_scenes && rgb.len() == LV_RGB_BYTES {
+            if !multi_scene && rgb.len() == LV_RGB_BYTES {
                 let _ = world.set_custom_rgb(rgb);
             }
         }
-        if !req.all_scenes {
+        if !multi_scene {
             world.obstacles = req.base_obstacles;
             world.pattern = req.base_pattern;
             world.ev_override = req.ev_override;
         } else if matches!(kind, SceneKind::FlatBlindsAndStripes) {
-            world.pattern = match (ti / 8) % 3 {
+            world.pattern = match (ti / 12) % 3 {
                 0 => PatternVariant::HorizontalBlinds,
                 1 => PatternVariant::RepeatingStripes,
                 _ => PatternVariant::FlatWall,
             };
         } else if matches!(kind, SceneKind::ClutterAndObstacles) {
-            let pick = (ti / 8) % 4;
+            let pick = (ti / 12) % 4;
             world.obstacles = ObstacleFlags {
                 glasses: pick == 0 || pick == 3,
                 fence: pick == 0 || pick == 1,
@@ -238,8 +274,8 @@ impl BatchRunner {
                 pole: false,
             };
         } else if let Some(ev) = req.ev_override {
-            // Keep DimBarAndNight genuinely dim in all-scenes sweeps unless user forced darker.
-            if !matches!(kind, SceneKind::DimBarAndNight) || ev < 0.0 {
+            // Keep dim scenarios genuinely dim in multi-scene sweeps unless user forced darker.
+            if !matches!(kind, SceneKind::DimBarAndNight | SceneKind::DimCafeWalk) || ev < 0.0 {
                 world.ev_override = Some(ev);
             }
         }
@@ -289,28 +325,33 @@ impl BatchRunner {
             BatteryMode::RaiseToShoot | BatteryMode::ContinuousTrack | BatteryMode::AlwaysOn => 8,
             BatteryMode::ZeroIdleReturnHome => 3,
         };
-        let active_frames: u64 = match req.shooting_mode {
-            ShootingMode::SingleShot => 42,
+        let active_frames: u64 = match eff_mode {
+            ShootingMode::SingleShot => 48,
             ShootingMode::Continuous => 54,
-            ShootingMode::FullPressSnap => 16,
+            ShootingMode::FullPressSnap => 26,
+            ShootingMode::Tracking => 120,
         };
         let total_frames = preview_frames + active_frames;
+        let rgb_stride: u64 = if matches!(eff_mode, ShootingMode::Tracking) {
+            2
+        } else {
+            3
+        };
         let mut last_scene = world.evaluate_with_fov(0.0, dt_ms, t_seed, fov);
         let mut had_occlusion = false;
 
         for fi in 0..total_frames {
             let t_ms = (fi as f64) * dt_ms;
             let sf = world.evaluate_with_fov(t_ms, dt_ms, t_seed, fov);
-            if sf.pole_occluding {
+            if sf.pole_occluding || sf.distractor_occluding_primary {
                 had_occlusion = true;
             }
-            if fi == 0 || fi == preview_frames || fi % 3 == 0 {
+            if fi == 0 || fi == preview_frames || fi % rgb_stride == 0 {
                 sf.render_live_view_rgb(world.custom_rgb_slice(), &mut self.lv_rgb);
             }
             let s1 = fi >= preview_frames;
-            let s2 = matches!(req.shooting_mode, ShootingMode::FullPressSnap)
-                && fi == preview_frames + 4;
-            let s1_eff = if matches!(req.shooting_mode, ShootingMode::FullPressSnap) {
+            let s2 = matches!(eff_mode, ShootingMode::FullPressSnap) && fi == preview_frames + 4;
+            let s1_eff = if matches!(eff_mode, ShootingMode::FullPressSnap) {
                 matches!(
                     req.battery_mode,
                     BatteryMode::ContinuousTrack | BatteryMode::AlwaysOn
@@ -323,7 +364,7 @@ impl BatchRunner {
                 profile,
                 aperture_f,
                 capability: req.hw.sensor_shift_capability,
-                shooting_mode: req.shooting_mode,
+                shooting_mode: eff_mode,
                 battery_mode: req.battery_mode,
                 scene: &sf,
                 lv_rgb: &self.lv_rgb,
@@ -339,7 +380,7 @@ impl BatchRunner {
                 profile,
                 aperture_f,
                 capability: req.hw.sensor_shift_capability,
-                shooting_mode: req.shooting_mode,
+                shooting_mode: eff_mode,
                 battery_mode: req.battery_mode,
                 scene: &sf,
                 lv_rgb: &self.lv_rgb,
@@ -353,11 +394,18 @@ impl BatchRunner {
             });
             last_scene = sf;
 
-            if matches!(req.shooting_mode, ShootingMode::SingleShot)
+            let snap_done = matches!(eff_mode, ShootingMode::FullPressSnap)
+                && fi > preview_frames + 4
                 && sys_a.terminal_status.is_some()
                 && sys_b.terminal_status.is_some()
-                && !sys_a.lens.is_slewing()
-                && !sys_b.lens.is_slewing()
+                && sys_a.is_optically_arrived()
+                && sys_b.is_optically_arrived();
+            if snap_done
+                || (matches!(eff_mode, ShootingMode::SingleShot)
+                    && sys_a.terminal_status.is_some()
+                    && sys_b.terminal_status.is_some()
+                    && sys_a.is_optically_arrived()
+                    && sys_b.is_optically_arrived())
             {
                 break;
             }
@@ -369,6 +417,9 @@ impl BatchRunner {
             + last_scene.subject_radial_vel_m_s * lag_s)
             .clamp(0.14, 30.0);
 
+        let record_tracking = req.tracking_stress
+            || matches!(eff_mode, ShootingMode::Tracking)
+            || (matches!(eff_mode, ShootingMode::Continuous) && kind.is_dynamic());
         let score_ctx = ScoreCtx {
             profile,
             aperture_f,
@@ -379,6 +430,7 @@ impl BatchRunner {
             crit_coc,
             fl_coc,
             had_occlusion,
+            record_tracking,
         };
         record_trial(&mut self.acc_a, &sys_a, &score_ctx);
         record_trial(&mut self.acc_b, &sys_b, &score_ctx);
@@ -403,6 +455,7 @@ struct ScoreCtx<'a> {
     crit_coc: f64,
     fl_coc: f64,
     had_occlusion: bool,
+    record_tracking: bool,
 }
 
 fn record_trial(acc: &mut ArmAccum, sys: &AfSystemInstance, ctx: &ScoreCtx<'_>) {
@@ -470,8 +523,37 @@ fn record_trial(acc: &mut ArmAccum, sys: &AfSystemInstance, ctx: &ScoreCtx<'_>) 
         }
     }
 
-    let lock_ms = sys.lock_time_ms.unwrap_or(680.0).clamp(2.0, 1_500.0);
-    acc.locks_ms.push(lock_ms);
+    if let Some(id_ms) = sys.id_ms.filter(|v| v.is_finite() && *v > 0.0) {
+        acc.ids_ms.push(id_ms.clamp(0.2, 2_500.0));
+    }
+    if let Some(settle_ms) = sys.settle_ms.filter(|v| v.is_finite() && *v > 0.0) {
+        let clamped = settle_ms.clamp(0.5, 2_500.0);
+        acc.settles_ms.push(clamped);
+        acc.locks_ms.push(clamped);
+    } else if !ctx.scene.unfocusable {
+        acc.locks_ms.push(680.0);
+    }
+
+    if ctx.record_tracking {
+        if let (Some(held), Some(tsharp)) = (sys.audit.held_pct(), sys.audit.sharp_pct()) {
+            acc.held_pct_sum += held;
+            acc.track_sharp_pct_sum += tsharp;
+            acc.track_trials += 1;
+        }
+        acc.drops_sum = acc.drops_sum.saturating_add(sys.audit.drops);
+        acc.swaps_sum = acc.swaps_sum.saturating_add(sys.audit.swaps);
+        if let Some(rl) = sys
+            .audit
+            .mean_relock_ms()
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            acc.relocks_ms.push(rl.clamp(0.5, 3_000.0));
+        }
+        if let Some(err_cm) = sys.audit.rms_err_cm().filter(|v| v.is_finite()) {
+            acc.rms_err_cm_sum += err_cm;
+            acc.rms_err_trials += 1;
+        }
+    }
 
     let (total_mj, idle_mj, _) = sys.energy_and_battery(ctx.profile, ctx.battery_mode);
     acc.motor_mj_sum += sys.lens.motor_energy_mj;
@@ -500,9 +582,24 @@ fn record_trial(acc: &mut ArmAccum, sys: &AfSystemInstance, ctx: &ScoreCtx<'_>) 
 fn finalize_accum(mut acc: ArmAccum, n: u32, bat: &BatteryModel, oracle: bool) -> BatchArmSummary {
     let nf = f64::from(n.max(1));
     let per100 = |c: u32| 100.0 * f64::from(c) / nf;
+    acc.ids_ms.sort_by(f64::total_cmp);
+    acc.settles_ms.sort_by(f64::total_cmp);
+    acc.relocks_ms.sort_by(f64::total_cmp);
     acc.locks_ms.sort_by(f64::total_cmp);
-    let median = percentile(&acc.locks_ms, 0.50);
-    let p95 = percentile(&acc.locks_ms, 0.95);
+    let median_id_ms = (!acc.ids_ms.is_empty()).then(|| percentile(&acc.ids_ms, 0.50));
+    let slow_p95_id_ms = (!acc.ids_ms.is_empty()).then(|| percentile(&acc.ids_ms, 0.95));
+    let median_settle_ms = (!acc.settles_ms.is_empty()).then(|| percentile(&acc.settles_ms, 0.50));
+    let slow_p95_settle_ms =
+        (!acc.settles_ms.is_empty()).then(|| percentile(&acc.settles_ms, 0.95));
+    let median_relock_ms = (!acc.relocks_ms.is_empty()).then(|| percentile(&acc.relocks_ms, 0.50));
+    let median = median_settle_ms.unwrap_or_else(|| percentile(&acc.locks_ms, 0.50));
+    let p95 = slow_p95_settle_ms.unwrap_or_else(|| percentile(&acc.locks_ms, 0.95));
+    let mean_held_pct =
+        (acc.track_trials > 0).then(|| acc.held_pct_sum / f64::from(acc.track_trials));
+    let mean_tracking_sharp_pct =
+        (acc.track_trials > 0).then(|| acc.track_sharp_pct_sum / f64::from(acc.track_trials));
+    let mean_rms_err_cm =
+        (acc.rms_err_trials > 0).then(|| acc.rms_err_cm_sum / f64::from(acc.rms_err_trials));
     let mean_total_mj = acc.total_mj_sum / nf;
     let est_shots = bat.estimate_shots_per_charge(mean_total_mj);
     let occ_rate = if acc.occ_trials > 0 {
@@ -520,8 +617,18 @@ fn finalize_accum(mut acc: ArmAccum, n: u32, bat: &BatteryModel, oracle: bool) -
         trials: n,
         sharp_per_100: (100.0 * f64::from(acc.sharp) / f64::from(focusable)).min(100.0),
         pin_sharp_per_100: (100.0 * f64::from(acc.pin_sharp) / f64::from(focusable)).min(100.0),
+        median_id_ms,
+        slow_p95_id_ms,
+        median_settle_ms,
+        slow_p95_settle_ms,
         median_lock_ms: median,
         slow_p95_lock_ms: p95,
+        mean_held_pct,
+        mean_tracking_sharp_pct,
+        drops_per_100: per100(acc.drops_sum),
+        swaps_per_100: per100(acc.swaps_sum),
+        median_relock_ms,
+        mean_rms_err_cm,
         false_green_per_100: per100(acc.false_green),
         visible_hunts_per_100: per100(acc.hunts),
         wrong_subject_per_100: per100(acc.wrong_subject),
@@ -558,11 +665,13 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
 impl BatchReport {
     /// Serializes to compact UTF-8 JSON without pulling `serde_json` or `core::fmt::float` into WASM.
     pub fn to_json(&self) -> String {
-        let mut jb = JsonBuf::with_capacity(1_536);
+        let mut jb = JsonBuf::with_capacity(2_048);
         jb.raw("{\"trials\":");
         jb.u64(u64::from(self.trials));
         jb.raw(",\"allScenes\":");
         jb.boolean(self.all_scenes);
+        jb.raw(",\"trackingStress\":");
+        jb.boolean(self.tracking_stress);
         jb.raw(",\"seed\":");
         jb.u64(self.seed);
         jb.raw(",\"a\":");
@@ -596,8 +705,29 @@ fn write_arm_json(jb: &mut JsonBuf, a: &BatchArmSummary) {
         ("estShots", a.est_shots_per_charge, 1),
         ("shotsLost", a.shots_lost_vs_rated, 1),
         ("peakAxialUm", a.peak_axial_shift_um, 1),
+        ("dropsPer100", a.drops_per_100, 1),
+        ("swapsPer100", a.swaps_per_100, 1),
     ] {
         jb.kv_fixed(k, v, dec);
+    }
+    // Emit JSON `null` (never `-1.0` or fake `0 ms`) for split latency & tracking subsets when N/A.
+    for (k, opt) in [
+        ("medianIdMs", a.median_id_ms),
+        ("slowIdMs", a.slow_p95_id_ms),
+        ("medianSettleMs", a.median_settle_ms),
+        ("slowSettleMs", a.slow_p95_settle_ms),
+        ("heldPct", a.mean_held_pct),
+        ("trackingSharpPct", a.mean_tracking_sharp_pct),
+        ("medianRelockMs", a.median_relock_ms),
+        ("rmsErrCm", a.mean_rms_err_cm),
+    ] {
+        if let Some(v) = opt.filter(|v| v.is_finite() && *v >= 0.0) {
+            jb.kv_fixed(k, v, 1);
+        } else {
+            jb.raw(",\"");
+            jb.raw(k);
+            jb.raw("\":null");
+        }
     }
     // Emit JSON `null` (never `-1.0` sentinel numbers) when an occlusion/unfocusable subset is N/A.
     for (k, v) in [
