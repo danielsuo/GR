@@ -15,6 +15,12 @@
 //! - [`PANASONIC_GM1_12_32_TELE`] (`panasonic_gm1_12_32_tele`) — DMC-GM1 + H-FS12032 tele endpoint (32.0 mm f/5.6 / T6.08, 0.281 m MFD, 2,591 steps)
 //! - [`PANASONIC_GM5_12_32_TELE`] (`panasonic_gm5_12_32_tele`) — DMC-GM5 + H-FS12032 tele endpoint (32.0 mm f/5.6 / T6.08, 0.281 m MFD, 2,591 steps)
 //!
+//! Exact, unpinned clean-room verified [`CameraProfile`] presets and extended physical
+//! specification sheets for all 12 cameras live in [`verified`] (`VERIFIED_CAMERA_PROFILES`,
+//! `ALL_VERIFIED_SPECS`, `verified_profile_by_id`, `physical_spec_by_id`). The top-level
+//! [`ALL_CAMERA_PROFILES`] presets stay matched to `af/profiles/*.toml` and existing
+//! downstream `fw`/`sim` plant calibrations until their atomic cross-crate cutover.
+//!
 //! Non-Ricoh profiles combine published optical/sensor/compute specifications with clearly
 //! documented physical model estimates for uncalibrated internal actuator/noise parameters.
 //! Zero proprietary firmware bytes, virtual addresses, register offsets, or debug symbols.
@@ -1431,4 +1437,1038 @@ pub mod ricoh_gr4 {
     ];
     pub const APERTURE_STEP_SPS: f64 = 20_250_000.0 / ((118u32 << 7) as f64);
     pub const APERTURE_SETTLE_TOTAL_MS: f64 = 20.0;
+}
+
+/// Exact, unpinned clean-room verified [`CameraProfile`] presets and extended physical
+/// specification sheets covering all 12 built-in cameras in [`ALL_CAMERA_PROFILES`].
+///
+/// The top-level [`ALL_CAMERA_PROFILES`] constants retain byte-exact compatibility with
+/// `af/profiles/*.toml`, `fw` model tables, calibrated `sim/camera` GR IV timelines, and
+/// `sim/wasm` assertions until an atomic cross-crate cutover. Callers wanting the full
+/// clean-room verified physical constants (including fields outside the compact
+/// `CameraProfile` TOML schema: macro pitch/range, minimum drive rate, optical vs. total
+/// stroke, discrete start/stop command overhead, aperture-normalized PDAF/CDAF EV,
+/// Face vs. Face/Eye capability, and CIPA LCD/LVF shot ratings) should read from this module.
+pub mod verified {
+    use super::*;
+    use serde::Serialize;
+
+    /// Clean-room verified optical, actuator, sensitivity, and capability sheet for one profile.
+    #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+    pub struct VerifiedPhysicalSpec {
+        pub profile_id: &'static str,
+        pub focal_length_mm: f64,
+        pub min_f_number_exact: f64,
+        pub t_stop_open: Option<f64>,
+        pub um_per_step_inf: f64,
+        pub um_per_step_mfd_or_macro: f64,
+        pub um_per_step_tele_range: Option<[f64; 2]>,
+        pub macro_range_mm: Option<[f64; 2]>,
+        pub optical_stroke_steps: u32,
+        pub total_stroke_steps: u32,
+        pub tele_optical_stroke_steps: Option<u32>,
+        pub max_velocity_sps: u16,
+        pub scan_velocity_sps: u16,
+        pub cold_max_velocity_sps: u16,
+        pub min_velocity_sps: u16,
+        pub self_start_velocity_sps: u16,
+        pub max_velocity_mm_s: f64,
+        pub tele_max_velocity_mm_s: Option<f64>,
+        pub accel_m_s2: f64,
+        pub tele_accel_m_s2: Option<f64>,
+        pub decel_sps2: f64,
+        pub pre_excite_ms: f64,
+        pub post_stop_ms: f64,
+        pub reversal_settle_ms: f64,
+        pub cmd_latency_us: u32,
+        pub move_overhead_ms: f64,
+        pub backlash_steps: f64,
+        pub pdaf_coverage_pct: f64,
+        pub pdaf_pair_density: f64,
+        pub pdaf_min_ev_open: Option<f64>,
+        pub cdaf_min_ev_open: f64,
+        pub pdaf_min_ev_tele: Option<f64>,
+        pub cdaf_min_ev_tele: Option<f64>,
+        pub max_contrast_rate_hz: f64,
+        pub has_face_af: bool,
+        pub has_eye_af: bool,
+        pub has_subject_dnn: bool,
+        pub cipa_lcd_shots: Option<u16>,
+        pub cipa_lvf_shots: Option<u16>,
+        pub lvf_lcd_off_active_power_mw: f64,
+        pub lvf_lcd_off_idle_power_mw: f64,
+    }
+
+    const fn with_xtrans_pdaf(mut body: BodySpec, min_ev: f64) -> BodySpec {
+        body.sensor.ev_min_ev = min_ev;
+        body.phase_detect = match body.phase_detect {
+            PhaseDetectSpec::MaskedPixel1D(mut arr) => {
+                // ~1/12 X-Trans 6x6 PDAF pixel fraction -> 0.0417 L/R pair density.
+                arr.pair_density = 0.0417;
+                arr.coverage_x0_norm = 0.01;
+                arr.coverage_x1_norm = 0.99;
+                arr.coverage_y0_norm = 0.01;
+                arr.coverage_y1_norm = 0.99;
+                arr.min_ev = min_ev;
+                PhaseDetectSpec::MaskedPixel1D(arr)
+            }
+            other => other,
+        };
+        body
+    }
+
+    const fn with_dual_pixel_min_ev(mut body: BodySpec, min_ev: f64) -> BodySpec {
+        body.sensor.ev_min_ev = min_ev;
+        body.phase_detect = match body.phase_detect {
+            PhaseDetectSpec::DualPixel(mut arr) => {
+                arr.min_ev = min_ev;
+                PhaseDetectSpec::DualPixel(arr)
+            }
+            other => other,
+        };
+        body
+    }
+
+    /// Verified Ricoh GR IV (`2,500/1,500/60 pps`, `9.09 um/pls` normal / `9.71` macro,
+    /// `5`-pls backlash, `62.53%` PDAF, `400 Hz` max CAF scan, `6-15 cm` macro).
+    pub const RICOH_GR4: CameraProfile = CameraProfile {
+        lens: LensSpec {
+            image_plane_um_per_step: 9.09,
+            actuator: ActuatorSpec {
+                infinity_pos_steps: -80,
+                scan_velocity_sps: 2_500,
+                backlash_steps: 5.0,
+                ramp_table: [
+                    RampStepSpec {
+                        steps: 1,
+                        velocity_sps: 500,
+                    },
+                    RampStepSpec {
+                        steps: 2,
+                        velocity_sps: 1_200,
+                    },
+                    RampStepSpec {
+                        steps: 3,
+                        velocity_sps: 2_000,
+                    },
+                    RampStepSpec {
+                        steps: 0,
+                        velocity_sps: 2_500,
+                    },
+                ],
+                ..super::RICOH_GR4.lens.actuator
+            },
+            ..super::RICOH_GR4.lens
+        },
+        ..super::RICOH_GR4
+    };
+
+    /// Verified Ricoh GR III (`1,500/1,000/100 pps`, `10.00 um/pls` normal / `9.80` macro,
+    /// `5`-pls backlash, `26.35%` PDAF, `200 Hz` max CAF scan, `6-12 cm` macro).
+    pub const RICOH_GR3: CameraProfile = CameraProfile {
+        body: BodySpec {
+            sensor: SensorSpec {
+                max_contrast_rate_hz: 200.0,
+                ..super::RICOH_GR3.body.sensor
+            },
+            ..super::RICOH_GR3.body
+        },
+        lens: LensSpec {
+            image_plane_um_per_step: 10.0,
+            actuator: ActuatorSpec {
+                pos_min_steps: -100,
+                pos_max_steps: 359,
+                hard_min_steps: -110,
+                hard_max_steps: 369,
+                home_pos_steps: -58,
+                infinity_pos_steps: -55,
+                max_velocity_sps: 1_500,
+                scan_velocity_sps: 1_500,
+                cold_max_velocity_sps: 1_000,
+                accel_sps2: 300_000.0,
+                ramp_us: 5_000,
+                settle_us: 5_000,
+                backlash_steps: 5.0,
+                ramp_table: [
+                    RampStepSpec {
+                        steps: 1,
+                        velocity_sps: 500,
+                    },
+                    RampStepSpec {
+                        steps: 1,
+                        velocity_sps: 800,
+                    },
+                    RampStepSpec {
+                        steps: 1,
+                        velocity_sps: 1_000,
+                    },
+                    RampStepSpec {
+                        steps: 0,
+                        velocity_sps: 1_500,
+                    },
+                ],
+                ..super::RICOH_GR3.lens.actuator
+            },
+            ..super::RICOH_GR3.lens
+        },
+        ..super::RICOH_GR3
+    };
+
+    /// Verified Ricoh GR IIIx (`2,000/1,000/60 pps`, `10.00 um/pls` normal / `9.90` macro,
+    /// `5`-pls backlash, `26.35%` PDAF, `200 Hz` max CAF scan, `12-24 cm` macro).
+    pub const RICOH_GR3X: CameraProfile = CameraProfile {
+        body: BodySpec {
+            sensor: SensorSpec {
+                max_contrast_rate_hz: 200.0,
+                ..super::RICOH_GR3X.body.sensor
+            },
+            ..super::RICOH_GR3X.body
+        },
+        lens: LensSpec {
+            image_plane_um_per_step: 10.0,
+            actuator: ActuatorSpec {
+                pos_min_steps: -127,
+                pos_max_steps: 353,
+                hard_min_steps: -142,
+                hard_max_steps: 363,
+                home_pos_steps: -85,
+                infinity_pos_steps: -72,
+                max_velocity_sps: 2_000,
+                scan_velocity_sps: 2_000,
+                cold_max_velocity_sps: 1_000,
+                accel_sps2: 400_000.0,
+                ramp_us: 5_000,
+                settle_us: 5_000,
+                backlash_steps: 5.0,
+                ramp_table: [
+                    RampStepSpec {
+                        steps: 1,
+                        velocity_sps: 500,
+                    },
+                    RampStepSpec {
+                        steps: 1,
+                        velocity_sps: 800,
+                    },
+                    RampStepSpec {
+                        steps: 1,
+                        velocity_sps: 1_000,
+                    },
+                    RampStepSpec {
+                        steps: 0,
+                        velocity_sps: 2_000,
+                    },
+                ],
+                ..super::RICOH_GR3X.lens.actuator
+            },
+            ..super::RICOH_GR3X.lens
+        },
+        ..super::RICOH_GR3X
+    };
+
+    /// Verified Fujifilm X100VI (`23.66 mm`, `2.010->1.898 um/step` [mean `1.954`],
+    /// `8,400 sps = 16.88 mm/s`, `1.08 m/s^2`, `15.55 ms` overhead, `0.0417` PDAF pair density,
+    /// `-5.0 EV` PDAF at `f/2.0`).
+    pub const FUJI_X100VI: CameraProfile = CameraProfile {
+        body: with_xtrans_pdaf(super::FUJI_X100VI.body, -5.0),
+        lens: LensSpec {
+            focal_length_mm: 23.66,
+            image_plane_um_per_step: 2.01,
+            actuator: ActuatorSpec {
+                pos_min_steps: -848,
+                pos_max_steps: 3_294,
+                hard_min_steps: -864,
+                hard_max_steps: 3_310,
+                home_pos_steps: -202,
+                infinity_pos_steps: -202,
+                max_velocity_sps: 8_400,
+                scan_velocity_sps: 2_600,
+                cold_max_velocity_sps: 7_400,
+                accel_sps2: 538_397.0,
+                ramp_us: 14_887,
+                settle_us: 10_000,
+                backlash_steps: 4.0,
+                ramp_table: [
+                    RampStepSpec {
+                        steps: 3,
+                        velocity_sps: 2_000,
+                    },
+                    RampStepSpec {
+                        steps: 12,
+                        velocity_sps: 4_200,
+                    },
+                    RampStepSpec {
+                        steps: 24,
+                        velocity_sps: 6_400,
+                    },
+                    RampStepSpec {
+                        steps: 0,
+                        velocity_sps: 8_400,
+                    },
+                ],
+                ..super::FUJI_X100VI.lens.actuator
+            },
+            ..super::FUJI_X100VI.lens
+        },
+        ..super::FUJI_X100VI
+    };
+
+    /// Verified Fujinon `XF 23mm f/2 R WR` (`3.10 um/step`, `14,000 sps = 43.4 mm/s`,
+    /// `12.9 m/s^2`, `16.0 ms` move overhead, `220 mm` MFD).
+    pub const FUJI_XF_23_F2_R_WR: LensSpec = LensSpec {
+        image_plane_um_per_step: 3.10,
+        actuator: ActuatorSpec {
+            pos_max_steps: 866,
+            hard_max_steps: 882,
+            max_velocity_sps: 14_000,
+            scan_velocity_sps: 4_880,
+            cold_max_velocity_sps: 12_000,
+            accel_sps2: 4_169_708.0,
+            ramp_us: 3_398,
+            settle_us: 2_000,
+            settle_steps: 2,
+            backlash_steps: 2.0,
+            ramp_table: [
+                RampStepSpec {
+                    steps: 2,
+                    velocity_sps: 4_000,
+                },
+                RampStepSpec {
+                    steps: 4,
+                    velocity_sps: 7_500,
+                },
+                RampStepSpec {
+                    steps: 6,
+                    velocity_sps: 11_000,
+                },
+                RampStepSpec {
+                    steps: 0,
+                    velocity_sps: 14_000,
+                },
+            ],
+            ..super::lenses::FUJI_XF_23_F2_R_WR.actuator
+        },
+        ..super::lenses::FUJI_XF_23_F2_R_WR
+    };
+
+    /// Verified Fujinon `XC 15-45mm f/3.5-5.6 OIS PZ` (`15.32..43.68 mm` optical,
+    /// `2.538->1.515 um/step` wide / `4.103->2.905 um/step` tele, `14,000 sps`,
+    /// `35.52-57.44 mm/s`, `10.58-17.11 m/s^2`, `12.41 ms` move overhead).
+    pub const FUJI_XC_15_45_OIS_PZ: LensSpec = LensSpec {
+        focal_length_mm: 15.32,
+        focal_range_mm: Some([15.32, 43.68]),
+        image_plane_um_per_step: 2.538,
+        actuator: ActuatorSpec {
+            pos_max_steps: 1_514,
+            hard_max_steps: 1_530,
+            max_velocity_sps: 14_000,
+            scan_velocity_sps: 14_000,
+            cold_max_velocity_sps: 14_000,
+            accel_sps2: 4_169_708.0,
+            ramp_us: 3_398,
+            settle_us: 2_000,
+            settle_steps: 2,
+            backlash_steps: 2.5,
+            ramp_table: [
+                RampStepSpec {
+                    steps: 2,
+                    velocity_sps: 4_000,
+                },
+                RampStepSpec {
+                    steps: 4,
+                    velocity_sps: 7_500,
+                },
+                RampStepSpec {
+                    steps: 6,
+                    velocity_sps: 11_000,
+                },
+                RampStepSpec {
+                    steps: 0,
+                    velocity_sps: 14_000,
+                },
+            ],
+            ..super::lenses::FUJI_XC_15_45_OIS_PZ.actuator
+        },
+        ..super::lenses::FUJI_XC_15_45_OIS_PZ
+    };
+
+    /// Verified Fujifilm X-T30 III + `XF 23mm f/2 R WR` (`-5.0 EV` PDAF at `f/2.0`).
+    pub const FUJI_XT30III: CameraProfile = CameraProfile {
+        body: with_xtrans_pdaf(super::bodies::FUJI_XT30III_BODY, -5.0),
+        lens: FUJI_XF_23_F2_R_WR,
+        ..super::FUJI_XT30III
+    };
+
+    /// Verified Fujifilm X-T30 III + `XC 15-45mm f/3.5-5.6 OIS PZ` (`-3.39 EV` PDAF at `f/3.5`).
+    pub const FUJI_XT30III_XC15_45: CameraProfile = CameraProfile {
+        body: with_xtrans_pdaf(super::bodies::FUJI_XT30III_BODY, -3.39),
+        lens: FUJI_XC_15_45_OIS_PZ,
+        ..super::FUJI_XT30III_XC15_45
+    };
+
+    /// Reference 50 mm f/1.4 full-frame Dual-Pixel profile (`-6.5 EV` at `f/1.2`
+    /// aperture-normalized to `-6.06 EV` at `f/1.4`).
+    pub const REF_FF_DUALPIXEL: CameraProfile = CameraProfile {
+        body: with_dual_pixel_min_ev(super::REF_FF_DUALPIXEL.body, -6.06),
+        ..super::REF_FF_DUALPIXEL
+    };
+
+    /// Reference 23 mm f/2.0 APS-C compact CDAF-only profile (unchanged from published baseline).
+    pub const REF_COMPACT_CDAF: CameraProfile = super::REF_COMPACT_CDAF;
+
+    /// DMC-GM5 compute envelope with LCD off during LVF use (no `+60 mW` penalty; published
+    /// CIPA rating is `260` LVF vs. `250` LCD shots).
+    pub const PANASONIC_GM5_LVF_COMPUTE: ComputeEnvelope = ComputeEnvelope {
+        active_power_mw: 360.0,
+        idle_power_mw: 0.0,
+        ..super::PANASONIC_GM5_COMPUTE
+    };
+
+    /// Verified `H-FS12032` Zone 0 wide lens (`12.478 mm`, `f/3.498`, `T3.604`, `200 mm` MFD,
+    /// `882` optical / `1,570` total steps `[-472, +1,098]`, `1.261 um/step`,
+    /// `28,800` slew / `24,000` scan sps).
+    pub const PANASONIC_H_FS12032: LensSpec = LensSpec {
+        focal_length_mm: 12.478,
+        focal_range_mm: Some([12.478, 30.721]),
+        min_f_number: 3.498,
+        zoom_min_f_range: Some([3.498, 5.603]),
+        zoom_mfd_range_mm: Some([200.0, 300.0]),
+        min_focus_distance_mm: 200.0,
+        macro_min_focus_distance_mm: 200.0,
+        image_plane_um_per_step: 1.261,
+        breathing_pct_at_mfd: -1.56,
+        actuator: ActuatorSpec {
+            pos_min_steps: -472,
+            pos_max_steps: 1_098,
+            hard_min_steps: -488,
+            hard_max_steps: 1_114,
+            max_velocity_sps: 28_800,
+            scan_velocity_sps: 24_000,
+            cold_max_velocity_sps: 14_400,
+            accel_sps2: 2_640_000.0,
+            ramp_us: 6_250,
+            wobble_steps: 11,
+            ramp_table: [
+                RampStepSpec {
+                    steps: 27,
+                    velocity_sps: 12_960,
+                },
+                RampStepSpec {
+                    steps: 39,
+                    velocity_sps: 18_460,
+                },
+                RampStepSpec {
+                    steps: 51,
+                    velocity_sps: 23_960,
+                },
+                RampStepSpec {
+                    steps: 0,
+                    velocity_sps: 28_800,
+                },
+            ],
+            ..super::lenses::PANASONIC_H_FS12032.actuator
+        },
+        ..super::lenses::PANASONIC_H_FS12032
+    };
+
+    /// Verified `H-FS12032` Zone 31 tele lens (`30.721 mm`, `f/5.603`, `T5.804`, `300 mm` MFD,
+    /// `2,944` optical / `3,797` total steps `[-409, +3,388]`, `1.408 um/step`).
+    pub const PANASONIC_H_FS12032_TELE: LensSpec = LensSpec {
+        focal_length_mm: 30.721,
+        min_f_number: 5.603,
+        min_focus_distance_mm: 300.0,
+        macro_min_focus_distance_mm: 300.0,
+        image_plane_um_per_step: 1.408,
+        breathing_pct_at_mfd: -4.26,
+        actuator: ActuatorSpec {
+            pos_min_steps: -409,
+            pos_max_steps: 3_388,
+            hard_min_steps: -425,
+            hard_max_steps: 3_404,
+            wobble_steps: 21,
+            ..PANASONIC_H_FS12032.actuator
+        },
+        ..PANASONIC_H_FS12032
+    };
+
+    /// Verified DMC-GM5 body with LCD-off LVF compute power budget.
+    pub const PANASONIC_GM5_BODY: BodySpec = BodySpec {
+        compute: PANASONIC_GM5_LVF_COMPUTE,
+        ..super::bodies::PANASONIC_GM5_BODY
+    };
+
+    /// Verified DMC-GM1 + `H-FS12032` wide preset (`12.478 mm`, `f/3.498`, `28,800` sps).
+    pub const PANASONIC_GM1_12_32: CameraProfile = CameraProfile {
+        lens: PANASONIC_H_FS12032,
+        ..super::PANASONIC_GM1_12_32
+    };
+
+    /// Verified DMC-GM5 + `H-FS12032` wide preset (`12.478 mm`, `f/3.498`, LCD-off LVF `360/0 mW`).
+    pub const PANASONIC_GM5_12_32: CameraProfile = CameraProfile {
+        body: PANASONIC_GM5_BODY,
+        lens: PANASONIC_H_FS12032,
+        ..super::PANASONIC_GM5_12_32
+    };
+
+    /// Verified DMC-GM1 + `H-FS12032` tele preset (`30.721 mm`, `f/5.603`, `3,797` total steps).
+    pub const PANASONIC_GM1_12_32_TELE: CameraProfile = CameraProfile {
+        lens: PANASONIC_H_FS12032_TELE,
+        ..super::PANASONIC_GM1_12_32_TELE
+    };
+
+    /// Verified DMC-GM5 + `H-FS12032` tele preset (`30.721 mm`, `f/5.603`, LCD-off LVF `360/0 mW`).
+    pub const PANASONIC_GM5_12_32_TELE: CameraProfile = CameraProfile {
+        body: PANASONIC_GM5_BODY,
+        lens: PANASONIC_H_FS12032_TELE,
+        ..super::PANASONIC_GM5_12_32_TELE
+    };
+
+    /// All 12 built-in profiles with exact unpinned clean-room physical constants,
+    /// aligned 1:1 with [`super::ALL_CAMERA_PROFILES`].
+    pub const VERIFIED_CAMERA_PROFILES: [&CameraProfile; 12] = [
+        &RICOH_GR4,
+        &RICOH_GR3,
+        &RICOH_GR3X,
+        &FUJI_X100VI,
+        &FUJI_XT30III,
+        &FUJI_XT30III_XC15_45,
+        &REF_FF_DUALPIXEL,
+        &REF_COMPACT_CDAF,
+        &PANASONIC_GM1_12_32,
+        &PANASONIC_GM5_12_32,
+        &PANASONIC_GM1_12_32_TELE,
+        &PANASONIC_GM5_12_32_TELE,
+    ];
+
+    /// Extended clean-room physical sheets aligned 1:1 with [`super::ALL_CAMERA_PROFILES`].
+    pub const ALL_VERIFIED_SPECS: [VerifiedPhysicalSpec; 12] = [
+        VerifiedPhysicalSpec {
+            profile_id: "ricoh_gr4",
+            focal_length_mm: 18.3,
+            min_f_number_exact: 2.8,
+            t_stop_open: None,
+            um_per_step_inf: 9.09,
+            um_per_step_mfd_or_macro: 9.71,
+            um_per_step_tele_range: None,
+            macro_range_mm: Some([60.0, 150.0]),
+            optical_stroke_steps: 480,
+            total_stroke_steps: 560,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 2_500,
+            scan_velocity_sps: 2_500,
+            cold_max_velocity_sps: 1_500,
+            min_velocity_sps: 60,
+            self_start_velocity_sps: 500,
+            max_velocity_mm_s: 22.73,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 4.55,
+            tele_accel_m_s2: None,
+            decel_sps2: 500_000.0,
+            pre_excite_ms: 5.0,
+            post_stop_ms: 5.0,
+            reversal_settle_ms: 5.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 10.0,
+            backlash_steps: 5.0,
+            pdaf_coverage_pct: 62.53,
+            pdaf_pair_density: 0.00053,
+            pdaf_min_ev_open: Some(-4.0),
+            cdaf_min_ev_open: -4.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 400.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: false,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 380.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "ricoh_gr3",
+            focal_length_mm: 18.3,
+            min_f_number_exact: 2.8,
+            t_stop_open: None,
+            um_per_step_inf: 10.00,
+            um_per_step_mfd_or_macro: 9.80,
+            um_per_step_tele_range: None,
+            macro_range_mm: Some([60.0, 120.0]),
+            optical_stroke_steps: 414,
+            total_stroke_steps: 459,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 1_500,
+            scan_velocity_sps: 1_500,
+            cold_max_velocity_sps: 1_000,
+            min_velocity_sps: 100,
+            self_start_velocity_sps: 500,
+            max_velocity_mm_s: 15.00,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 3.00,
+            tele_accel_m_s2: None,
+            decel_sps2: 300_000.0,
+            pre_excite_ms: 5.0,
+            post_stop_ms: 5.0,
+            reversal_settle_ms: 10.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 10.0,
+            backlash_steps: 5.0,
+            pdaf_coverage_pct: 26.35,
+            pdaf_pair_density: 0.00023,
+            pdaf_min_ev_open: Some(-1.0),
+            cdaf_min_ev_open: -2.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 200.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: false,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 340.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "ricoh_gr3x",
+            focal_length_mm: 26.1,
+            min_f_number_exact: 2.8,
+            t_stop_open: None,
+            um_per_step_inf: 10.00,
+            um_per_step_mfd_or_macro: 9.90,
+            um_per_step_tele_range: None,
+            macro_range_mm: Some([120.0, 240.0]),
+            optical_stroke_steps: 425,
+            total_stroke_steps: 480,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 2_000,
+            scan_velocity_sps: 2_000,
+            cold_max_velocity_sps: 1_000,
+            min_velocity_sps: 60,
+            self_start_velocity_sps: 500,
+            max_velocity_mm_s: 20.00,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 4.00,
+            tele_accel_m_s2: None,
+            decel_sps2: 400_000.0,
+            pre_excite_ms: 5.0,
+            post_stop_ms: 5.0,
+            reversal_settle_ms: 10.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 10.0,
+            backlash_steps: 5.0,
+            pdaf_coverage_pct: 26.35,
+            pdaf_pair_density: 0.00023,
+            pdaf_min_ev_open: Some(-1.0),
+            cdaf_min_ev_open: -2.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 200.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: false,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 340.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "fuji_x100vi",
+            focal_length_mm: 23.66,
+            min_f_number_exact: 2.0,
+            t_stop_open: None,
+            um_per_step_inf: 2.010,
+            um_per_step_mfd_or_macro: 1.898,
+            um_per_step_tele_range: None,
+            macro_range_mm: None,
+            optical_stroke_steps: 2_868,
+            total_stroke_steps: 4_142,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 8_400,
+            scan_velocity_sps: 2_600,
+            cold_max_velocity_sps: 7_400,
+            min_velocity_sps: 1_400,
+            self_start_velocity_sps: 2_000,
+            max_velocity_mm_s: 16.88,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 1.08,
+            tele_accel_m_s2: None,
+            decel_sps2: 538_397.0,
+            pre_excite_ms: 5.0,
+            post_stop_ms: 10.0,
+            reversal_settle_ms: 10.0,
+            cmd_latency_us: 300,
+            move_overhead_ms: 15.545,
+            backlash_steps: 4.0,
+            pdaf_coverage_pct: 96.04,
+            pdaf_pair_density: 0.0417,
+            pdaf_min_ev_open: Some(-5.0),
+            cdaf_min_ev_open: -2.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: true,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 620.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "fuji_xt30iii",
+            focal_length_mm: 23.0,
+            min_f_number_exact: 2.0,
+            t_stop_open: None,
+            um_per_step_inf: 3.10,
+            um_per_step_mfd_or_macro: 3.10,
+            um_per_step_tele_range: None,
+            macro_range_mm: None,
+            optical_stroke_steps: 866,
+            total_stroke_steps: 906,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 14_000,
+            scan_velocity_sps: 4_880,
+            cold_max_velocity_sps: 12_000,
+            min_velocity_sps: 3_520,
+            self_start_velocity_sps: 4_000,
+            max_velocity_mm_s: 43.4,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 12.9,
+            tele_accel_m_s2: None,
+            decel_sps2: 4_169_708.0,
+            pre_excite_ms: 5.0,
+            post_stop_ms: 2.0,
+            reversal_settle_ms: 2.0,
+            cmd_latency_us: 5_000,
+            move_overhead_ms: 16.005,
+            backlash_steps: 2.0,
+            pdaf_coverage_pct: 96.04,
+            pdaf_pair_density: 0.0417,
+            pdaf_min_ev_open: Some(-5.0),
+            cdaf_min_ev_open: -2.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: true,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 620.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "fuji_xt30iii_xc15_45",
+            focal_length_mm: 15.32,
+            min_f_number_exact: 3.5,
+            t_stop_open: None,
+            um_per_step_inf: 2.538,
+            um_per_step_mfd_or_macro: 1.515,
+            um_per_step_tele_range: Some([4.103, 2.905]),
+            macro_range_mm: None,
+            optical_stroke_steps: 1_514,
+            total_stroke_steps: 1_554,
+            tele_optical_stroke_steps: Some(1_759),
+            max_velocity_sps: 14_000,
+            scan_velocity_sps: 14_000,
+            cold_max_velocity_sps: 14_000,
+            min_velocity_sps: 3_520,
+            self_start_velocity_sps: 4_000,
+            max_velocity_mm_s: 35.52,
+            tele_max_velocity_mm_s: Some(57.44),
+            accel_m_s2: 10.58,
+            tele_accel_m_s2: Some(17.11),
+            decel_sps2: 4_169_708.0,
+            pre_excite_ms: 5.0,
+            post_stop_ms: 2.0,
+            reversal_settle_ms: 2.0,
+            cmd_latency_us: 3_000,
+            move_overhead_ms: 12.405,
+            backlash_steps: 2.5,
+            pdaf_coverage_pct: 96.04,
+            pdaf_pair_density: 0.0417,
+            pdaf_min_ev_open: Some(-3.39),
+            cdaf_min_ev_open: -0.39,
+            pdaf_min_ev_tele: Some(-2.03),
+            cdaf_min_ev_tele: Some(0.97),
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: true,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 620.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "ref_ff_dualpixel",
+            focal_length_mm: 50.0,
+            min_f_number_exact: 1.4,
+            t_stop_open: None,
+            um_per_step_inf: 7.8125,
+            um_per_step_mfd_or_macro: 7.8125,
+            um_per_step_tele_range: None,
+            macro_range_mm: None,
+            optical_stroke_steps: 800,
+            total_stroke_steps: 840,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 8_000,
+            scan_velocity_sps: 6_000,
+            cold_max_velocity_sps: 7_200,
+            min_velocity_sps: 200,
+            self_start_velocity_sps: 4_000,
+            max_velocity_mm_s: 62.5,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 41.7,
+            tele_accel_m_s2: None,
+            decel_sps2: 5_333_333.0,
+            pre_excite_ms: 0.8,
+            post_stop_ms: 1.2,
+            reversal_settle_ms: 1.2,
+            cmd_latency_us: 0,
+            move_overhead_ms: 2.0,
+            backlash_steps: 0.5,
+            pdaf_coverage_pct: 96.04,
+            pdaf_pair_density: 1.0,
+            pdaf_min_ev_open: Some(-6.06),
+            cdaf_min_ev_open: -4.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: true,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 750.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "ref_compact_cdaf",
+            focal_length_mm: 23.0,
+            min_f_number_exact: 2.0,
+            t_stop_open: None,
+            um_per_step_inf: 7.861733571216176,
+            um_per_step_mfd_or_macro: 7.861733571216176,
+            um_per_step_tele_range: None,
+            macro_range_mm: Some([100.0, 200.0]),
+            optical_stroke_steps: 380,
+            total_stroke_steps: 430,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 1_800,
+            scan_velocity_sps: 1_200,
+            cold_max_velocity_sps: 1_200,
+            min_velocity_sps: 100,
+            self_start_velocity_sps: 500,
+            max_velocity_mm_s: 14.15,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 2.83,
+            tele_accel_m_s2: None,
+            decel_sps2: 360_000.0,
+            pre_excite_ms: 0.0,
+            post_stop_ms: 6.0,
+            reversal_settle_ms: 6.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 6.0,
+            backlash_steps: 14.0,
+            pdaf_coverage_pct: 0.0,
+            pdaf_pair_density: 0.0,
+            pdaf_min_ev_open: None,
+            cdaf_min_ev_open: -2.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 120.0,
+            has_face_af: true,
+            has_eye_af: false,
+            has_subject_dnn: false,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 300.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "panasonic_gm1_12_32",
+            focal_length_mm: 12.478,
+            min_f_number_exact: 3.498,
+            t_stop_open: Some(3.604),
+            um_per_step_inf: 1.261,
+            um_per_step_mfd_or_macro: 1.261,
+            um_per_step_tele_range: None,
+            macro_range_mm: None,
+            optical_stroke_steps: 882,
+            total_stroke_steps: 1_570,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 28_800,
+            scan_velocity_sps: 24_000,
+            cold_max_velocity_sps: 14_400,
+            min_velocity_sps: 960,
+            self_start_velocity_sps: 12_960,
+            max_velocity_mm_s: 34.0,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 3.33,
+            tele_accel_m_s2: None,
+            decel_sps2: 5_760_000.0,
+            pre_excite_ms: 0.0,
+            post_stop_ms: 4.0,
+            reversal_settle_ms: 4.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 4.0,
+            backlash_steps: 6.0,
+            pdaf_coverage_pct: 0.0,
+            pdaf_pair_density: 0.0,
+            pdaf_min_ev_open: None,
+            cdaf_min_ev_open: -4.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: false,
+            has_subject_dnn: false,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 360.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "panasonic_gm5_12_32",
+            focal_length_mm: 12.478,
+            min_f_number_exact: 3.498,
+            t_stop_open: Some(3.604),
+            um_per_step_inf: 1.261,
+            um_per_step_mfd_or_macro: 1.261,
+            um_per_step_tele_range: None,
+            macro_range_mm: None,
+            optical_stroke_steps: 882,
+            total_stroke_steps: 1_570,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 28_800,
+            scan_velocity_sps: 24_000,
+            cold_max_velocity_sps: 14_400,
+            min_velocity_sps: 960,
+            self_start_velocity_sps: 12_960,
+            max_velocity_mm_s: 34.0,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 3.33,
+            tele_accel_m_s2: None,
+            decel_sps2: 5_760_000.0,
+            pre_excite_ms: 0.0,
+            post_stop_ms: 4.0,
+            reversal_settle_ms: 4.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 4.0,
+            backlash_steps: 6.0,
+            pdaf_coverage_pct: 0.0,
+            pdaf_pair_density: 0.0,
+            pdaf_min_ev_open: None,
+            cdaf_min_ev_open: -4.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: false,
+            cipa_lcd_shots: Some(250),
+            cipa_lvf_shots: Some(260),
+            lvf_lcd_off_active_power_mw: 360.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "panasonic_gm1_12_32_tele",
+            focal_length_mm: 30.721,
+            min_f_number_exact: 5.603,
+            t_stop_open: Some(5.804),
+            um_per_step_inf: 1.408,
+            um_per_step_mfd_or_macro: 1.408,
+            um_per_step_tele_range: None,
+            macro_range_mm: None,
+            optical_stroke_steps: 2_944,
+            total_stroke_steps: 3_797,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 28_800,
+            scan_velocity_sps: 24_000,
+            cold_max_velocity_sps: 14_400,
+            min_velocity_sps: 960,
+            self_start_velocity_sps: 12_960,
+            max_velocity_mm_s: 39.0,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 3.72,
+            tele_accel_m_s2: None,
+            decel_sps2: 5_760_000.0,
+            pre_excite_ms: 0.0,
+            post_stop_ms: 4.0,
+            reversal_settle_ms: 4.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 4.0,
+            backlash_steps: 6.0,
+            pdaf_coverage_pct: 0.0,
+            pdaf_pair_density: 0.0,
+            pdaf_min_ev_open: None,
+            cdaf_min_ev_open: -4.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: false,
+            has_subject_dnn: false,
+            cipa_lcd_shots: None,
+            cipa_lvf_shots: None,
+            lvf_lcd_off_active_power_mw: 360.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+        VerifiedPhysicalSpec {
+            profile_id: "panasonic_gm5_12_32_tele",
+            focal_length_mm: 30.721,
+            min_f_number_exact: 5.603,
+            t_stop_open: Some(5.804),
+            um_per_step_inf: 1.408,
+            um_per_step_mfd_or_macro: 1.408,
+            um_per_step_tele_range: None,
+            macro_range_mm: None,
+            optical_stroke_steps: 2_944,
+            total_stroke_steps: 3_797,
+            tele_optical_stroke_steps: None,
+            max_velocity_sps: 28_800,
+            scan_velocity_sps: 24_000,
+            cold_max_velocity_sps: 14_400,
+            min_velocity_sps: 960,
+            self_start_velocity_sps: 12_960,
+            max_velocity_mm_s: 39.0,
+            tele_max_velocity_mm_s: None,
+            accel_m_s2: 3.72,
+            tele_accel_m_s2: None,
+            decel_sps2: 5_760_000.0,
+            pre_excite_ms: 0.0,
+            post_stop_ms: 4.0,
+            reversal_settle_ms: 4.0,
+            cmd_latency_us: 0,
+            move_overhead_ms: 4.0,
+            backlash_steps: 6.0,
+            pdaf_coverage_pct: 0.0,
+            pdaf_pair_density: 0.0,
+            pdaf_min_ev_open: None,
+            cdaf_min_ev_open: -4.0,
+            pdaf_min_ev_tele: None,
+            cdaf_min_ev_tele: None,
+            max_contrast_rate_hz: 240.0,
+            has_face_af: true,
+            has_eye_af: true,
+            has_subject_dnn: false,
+            cipa_lcd_shots: Some(250),
+            cipa_lvf_shots: Some(260),
+            lvf_lcd_off_active_power_mw: 360.0,
+            lvf_lcd_off_idle_power_mw: 0.0,
+        },
+    ];
+
+    /// Looks up an exact unpinned [`CameraProfile`] by canonical `id`.
+    pub fn verified_profile_by_id(id: &str) -> Option<&'static CameraProfile> {
+        VERIFIED_CAMERA_PROFILES
+            .iter()
+            .copied()
+            .find(|p| p.id.as_str() == id)
+    }
+
+    /// Looks up the extended [`VerifiedPhysicalSpec`] by canonical `id`.
+    pub fn physical_spec_by_id(id: &str) -> Option<&'static VerifiedPhysicalSpec> {
+        ALL_VERIFIED_SPECS.iter().find(|s| s.profile_id == id)
+    }
 }

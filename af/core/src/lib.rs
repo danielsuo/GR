@@ -33,6 +33,7 @@ pub mod math;
 pub mod profile;
 pub mod profiles;
 pub mod readout;
+pub mod stock_repro;
 pub mod types;
 pub mod whole_system;
 
@@ -62,6 +63,15 @@ pub use ladder::*;
 pub use profile::*;
 pub use profiles::{profile_by_id, ALL_CAMERA_PROFILES};
 pub use readout::*;
+pub use stock_repro::{
+    FujiAfcCustomSet, FujiDetectMode, FujiEyeSelect, FujiModel, FujiReleasePriority,
+    FujiSubjectClass, FujiXProc5StockAf, FujiZoneSwitch, PanasonicBody, PanasonicOneAreaSize,
+    PanasonicVenusStockAf, PanasonicZoom, RefCompactCdafStockAf, RefDualPixelStockAf,
+    RicohFaceMode, RicohFocusLimiter, RicohGrStockAf, RicohModel, RicohSsdTracker, RicohTouchAf,
+    StockAfConfig, StockAfDescriptor, StockAreaMode, StockAspectRatio, StockCameraAf,
+    StockDetection, StockFocusMode, StockFrameObs, StockLumaGrid, StockProvenance, StockRoi,
+    StockSnapDistance, StockStepOutput, StockSubjectPart,
+};
 pub use types::*;
 pub use whole_system::{
     estimate_two_frame_masked_dfd, fuse_cross_zone_anchors, reduce_masked_contrast,
