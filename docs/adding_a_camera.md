@@ -68,12 +68,15 @@ shared crates.
 
 ### 3. Add an Autofocus Simulation Profile (`af/profiles/` & `af/core/`)
 
-- Author `af/profiles/<vendor>_<model>.toml` and its matching `#![no_std]` `CameraProfile` constant
-  in `af/core/src/profiles.rs` (separating `BodySpec` and `LensSpec` so interchangeable bodies and
-  lenses compose via `CameraProfile::with_lens` and `with_zoom_mm`).
+- Author `af/profiles/<vendor>_<model>.toml` (or add verified `#![no_std]` `CameraProfile`
+  constants directly in `af/core/src/profiles.rs`, exposed via `ALL_CAMERA_PROFILES` and
+  `profile_by_id`, separating `BodySpec` and `LensSpec` so interchangeable bodies and lenses compose
+  via `CameraProfile::with_lens` and `with_zoom_mm`; keep `profiles::ALL` reserved for TOML-backed
+  benchmark presets).
 - Label public-datasheet quantities vs. physical estimates vs. tethered system-ID measurements;
   never include firmware addresses or symbols. Link `af_profile_id` in `CAMERA_TARGETS` and set
-  `capabilities.af_simulation = true`.
+  `capabilities.af_simulation = true` (and `capabilities.stock_tether_hil = true` once an `af/hil`
+  profile and `TetherTransport` adapter exist).
 
 ### 4. Add Tethered HIL or Volatile RAM Hooks (Optional)
 

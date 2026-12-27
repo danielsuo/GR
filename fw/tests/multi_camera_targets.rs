@@ -136,7 +136,7 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
     assert_eq!(CAMERA_TARGETS.len(), 10);
     assert_eq!(VendorId::ALL.len(), 3);
     assert_eq!(TargetKind::ALL.len(), 3);
-    assert_eq!(CpuArch::ALL.len(), 3);
+    assert_eq!(CpuArch::ALL.len(), 5);
     assert_eq!(OsKind::ALL.len(), 3);
     assert_eq!(SupportTier::ALL.len(), 3);
     assert_eq!(TargetCapability::ALL.len(), 8);
@@ -275,6 +275,35 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
         resolve_camera_target("xc15-45").map(|t| t.id),
         Some(CameraTargetId::FujifilmXc1545)
     );
+
+    // Verify verified Panasonic CPU architectures, HIL/simulation capability flags,
+    // and cross-crate `af_profile_id` resolution against `gr_af_core::profiles`.
+    let gm1_t = resolve_camera_target("panasonic-gm1").expect("panasonic-gm1");
+    assert_eq!(gm1_t.cpu_arch, CpuArch::PanasonicAm34);
+    assert!(gm1_t.capabilities.stock_tether_hil);
+    assert!(gm1_t.capabilities.af_simulation);
+    assert_eq!(gm1_t.af_profile_id, Some("panasonic_gm1_12_32"));
+
+    let gm5_t = resolve_camera_target("panasonic-gm5").expect("panasonic-gm5");
+    assert_eq!(gm5_t.cpu_arch, CpuArch::PanasonicAm34);
+    assert!(gm5_t.capabilities.stock_tether_hil);
+    assert!(gm5_t.capabilities.af_simulation);
+    assert_eq!(gm5_t.af_profile_id, Some("panasonic_gm5_12_32"));
+
+    let lens_t = resolve_camera_target("panasonic-h-fs12032").expect("panasonic-h-fs12032");
+    assert_eq!(lens_t.cpu_arch, CpuArch::ArmCortexM3);
+    assert!(!lens_t.capabilities.stock_tether_hil);
+    assert!(lens_t.capabilities.af_simulation);
+    assert_eq!(lens_t.af_profile_id, Some("panasonic_gm1_12_32"));
+
+    for target in CAMERA_TARGETS {
+        assert_eq!(
+            target.af_profile_id.is_some(),
+            target.capabilities.af_simulation,
+            "{} af_profile_id / af_simulation mismatch",
+            target.slug
+        );
+    }
 
     assert_eq!(VendorId::parse("ricoh"), Some(VendorId::Ricoh));
     assert_eq!(VendorId::parse("LUMIX"), Some(VendorId::Panasonic));

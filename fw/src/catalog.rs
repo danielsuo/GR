@@ -123,6 +123,10 @@ impl fmt::Display for TargetKind {
 pub enum CpuArch {
     /// Clean-room verified ARMv7-A Cortex-A7 + VFPv4/NEON (e.g. Milbeaut SC2000A).
     Armv7aCortexA7,
+    /// Clean-room verified ARM Cortex-M3 (ARMv7-M Thumb-2, e.g. Panasonic MFT lens MCU).
+    ArmCortexM3,
+    /// Clean-room verified Panasonic MN103S / AM34 UniPhier body SoC (+ ARMv7-A Wi-Fi/UI core).
+    PanasonicAm34,
     /// Vendor imaging SoC whose exact firmware ISA is not yet binary-pinned in `gr-fw`.
     UnverifiedBodySoc,
     /// Interchangeable-lens focus/OIS microcontroller (ISA not yet binary-pinned in `gr-fw`).
@@ -130,8 +134,10 @@ pub enum CpuArch {
 }
 
 impl CpuArch {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 5] = [
         Self::Armv7aCortexA7,
+        Self::ArmCortexM3,
+        Self::PanasonicAm34,
         Self::UnverifiedBodySoc,
         Self::UnverifiedLensMcu,
     ];
@@ -139,6 +145,8 @@ impl CpuArch {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Armv7aCortexA7 => "armv7a_cortex_a7",
+            Self::ArmCortexM3 => "arm_cortex_m3",
+            Self::PanasonicAm34 => "panasonic_am34",
             Self::UnverifiedBodySoc => "unverified_body_soc",
             Self::UnverifiedLensMcu => "unverified_lens_mcu",
         }
@@ -677,14 +685,25 @@ const RICOH_GR4_CAPS: CapabilitySet = CapabilitySet {
     ..RICOH_GR3_CAPS
 };
 
-const PANASONIC_INSPECT_CAPS: CapabilitySet = CapabilitySet {
+const PANASONIC_BODY_CAPS: CapabilitySet = CapabilitySet {
+    container_inspect: true,
+    container_verify: false,
+    stock_backup_archive: false,
+    sd_ram_trial_pack: false,
+    in_ram_patch_dry_run: false,
+    stock_tether_hil: true,
+    af_simulation: true,
+    flash_write: false,
+};
+
+const PANASONIC_LENS_CAPS: CapabilitySet = CapabilitySet {
     container_inspect: true,
     container_verify: false,
     stock_backup_archive: false,
     sd_ram_trial_pack: false,
     in_ram_patch_dry_run: false,
     stock_tether_hil: false,
-    af_simulation: false,
+    af_simulation: true,
     flash_write: false,
 };
 
@@ -767,14 +786,14 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         display_name: "Panasonic Lumix DMC-GM1",
         kind: TargetKind::InterchangeableBody,
         mount: "Micro Four Thirds",
-        hardware_summary: "16.0 MP Live MOS Micro Four Thirds (17.3x13.0 mm), Venus Engine, 240 fps CDAF, no IBIS, Wi-Fi",
-        cpu_arch: CpuArch::UnverifiedBodySoc,
+        hardware_summary: "16.0 MP Live MOS Micro Four Thirds (17.3x13.0 mm), Venus Engine (MN103S/AM34 + ARMv7-A), 240 fps CDAF, no IBIS, Wi-Fi",
+        cpu_arch: CpuArch::PanasonicAm34,
         os_kind: OsKind::ProprietaryRtos,
         support_tier: SupportTier::ContainerInspectReadOnly,
-        capabilities: PANASONIC_INSPECT_CAPS,
+        capabilities: PANASONIC_BODY_CAPS,
         firmware_extensions: &[".bin", ".zip"],
         pinned_firmware_version: None,
-        af_profile_id: None,
+        af_profile_id: Some("panasonic_gm1_12_32"),
         ricoh_model: None,
         safety_policy: PANASONIC_FLASH_SAFETY_POLICY,
     },
@@ -786,14 +805,14 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         display_name: "Panasonic Lumix DMC-GM5",
         kind: TargetKind::InterchangeableBody,
         mount: "Micro Four Thirds",
-        hardware_summary: "16.0 MP Live MOS Micro Four Thirds (17.3x13.0 mm), Venus Engine, 240 fps CDAF, EVF, no IBIS, Wi-Fi",
-        cpu_arch: CpuArch::UnverifiedBodySoc,
+        hardware_summary: "16.0 MP Live MOS Micro Four Thirds (17.3x13.0 mm), Venus Engine (MN103S/AM34 + ARMv7-A), 240 fps CDAF, EVF, no IBIS, Wi-Fi",
+        cpu_arch: CpuArch::PanasonicAm34,
         os_kind: OsKind::ProprietaryRtos,
         support_tier: SupportTier::ContainerInspectReadOnly,
-        capabilities: PANASONIC_INSPECT_CAPS,
+        capabilities: PANASONIC_BODY_CAPS,
         firmware_extensions: &[".bin", ".zip"],
         pinned_firmware_version: None,
-        af_profile_id: None,
+        af_profile_id: Some("panasonic_gm5_12_32"),
         ricoh_model: None,
         safety_policy: PANASONIC_FLASH_SAFETY_POLICY,
     },
@@ -811,14 +830,14 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         display_name: "Panasonic Lumix G Vario 12-32mm f/3.5-5.6 ASPH. MEGA O.I.S. (H-FS12032)",
         kind: TargetKind::InterchangeableLens,
         mount: "Micro Four Thirds",
-        hardware_summary: "12-32 mm f/3.5-5.6 collapsible MFT zoom, internal-focus 240 fps stepping drive, MEGA O.I.S. (H-FS12032)",
-        cpu_arch: CpuArch::UnverifiedLensMcu,
+        hardware_summary: "12-32 mm f/3.5-5.6 collapsible MFT zoom, internal-focus 240 fps stepping drive, MEGA O.I.S., ARM Cortex-M3 MCU (H-FS12032)",
+        cpu_arch: CpuArch::ArmCortexM3,
         os_kind: OsKind::BareMetalMcu,
         support_tier: SupportTier::ContainerInspectReadOnly,
-        capabilities: PANASONIC_INSPECT_CAPS,
+        capabilities: PANASONIC_LENS_CAPS,
         firmware_extensions: &[".lin", ".zip"],
         pinned_firmware_version: None,
-        af_profile_id: None,
+        af_profile_id: Some("panasonic_gm1_12_32"),
         ricoh_model: None,
         safety_policy: PANASONIC_FLASH_SAFETY_POLICY,
     },

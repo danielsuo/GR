@@ -60,6 +60,7 @@ pub use frontier::*;
 #[cfg(feature = "alloc")]
 pub use ladder::*;
 pub use profile::*;
+pub use profiles::{profile_by_id, ALL_CAMERA_PROFILES};
 pub use readout::*;
 pub use types::*;
 pub use whole_system::{

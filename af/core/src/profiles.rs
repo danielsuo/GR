@@ -1,5 +1,6 @@
 //! Built-in `#![no_std]` camera & interchangeable-lens profiles matching `af/profiles/*.toml`
-//! field-for-field (enforced by automated TOML <-> `const` parity tests):
+//! field-for-field (enforced by automated TOML <-> `const` parity tests), plus firmware-verified
+//! Micro Four Thirds presets in [`ALL_CAMERA_PROFILES`]:
 //!
 //! - [`RICOH_GR4`] (`ricoh_gr4`) — Ricoh GR IV, 18.3 mm f/2.8, 25.7 MP APS-C BSI masked-1D PDAF + stepper + IBIS
 //! - [`RICOH_GR3`] (`ricoh_gr3`) — Ricoh GR III, 18.3 mm f/2.8, 24.2 MP APS-C FSI masked-1D PDAF + stepper + IBIS
@@ -9,6 +10,10 @@
 //! - [`FUJI_XT30III_XC15_45`] (`fuji_xt30iii_xc15_45`) — Fujifilm X-T30 III + XC 15-45mm f/3.5-5.6 OIS PZ zoom (lens OIS)
 //! - [`REF_FF_DUALPIXEL`] (`ref_ff_dualpixel`) — Reference 50 mm f/1.4 full-frame Dual-Pixel + low-lash VCM + IBIS
 //! - [`REF_COMPACT_CDAF`] (`ref_compact_cdaf`) — Reference 23 mm f/2.0 APS-C CDAF-only (`PhaseDetectSpec::None`) + stepper
+//! - [`PANASONIC_GM1_12_32`] (`panasonic_gm1_12_32`) — Panasonic Lumix DMC-GM1 + H-FS12032 12-32 mm (12.02 mm f/3.54 / T3.93, 240 Hz CDAF, 0 DFD, 1,570 steps)
+//! - [`PANASONIC_GM5_12_32`] (`panasonic_gm5_12_32`) — Panasonic Lumix DMC-GM5 + H-FS12032 12-32 mm (12.02 mm f/3.54 / T3.93, EVF power budget, 240 Hz CDAF, 0 DFD)
+//! - [`PANASONIC_GM1_12_32_TELE`] (`panasonic_gm1_12_32_tele`) — DMC-GM1 + H-FS12032 tele endpoint (32.0 mm f/5.6 / T6.08, 0.281 m MFD, 2,591 steps)
+//! - [`PANASONIC_GM5_12_32_TELE`] (`panasonic_gm5_12_32_tele`) — DMC-GM5 + H-FS12032 tele endpoint (32.0 mm f/5.6 / T6.08, 0.281 m MFD, 2,591 steps)
 //!
 //! Non-Ricoh profiles combine published optical/sensor/compute specifications with clearly
 //! documented physical model estimates for uncalibrated internal actuator/noise parameters.
@@ -20,6 +25,8 @@ use crate::profile::{
     PhaseDetectSpec, ProfileStr, RampStepSpec, SensorSpec, ShutterKind, Stabilization,
 };
 
+/// Standard Micro Four Thirds format circle-of-confusion diameter in micrometers.
+pub const STANDARD_MFT_COC_UM: f64 = 15.0;
 /// Standard APS-C format circle-of-confusion diameter in micrometers.
 pub const STANDARD_APSC_COC_UM: f64 = 19.0;
 /// Standard 35 mm full-frame format circle-of-confusion diameter in micrometers.
@@ -435,6 +442,38 @@ pub const FUJI_XPROC5_COMPUTE: ComputeEnvelope = ComputeEnvelope {
     idle_power_mw: 0.0,
 };
 
+/// Panasonic Venus Engine compute envelope for DMC-GM1 (dual-core AM34/MN103S RTOS + ARMv7-A,
+/// DMW-BLH7 5.0 Wh / 680 mAh battery, no EVF).
+pub const PANASONIC_GM1_COMPUTE: ComputeEnvelope = ComputeEnvelope {
+    isa: ComputeIsa::Armv7Neon,
+    af_cores: 1,
+    clock_mhz: 480,
+    has_npu_dsp: false,
+    peak_int8_gops: 3.2,
+    active_latency_budget_us: 14_000,
+    fast_phase_budget_us: 2_500,
+    ram_cap_bytes: 33_554_432,
+    storage_cap_bytes: 33_554_432,
+    active_power_mw: 360.0,
+    idle_power_mw: 0.0,
+};
+
+/// Panasonic Venus Engine compute envelope for DMC-GM5 (same Venus Engine + DMW-BLH7 5.0 Wh /
+/// 680 mAh battery class, plus 1.166M-dot EVF live-view power budget).
+pub const PANASONIC_GM5_COMPUTE: ComputeEnvelope = ComputeEnvelope {
+    isa: ComputeIsa::Armv7Neon,
+    af_cores: 1,
+    clock_mhz: 480,
+    has_npu_dsp: false,
+    peak_int8_gops: 3.2,
+    active_latency_budget_us: 14_000,
+    fast_phase_budget_us: 2_500,
+    ram_cap_bytes: 33_554_432,
+    storage_cap_bytes: 33_554_432,
+    active_power_mw: 420.0,
+    idle_power_mw: 60.0,
+};
+
 /// Composable camera bodies for interchangeable-lens attachment via [`CameraProfile::with_lens`].
 pub mod bodies {
     use super::*;
@@ -601,6 +640,58 @@ pub mod bodies {
             idle_power_mw: 0.0,
         },
         contrast_scan: ContrastScanSpec::GENERIC,
+    };
+
+    /// Panasonic Lumix DMC-GM1 body — 16.0 MP Micro Four Thirds Live MOS (`17.3x13.0 mm`,
+    /// `4592x3448`, `3.75 um`, Bayer 2x2), 240 Hz contrast-only (`PhaseDetectSpec::None`, 0 DFD),
+    /// no IBIS (`Stabilization::None`), interchangeable MFT mount, DMW-BLH7 5.0 Wh / 680 mAh
+    /// battery class.
+    pub const PANASONIC_GM1_BODY: BodySpec = BodySpec {
+        mount: MountKind::Interchangeable,
+        shutter: ShutterKind::FocalPlane,
+        stabilization: Stabilization::None,
+        ibis_max_shift_um: 0.0,
+        shutter_lag_us: 45_000,
+        capture_open_base_us: 60_000,
+        default_snap_distance_mm: 2_000.0,
+        has_focus_limiter: false,
+        sensor: SensorSpec {
+            width_mm: 17.3,
+            height_mm: 13.0,
+            active_width_px: 4592,
+            active_height_px: 3448,
+            pixel_pitch_um: 3.75,
+            cfa: CfaPattern::Bayer2x2,
+            quantum_efficiency: 0.56,
+            read_noise_e: 2.2,
+            shot_noise_gain: 1.0,
+            dark_current_e_per_s: 0.14,
+            row_noise_e: 0.35,
+            full_well_e: 36_000.0,
+            saturation_code_u16: 4_095,
+            base_iso: 200.0,
+            max_iso: 25_600.0,
+            live_view_width_px: 192,
+            live_view_height_px: 144,
+            live_view_rate_hz: 60.0,
+            max_contrast_rate_hz: 240.0,
+            min_live_view_rate_hz: 15.0,
+            min_exposure_us: 62,
+            max_af_exposure_us: 133_333,
+            ev_min_ev: -4.0,
+            ev_max_ev: 18.0,
+        },
+        phase_detect: PhaseDetectSpec::None,
+        imu: ImuSpec::NONE,
+        compute: PANASONIC_GM1_COMPUTE,
+        contrast_scan: ContrastScanSpec::GENERIC,
+    };
+
+    /// Panasonic Lumix DMC-GM5 body — same 16.0 MP Micro Four Thirds 240 Hz contrast-only
+    /// sensor/MFT stack as [`PANASONIC_GM1_BODY`] with EVF live-view power budget (`PANASONIC_GM5_COMPUTE`).
+    pub const PANASONIC_GM5_BODY: BodySpec = BodySpec {
+        compute: PANASONIC_GM5_COMPUTE,
+        ..PANASONIC_GM1_BODY
     };
 }
 
@@ -797,6 +888,87 @@ pub mod lenses {
                 },
             ],
         },
+    };
+
+    /// Panasonic Lumix G Vario `12-32mm f/3.5-5.6 ASPH. MEGA O.I.S.` (`H-FS12032`, Zone 0 wide
+    /// endpoint: `12.02 mm`, `24 mm` eq., `f/3.54`, `T3.93`, `0.184 m` MFD, `1,570` focus steps,
+    /// internal-focus 240 Hz stepper, MEGA O.I.S.).
+    pub const PANASONIC_H_FS12032: LensSpec = LensSpec {
+        name: ProfileStr::new("Lumix G Vario 12-32mm f/3.5-5.6 ASPH. MEGA O.I.S."),
+        focus_mechanism: FocusMechanism::InternalFocus,
+        focal_length_mm: 12.02,
+        focal_range_mm: Some([12.02, 32.0]),
+        min_f_number: 3.54,
+        zoom_min_f_range: Some([3.54, 5.6]),
+        zoom_mfd_range_mm: Some([184.0, 281.0]),
+        max_f_number: 22.0,
+        min_focus_distance_mm: 184.0,
+        macro_min_focus_distance_mm: 184.0,
+        image_plane_um_per_step: 0.5350955488084453,
+        focus_shift_um_per_stop: 0.6,
+        breathing_pct_at_mfd: 1.8,
+        coc_limit_um: 7.5,
+        coc_standard_um: STANDARD_MFT_COC_UM,
+        built_in_nd_stops: 0.0,
+        has_ois: true,
+        ois_max_shift_um: 280.0,
+        aperture_settle_us: 20_000,
+        actuator: ActuatorSpec {
+            kind: ActuatorKind::Stepper,
+            pos_min_steps: 0,
+            pos_max_steps: 1_570,
+            hard_min_steps: -16,
+            hard_max_steps: 1_586,
+            home_pos_steps: 0,
+            infinity_pos_steps: 0,
+            max_velocity_sps: 2_400,
+            scan_velocity_sps: 1_800,
+            cold_max_velocity_sps: 1_400,
+            cold_derate_below_c: 5.0,
+            accel_sps2: 960_000.0,
+            ramp_us: 2_500,
+            settle_us: 4_000,
+            settle_steps: 4,
+            wobble_steps: 8,
+            backlash_steps: 6.0,
+            hysteresis_steps: 0.4,
+            drive_power_mw: 300.0,
+            hold_power_mw: 0.0,
+            ramp_table: [
+                RampStepSpec {
+                    steps: 2,
+                    velocity_sps: 600,
+                },
+                RampStepSpec {
+                    steps: 2,
+                    velocity_sps: 1_200,
+                },
+                RampStepSpec {
+                    steps: 2,
+                    velocity_sps: 1_800,
+                },
+                RampStepSpec {
+                    steps: 0,
+                    velocity_sps: 2_400,
+                },
+            ],
+        },
+    };
+
+    /// Panasonic Lumix G Vario `12-32mm f/3.5-5.6 ASPH. MEGA O.I.S.` (`H-FS12032`, Zone 31 tele
+    /// endpoint: `32.0 mm`, `64 mm` eq., `f/5.6`, `T6.08`, `0.281 m` MFD, `2,591` focus steps).
+    pub const PANASONIC_H_FS12032_TELE: LensSpec = LensSpec {
+        focal_length_mm: 32.0,
+        min_f_number: 5.6,
+        min_focus_distance_mm: 281.0,
+        macro_min_focus_distance_mm: 281.0,
+        image_plane_um_per_step: 1.5872056345800025,
+        actuator: ActuatorSpec {
+            pos_max_steps: 2_591,
+            hard_max_steps: 2_607,
+            ..PANASONIC_H_FS12032.actuator
+        },
+        ..PANASONIC_H_FS12032
     };
 }
 
@@ -1095,10 +1267,48 @@ pub const REF_COMPACT_CDAF: CameraProfile = CameraProfile {
     },
 };
 
+/// Panasonic Lumix DMC-GM1 + `H-FS12032` (`panasonic_gm1_12_32`) — 12.02 mm wide (`24 mm` eq.,
+/// `f/3.54`, `T3.93`, `0.184 m` MFD, `1,570` steps), 16.0 MP `17.3x13.0 mm` (`3.75 um`) MFT Live MOS,
+/// 240 Hz contrast-only (`PhaseDetectSpec::None`, 0 DFD), no IBIS, MEGA O.I.S., DMW-BLH7 5.0 Wh /
+/// 680 mAh battery.
+pub const PANASONIC_GM1_12_32: CameraProfile = CameraProfile {
+    id: ProfileStr::new("panasonic_gm1_12_32"),
+    display_name: ProfileStr::new("Panasonic Lumix DMC-GM1 + 12-32mm f/3.5-5.6"),
+    body: bodies::PANASONIC_GM1_BODY,
+    lens: lenses::PANASONIC_H_FS12032,
+};
+
+/// Panasonic Lumix DMC-GM5 + `H-FS12032` (`panasonic_gm5_12_32`) — same 12-32 mm / 16 MP 240 Hz
+/// MFT stack as [`PANASONIC_GM1_12_32`] with EVF live-view power budget and GM5 body ID.
+pub const PANASONIC_GM5_12_32: CameraProfile = CameraProfile {
+    id: ProfileStr::new("panasonic_gm5_12_32"),
+    display_name: ProfileStr::new("Panasonic Lumix DMC-GM5 + 12-32mm f/3.5-5.6"),
+    body: bodies::PANASONIC_GM5_BODY,
+    lens: lenses::PANASONIC_H_FS12032,
+};
+
+/// Panasonic Lumix DMC-GM1 + `H-FS12032` tele endpoint (`panasonic_gm1_12_32_tele`) — 32.0 mm
+/// (`64 mm` eq., `f/5.6`, `T6.08`, `0.281 m` MFD, `2,591` steps Zone 31).
+pub const PANASONIC_GM1_12_32_TELE: CameraProfile = CameraProfile {
+    id: ProfileStr::new("panasonic_gm1_12_32_tele"),
+    display_name: ProfileStr::new("Panasonic Lumix DMC-GM1 + 12-32mm @ 32mm f/5.6"),
+    body: bodies::PANASONIC_GM1_BODY,
+    lens: lenses::PANASONIC_H_FS12032_TELE,
+};
+
+/// Panasonic Lumix DMC-GM5 + `H-FS12032` tele endpoint (`panasonic_gm5_12_32_tele`) — 32.0 mm
+/// (`64 mm` eq., `f/5.6`, `T6.08`, `0.281 m` MFD, `2,591` steps Zone 31).
+pub const PANASONIC_GM5_12_32_TELE: CameraProfile = CameraProfile {
+    id: ProfileStr::new("panasonic_gm5_12_32_tele"),
+    display_name: ProfileStr::new("Panasonic Lumix DMC-GM5 + 12-32mm @ 32mm f/5.6"),
+    body: bodies::PANASONIC_GM5_BODY,
+    lens: lenses::PANASONIC_H_FS12032_TELE,
+};
+
 /// The three Ricoh GR family profiles in `[GR III, GR IIIx, GR IV]` order.
 pub const RICOH_GR_ALL: [&CameraProfile; 3] = [&RICOH_GR3, &RICOH_GR3X, &RICOH_GR4];
 
-/// All built-in camera profiles, each backed by `af/profiles/<id>.toml`.
+/// All built-in benchmark camera profiles, each backed by `af/profiles/<id>.toml`.
 pub const ALL: [&CameraProfile; 8] = [
     &RICOH_GR4,
     &RICOH_GR3,
@@ -1110,17 +1320,42 @@ pub const ALL: [&CameraProfile; 8] = [
     &REF_COMPACT_CDAF,
 ];
 
+/// Complete registry of all supported built-in `#![no_std]` camera profiles (the 8 benchmark
+/// presets in [`ALL`] plus the firmware-verified Panasonic Lumix GM1/GM5 12-32 mm MFT profiles).
+pub const ALL_CAMERA_PROFILES: [&CameraProfile; 12] = [
+    &RICOH_GR4,
+    &RICOH_GR3,
+    &RICOH_GR3X,
+    &FUJI_X100VI,
+    &FUJI_XT30III,
+    &FUJI_XT30III_XC15_45,
+    &REF_FF_DUALPIXEL,
+    &REF_COMPACT_CDAF,
+    &PANASONIC_GM1_12_32,
+    &PANASONIC_GM5_12_32,
+    &PANASONIC_GM1_12_32_TELE,
+    &PANASONIC_GM5_12_32_TELE,
+];
+
+/// Looks up a built-in [`CameraProfile`] by its canonical `id` across [`ALL_CAMERA_PROFILES`].
+pub fn profile_by_id(id: &str) -> Option<&'static CameraProfile> {
+    ALL_CAMERA_PROFILES
+        .iter()
+        .copied()
+        .find(|p| p.id.as_str() == id)
+}
+
 /// Looks up a built-in [`CameraProfile`] by its canonical `id` (matching `af/profiles/<id>.toml`).
 pub fn by_id(id: &str) -> Option<&'static CameraProfile> {
     ALL.iter().copied().find(|p| p.id.as_str() == id)
 }
 
 /// Resolves a built-in profile by canonical `id` or case/hyphen-insensitive CLI shorthand alias
-/// (`gr4`, `gr3`, `gr3x`, `x100vi`, `xt30iii`, `xt30iii-zoom`, `ff-dp`, `dualpixel`, `cdaf`)
-/// in zero-allocation `#![no_std]`.
+/// (`gr4`, `gr3`, `gr3x`, `x100vi`, `xt30iii`, `xt30iii-zoom`, `gm1`, `gm5`, `ff-dp`,
+/// `dualpixel`, `cdaf`) in zero-allocation `#![no_std]`.
 pub fn by_id_or_alias(name: &str) -> Option<&'static CameraProfile> {
     let trimmed = name.trim();
-    if let Some(p) = by_id(trimmed) {
+    if let Some(p) = profile_by_id(trimmed) {
         return Some(p);
     }
     let raw = trimmed.as_bytes();
@@ -1139,7 +1374,7 @@ pub fn by_id_or_alias(name: &str) -> Option<&'static CameraProfile> {
         i += 1;
     }
     let key = core::str::from_utf8(&norm[..raw.len()]).ok()?;
-    if let Some(p) = by_id(key) {
+    if let Some(p) = profile_by_id(key) {
         return Some(p);
     }
     match key {
@@ -1153,6 +1388,10 @@ pub fn by_id_or_alias(name: &str) -> Option<&'static CameraProfile> {
         "xt30iii_zoom" | "xt30iii_xc15_45" | "fuji_xt30iii_zoom" | "fujifilm_xt30iii_xc15_45" => {
             Some(&FUJI_XT30III_XC15_45)
         }
+        "gm1" | "dmc_gm1" | "lumix_gm1" | "panasonic_gm1" => Some(&PANASONIC_GM1_12_32),
+        "gm5" | "dmc_gm5" | "lumix_gm5" | "panasonic_gm5" => Some(&PANASONIC_GM5_12_32),
+        "gm1_tele" | "panasonic_gm1_tele" | "gm1_12_32_tele" => Some(&PANASONIC_GM1_12_32_TELE),
+        "gm5_tele" | "panasonic_gm5_tele" | "gm5_12_32_tele" => Some(&PANASONIC_GM5_12_32_TELE),
         "ff_dualpixel" | "ff_dp" | "dualpixel" => Some(&REF_FF_DUALPIXEL),
         "compact_cdaf" | "cdaf" => Some(&REF_COMPACT_CDAF),
         _ => None,
