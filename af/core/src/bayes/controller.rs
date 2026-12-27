@@ -1610,6 +1610,25 @@ impl BayesAfController {
             .array()
             .map_or(2.2, |a| (0.42 * a.contrast_gate_primary).clamp(1.6, 3.2));
 
+        let spot_tap = matches!(self.roi_priority, RoiPriority::SpotTap);
+        let zone_passes_contrast = |z: &PdafZoneSample, c_min: f64, pkr: f64| -> bool {
+            if c_min >= gate_c && !(z.confidence < 0.04 && c_min < 1.8 * gate_c) {
+                return true;
+            }
+            // Under `SpotTap` (keeping default `AutoArea` byte-identical), a heavily defocused
+            // masked-phase zone can carry low high-band contrast while still reporting strong,
+            // unambiguous, tightly calibrated phase correlation.
+            spot_tap
+                && c_min >= 0.5
+                && z.confidence.is_finite()
+                && z.confidence >= 0.45
+                && pkr >= 0.25
+                && z.pkr > 1.25
+                && z.sigma_um.is_finite()
+                && z.sigma_um > 0.0
+                && z.sigma_um <= 80.0
+        };
+
         for z in zones {
             if !z.in_pdaf_region {
                 continue;
@@ -1620,7 +1639,10 @@ impl BayesAfController {
             clip_sum += rw * cf;
             clip_w += rw;
             let c = z.contrast_l.min(z.contrast_r);
-            if cf < SPECULAR_TILE_CLIP_GATE && c >= gate_c && z.sigma_um < 450.0 {
+            if cf < SPECULAR_TILE_CLIP_GATE
+                && (c >= gate_c || zone_passes_contrast(z, c, normalize_pkr(z.pkr)))
+                && z.sigma_um < 450.0
+            {
                 clean_exists = true;
             }
         }
@@ -1646,7 +1668,7 @@ impl BayesAfController {
             let c = 0.5 * (z.contrast_l + z.contrast_r);
             let c_min = z.contrast_l.min(z.contrast_r);
             let pkr = normalize_pkr(z.pkr);
-            if c_min < gate_c || (z.confidence < 0.04 && c_min < 1.8 * gate_c) {
+            if !zone_passes_contrast(z, c_min, pkr) {
                 continue;
             }
             let snr = (c / 4.2).max(k_pd_um / z.sigma_um.max(2.0));
@@ -1662,7 +1684,6 @@ impl BayesAfController {
             };
             let sig = (z.sigma_um / (clip_w_fac * pkr_fac).sqrt()).clamp(1.2, 650.0);
             let zi = (z.zone_id as usize).min(MAX_ZONE_TILES - 1);
-            let spot_tap = matches!(self.roi_priority, RoiPriority::SpotTap);
             let cent = if spot_tap {
                 let rw = if z.roi_weight.is_finite() {
                     z.roi_weight.clamp(0.12, 1.0)

@@ -1597,10 +1597,13 @@ fn reduce_masked_phase_inner(
         return out;
     }
 
-    // Confidence- and mask-weighted median + MAD/sigma outlier trimming.
+    // Mask-area- and confidence-weighted median + MAD/sigma outlier trimming.
+    // Deliberately omits `1/sigma^2` during mode selection so a small in-focus foreground slat
+    // or peripheral edge (tiny `sigma`) cannot outweigh a larger, defocused masked subject;
+    // inverse-variance `prec_arr` is still used below to fuse the selected inlier cluster.
     let mut scratch = [(0.0_f64, 0.0_f64); MASK_GRID_MAX_CELLS];
     for k in 0..m {
-        scratch[k] = (d_arr[k], prec_arr[k] * mw_arr[k]);
+        scratch[k] = (d_arr[k], mw_arr[k] * mw_arr[k] * conf_arr[k]);
     }
     let d_med = weighted_median(&mut scratch, m);
 
@@ -1610,7 +1613,10 @@ fn reduce_masked_phase_inner(
     let sig_med = weighted_median(&mut scratch, m).max(1.5);
 
     for k in 0..m {
-        scratch[k] = ((d_arr[k] - d_med).abs(), prec_arr[k] * mw_arr[k]);
+        scratch[k] = (
+            (d_arr[k] - d_med).abs(),
+            mw_arr[k] * mw_arr[k] * conf_arr[k],
+        );
     }
     let mad = 1.482_6 * weighted_median(&mut scratch, m);
     // Cap `s_rob` relative to `sig_med` so a 30%-weight outlier cluster cannot blow up MAD and
@@ -3018,6 +3024,8 @@ pub struct CooperativeOpticalFuser {
     user_tap_center: Option<[f64; 2]>,
     /// Steady-hold dim-light masked-phase stacker (`K <= 4`).
     dark_stack: DarkPhaseStack,
+    /// Last active track ID observed in this episode (`0` while untracked/searching/lost).
+    last_track_id: u32,
 }
 
 impl CooperativeOpticalFuser {
@@ -3056,6 +3064,7 @@ impl CooperativeOpticalFuser {
             last_r_crit_um: rc0,
             user_tap_center: None,
             dark_stack: DarkPhaseStack::default(),
+            last_track_id: 0,
         }
     }
 
@@ -3143,6 +3152,7 @@ impl CooperativeOpticalFuser {
         self.cdaf_len = 0;
         self.flat_hold_latched = false;
         self.dark_stack.clear();
+        self.last_track_id = 0;
         self.reframe.begin_episode();
     }
 
@@ -3233,7 +3243,31 @@ impl CooperativeOpticalFuser {
             omega,
             &self.cfg,
         );
-        if flushed || inp.whip_pan || !omega.is_finite() || omega.abs() > self.cfg.whip_pan_rad_s {
+        // Also flush stale per-episode optical channels when acquiring a new tracked subject
+        // (`Searching/Lost tid=0 -> Locked tid=N`, or `tid=A -> tid=B` before `ReframeMemory`
+        // recorded an anchor) so an untracked foreground-fence lock cannot pin the new track.
+        let has_episode_obs = self.direct_phase_ch.is_some()
+            || self.cdaf_len > 0
+            || self.borrowed_ch.is_some()
+            || self.dfd_ch.is_some();
+        let track_switched = has_episode_obs
+            && inp.track_id != 0
+            && inp.track_id != self.last_track_id
+            && matches!(
+                inp.track_status,
+                TrackStatus::Locked | TrackStatus::Reframed
+            );
+        if matches!(inp.track_status, TrackStatus::Searching | TrackStatus::Lost) {
+            self.last_track_id = 0;
+        } else if inp.track_id != 0 {
+            self.last_track_id = inp.track_id;
+        }
+        if flushed
+            || track_switched
+            || inp.whip_pan
+            || !omega.is_finite()
+            || omega.abs() > self.cfg.whip_pan_rad_s
+        {
             self.reframe_ch = None;
             self.size_ch = None;
             self.direct_phase_ch = None;
@@ -3485,7 +3519,20 @@ impl CooperativeOpticalFuser {
         let mp_obs_opt = if !self.profile.phase_detect().is_present() {
             None
         } else if let Some(mp) = inp.multi_peak {
-            (mp.peak_count > 0).then_some(mp)
+            (mp.peak_count > 0).then(|| {
+                if mp.peak_count >= 2 && phase_red.valid {
+                    if let Some((mask, cells)) = inp.masked_phase {
+                        return reweight_multi_peak_from_mask(
+                            mp,
+                            mask,
+                            cells,
+                            self.user_tap_center,
+                            &self.cfg,
+                        );
+                    }
+                }
+                mp
+            })
         } else if phase_red.valid {
             Some(phase_red.to_multi_peak_obs(2.0, false, false))
         } else {
@@ -4554,6 +4601,146 @@ impl CooperativeOpticalFuser {
             dfd: None,
         }
     }
+}
+
+/// Re-scores candidate `multi_peak` weights using the spatially resolved `masked_phase` grid when
+/// the peaks correspond to distinct, high-PKR spatial depth planes (e.g. foreground fence slats or
+/// peripheral background around a tapped subject) rather than intra-cell periodic-stripe aliasing.
+///
+/// Leaves `defocus_um` and `sigma_um` untouched (zero Fisher-precision double-counting) and returns
+/// `mp` verbatim on coarse (`< 16`-cell) grids, low-PKR periodic textures, or whenever a strong
+/// candidate peak lacks distinct spatial cell support.
+fn reweight_multi_peak_from_mask(
+    mut mp: MultiPeakPhaseObs,
+    mask: &MaskWeights,
+    cells: &[PhaseCellObs],
+    tap_center: Option<[f64; 2]>,
+    cfg: &Stage3FusionConfig,
+) -> MultiPeakPhaseObs {
+    let n = mask.cell_count();
+    let count = (mp.peak_count as usize).min(MAX_PHASE_PEAKS);
+    if n < 16 || cells.len() < n || count < 2 {
+        return mp;
+    }
+    let mut max_score = 0.0_f64;
+    let mut pk_valid = [false; MAX_PHASE_PEAKS];
+    for (j, valid) in pk_valid.iter_mut().enumerate().take(count) {
+        let pk = mp.peaks[j];
+        if pk.defocus_um.is_finite()
+            && pk.sigma_um.is_finite()
+            && pk.sigma_um > 0.0
+            && pk.peak_score.is_finite()
+            && pk.peak_score > 0.0
+            && pk.mask_affinity.is_finite()
+            && pk.mask_affinity > 0.0
+        {
+            *valid = true;
+            max_score = max_score.max(pk.peak_score);
+        }
+    }
+    if max_score <= 0.0 {
+        return mp;
+    }
+
+    let mut raw_cnt = [0u16; MAX_PHASE_PEAKS];
+    let mut masked_w = [0.0_f64; MAX_PHASE_PEAKS];
+    let mut total_valid = 0u16;
+    let mut low_pkr_cnt = 0u16;
+    let mut assigned_total = 0u16;
+
+    for (i, c) in cells.iter().take(n).enumerate() {
+        if !c.in_pdaf_region
+            || !c.defocus_um.is_finite()
+            || c.defocus_um.abs() > 1e7
+            || !c.sigma_um.is_finite()
+            || c.sigma_um <= 0.0
+            || !c.confidence.is_finite()
+            || !c.pkr.is_finite()
+            || !c.hv_ratio.is_finite()
+            || !c.clipped_fraction.is_finite()
+        {
+            continue;
+        }
+        let conf = c.confidence.clamp(0.0, 1.0);
+        let hv = c.hv_ratio.clamp(0.0, 1.0);
+        let clip = c.clipped_fraction.clamp(0.0, 1.0);
+        if conf < cfg.min_cell_phase_conf || hv < 0.06 || clip >= 0.85 {
+            continue;
+        }
+        total_valid = total_valid.saturating_add(1);
+        if c.pkr < 1.25 {
+            low_pkr_cnt = low_pkr_cnt.saturating_add(1);
+        }
+
+        let mut best_j: Option<usize> = None;
+        let mut best_dist = f64::INFINITY;
+        for (j, &valid) in pk_valid.iter().enumerate().take(count) {
+            if !valid {
+                continue;
+            }
+            let pk = mp.peaks[j];
+            let dist = (c.defocus_um - pk.defocus_um).abs();
+            let tol = 3.0 * c.sigma_um.max(pk.sigma_um).max(4.0);
+            if dist <= tol && dist < best_dist {
+                best_dist = dist;
+                best_j = Some(j);
+            }
+        }
+        let Some(j) = best_j else {
+            continue;
+        };
+        raw_cnt[j] = raw_cnt[j].saturating_add(1);
+        assigned_total = assigned_total.saturating_add(1);
+
+        let mw = mask.effective_weight(i);
+        if mw < cfg.min_cell_mask_weight {
+            continue;
+        }
+        let cw = tap_center_cell_weight(mask.rows(), mask.cols(), i, tap_center);
+        let ew = mw * cw;
+        let hv_fac = (hv / 0.35).clamp(0.18, 1.0);
+        let clip_fac = (1.0 - clip).clamp(0.15, 1.0);
+        let pkr_fac = ((c.pkr.max(1.0) - 0.85) / 1.15).clamp(0.25, 1.0);
+        let qual = conf * hv_fac * clip_fac * pkr_fac;
+        // Weight by mask area and quality (not `1/sigma^2`) so an in-focus foreground slat or
+        // peripheral edge cannot outweigh a larger, slightly defocused masked subject.
+        masked_w[j] += ew * ew * qual;
+    }
+
+    if total_valid < 8
+        || usize::from(low_pkr_cnt) * 5 >= usize::from(total_valid)
+        || usize::from(assigned_total) * 2 < usize::from(total_valid)
+    {
+        return mp;
+    }
+
+    let mut supported = 0usize;
+    let mut total_masked_w = 0.0_f64;
+    for j in 0..count {
+        if !pk_valid[j] {
+            continue;
+        }
+        if raw_cnt[j] >= 2 {
+            supported += 1;
+        } else if mp.peaks[j].peak_score >= 0.40 * max_score {
+            // Strong candidate absent from the spatial cell grid (e.g. periodic harmonic alias).
+            return mp;
+        }
+        total_masked_w += masked_w[j];
+    }
+    if supported < 2 || !total_masked_w.is_finite() || total_masked_w <= 1e-9 {
+        return mp;
+    }
+
+    for j in 0..count {
+        if !pk_valid[j] {
+            continue;
+        }
+        let share = (masked_w[j] / total_masked_w).clamp(0.0, 1.0);
+        mp.peaks[j].peak_score = share.max(0.005);
+        mp.peaks[j].mask_affinity = share.clamp(0.01, 1.0);
+    }
+    mp
 }
 
 /// Blends an optional coarse `SizeDistanceBackup` ONLY when optical uncertainty is itself very

@@ -3833,3 +3833,411 @@ fn r1_review_regressions_all_p1_p2_p3() {
         );
     }
 }
+
+#[test]
+fn thermal_governor_caps_sustained_240hz_slew_duty_and_chunks_cold_hops() {
+    use gr_af_core::profiles::PANASONIC_GM1_12_32_TELE;
+
+    let prof = &PANASONIC_GM1_12_32_TELE;
+    let ap = prof.lens.min_f_number;
+    let dt_ms = 1_000.0 / 240.0;
+    let win_frames = 480usize; // 2.0 s at 240 Hz
+
+    for temp_c in [22.0_f64, -5.0_f64] {
+        let cfg = ContinuousAfConfig {
+            ambient_temp_c: Some(temp_c),
+            ..ContinuousAfConfig::default()
+        };
+        let mut servo = ContinuousAfServo::new(prof, cfg);
+        let mut pulse = 0i32;
+        let mut dir = MotorDir::Near;
+        let mut goal: Option<(i32, u16)> = None;
+        let mut via_goal: Option<i32> = None;
+        let mut frac = 0.0_f64;
+        let mut active_hist = Vec::with_capacity(1_680);
+        let mut max_single_cmd_ms = 0.0_f64;
+        let mut moves = 0u32;
+
+        // 7.0 s of adversarial full-stroke target flips forcing continuous motor demand.
+        for f in 0..1_680usize {
+            let t_ms = f as f64 * dt_ms;
+            let mut active_ms = 0.0_f64;
+            if let Some((tgt, pps)) = goal {
+                let stop = via_goal.unwrap_or(tgt);
+                if stop != pulse {
+                    let rate = f64::from(pps) * 1e-3;
+                    let rem_steps = f64::from(stop.abs_diff(pulse)) - frac;
+                    let cap_steps = rate * dt_ms;
+                    dir = if stop > pulse {
+                        MotorDir::Near
+                    } else {
+                        MotorDir::Far
+                    };
+                    if cap_steps >= rem_steps {
+                        active_ms = (rem_steps / rate).clamp(0.0, dt_ms);
+                        pulse = stop;
+                        frac = 0.0;
+                        if via_goal.take().is_none() {
+                            goal = None;
+                        }
+                    } else {
+                        active_ms = dt_ms;
+                        let tot = frac + cap_steps;
+                        let whole = tot.floor() as i32;
+                        frac = tot - f64::from(whole);
+                        pulse += if stop > pulse { whole } else { -whole };
+                    }
+                } else if via_goal.take().is_none() {
+                    goal = None;
+                }
+            }
+            active_hist.push(active_ms);
+
+            // Switch track IDs whenever idle to demand another extreme full-stroke slew.
+            let tid = if goal.is_none() {
+                (f as u32) + 1
+            } else {
+                servo.active_track_id().max(1)
+            };
+            let z_want = if pulse < 1_000 { 3_800.0 } else { 50.0 };
+            let out = servo.step(&AfcFrameInput {
+                timestamp_ms: t_ms,
+                commanded_pulse: pulse,
+                motor_dir: dir,
+                aperture_f: ap,
+                shutter_release_lag_ms: dt_ms,
+                macro_mode: true,
+                track_status: TrackStatus::Locked,
+                track_id: tid,
+                gyro_rad_s: [0.0, 0.0],
+                whip_pan: false,
+                optical: goal.is_none().then_some(AfcOpticalObs {
+                    z_meas_um: z_want,
+                    sigma_um: 3.0,
+                    secondary_peak_mass: 0.0,
+                    has_optical_support: true,
+                    wide_bump: false,
+                }),
+            });
+            match out.command {
+                AfCommand::MoveTo {
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => {
+                    assert!(max_pps <= prof.actuator().max_velocity_at_temp_sps(Some(temp_c)));
+                    let cmd_ms =
+                        f64::from(target_pulse.abs_diff(pulse)) / (f64::from(max_pps) * 1e-3);
+                    max_single_cmd_ms = max_single_cmd_ms.max(cmd_ms);
+                    via_goal = None;
+                    goal = Some((target_pulse, max_pps));
+                    frac = 0.0;
+                    moves += 1;
+                }
+                AfCommand::MoveVia {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                } => {
+                    assert!(max_pps <= prof.actuator().max_velocity_at_temp_sps(Some(temp_c)));
+                    let steps = via_pulse.abs_diff(pulse) + target_pulse.abs_diff(via_pulse);
+                    let cmd_ms = f64::from(steps) / (f64::from(max_pps) * 1e-3);
+                    max_single_cmd_ms = max_single_cmd_ms.max(cmd_ms);
+                    via_goal = Some(via_pulse);
+                    goal = Some((target_pulse, max_pps));
+                    frac = 0.0;
+                    moves += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let mut max_duty = 0.0_f64;
+        for w in active_hist.windows(win_frames) {
+            let sum: f64 = w.iter().sum();
+            max_duty = max_duty.max(sum / 2_000.0);
+        }
+        assert!(
+            moves >= 4,
+            "temp={temp_c}: servo must keep resuming after cooling (moves={moves})"
+        );
+        assert!(
+            max_duty <= 0.80,
+            "temp={temp_c}: rolling 2.0 s thermal duty {max_duty:.3} exceeded 0.80"
+        );
+        assert!(
+            max_single_cmd_ms <= 1_105.0,
+            "temp={temp_c}: single move {max_single_cmd_ms:.1} ms exceeded 1100 ms chunk cap"
+        );
+    }
+}
+
+#[test]
+fn cdaf_symmetric_straddle_locks_without_ping_pong() {
+    use gr_af_core::AfcContrastObs;
+
+    let prof = &REF_COMPACT_CDAF;
+    let ap = prof.lens.min_f_number;
+    let ups = prof.nominal_um_per_step();
+    let mut servo = ContinuousAfServo::new(prof, ContinuousAfConfig::default());
+    let r_crit = prof
+        .lens
+        .half_dof_um(ap, prof.lens.coc_limit_um)
+        .max(ups * 2.0);
+    let step = (2.0 * r_crit).max(3.0 * ups);
+    // Symmetric 4-point straddle around z_true = 200 um: the two inner points sit identically
+    // tied at ±0.5 * step (zero adjacent drop between them), flanked by steep outer shoulders.
+    let z_true = 200.0;
+    let poses_um = [
+        z_true - 1.5 * step,
+        z_true - 0.5 * step,
+        z_true + 0.5 * step,
+        z_true + 1.5 * step,
+    ];
+    let mut locked = false;
+    for (i, &z) in poses_um.iter().enumerate() {
+        let pulse = (z / ups).round() as i32;
+        let dz = z - z_true;
+        let fv_hi = 0.002 + 0.50 / (1.0 + (dz / (0.8 * step)).powi(2));
+        let fv_lo = 0.002 + 0.60 / (1.0 + (dz / (2.5 * step)).powi(2));
+        let out = servo.step_with_contrast(
+            &AfcFrameInput {
+                timestamp_ms: i as f64 * 20.0,
+                commanded_pulse: pulse,
+                motor_dir: MotorDir::Near,
+                aperture_f: ap,
+                shutter_release_lag_ms: 16.0,
+                macro_mode: false,
+                track_status: TrackStatus::Locked,
+                track_id: 1,
+                gyro_rad_s: [0.0, 0.0],
+                whip_pan: false,
+                optical: None,
+            },
+            Some(AfcContrastObs {
+                fv_hi,
+                fv_lo,
+                noise_floor_hi: 0.002,
+                noise_floor_lo: 0.002,
+                effective_cells: 16.0,
+                disambig_probe_z_um: None,
+            }),
+        );
+        if out.state == AfcState::StationaryHold {
+            locked = true;
+            assert!(
+                (out.z_est_um - z_true).abs() < 25.0,
+                "symmetric straddle locked far from crest: z_est={:.1}",
+                out.z_est_um
+            );
+        }
+    }
+    assert!(
+        locked,
+        "symmetric 4-point straddle must lock via outer confirmed shoulders"
+    );
+}
+
+#[test]
+fn mask_reweights_spatial_bimodal_peaks_and_preserves_periodic_stripes() {
+    let prof = &FUJI_XT30III;
+    let ap = prof.lens.min_f_number;
+    let cfg = Stage3FusionConfig::default();
+    let lens_z = 580.0; // currently sitting on a foreground fence slat at 580 um
+
+    // 4x4 grid: 4 cells on sharp in-focus fence slat (dz=0, sigma=1.5, low mask weight),
+    // 12 cells on defocused subject behind fence (dz=-360 -> z=220 um, sigma=12.0, high mask weight).
+    let mut cells = [PhaseCellObs::INVALID; 16];
+    let mut sw_subj = [242u8; 16];
+    let mut sw_near = [12u8; 16];
+    let oi = [0u8; 16];
+    for i in 0..16 {
+        if i < 4 {
+            let mut c = PhaseCellObs::new(0.0, 1.5, 0.92);
+            c.pkr = 4.0;
+            cells[i] = c;
+            sw_subj[i] = 12;
+            sw_near[i] = 242;
+        } else {
+            let mut c = PhaseCellObs::new(-360.0, 12.0, 0.80);
+            c.pkr = 3.5;
+            cells[i] = c;
+        }
+    }
+    let mask_subj = MaskWeights::from_grid(4, 4, &sw_subj, &oi).expect("valid 4x4");
+    let mask_near = MaskWeights::from_grid(4, 4, &sw_near, &oi).expect("valid 4x4");
+    // Unmasked bimodal input slightly favoring the sharp near fence peak.
+    let mp = MultiPeakPhaseObs::from_peaks(
+        &[
+            PhasePeakCandidate::new(0.0, 2.0, 0.60, 0.8),
+            PhasePeakCandidate::new(-360.0, 10.0, 0.40, 0.8),
+        ],
+        3.5,
+        false,
+    );
+
+    let mut f_subj = CooperativeOpticalFuser::new(prof, cfg);
+    let mut inp = CooperativeFusionInput::empty(0.0, lens_z, ap);
+    inp.track_status = TrackStatus::Locked;
+    inp.track_id = 1;
+    inp.masked_phase = Some((&mask_subj, &cells));
+    inp.multi_peak = Some(mp);
+    let out_subj = f_subj.fuse_frame(&inp);
+    assert!(
+        (out_subj.target_z_um - 220.0).abs() < 20.0 && out_subj.secondary_peak_mass < 0.05,
+        "masked subject behind fence must win: z={:.1} sec={:.3}",
+        out_subj.target_z_um,
+        out_subj.secondary_peak_mass
+    );
+
+    // Intentional near-foreground mask flips cleanly to the near plane (580 um).
+    let mut f_near = CooperativeOpticalFuser::new(prof, cfg);
+    inp.masked_phase = Some((&mask_near, &cells));
+    let out_near = f_near.fuse_frame(&inp);
+    assert!(
+        (out_near.target_z_um - 580.0).abs() < 20.0 && out_near.secondary_peak_mass < 0.05,
+        "masked near-foreground target must win: z={:.1} sec={:.3}",
+        out_near.target_z_um,
+        out_near.secondary_peak_mass
+    );
+
+    // Low-PKR periodic stripes (pkr < 1.25) must NOT be collapsed by spatial mask reweighting.
+    let mut stripe_cells = cells;
+    for c in &mut stripe_cells {
+        c.pkr = 1.08;
+    }
+    let mp_eq = MultiPeakPhaseObs::from_peaks(
+        &[
+            PhasePeakCandidate::new(0.0, 4.0, 0.52, 0.9),
+            PhasePeakCandidate::new(-240.0, 4.0, 0.48, 0.9),
+        ],
+        1.08,
+        false,
+    );
+    let mut f_stripe = CooperativeOpticalFuser::new(prof, cfg);
+    inp.masked_phase = Some((&mask_subj, &stripe_cells));
+    inp.multi_peak = Some(mp_eq);
+    let out_stripe = f_stripe.fuse_frame(&inp);
+    assert!(
+        out_stripe.secondary_peak_mass > 0.25,
+        "low-PKR periodic stripe ambiguity must be preserved: sec={:.3}",
+        out_stripe.secondary_peak_mass
+    );
+
+    // Unbiased mask-area median: 12 defocused subject cells beat 4 sharp in-focus fence cells
+    // even when both share moderate mask weight (no 1/sigma^2 capture trap).
+    let sw_eq = [204u8; 16];
+    let mask_eq = MaskWeights::from_grid(4, 4, &sw_eq, &oi).expect("valid 4x4");
+    let red = reduce_masked_phase(&mask_eq, &cells, &cfg);
+    assert!(
+        red.valid && (red.defocus_um - (-360.0)).abs() < 15.0,
+        "mask-area median must reject minority sharp slat: valid={} d={:.1}",
+        red.valid,
+        red.defocus_um
+    );
+}
+
+#[test]
+fn track_acquisition_flushes_stale_searching_lock_and_spottap_accepts_defocused_phase() {
+    use gr_af_core::RoiPriority;
+
+    // (a) Acquiring tid=1 from untracked Searching (tid=0) flushes a stale fence-plane lock.
+    let prof = &FUJI_XT30III;
+    let ap = prof.lens.min_f_number;
+    let mut fuser = CooperativeOpticalFuser::new(prof, Stage3FusionConfig::default());
+    for k in 0..3 {
+        let mut s = CooperativeFusionInput::empty(k as f64 * 16.0, 580.0, ap);
+        s.track_status = TrackStatus::Searching;
+        s.track_id = 0;
+        s.multi_peak = Some(MultiPeakPhaseObs::from_peaks(
+            &[PhasePeakCandidate::new(0.0, 1.5, 0.9, 1.0)],
+            4.0,
+            false,
+        ));
+        let _ = fuser.fuse_frame(&s);
+    }
+    let mut acq = CooperativeFusionInput::empty(48.0, 580.0, ap);
+    acq.track_status = TrackStatus::Locked;
+    acq.track_id = 1;
+    acq.multi_peak = Some(MultiPeakPhaseObs::from_peaks(
+        &[
+            PhasePeakCandidate::new(0.0, 2.0, 0.08, 0.08),
+            PhasePeakCandidate::new(-360.0, 8.0, 0.92, 0.92),
+        ],
+        3.5,
+        false,
+    ));
+    let out = fuser.fuse_frame(&acq);
+    assert!(
+        (out.target_z_um - 220.0).abs() < 20.0,
+        "stale Searching tid=0 fence lock must not pin newly acquired tid=1: z={:.1}",
+        out.target_z_um
+    );
+
+    // (b) SpotTap accepts high-conf, high-PKR, low-contrast defocused phase; AutoArea stays gated,
+    //     and SpotTap still rejects low-PKR or low-confidence low-contrast zones.
+    let gr3 = &RICOH_GR3;
+    let mk_obs = |conf: f64, pkr: f64| AfObservation {
+        timestamp_ms: 16.0,
+        commanded_pulse: 42,
+        motor_dir: MotorDir::Near,
+        roi_norm: [0.5, 0.5],
+        pdaf_zones: vec![PdafZoneSample {
+            zone_id: 4,
+            in_pdaf_region: true,
+            phase_defocus_um: -360.0,
+            confidence: conf,
+            contrast_l: 1.0,
+            contrast_r: 1.0,
+            sigma_um: 3.0,
+            pkr,
+            hv_ratio: 0.75,
+            clipped_fraction: 0.0,
+            roi_weight: 1.0,
+        }],
+        cdaf: CdafSample {
+            fv_hi: 0.009,
+            fv_lo: 0.080,
+            luma: 0.45,
+            noise_floor_est: 0.0026,
+            detail: None,
+        },
+        ev: 10.0,
+        iso: 200,
+        exposure_us: 8_000,
+        frame_dt_ms: 16.6,
+        coadded_frames: 1,
+        gyro_rad_s: [0.0, 0.0],
+        aperture_f: gr3.lens.min_f_number,
+        subject_hint: None,
+    };
+    let step_once = |prio: RoiPriority, conf: f64, pkr: f64| {
+        let mut c =
+            BayesAfController::new(gr3, BayesAfConfig::s1_only(0.55)).with_roi_priority(prio);
+        AfController::reset(&mut c, &ControllerContext::new(gr3));
+        AfController::step(&mut c, &mk_obs(conf, pkr))
+    };
+    let tgt_of = |cmd: AfCommand| match cmd {
+        AfCommand::MoveTo { target_pulse, .. } | AfCommand::MoveVia { target_pulse, .. } => {
+            Some(target_pulse)
+        }
+        _ => None,
+    };
+    let spot_good = step_once(RoiPriority::SpotTap, 0.85, 4.5);
+    let auto_good = step_once(RoiPriority::AutoArea, 0.85, 4.5);
+    let spot_low_pkr = step_once(RoiPriority::SpotTap, 0.85, 1.10);
+    let spot_low_conf = step_once(RoiPriority::SpotTap, 0.20, 4.5);
+    assert!(
+        tgt_of(spot_good).is_some_and(|p| p < 20),
+        "SpotTap must jump toward defocused -360 um target: {spot_good:?}"
+    );
+    assert_ne!(
+        spot_good, auto_good,
+        "AutoArea must stay on its original contrast gate"
+    );
+    assert_eq!(
+        spot_low_pkr, spot_low_conf,
+        "SpotTap must reject both low-PKR and low-conf low-contrast zones identically"
+    );
+    assert_ne!(spot_good, spot_low_pkr);
+}

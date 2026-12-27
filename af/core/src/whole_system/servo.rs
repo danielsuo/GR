@@ -339,6 +339,157 @@ impl AfcContrastObs {
 
 const MAX_AFC_CDAF_NODES: usize = 12;
 
+/// Number of `100 ms` buckets covering `[t - 2100 ms, t]` so the partial head bucket plus the 20
+/// preceding full buckets strictly upper-bound any trailing `2,000 ms` winding thermal window.
+const THERMAL_BUCKETS: usize = 21;
+const THERMAL_BUCKET_MS: f64 = 100.0;
+/// Active motor-drive budget (`75%` of a `2,000 ms` winding thermal window), keeping sustained
+/// 240 Hz CDAF and cold-derated `-5 °C` slews comfortably below the `80–85%` thermal ceiling.
+const THERMAL_BUDGET_MS: f64 = 1_500.0;
+/// Maximum uninterrupted single-command drive duration (`ms`) before chunking a very long
+/// cold-derated slew so the rolling thermal governor can insert a cooling pause mid-stroke.
+const MAX_SINGLE_SLEW_MS: f64 = 1_100.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ThermalDutyRing {
+    buckets: [f32; THERMAL_BUCKETS],
+    cur_dt_ms: f32,
+    pending_ms: f32,
+    prev_pulse: i32,
+    prev_dir: MotorDir,
+    head: u8,
+    has_prev: bool,
+}
+
+impl ThermalDutyRing {
+    const fn new() -> Self {
+        Self {
+            buckets: [0.0; THERMAL_BUCKETS],
+            cur_dt_ms: 0.0,
+            pending_ms: 0.0,
+            prev_pulse: 0,
+            prev_dir: MotorDir::Near,
+            head: 0,
+            has_prev: false,
+        }
+    }
+
+    fn observe_frame(
+        &mut self,
+        raw_dt_ms: f64,
+        pulse: i32,
+        dir: MotorDir,
+        max_pps: u16,
+        rev_overhead_ms: f64,
+    ) {
+        if !self.has_prev {
+            self.prev_pulse = pulse;
+            self.prev_dir = dir;
+            self.has_prev = true;
+            return;
+        }
+        let dp = pulse.abs_diff(self.prev_pulse);
+        let dir_changed = dir != self.prev_dir;
+        self.prev_pulse = pulse;
+        self.prev_dir = dir;
+
+        if !raw_dt_ms.is_finite() || raw_dt_ms <= 0.0 {
+            return;
+        }
+        let window_ms = (THERMAL_BUCKETS as f64) * THERMAL_BUCKET_MS;
+        let active_ms = if dp > 0 || dir_changed {
+            let rate_per_ms = f64::from(max_pps.max(1)) * 1e-3;
+            let rev = if dir_changed && rev_overhead_ms.is_finite() {
+                rev_overhead_ms.max(0.0)
+            } else {
+                0.0
+            };
+            let obs_ms = (f64::from(dp) / rate_per_ms + rev).min(raw_dt_ms);
+            let pend = f64::from(self.pending_ms).min(raw_dt_ms);
+            self.pending_ms = (f64::from(self.pending_ms) - raw_dt_ms).max(0.0) as f32;
+            obs_ms.max(pend)
+        } else {
+            self.pending_ms = 0.0;
+            0.0
+        };
+
+        if raw_dt_ms >= window_ms {
+            self.buckets = [0.0; THERMAL_BUCKETS];
+            self.cur_dt_ms = 0.0;
+            self.head = 0;
+            let tail = active_ms.min(window_ms);
+            if tail > 0.0 {
+                self.advance_span(tail, 1.0);
+            }
+            return;
+        }
+        let rate = (active_ms / raw_dt_ms).clamp(0.0, 1.0);
+        self.advance_span(raw_dt_ms, rate);
+    }
+
+    fn advance_span(&mut self, dt_ms: f64, rate: f64) {
+        let mut rem = dt_ms;
+        while rem > 1e-6 {
+            let room = THERMAL_BUCKET_MS - f64::from(self.cur_dt_ms);
+            if room <= 1e-4 {
+                self.head = (self.head + 1) % (THERMAL_BUCKETS as u8);
+                self.buckets[usize::from(self.head)] = 0.0;
+                self.cur_dt_ms = 0.0;
+                continue;
+            }
+            let take = rem.min(room);
+            self.buckets[usize::from(self.head)] += (take * rate) as f32;
+            self.cur_dt_ms += take as f32;
+            rem -= take;
+        }
+    }
+
+    fn record_scheduled(&mut self, est_travel_ms: f64) {
+        if est_travel_ms.is_finite() && est_travel_ms > 0.0 {
+            self.pending_ms = est_travel_ms.min(10_000.0) as f32;
+        } else {
+            self.pending_ms = 0.0;
+        }
+    }
+
+    fn total_ms(&self) -> f64 {
+        let mut s = 0.0_f64;
+        for &b in &self.buckets {
+            s += f64::from(b);
+        }
+        s
+    }
+
+    fn would_exceed(&self, est_travel_ms: f64) -> bool {
+        if !est_travel_ms.is_finite() || est_travel_ms <= 0.0 {
+            return false;
+        }
+        let mut rem = est_travel_ms.min(THERMAL_BUDGET_MS - 50.0);
+        let mut sum = self.total_ms();
+        if sum + rem <= THERMAL_BUDGET_MS {
+            return false;
+        }
+        let mut room = (THERMAL_BUCKET_MS - f64::from(self.cur_dt_ms)).max(0.0);
+        let mut oldest = (usize::from(self.head) + 1) % THERMAL_BUCKETS;
+        while rem > 1e-6 {
+            if room <= 1e-6 {
+                sum = (sum - f64::from(self.buckets[oldest])).max(0.0);
+                oldest = (oldest + 1) % THERMAL_BUCKETS;
+                room = THERMAL_BUCKET_MS;
+                continue;
+            }
+            let take = rem.min(room);
+            sum += take;
+            if sum > THERMAL_BUDGET_MS {
+                return true;
+            }
+            room -= take;
+            rem -= take;
+        }
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum CdafServoMode {
     #[default]
@@ -465,8 +616,11 @@ impl CdafServoTracker {
             self.nodes[self.len] = nd;
             self.len += 1;
         } else {
-            let mut worst = 0usize;
-            for i in 1..self.len {
+            // Keep the two outermost explored endpoints (`0` and `len - 1`) pinned so the
+            // sampled span `[nodes[0], nodes[len - 1]]` never shrinks inward and re-probes
+            // already-visited stops in a ping-pong loop.
+            let mut worst = 1usize;
+            for i in 2..(self.len - 1) {
                 if self.nodes[i].sig_hi < self.nodes[worst].sig_hi {
                     worst = i;
                 }
@@ -551,19 +705,90 @@ impl CdafServoTracker {
             return Err(None);
         }
 
-        let left = self.nodes[best_i - 1];
-        let right = self.nodes[best_i + 1];
-        let dl_eff = (mid.sig_hi - left.sig_hi) / mid_eff.hypot(left.eff_sd_hi());
-        let dr_eff = (mid.sig_hi - right.sig_hi) / mid_eff.hypot(right.eff_sd_hi());
-        // Require strict high-contrast shoulders; when one shoulder sits tight against a peak
-        // crest (`< 1.3 * stride`), accept a modest drop paired with a strong opposite shoulder.
-        let shoulders_ok = (dl_eff >= 1.9 && dr_eff >= 1.9)
-            || (dl_eff.min(dr_eff) >= 1.1 && dl_eff.max(dr_eff) >= 3.2);
-        if !shoulders_ok {
+        let drop_snr = |other: MaskedCdafNode| -> f64 {
+            (mid.sig_hi - other.sig_hi) / mid_eff.hypot(other.eff_sd_hi())
+        };
+        let pair_ok =
+            |dl: f64, dr: f64| (dl >= 1.9 && dr >= 1.9) || (dl.min(dr) >= 1.1 && dl.max(dr) >= 3.2);
+
+        let adj_left = self.nodes[best_i - 1];
+        let adj_right = self.nodes[best_i + 1];
+        let adj_dl = drop_snr(adj_left);
+        let adj_dr = drop_snr(adj_right);
+
+        // Two adjacent samples can straddle a true crest symmetrically (`adj_dl` or `adj_dr` small)
+        // even after the next sample outward has dropped steeply. Search outward within a bounded
+        // local window for the nearest confirmed shoulder on each side.
+        let (left, right, fit_left, fit_right) = if pair_ok(adj_dl, adj_dr) {
+            (adj_left, adj_right, adj_left, adj_right)
+        } else if mid.sig_lo > 0.0 && mid.sig_hi < 0.35 * mid.sig_lo {
+            // Still riding a blurred outer tail (`sig_hi << sig_lo`): keep probing instead of
+            // widening shoulders across a shallow background/noise ripple.
             return Err(None);
-        }
-        let span_l = (mid.z_um - left.z_um).abs();
-        let span_r = (right.z_um - mid.z_um).abs();
+        } else {
+            let max_outer = (3.0 * max_shoulder).max(4.0 * stride);
+            let mut li = best_i - 1;
+            let mut best_dl = adj_dl;
+            if best_dl < 1.9 {
+                for i in (0..(best_i - 1)).rev() {
+                    let cand = self.nodes[i];
+                    if (mid.z_um - cand.z_um).abs() > max_outer {
+                        break;
+                    }
+                    let d = drop_snr(cand);
+                    if d > best_dl {
+                        best_dl = d;
+                        li = i;
+                    }
+                    if d >= 1.9 {
+                        break;
+                    }
+                }
+            }
+            let mut ri = best_i + 1;
+            let mut best_dr = adj_dr;
+            if best_dr < 1.9 {
+                for (i, &cand) in self
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .take(self.len)
+                    .skip(best_i + 2)
+                {
+                    if (cand.z_um - mid.z_um).abs() > max_outer {
+                        break;
+                    }
+                    let d = drop_snr(cand);
+                    if d > best_dr {
+                        best_dr = d;
+                        ri = i;
+                    }
+                    if d >= 1.9 {
+                        break;
+                    }
+                }
+            }
+            // Require strict bilateral prominence (>= 1.9 sigma on BOTH sides) when widening past
+            // the immediate neighbors so a minor 1.1-sigma noise dip on a long rising slope paired
+            // with a distant low tail never triggers a premature lock.
+            if best_dl < 1.9 || best_dr < 1.9 {
+                return Err(None);
+            }
+            let l_nd = self.nodes[li];
+            let r_nd = self.nodes[ri];
+            // Fit on the closest crest triplet when at least one adjacent arm gives strong
+            // curvature SNR (exact midpoint on symmetric straddles); else use confirmed shoulders.
+            if adj_dl.max(adj_dr) >= 1.9 {
+                (l_nd, r_nd, adj_left, adj_right)
+            } else {
+                (l_nd, r_nd, l_nd, r_nd)
+            }
+        };
+
+        // Refine only when an *adjacent* unsampled gap exceeds `max_shoulder` so we never
+        // re-probe an already-sampled intermediate crest node.
+        let span_l = (mid.z_um - adj_left.z_um).abs();
+        let span_r = (adj_right.z_um - mid.z_um).abs();
         if span_l > max_shoulder && span_l >= span_r {
             return Err(Some(clamp_ordered(
                 mid.z_um - stride.min(0.5 * span_l),
@@ -579,20 +804,21 @@ impl CdafServoTracker {
             )));
         }
         let floor = mid.sd_hi.max(1e-6);
+        let z_pk_raw = lorentz_peak_um(
+            fit_left.z_um,
+            fit_left.sig_hi + floor,
+            mid.z_um,
+            mid.sig_hi + floor,
+            fit_right.z_um,
+            fit_right.sig_hi + floor,
+            0.0,
+        );
         let z_pk = clamp_ordered(
-            lorentz_peak_um(
-                left.z_um,
-                left.sig_hi + floor,
-                mid.z_um,
-                mid.sig_hi + floor,
-                right.z_um,
-                right.sig_hi + floor,
-                0.0,
-            ),
+            clamp_ordered(z_pk_raw, left.z_um, right.z_um),
             bounds.0,
             bounds.1,
         );
-        let half_span = 0.5 * (right.z_um - left.z_um).abs();
+        let half_span = 0.5 * (fit_right.z_um - fit_left.z_um).abs();
         let stat_prom = ((mid.sig_hi - left.sig_hi) / mid.sd_hi.hypot(left.sd_hi).max(1e-6))
             .min((mid.sig_hi - right.sig_hi) / mid.sd_hi.hypot(right.sd_hi).max(1e-6))
             .clamp(1.5, 30.0);
@@ -858,9 +1084,17 @@ pub struct ContinuousAfServo {
     post_coast_guard: u8,
     /// Last emitted servo move direction (for exact wobble/reversal accounting & hysteresis).
     last_move_sign: i8,
+    /// Consecutive `TrackingMotion` frames requesting a reversal across a backlash deadzone.
+    rev_streak: u8,
+    /// Timestamp (`ms`) of the most recent servo direction reversal (breaks backlash limit cycles).
+    last_rev_t_ms: Option<f64>,
+    /// Final target pulse of an in-flight canonical `MoveVia` pullback-and-seat move.
+    pending_via_target: Option<i32>,
     /// Phase-blind contrast-bracket / 2-frame DfD / multi-peak-probe state (zero heap; idle when
     /// `optical` is `Some` or no `AfcContrastObs` is supplied).
     cdaf: CdafServoTracker,
+    /// Fixed-size rolling `2.0 s` actuator winding thermal-duty governor (zero heap).
+    thermal: ThermalDutyRing,
     stats: ContinuousAfStats,
 }
 
@@ -898,7 +1132,11 @@ impl ContinuousAfServo {
             was_moving_pre_coast: false,
             post_coast_guard: 0,
             last_move_sign: 0,
+            rev_streak: 0,
+            last_rev_t_ms: None,
+            pending_via_target: None,
             cdaf: CdafServoTracker::new(),
+            thermal: ThermalDutyRing::new(),
             stats: ContinuousAfStats::default(),
         }
     }
@@ -1074,12 +1312,52 @@ impl ContinuousAfServo {
         let bounds = self.extension_bounds(inp.macro_mode);
         let lag_ms = self.resolve_shutter_lag_ms(inp.shutter_release_lag_ms);
 
-        let dt_ms = match self.last_t_ms {
-            Some(prev) if inp.timestamp_ms >= prev => (inp.timestamp_ms - prev).min(1_000.0),
+        let (raw_dt_ms, dt_ms) = match self.last_t_ms {
+            Some(prev) if inp.timestamp_ms >= prev => {
+                let raw = inp.timestamp_ms - prev;
+                (raw, raw.min(1_000.0))
+            }
             Some(_) => return self.hold_output(cur_lens_z, lag_ms, false, false),
-            None => 0.0,
+            None => (0.0, 0.0),
         };
         self.last_t_ms = Some(inp.timestamp_ms);
+        let max_pps_now = KpActuatorPose::max_slew_sps(&act, self.cfg.ambient_temp_c);
+        let rev_ms_now = if act.requires_anti_backlash() {
+            act.ramp_ms() * 0.5
+        } else {
+            0.0
+        };
+        let had_prev_obs = self.thermal.has_prev;
+        let prev_obs_pulse = self.thermal.prev_pulse;
+        let prev_obs_dir = self.thermal.prev_dir;
+        let moved_since_prev = had_prev_obs
+            && (inp.commanded_pulse != prev_obs_pulse || inp.motor_dir != prev_obs_dir);
+        let flank_flipped =
+            had_prev_obs && act.requires_anti_backlash() && inp.motor_dir != prev_obs_dir;
+        if let Some(vt) = self.pending_via_target {
+            if (inp.commanded_pulse == vt && inp.motor_dir == MotorDir::Near) || !moved_since_prev {
+                self.pending_via_target = None;
+            }
+        }
+        self.thermal.observe_frame(
+            raw_dt_ms,
+            inp.commanded_pulse,
+            inp.motor_dir,
+            max_pps_now,
+            rev_ms_now,
+        );
+        // Crossing a backlash deadzone shifts nominal-vs-actual optical pose by per-unit backlash
+        // drift; absorb that step into position variance instead of spawning a spurious velocity.
+        if flank_flipped && self.state != AfcState::Uninitialized {
+            let lash_sd =
+                0.26 * f64::from(act.nominal_backlash_steps_i32().max(0)) * self.pose.um_per_step;
+            let max_pzz = (2.0 * (bounds.1 - bounds.0).clamp(500.0, 1e7)).powi(2);
+            self.p_zz = (self.p_zz + lash_sd * lash_sd).min(max_pzz);
+            self.p_zv *= 0.20;
+            self.innov_streak = 0;
+            self.innov_sign = 0;
+            self.rev_streak = 0;
+        }
 
         // 1. Gyro whip-pan check: flush stale velocity, hold lens stationary (zero motor energy).
         let omega = self.sanitized_omega(inp.gyro_rad_s);
@@ -1093,6 +1371,8 @@ impl ContinuousAfServo {
             self.coasted_ms = 0.0;
             self.break_streak = 0;
             self.innov_streak = 0;
+            self.rev_streak = 0;
+            self.pending_via_target = None;
             self.cdaf.clear();
             return self.hold_output(cur_lens_z, lag_ms, false, false);
         }
@@ -1152,7 +1432,6 @@ impl ContinuousAfServo {
         }
         let switched_track = (self.state != AfcState::Uninitialized
             || self.cdaf.mode != CdafServoMode::Idle)
-            && self.active_track_id != 0
             && inp.track_id != 0
             && inp.track_id != self.active_track_id
             && matches!(
@@ -1165,6 +1444,9 @@ impl ContinuousAfServo {
 
         if switched_track {
             self.cdaf.clear();
+            self.pending_via_target = None;
+            self.rev_streak = 0;
+            self.last_rev_t_ms = None;
             if let Some(o) = clean_opt {
                 self.init_from_obs(o, inp.timestamp_ms, inp.track_id, cur_lens_z, r_crit, r_std);
                 return self.plan_servo_command(
@@ -1283,6 +1565,22 @@ impl ContinuousAfServo {
         }
 
         // 7. Kalman time-update (with physical close-range acceleration + adaptive maneuver boost).
+        //    While a canonical `MoveVia` pullback is still executing its `Far` leg (or finishing its
+        //    `Near` seat), hold off on re-issuing moves and avoid assimilating transient `Far`-leg
+        //    backlash-drift offsets unless the target moved far away.
+        let via_in_flight = self.pending_via_target.is_some();
+        if via_in_flight && inp.motor_dir == MotorDir::Far && !was_coasting && !was_expired {
+            let big_jump = clean_opt.is_some_and(|o| {
+                let lash_um =
+                    f64::from(act.nominal_backlash_steps_i32().max(0)) * self.pose.um_per_step;
+                (o.z_meas_um - self.hold_anchor_z_um).abs() > (2.5 * r_std).max(0.6 * lash_um)
+            });
+            if !big_jump {
+                self.break_streak = 0;
+                return self.hold_output(cur_lens_z, lag_ms, false, false);
+            }
+            self.pending_via_target = None;
+        }
         if dt_ms > 0.0 {
             self.kalman_predict(dt_ms * 1e-3, r_crit, r_std, bounds);
         }
@@ -1351,6 +1649,12 @@ impl ContinuousAfServo {
         }
 
         // 8. Stationary <-> TrackingMotion state transition & backlash-safe command emission.
+        if self.pending_via_target.is_some()
+            && (self.z_um - self.hold_anchor_z_um).abs() <= 2.0 * r_std
+        {
+            self.break_streak = 0;
+            return self.hold_output(cur_lens_z, lag_ms, rejected_residual, relocked);
+        }
         self.update_motion_regime(cur_lens_z, r_crit, r_std, lag_ms);
         self.plan_servo_command(
             cur_lens_z,
@@ -1545,6 +1849,23 @@ impl ContinuousAfServo {
         // 4a. Check whether a strict 3-point (or optical-stop monotone) peak is now verified.
         match self.cdaf.evaluate_peak(r_crit, ups, bounds) {
             Ok((z_pk, sig_pk, pk_sig, pk_eff)) => {
+                let seat = z_pk < cur_z;
+                let act = *self.profile.actuator();
+                let (_, full_tgt) = self.pose.plan_move_to_z(&act, z_pk, seat, 0.0);
+                let (clean_via, planned_tgt, _, est_ms) = self.plan_thermal_move(z_pk, seat);
+                if (planned_tgt != self.pose.last_cmd_pulse || clean_via.is_some())
+                    && self.thermal.would_exceed(est_ms)
+                {
+                    return self.hold_output(cur_z, lag_ms, false, relocked);
+                }
+                if planned_tgt != full_tgt {
+                    // Stay in `Acquiring` when a very long cold-derated return slew is chunked
+                    // so `LockedHold` only latches once the final leg reaches `z_pk`.
+                    self.state = AfcState::Acquiring;
+                    self.z_um = z_pk;
+                    self.has_optical_lock = false;
+                    return self.emit_move_output(z_pk, seat, lag_ms, false, relocked);
+                }
                 let prev_lock_z = self.cdaf.lock_z_um;
                 let was_reprobe = self.cdaf.reprobing;
                 if was_reprobe && (z_pk - prev_lock_z).abs() > 0.5 * r_crit {
@@ -1577,7 +1898,6 @@ impl ContinuousAfServo {
                 self.break_sign = 0;
                 self.state = AfcState::StationaryHold;
 
-                let seat = z_pk < cur_z;
                 let out = self.emit_move_output(z_pk, seat, lag_ms, false, relocked);
                 self.hold_anchor_z_um = self.pose.opt_z_um(0.0);
                 return out;
@@ -1585,6 +1905,9 @@ impl ContinuousAfServo {
             Err(Some(z_refine))
                 if (z_refine - cur_z).abs() >= 0.85 * ups && self.cdaf.acq_probes < 28 =>
             {
+                if !self.thermal_allows_move(z_refine, false) {
+                    return self.hold_output(cur_z, lag_ms, false, relocked);
+                }
                 self.cdaf.acq_probes = self.cdaf.acq_probes.saturating_add(1);
                 self.state = AfcState::Acquiring;
                 self.z_um = z_refine;
@@ -1655,8 +1978,7 @@ impl ContinuousAfServo {
         //     closing a clean 3-point bracket around the highest-contrast pose (bounded to `<= 28`
         //     probes so pathological/non-unimodal contrast fields always halt cleanly).
         self.cdaf.flat_probes = 0;
-        self.cdaf.acq_probes = self.cdaf.acq_probes.saturating_add(1);
-        let next_z = if self.cdaf.acq_probes > 28 {
+        let next_z = if self.cdaf.acq_probes >= 28 {
             cur_z
         } else {
             self.next_cdaf_acq_target(nd, prev_opt, aperture_f, stride, ups, bounds)
@@ -1675,6 +1997,10 @@ impl ContinuousAfServo {
             self.state = AfcState::Uninitialized;
             return self.hold_output(cur_z, lag_ms, false, relocked);
         }
+        if !self.thermal_allows_move(next_z, false) {
+            return self.hold_output(cur_z, lag_ms, false, relocked);
+        }
+        self.cdaf.acq_probes = self.cdaf.acq_probes.saturating_add(1);
         self.state = AfcState::Acquiring;
         self.z_um = next_z;
         self.has_optical_lock = false;
@@ -1771,22 +2097,45 @@ impl ContinuousAfServo {
                 cur_z
             };
         }
-        let left = self.cdaf.nodes[best_i - 1];
-        let right = self.cdaf.nodes[best_i + 1];
-        let (dl, dr) = if hi_active {
-            (best.sig_hi - left.sig_hi, best.sig_hi - right.sig_hi)
-        } else {
-            (best.sig_lo - left.sig_lo, best.sig_lo - right.sig_lo)
+        let band_val = |nd: MaskedCdafNode| if hi_active { nd.sig_hi } else { nd.sig_lo };
+        let band_sd = |nd: MaskedCdafNode| {
+            if hi_active {
+                nd.eff_sd_hi()
+            } else {
+                nd.eff_sd_lo()
+            }
         };
+        let best_v = band_val(best);
+        let best_sd = band_sd(best);
+        let mut dl_snr = 0.0_f64;
+        for &nd in &self.cdaf.nodes[..best_i] {
+            dl_snr = dl_snr.max((best_v - band_val(nd)) / best_sd.hypot(band_sd(nd)));
+        }
+        let mut dr_snr = 0.0_f64;
+        for &nd in &self.cdaf.nodes[(best_i + 1)..len] {
+            dr_snr = dr_snr.max((best_v - band_val(nd)) / best_sd.hypot(band_sd(nd)));
+        }
+        // Compare adjacent shoulders so a single noisy mid-slew low-band sample never flips
+        // direction back and forth across the entire explored span; once a sharp high-band side
+        // has already dropped decisively, switch to the unconfirmed side instead of marching
+        // blindly into the empty tail.
+        let dl = best_v - band_val(self.cdaf.nodes[best_i - 1]);
+        let dr = best_v - band_val(self.cdaf.nodes[best_i + 1]);
         let step = if hi_active { stride } else { 1.8 * stride };
-        // Probe further past the shallower/unconfirmed shoulder so a noisy sample on a long rising
-        // slope never halts before reaching the true contrast peak (still strictly bounded by
-        // `acq_probes`).
-        if dr <= dl && self.cdaf.nodes[len - 1].z_um + 0.85 * ups < bounds.1 {
+        let hi_crest = hi_active && (best.sig_lo <= 0.0 || best.sig_hi >= 0.35 * best.sig_lo);
+        let can_right = self.cdaf.nodes[len - 1].z_um + 0.85 * ups < bounds.1
+            && !(hi_crest
+                && dr_snr >= 2.5
+                && (self.cdaf.nodes[len - 1].z_um - best.z_um) >= 2.0 * stride);
+        let can_left = self.cdaf.nodes[0].z_um - 0.85 * ups > bounds.0
+            && !(hi_crest
+                && dl_snr >= 2.5
+                && (best.z_um - self.cdaf.nodes[0].z_um) >= 2.0 * stride);
+        if dr <= dl && can_right {
             clamp_ordered(self.cdaf.nodes[len - 1].z_um + step, bounds.0, bounds.1)
-        } else if self.cdaf.nodes[0].z_um - 0.85 * ups > bounds.0 {
+        } else if can_left {
             clamp_ordered(self.cdaf.nodes[0].z_um - step, bounds.0, bounds.1)
-        } else if self.cdaf.nodes[len - 1].z_um + 0.85 * ups < bounds.1 {
+        } else if can_right {
             clamp_ordered(self.cdaf.nodes[len - 1].z_um + step, bounds.0, bounds.1)
         } else {
             cur_z
@@ -2236,13 +2585,50 @@ impl ContinuousAfServo {
                 // so monotonic walker tracking stays 100% unidirectional and backlash-free.
                 let opposes_vel =
                     (self.vz_um_s > 0.0 && dz < 0.0) || (self.vz_um_s < 0.0 && dz > 0.0);
-                let eff_db = if opposes_vel {
+                let has_lash = self.profile.actuator().requires_anti_backlash();
+                let opposes_last = has_lash
+                    && ((self.last_move_sign > 0 && dz < 0.0)
+                        || (self.last_move_sign < 0 && dz > 0.0));
+                let recent_rev = has_lash
+                    && matches!((self.last_t_ms, self.last_rev_t_ms), (Some(t), Some(tr)) if t >= tr && (t - tr) < 500.0);
+                let eff_db = if opposes_last && recent_rev {
+                    (1.6 * r_crit).max(0.85 * r_std)
+                } else if opposes_vel || opposes_last {
                     (2.4 * base_db).max(1.4 * r_crit)
                 } else {
                     base_db
                 };
                 if dz.abs() < eff_db {
+                    self.rev_streak = 0;
                     return self.hold_output(cur_lens_z, lag_ms, rejected_occluder, relocked);
+                }
+                if opposes_last {
+                    self.rev_streak = self.rev_streak.saturating_add(1);
+                    let req_rev = if recent_rev { 3 } else { 2 };
+                    if self.rev_streak < req_rev {
+                        return self.hold_output(cur_lens_z, lag_ms, rejected_occluder, relocked);
+                    }
+                    self.rev_streak = 0;
+                    // Break a rapid `Near <-> Far` backlash-drift limit cycle by seating once onto
+                    // the canonical zero-drift `Near` flank and resetting to `StationaryHold`.
+                    if recent_rev && dz < 0.0 {
+                        let seat_tgt = clamp_ordered(self.z_um, bounds.0, bounds.1);
+                        self.vz_um_s = 0.0;
+                        self.p_zv = 0.0;
+                        self.state = AfcState::StationaryHold;
+                        self.break_streak = 0;
+                        let out = self.emit_move_output(
+                            seat_tgt,
+                            true,
+                            lag_ms,
+                            rejected_occluder,
+                            relocked,
+                        );
+                        self.hold_anchor_z_um = self.pose.opt_z_um(0.0);
+                        return out;
+                    }
+                } else {
+                    self.rev_streak = 0;
                 }
                 // During active monotonic receding tracking (`dz < 0`), use smooth one-way Far
                 // continuation (no repeated pullback pumping every frame).
@@ -2293,6 +2679,83 @@ impl ContinuousAfServo {
         }
     }
 
+    fn estimate_drive_ms(
+        act: &crate::profile::ActuatorSpec,
+        prev_cmd: i32,
+        prev_dir: MotorDir,
+        via: Option<i32>,
+        tgt: i32,
+        max_pps: u16,
+    ) -> f64 {
+        let rate_per_ms = f64::from(max_pps.max(1)) * 1e-3;
+        let rev_ms = if act.requires_anti_backlash() && act.ramp_ms().is_finite() {
+            (act.ramp_ms() * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+        let mut cur = prev_cmd;
+        let mut dir = prev_dir;
+        let mut total = 0.0_f64;
+        for stop in [via, Some(tgt)].into_iter().flatten() {
+            if stop == cur {
+                continue;
+            }
+            let next_dir = if stop > cur {
+                MotorDir::Near
+            } else {
+                MotorDir::Far
+            };
+            if next_dir != dir {
+                total += rev_ms;
+            }
+            total += f64::from(stop.abs_diff(cur)) / rate_per_ms;
+            cur = stop;
+            dir = next_dir;
+        }
+        total
+    }
+
+    fn plan_thermal_move(&self, target_z_um: f64, seat_near: bool) -> (Option<i32>, i32, u16, f64) {
+        let act = *self.profile.actuator();
+        let max_pps = KpActuatorPose::max_slew_sps(&act, self.cfg.ambient_temp_c);
+        let prev_cmd = self.pose.last_cmd_pulse;
+        let (via, mut tgt) = self.pose.plan_move_to_z(&act, target_z_um, seat_near, 0.0);
+        let mut clean_via = via.filter(|&v| v != prev_cmd && v != tgt);
+        if tgt == prev_cmd && clean_via.is_none() {
+            return (None, tgt, max_pps, 0.0);
+        }
+        let mut est_ms =
+            Self::estimate_drive_ms(&act, prev_cmd, self.pose.last_dir, clean_via, tgt, max_pps);
+        if est_ms > MAX_SINGLE_SLEW_MS {
+            // Chunk extreme multi-second slews (e.g. cold-derated `-5 °C` full-stroke tele hops)
+            // toward the first leg so the governor can re-check winding duty before continuing.
+            let first = clean_via.unwrap_or(tgt);
+            let max_steps = ((MAX_SINGLE_SLEW_MS * f64::from(max_pps.max(1)) * 1e-3) as i64)
+                .clamp(1, i64::from(i32::MAX)) as u32;
+            let diff = first.abs_diff(prev_cmd);
+            let step = diff.min(max_steps) as i32;
+            let next = if first >= prev_cmd {
+                prev_cmd.saturating_add(step)
+            } else {
+                prev_cmd.saturating_sub(step)
+            };
+            tgt = KpActuatorPose::clamp_pos(&act, next);
+            clean_via = None;
+            est_ms =
+                Self::estimate_drive_ms(&act, prev_cmd, self.pose.last_dir, None, tgt, max_pps);
+        }
+        (clean_via, tgt, max_pps, est_ms)
+    }
+
+    fn thermal_allows_move(&self, target_z_um: f64, seat_near: bool) -> bool {
+        let prev_cmd = self.pose.last_cmd_pulse;
+        let (clean_via, tgt, _, est_ms) = self.plan_thermal_move(target_z_um, seat_near);
+        if tgt == prev_cmd && clean_via.is_none() {
+            return true;
+        }
+        !self.thermal.would_exceed(est_ms)
+    }
+
     fn emit_move_output(
         &mut self,
         target_z_um: f64,
@@ -2302,15 +2765,22 @@ impl ContinuousAfServo {
         relocked: bool,
     ) -> AfcStepOutput {
         let act = *self.profile.actuator();
-        let max_pps = KpActuatorPose::max_slew_sps(&act, self.cfg.ambient_temp_c);
         let prev_cmd = self.pose.last_cmd_pulse;
-        let (via, tgt) = self.pose.plan_move_to_z(&act, target_z_um, seat_near, 0.0);
-        if tgt == prev_cmd && via.is_none_or(|v| v == prev_cmd || v == tgt) {
+        let (clean_via, tgt, max_pps, est_drive_ms) =
+            self.plan_thermal_move(target_z_um, seat_near);
+        if tgt == prev_cmd && clean_via.is_none() {
             return self.hold_output(self.pose.opt_z_um(0.0), lag_ms, rejected_occluder, relocked);
         }
-        let (active_ms, energy_mj) = self.pose.move_time_and_energy_mj(&act, via, tgt, max_pps);
+        if self.thermal.would_exceed(est_drive_ms) {
+            return self.hold_output(self.pose.opt_z_um(0.0), lag_ms, rejected_occluder, relocked);
+        }
+        let (active_ms, energy_mj) = self
+            .pose
+            .move_time_and_energy_mj(&act, clean_via, tgt, max_pps);
         let prev_opt = self.pose.opt_nom_pulse;
-        self.pose.commit_move(&act, via, tgt);
+        self.pose.commit_move(&act, clean_via, tgt);
+        self.thermal.record_scheduled(est_drive_ms);
+        self.pending_via_target = clean_via.map(|_| tgt);
         let new_opt = self.pose.opt_nom_pulse;
         let move_sign = if new_opt > prev_opt {
             1
@@ -2321,6 +2791,7 @@ impl ContinuousAfServo {
         };
         if move_sign != 0 && self.last_move_sign != 0 && move_sign != self.last_move_sign {
             self.stats.direction_reversals = self.stats.direction_reversals.saturating_add(1);
+            self.last_rev_t_ms = self.last_t_ms;
         }
         if move_sign != 0 {
             self.last_move_sign = move_sign;
@@ -2329,7 +2800,7 @@ impl ContinuousAfServo {
         self.stats.motor_active_ms += active_ms;
         self.stats.motor_energy_mj += energy_mj;
 
-        let command = match via.filter(|&v| v != prev_cmd && v != tgt) {
+        let command = match clean_via {
             Some(via_pulse) => AfCommand::MoveVia {
                 via_pulse,
                 target_pulse: tgt,
