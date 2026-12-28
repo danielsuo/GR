@@ -3965,7 +3965,47 @@ function describeWhy(t, sOff) {
   const trackState = Math.round(t[sOff + 49]);
 
   const frameState = Math.round(t[sOff + 121] || 0);
-  if (trackState === TRACK_STATE_COASTING && (state.modeIdx === 3 || state.modeIdx === 1)) {
+  const isCont = state.modeIdx === 3 || state.modeIdx === 1;
+  const sidePreset = sOff === TELEM_GLOBAL ? state.presetA : state.presetB;
+  const stockId = currentCam()?.stockAf?.profileId || "";
+  const isRicohStock = sidePreset === 0 && stockId.startsWith("ricoh_gr");
+  const isFaceOrEye = targetCode === 1 || targetCode === 2 || targetCode === 3;
+  if (isRicohStock && isCont) {
+    const hasTap = t[42] > 0.5;
+    const inPhase = (t[sOff + 83] || 0) > 5;
+    const sweepHz = Math.round(currentCam()?.maxContrastHz || 200);
+    if (trackState === TRACK_STATE_COASTING) {
+      return `Holding last ${tkind.toLowerCase()} box at ${focus} for up to 15 missed frames (no speed prediction; target at ${targetM}).`;
+    }
+    if (targetCode === 0 && hasTap) {
+      return `Target box dropped (frozen 8×8 brightness patch drops on the 6th miss; face box drops after 15 missed frames). Holding search area at ${focus} while ${targetLayer} sits at ${targetM}.`;
+    }
+    if (targetCode === 6 && (code === 1 || code === 2)) {
+      const lagNote =
+        frameState === 4
+          ? ` — lagging behind the ${targetLayer} at ${targetM}`
+          : ` (target at ${targetM})`;
+      return code === 1
+        ? `Following a tapped spot with a frozen 8×8 brightness patch (±4 cells/frame, no color or speed prediction) while running a reactive contrast sweep at ${focus}${lagNote}.`
+        : `Locked at ${focus} via a frozen 8×8 brightness patch (±4 cells/frame, never updated; drops on the 6th miss) after a reactive contrast sweep${lagNote}.`;
+    }
+    if (code === 1 && isFaceOrEye) {
+      const sweepDesc = inPhase
+        ? `a reactive 24-step backoff and up to ${sweepHz} Hz contrast sweep`
+        : `a pure contrast sweep (outside the phase zone, up to ${sweepHz} Hz)`;
+      return `${tkind} box stays on the subject, while focus at ${focus} trails ${targetM} during ${sweepDesc} — Ricoh stock never locks on phase alone and adds no speed prediction.`;
+    }
+    if (code === 2 && isFaceOrEye) {
+      const timeStr =
+        idMs > 0 && settleMs > 0
+          ? ` (ID ${fmtMs(idMs)}, settled in ${fmtMs(settleMs)})`
+          : settleMs > 0
+            ? ` (settled in ${fmtMs(settleMs)})`
+            : "";
+      return `Locked sharply on ${tkind.toLowerCase()} at ${focus}${timeStr} after a contrast sweep. Holds steady with no speed prediction until the box shifts or contrast drops.`;
+    }
+  }
+  if (trackState === TRACK_STATE_COASTING && isCont) {
     if (frameState === 5) {
       return `Coasting at ${focus} after drifting onto a competing foreground subject (target at ${targetM}).`;
     }

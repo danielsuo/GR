@@ -4950,3 +4950,210 @@ fn stock_vs_cooperative_all_11_cameras_x_12_scenes_and_custom_overrides() {
         );
     }
 }
+
+#[test]
+fn lens_plant_fractional_step_carry_preserves_400hz_scan_speed() {
+    let (prof, _) = resolve_camera_profile(0, &HardwareOverrides::default());
+    let mut plant = crate::plant::LensPlant::new(&prof, 0.0, 1);
+    let start = plant.commanded_pulse;
+    let sub_dt = (1_000.0 / 60.0) / 7.0; // 2.381 ms -> 800 pps = 1.905 pls/sub-tick
+    for _ in 0..70 {
+        let cur = plant.commanded_pulse;
+        plant.command_move(&prof, None, cur + 2, 800);
+        plant.advance(&prof, sub_dt);
+    }
+    let moved = plant.commanded_pulse - start;
+    // Exact 800 pps * (70 * 2.381 ms = 166.67 ms) = 133.3 steps (was truncated to 70 = 420 pps).
+    assert!(
+        (132..=134).contains(&moved),
+        "expected ~133 steps at 800 pps over 10 frames, got {moved}"
+    );
+    assert_eq!(plant.slew_violations, 0);
+
+    // Reversing direction clears the fractional remainder so the first reverse step stays 1.
+    let peak = plant.commanded_pulse;
+    plant.command_move(&prof, None, peak - 2, 800);
+    plant.advance(&prof, sub_dt);
+    assert_eq!(peak - plant.commanded_pulse, 1);
+}
+
+#[test]
+fn ricoh_erratic_sprint_and_stop_tracking_depth_and_transitions() {
+    let q7 = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../af/vision/weights/person_head_nano_v1.q7"
+    ))
+    .expect("read person_head_nano_v1.q7");
+    let dt = 1_000.0 / 60.0;
+    let frames = 330usize; // Full 5 s sprint/stop/retreat/second-sprint loop + wrap.
+
+    let make_lab = |cam: usize| {
+        let mut lab = DualAfLab::new();
+        assert!(lab.weights.load_person_head_q7(&q7));
+        lab.set_camera(cam);
+        lab.set_preset(0, AfPreset::CameraStock);
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.set_scene(SceneKind::ErraticSprintAndStop);
+        lab.set_shooting_mode(ShootingMode::Tracking);
+        lab
+    };
+
+    for (cam, name, min_a_sharp, min_b_sharp) in [
+        (0usize, "ricoh_gr4", 60.0_f32, 97.0_f32),
+        (1usize, "ricoh_gr3", 48.0_f32, 97.0_f32),
+        (2usize, "ricoh_gr3x", 48.0_f32, 93.0_f32),
+    ] {
+        for tap_kind in ["auto", "face", "torso"] {
+            let mut lab = make_lab(cam);
+            let mut a_min_foc = f32::INFINITY;
+            let mut a_max_foc = 0.0_f32;
+            let mut a_stop_err_min = f32::INFINITY;
+            let mut b_stop_err_max = 0.0_f32;
+            for f in 0..frames {
+                if f == 5 && tap_kind != "auto" {
+                    let sf = lab.last_scene;
+                    let bx = if tap_kind == "face" {
+                        sf.face_box
+                    } else {
+                        sf.torso_box
+                    };
+                    lab.tap_focus(0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3]));
+                }
+                lab.tick(dt);
+                let t = lab.telemetry();
+                let true_d = t[8];
+                let afoc = t[64];
+                let bfoc = t[192];
+                for (lbl, v) in [
+                    ("true_d", true_d),
+                    ("afoc", afoc),
+                    ("bfoc", bfoc),
+                    ("ablur", t[64 + 6]),
+                    ("bblur", t[192 + 6]),
+                    ("a_held", t[64 + 111]),
+                    ("a_sharp", t[64 + 112]),
+                    ("b_held", t[192 + 111]),
+                    ("b_sharp", t[192 + 112]),
+                ] {
+                    assert!(v.is_finite(), "{name}/{tap_kind} f={f} {lbl} non-finite");
+                }
+                if f >= 5 {
+                    a_min_foc = a_min_foc.min(afoc);
+                    a_max_foc = a_max_foc.max(afoc);
+                }
+                // Abrupt close-up stop at ~0.95 m (f = 120..135).
+                if (120..=135).contains(&f) {
+                    a_stop_err_min = a_stop_err_min.min((afoc - true_d).abs());
+                    b_stop_err_max = b_stop_err_max.max((bfoc - true_d).abs());
+                }
+            }
+            let t = lab.telemetry();
+            assert_eq!(
+                lab.sys_a.total_safety_violations(),
+                0,
+                "{name}/{tap_kind} A violations"
+            );
+            assert_eq!(
+                lab.sys_b.total_safety_violations(),
+                0,
+                "{name}/{tap_kind} B violations"
+            );
+
+            // System B must track sharply across auto, face-tap, AND torso-tap with 0 swaps.
+            let (b_held, b_sharp, b_swaps) = (t[192 + 111], t[192 + 112], t[192 + 114] as i32);
+            assert!(
+                b_held >= 95.0,
+                "{name}/{tap_kind} B held={b_held:.1}% < 95%"
+            );
+            assert!(
+                b_sharp >= min_b_sharp,
+                "{name}/{tap_kind} B sharp={b_sharp:.1}% < {min_b_sharp:.1}%"
+            );
+            assert_eq!(b_swaps, 0, "{name}/{tap_kind} B swaps={b_swaps}");
+            assert!(
+                b_stop_err_max < 0.12,
+                "{name}/{tap_kind} B abrupt-stop err={b_stop_err_max:.3} m"
+            );
+
+            let (a_held, a_sharp) = (t[64 + 111], t[64 + 112]);
+            if tap_kind != "torso" {
+                assert!(
+                    a_held >= 95.0,
+                    "{name}/{tap_kind} A held={a_held:.1}% < 95%"
+                );
+                assert!(
+                    a_sharp >= min_a_sharp,
+                    "{name}/{tap_kind} A sharp={a_sharp:.1}% < {min_a_sharp:.1}%"
+                );
+                assert!(
+                    a_min_foc > 0.50 && a_min_foc < 1.25 && a_max_foc > 3.0,
+                    "{name}/{tap_kind} A focus range [{a_min_foc:.2}, {a_max_foc:.2}] m"
+                );
+                assert!(
+                    a_stop_err_min < 0.35,
+                    "{name}/{tap_kind} A failed to settle at 0.95 m stop (min err={a_stop_err_min:.2} m)"
+                );
+            } else {
+                // Non-face torso tap runs Ricoh's frozen 8x8 SSD tracker strictly at 60 Hz cadence.
+                let aud = lab.sys_a.stock_obs_audit().expect("stock audit");
+                assert!(
+                    aud.luma_grids_fed > 0 && aud.luma_grids_fed <= (frames - 4) as u32,
+                    "{name}/torso luma_grids_fed={} must stay at 60 Hz (<= {})",
+                    aud.luma_grids_fed,
+                    frames - 4
+                );
+            }
+        }
+    }
+
+    // Mode, camera, mid-sprint tap, background tap, and re-tap transitions stay coherent.
+    let mut lab = make_lab(0);
+    for cam in [0usize, 1, 2, 0] {
+        lab.set_camera(cam);
+        for _ in 0..15 {
+            lab.tick(dt);
+        }
+        assert_eq!(lab.sys_a.total_safety_violations(), 0);
+        assert_eq!(lab.sys_b.total_safety_violations(), 0);
+    }
+    lab.set_shooting_mode(ShootingMode::Continuous);
+    for _ in 0..15 {
+        lab.tick(dt);
+    }
+    lab.set_shooting_mode(ShootingMode::Tracking);
+    for _ in 0..60 {
+        lab.tick(dt);
+    }
+    // Tap runner mid-sprint, then background, then re-tap runner face and verify recovery.
+    let sf = lab.last_scene;
+    lab.tap_focus(
+        0.5 * (sf.face_box[0] + sf.face_box[2]),
+        0.5 * (sf.face_box[1] + sf.face_box[3]),
+    );
+    for _ in 0..20 {
+        lab.tick(dt);
+    }
+    lab.tap_focus(0.05, 0.05);
+    for _ in 0..15 {
+        lab.tick(dt);
+    }
+    let sf = lab.last_scene;
+    lab.tap_focus(
+        0.5 * (sf.face_box[0] + sf.face_box[2]),
+        0.5 * (sf.face_box[1] + sf.face_box[3]),
+    );
+    for _ in 0..25 {
+        lab.tick(dt);
+    }
+    let t = lab.telemetry();
+    assert!(t[64].is_finite() && t[192].is_finite());
+    assert!(t[64] > 0.50, "A stuck near macro after re-tap: {}", t[64]);
+    assert!(
+        (t[192] - t[8]).abs() < 0.25,
+        "B did not re-lock runner depth after re-tap: foc={} true={}",
+        t[192],
+        t[8]
+    );
+    assert_eq!(lab.sys_a.total_safety_violations(), 0);
+    assert_eq!(lab.sys_b.total_safety_violations(), 0);
+}

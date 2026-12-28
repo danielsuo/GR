@@ -365,6 +365,7 @@ pub struct StockReproRunner {
     fuji_afc_set: FujiAfcCustomSet,
     has_stepped: bool,
     awaiting_settle: bool,
+    vision_pending: bool,
     last_requested_hz: f32,
     last_detect_ms: f64,
     pending_tap: Option<[f32; 2]>,
@@ -403,6 +404,7 @@ impl StockReproRunner {
             fuji_afc_set,
             has_stepped: false,
             awaiting_settle: false,
+            vision_pending: true,
             last_requested_hz: 60.0,
             last_detect_ms: f64::NEG_INFINITY,
             pending_tap: None,
@@ -465,6 +467,7 @@ impl StockReproRunner {
         self.family = StockFamily::of(&self.af);
         self.has_stepped = false;
         self.awaiting_settle = false;
+        self.vision_pending = true;
         self.last_requested_hz = 60.0;
         self.last_detect_ms = f64::NEG_INFINITY;
         self.last_tracker_lost = false;
@@ -520,6 +523,7 @@ impl StockReproRunner {
         backend: &mut ClassicalMaskBackend<'_>,
     ) -> StockVisionPrep {
         let mut cpu_us = 0.0_f64;
+        self.vision_pending = true;
         let mut need_reconfig = vin.shooting_mode != self.mode;
         self.mode = vin.shooting_mode;
 
@@ -689,19 +693,24 @@ impl StockReproRunner {
         }
         let fed_dets = &fed_buf[..fed_n];
 
-        let luma_grid = self.luma_dims.map(|(width, height)| StockLumaGrid {
-            cells: &self.luma_grid[..usize::from(width) * usize::from(height)],
-            width,
-            height,
-        });
+        let tap_xy = self.pending_tap.take();
+        self.tap_filter_cid = None;
+        let vision_updated = core::mem::take(&mut self.vision_pending) || tap_xy.is_some();
+        let luma_grid = if vision_updated {
+            self.luma_dims.map(|(width, height)| StockLumaGrid {
+                cells: &self.luma_grid[..usize::from(width) * usize::from(height)],
+                width,
+                height,
+            })
+        } else {
+            None
+        };
         let area_fv_23 = self.has_area_fv_23.then_some(&self.area_fv_23);
         let readout_hz = if sin.frame_dt_ms.is_finite() && sin.frame_dt_ms > 0.05 {
             Some((1_000.0 / sin.frame_dt_ms).clamp(1.0, 1_000.0))
         } else {
             Some(60.0)
         };
-        let tap_xy = self.pending_tap.take();
-        self.tap_filter_cid = None;
 
         let fobs = StockFrameObs {
             timestamp_ms: sin.timestamp_ms,
@@ -734,6 +743,7 @@ impl StockReproRunner {
             // `commanded_pulse` (zero mid-exposure lag); passing `None` avoids shifting
             // Panasonic's 240 Hz fly-by 3-pt equiangular peak backward by half a stride.
             exposure_mid_delay_ms: None,
+            vision_updated,
         };
 
         let out = self.af.step_frame(&fobs);

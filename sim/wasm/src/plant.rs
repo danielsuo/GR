@@ -574,6 +574,9 @@ pub struct LensPlant {
     pending_via: Option<i32>,
     pending_target: i32,
     pending_sps: u16,
+    /// Fractional-step remainder carried across continuous same-direction, same-speed sub-ticks
+    /// so `floor(sps * dt)` never truncates scan velocity (e.g. `800 pps` at `2.38 ms` = `1.905`).
+    step_frac: f64,
     /// True physical optical-plane pulse after gear backlash deadband (plant-internal only).
     true_optical_pulse: f64,
     /// True mechanical backlash width in pulses (nominal + deterministic per-body tolerance).
@@ -645,6 +648,7 @@ impl LensPlant {
             pending_via: None,
             pending_target: start_p,
             pending_sps: act.max_velocity_sps.max(100),
+            step_frac: 0.0,
             true_optical_pulse: f64::from(start_p),
             actual_backlash_steps: actual_lash,
             motor_dir: MotorDir::Near,
@@ -793,7 +797,19 @@ impl LensPlant {
         if req_sps > self.max_sps {
             self.slew_violations += 1;
         }
-        self.pending_via = clamped_via.filter(|&v| v != self.commanded_pulse);
+        let next_via = clamped_via.filter(|&v| v != self.commanded_pulse);
+        let first_goal = next_via.unwrap_or(clamped_target);
+        let first_diff = first_goal - self.commanded_pulse;
+        let same_dir = first_diff != 0
+            && (if first_diff > 0 {
+                MotorDir::Near
+            } else {
+                MotorDir::Far
+            }) == self.motor_dir;
+        if sps != self.pending_sps || !same_dir {
+            self.step_frac = 0.0;
+        }
+        self.pending_via = next_via;
         self.pending_target = clamped_target;
         self.pending_sps = sps;
     }
@@ -802,9 +818,21 @@ impl LensPlant {
     pub fn advance(&mut self, profile: &CameraProfile, dt_ms: f64) {
         let dt = dt_ms.clamp(0.5, 250.0);
         self.elapsed_ms += dt;
+        if !self.is_slewing() {
+            self.step_frac = 0.0;
+            self.last_step_drive_ms = 0.0;
+            return;
+        }
         let act = profile.actuator();
         let sps = self.pending_sps.clamp(1, self.max_sps);
-        let mut budget_steps = ((f64::from(sps) * (dt * 1e-3)).floor() as i32).max(1);
+        let raw_budget = f64::from(sps) * (dt * 1e-3) + self.step_frac;
+        let (mut budget_steps, next_frac) = if raw_budget >= 1.0 {
+            let whole = raw_budget.floor() as i32;
+            (whole, (raw_budget - f64::from(whole)).clamp(0.0, 1.0))
+        } else {
+            (1, 0.0)
+        };
+        let init_budget = budget_steps;
         let mut moved_steps = 0i32;
 
         // Leg 1: optional anti-backlash pullback (`via_pulse`).
@@ -823,6 +851,11 @@ impl LensPlant {
         {
             moved_steps += self.execute_sub_leg(act, self.pending_target, sps, budget_steps);
         }
+        self.step_frac = if moved_steps == init_budget {
+            next_frac
+        } else {
+            0.0
+        };
         self.last_step_drive_ms = if moved_steps > 0 {
             ((f64::from(moved_steps) / f64::from(sps)) * 1_000.0).clamp(0.1, dt)
         } else {

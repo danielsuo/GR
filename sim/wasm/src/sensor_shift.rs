@@ -686,7 +686,12 @@ impl SensorShiftStage {
             // recenter smoothly while keeping `z_lens + z_sensor == desired_total_z_um`.
             if allow_recenter_offload && residual_um.abs() > VERNIER_RECENTER_THRESHOLD_UM {
                 self.recenter_count += 1;
-                self.move_axial_clamped(0.0, frame_dt_ms);
+                // Hold the in-stroke residual on this frame and queue recentering to 0 µm for
+                // `advance_pending_axial`, which runs alongside `LensPlant::advance` at the start
+                // of the next tick so `z_lens + z_sensor` stays at `desired_total_z_um` without a
+                // 1-frame defocus drop before the lens steps.
+                self.move_axial_clamped(residual_um, frame_dt_ms);
+                self.axial_goal_um = 0.0;
                 return (true, desired_total_z_um);
             }
             self.move_axial_clamped(residual_um, frame_dt_ms);

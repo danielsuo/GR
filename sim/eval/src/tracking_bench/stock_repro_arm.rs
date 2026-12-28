@@ -531,6 +531,8 @@ pub struct StockReproTrackingController {
     // Causal vision & tracking buffers (zero ground truth, zero obstacle mask).
     person_arena: Box<PersonHeadArena>,
     last_detect_ms: f64,
+    last_vision_ms: f64,
+    vision_pending: bool,
     last_person_probe_ms: f64,
     tracklets: Vec<CausalTracklet>,
     next_tracklet_id: u16,
@@ -568,6 +570,8 @@ impl StockReproTrackingController {
             has_stepped: false,
             person_arena: Box::new(PersonHeadArena::new()),
             last_detect_ms: -1e9,
+            last_vision_ms: -1e9,
+            vision_pending: true,
             last_person_probe_ms: -1e9,
             tracklets: Vec::with_capacity(MAX_TRACKLETS),
             next_tracklet_id: 1,
@@ -925,6 +929,8 @@ impl TrackingController for StockReproTrackingController {
         self.has_area_fv_23 = false;
         self.prepared_vision_cycles = 0;
         self.vision_billed_this_frame = false;
+        self.last_vision_ms = -1e9;
+        self.vision_pending = true;
         self.audit = StockObsAudit::default();
     }
 
@@ -943,6 +949,12 @@ impl TrackingController for StockReproTrackingController {
         };
         let mut cycles = 0u64;
         self.vision_billed_this_frame = false;
+        if vobs.tap_request_xy.is_some()
+            || vobs.t_delivery_ms - self.last_vision_ms >= DETECT_PERIOD_MS
+        {
+            self.last_vision_ms = vobs.t_delivery_ms;
+            self.vision_pending = true;
+        }
 
         if let Some(tap) = vobs.tap_request_xy {
             self.tap_point = Some(tap);
@@ -1204,6 +1216,7 @@ impl TrackingController for StockReproTrackingController {
             // `runner.rs` samples `observe_roi_optics` instantaneously at the current
             // `plant.z_actual_um()` matching `commanded_pulse` (zero mid-exposure lag).
             exposure_mid_delay_ms: None,
+            vision_updated: core::mem::take(&mut self.vision_pending) || tap_xy.is_some(),
         };
 
         let Some(af) = self.af.as_mut() else {

@@ -484,6 +484,10 @@ pub struct StockFrameObs<'a> {
     pub assist_active: bool,
     /// Optional exposure-midpoint delay in ms for Panasonic fly-by position alignment.
     pub exposure_mid_delay_ms: Option<f64>,
+    /// Whether this tick carries a fresh live-view vision/gyro frame. Set `false` on extra
+    /// high-rate contrast-AF sub-ticks so frame-counted face hold, `8x8` SSD tracking, and gyro
+    /// pan-ring updates stay at live-view cadence rather than sub-step rate.
+    pub vision_updated: bool,
 }
 
 impl<'a> StockFrameObs<'a> {
@@ -522,6 +526,7 @@ impl<'a> StockFrameObs<'a> {
             patch_track: None,
             assist_active: false,
             exposure_mid_delay_ms: None,
+            vision_updated: true,
         }
     }
 
@@ -553,6 +558,7 @@ impl<'a> StockFrameObs<'a> {
             patch_track: None,
             assist_active: false,
             exposure_mid_delay_ms: None,
+            vision_updated: true,
         }
     }
 

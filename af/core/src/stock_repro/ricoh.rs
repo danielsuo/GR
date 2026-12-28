@@ -1210,6 +1210,9 @@ pub struct RicohGrStockAf {
     user_center: [f32; 2],
     user_tapped: bool,
     selected_part: Option<StockSubjectPart>,
+    last_roi_kind: RicohRoiKind,
+    scan_roi_kind: RicohRoiKind,
+    scan_start_pulse: i32,
     face: RicohFaceState,
     tracker: RicohSsdTracker,
     gyro_ring: [[f32; 2]; 40],
@@ -1256,6 +1259,9 @@ impl RicohGrStockAf {
             user_center: [0.5, 0.5],
             user_tapped: false,
             selected_part: None,
+            last_roi_kind: RicohRoiKind::Standard,
+            scan_roi_kind: RicohRoiKind::Standard,
+            scan_start_pulse: 0,
             face: RicohFaceState {
                 locked: false,
                 id: 0,
@@ -1551,7 +1557,13 @@ impl RicohGrStockAf {
         }
 
         if self.face.locked {
-            if !self.face.eye_failed {
+            // Keep an active Face contrast scan on the Face ROI instead of splicing a newly
+            // appearing Eye ROI into the same focus-value curve mid-pass (stock evaluates Face
+            // and Eye contrast ROIs separately rather than mixing them into one buffer).
+            let hold_face_mid_scan =
+                matches!(self.state, RicohState::WaitReady | RicohState::Scanning)
+                    && self.scan_roi_kind == RicohRoiKind::Face;
+            if !self.face.eye_failed && !hold_face_mid_scan {
                 if let (Some(er), Some(ep)) = (self.face.eye_roi, self.face.eye_part) {
                     self.active_roi = er;
                     self.selected_part = Some(ep);
@@ -1568,7 +1580,16 @@ impl RicohGrStockAf {
         }
     }
 
-    fn reset_scan_accum(&mut self, cur_p: i32) {
+    fn held_roi_kind(&mut self) -> RicohRoiKind {
+        if self.last_roi_kind == RicohRoiKind::Eye && self.face.locked && self.face.eye_failed {
+            self.active_roi = self.face.face_roi;
+            self.selected_part = Some(StockSubjectPart::Face);
+            return RicohRoiKind::Face;
+        }
+        self.last_roi_kind
+    }
+
+    fn reset_scan_accum(&mut self, cur_p: i32, roi_kind: RicohRoiKind) {
         self.sample_len = 0;
         self.total_scan_idx = 0;
         self.peak_pulse = cur_p;
@@ -1577,6 +1598,7 @@ impl RicohGrStockAf {
         self.up_count = 0;
         self.down_count = 0;
         self.y_sum_dn = 0.0;
+        self.scan_roi_kind = roi_kind;
     }
 
     fn push_sample(&mut self, pulse: i32, fv: f32) {
@@ -1764,21 +1786,40 @@ impl RicohGrStockAf {
             return false;
         }
         let pk = f64::from(self.samples[bi].fv);
-        let left = f64::from(self.samples[bi - 3].fv);
-        let right = f64::from(self.samples[bi + 3].fv);
-        let rise = pk - left;
-        let drop = pk - right;
-        if rise <= thr || drop <= thr {
-            return false;
+        let left_near = f64::from(self.samples[bi - 1].fv);
+        let right_near = f64::from(self.samples[bi + 1].fv);
+        // Evaluate symmetric flank offsets `k >= 3` as the scan progresses within `peak_age <= 40`
+        // rather than freezing at `bi +/- 3` (at fine 2 pls/frame AF-C stride, a half-sample-offset
+        // parabola already hits flank ratio 2.0 at `k = 3`, and Standard-ROI prominence can still
+        // be building inside the crest).
+        let max_k = bi.min(len - 1 - bi);
+        for k in 3..=max_k {
+            let left = f64::from(self.samples[bi - k].fv);
+            let right = f64::from(self.samples[bi + k].fv);
+            let rise = pk - left;
+            let drop = pk - right;
+            if rise <= thr || drop <= thr {
+                continue;
+            }
+            // Reject 1-sample impulse spikes (e.g. a single ROI-boundary jump on a flat plateau):
+            // both immediate neighbors must rise above their outer flank shoulders.
+            if left_near - left <= 0.02 * rise || right_near - right <= 0.02 * drop {
+                continue;
+            }
+            let flank_ratio = rise / drop.max(1e-12);
+            if !(0.5..=2.0).contains(&flank_ratio) {
+                continue;
+            }
+            let dp_l =
+                f64::from(self.samples[bi].pulse.abs_diff(self.samples[bi - k].pulse)).max(1.0);
+            let dp_r =
+                f64::from(self.samples[bi + k].pulse.abs_diff(self.samples[bi].pulse)).max(1.0);
+            let slope_ratio = (rise / dp_l) / (drop / dp_r).max(1e-12);
+            if (0.0..=5.0).contains(&slope_ratio) {
+                return true;
+            }
         }
-        let flank_ratio = rise / drop.max(1e-12);
-        if !(0.5..=2.0).contains(&flank_ratio) {
-            return false;
-        }
-        let dp_l = f64::from(self.samples[bi].pulse.abs_diff(self.samples[bi - 3].pulse)).max(1.0);
-        let dp_r = f64::from(self.samples[bi + 3].pulse.abs_diff(self.samples[bi].pulse)).max(1.0);
-        let slope_ratio = (rise / dp_l) / (drop / dp_r).max(1e-12);
-        (0.0..=5.0).contains(&slope_ratio)
+        false
     }
 
     pub(crate) fn step(
@@ -1821,8 +1862,14 @@ impl RicohGrStockAf {
             }
         }
 
-        self.update_gyro(obs.gyro_rad_s, bounds.focal_length_mm);
-        let roi_kind = self.update_roi_and_subject(obs, cfg);
+        let sampled_roi_kind = self.last_roi_kind;
+        let roi_kind = if obs.vision_updated || obs.tap_xy.is_some() {
+            self.update_gyro(obs.gyro_rad_s, bounds.focal_length_mm);
+            self.update_roi_and_subject(obs, cfg)
+        } else {
+            self.held_roi_kind()
+        };
+        self.last_roi_kind = roi_kind;
 
         // Snap & Full-Press Snap: bypass PDAF/CDAF and keep idle live-view readout.
         if force_snap {
@@ -1892,7 +1939,7 @@ impl RicohGrStockAf {
                     0,
                 );
                 self.last_aperture_f = aperture_f;
-                self.reset_scan_accum(cur_p);
+                self.reset_scan_accum(cur_p, roi_kind);
 
                 let preslew = self.estimate_phase_preslew(obs, cfg, ups, aperture_f, caf_hz);
                 self.last_preslew = preslew;
@@ -1931,7 +1978,8 @@ impl RicohGrStockAf {
                         0.0,
                     );
                 }
-                self.reset_scan_accum(cur_p);
+                self.scan_start_pulse = cur_p;
+                self.reset_scan_accum(cur_p, sampled_roi_kind);
                 self.state = RicohState::Scanning;
                 self.step_scan_frame(
                     cur_p,
@@ -1940,12 +1988,17 @@ impl RicohGrStockAf {
                     (obs, cfg, bounds),
                 )
             }
-            RicohState::Scanning => self.step_scan_frame(
-                cur_p,
-                (fv_norm, fv_per_px, y_dn, active_thr),
-                (mode_idx, gain, aperture_f, v_max),
-                (obs, cfg, bounds),
-            ),
+            RicohState::Scanning => {
+                if sampled_roi_kind != self.scan_roi_kind {
+                    self.reset_scan_accum(cur_p, sampled_roi_kind);
+                }
+                self.step_scan_frame(
+                    cur_p,
+                    (fv_norm, fv_per_px, y_dn, active_thr),
+                    (mode_idx, gain, aperture_f, v_max),
+                    (obs, cfg, bounds),
+                )
+            }
             RicohState::PeakReturn => {
                 let fitted = self.fit_buffered_peak();
                 let pr = ricoh_peak_return(
@@ -2110,13 +2163,43 @@ impl RicohGrStockAf {
                 0.0,
             );
         }
+        let peak_age = self.total_scan_idx.saturating_sub(self.peak_idx);
         self.total_scan_idx = self.total_scan_idx.saturating_add(1);
 
         let rem = match self.scan_dir {
             MotorDir::Near => (self.search_max - cur_p).max(0),
             MotorDir::Far => (cur_p - self.search_min).max(0),
         };
-        if rem == 0 {
+        // Monotonic-fall reversal (pass < 2): when a scan starts on/near a real above-floor peak
+        // (e.g. peak_idx < 3 outside phase coverage) or passes an unconfirmed crest and focus
+        // value keeps collapsing, reverse immediately instead of sweeping blindly to the endstop.
+        // Flat/dark scenes and 1-sample plateau spikes do not trigger this and still sweep full
+        // stroke to the 2.5 m fail-park.
+        // On pass 0 after a phase pre-slew, finish traversing the mandatory 3*base_step run-up
+        // backoff (24 pls normal, 30 pls GR IIIx macro) before reversing on a monotonic fall so a
+        // faint background bump behind the subject does not abort the sweep toward the phase peak.
+        let past_preslew_runup = !(self.used_pdaf_preslew && self.pass == 0)
+            || cur_p.abs_diff(self.scan_start_pulse)
+                >= (3 * self.model.base_step(cfg.macro_mode)).unsigned_abs();
+        let monotonic_fall =
+            if self.pass < 2 && past_preslew_runup && peak_age >= 6 && self.down_count >= 5 {
+                let mc = mode_consts(self.model, mode_idx);
+                let peak_fv_f64 = f64::from(self.peak_fv.max(0.0));
+                let fall_drop = peak_fv_f64 - fv_norm;
+                let len = usize::from(self.sample_len);
+                let tail_falling = len >= 6
+                    && self.samples[len - 1].fv < self.samples[len - 4].fv
+                    && f64::from(self.samples[len - 6].fv - self.samples[len - 1].fv)
+                        > 0.05 * fall_drop;
+                y_mean >= mc.y_min
+                    && peak_fv_per_px >= mc.fv_min_px
+                    && fall_drop > active_thr.max(0.003) * 2.0
+                    && fall_drop >= 0.50 * peak_fv_f64
+                    && tail_falling
+            } else {
+                false
+            };
+        if rem == 0 || monotonic_fall {
             if self.pass < 2 {
                 self.scan_dir = match self.scan_dir {
                     MotorDir::Near => MotorDir::Far,

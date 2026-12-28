@@ -5411,16 +5411,40 @@ fn causal_torso_tap_candidate(
         let fw = (fb[2] - fb[0]).max(0.03);
         let fh = (fb[3] - fb[1]).max(0.04);
         let fcx = 0.5 * (fb[0] + fb[2]);
-        let max_y = (fb[3] + 2.15 * fh).min(0.985);
+        let mut max_y = (fb[3] + 2.15 * fh).min(0.985);
+        if let Some(pb) = c.person_box.filter(|r| r.is_valid()).map(rect_to_norm) {
+            let pw = (pb[2] - pb[0]).max(0.0);
+            let ph = (pb[3] - pb[1]).max(0.0);
+            if pw * ph <= 0.34 && pw <= 0.65 {
+                max_y = max_y.max(pb[3]).min(0.985);
+            }
+        }
         if (tx - fcx).abs() > 1.05 * fw || ty < fb[3] - 0.02 || ty > max_y {
             continue;
         }
-        let chest_c = patch_yuv(fcx, (fb[3] + 0.45 * fh).min(0.975));
-        let chroma_d = (tap_c[1] - chest_c[1]).abs() + (tap_c[2] - chest_c[2]).abs();
-        let luma_d = (tap_c[0] - chest_c[0]).abs();
-        if chroma_d > 18.0 || luma_d > 34.0 {
-            continue;
+        // Tight skin-oval face boxes can end above the lower chin/neck at distance, so if the
+        // initial `0.45 * fh` probe still sits on chin/neck skin, step down to the first non-skin
+        // upper-chest garment probe (never stepping past a non-skin garment into background).
+        let is_skin_chroma = |p: [f64; 3]| {
+            p[0] >= -96.0 && (-36.0..=-3.0).contains(&p[1]) && (8.0..=56.0).contains(&p[2])
+        };
+        let mut matched_chroma_d = None;
+        for rel in [0.45_f64, 0.85, 1.15] {
+            let py = (fb[3] + rel * fh).min(max_y).min(0.975);
+            let chest_c = patch_yuv(fcx, py);
+            let chroma_d = (tap_c[1] - chest_c[1]).abs() + (tap_c[2] - chest_c[2]).abs();
+            let luma_d = (tap_c[0] - chest_c[0]).abs();
+            if chroma_d <= 18.0 && luma_d <= 34.0 {
+                matched_chroma_d = Some(chroma_d);
+                break;
+            }
+            if !is_skin_chroma(chest_c) {
+                break;
+            }
         }
+        let Some(chroma_d) = matched_chroma_d else {
+            continue;
+        };
         let Ok(person_rect) = RectQ16::from_norm(
             (fcx - 1.05 * fw).clamp(0.01, 0.96),
             fb[1].clamp(0.01, 0.95),

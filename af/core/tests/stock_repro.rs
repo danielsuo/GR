@@ -1799,3 +1799,237 @@ fn cross_model_boundaries_aff_hysteresis_240hz_afc_fuji_slots_and_adapter() {
         ));
     }
 }
+
+#[test]
+fn ricoh_subtick_vision_cadence_gates_face_hold_and_ssd_misses() {
+    let sub_n = 7u32;
+    let sub_dt = (1_000.0 / 60.0) / f64::from(sub_n);
+
+    // 1. Face hold counts 15 missed live-view frames (drops on the 16th), NOT 15 400 Hz sub-ticks.
+    let mut face_af = StockCameraAf::with_config(
+        &verified::RICOH_GR4,
+        StockAfConfig {
+            mode: StockFocusMode::AfC,
+            area: StockAreaMode::AutoArea,
+            ricoh_face_mode: RicohFaceMode::On,
+            ..StockAfConfig::default()
+        },
+    );
+    let face_det = [StockDetection {
+        candidate_id: 1,
+        is_human: true,
+        subject_class: None,
+        part: StockSubjectPart::Face,
+        roi: StockRoi::from_center_size(0.5, 0.4, 0.12, 0.16),
+        score: 0.95,
+        measured_defocus_um: None,
+        color_similarity: 1.0,
+        extent_units: [120, 160],
+    }];
+    let mut obs0 = StockFrameObs::basic(
+        0.0,
+        sub_dt,
+        0,
+        MotorDir::Near,
+        flat_cdaf(0.45, 1.0),
+        &[],
+        2.8,
+    );
+    obs0.detections = &face_det;
+    let _ = face_af.step_frame(&obs0);
+    assert!(face_af.as_ricoh().unwrap().face_locked());
+    assert_eq!(face_af.as_ricoh().unwrap().face_miss_frames(), 0);
+
+    for frame in 1..=16u32 {
+        for sub in 0..sub_n {
+            let t = f64::from(frame * sub_n + sub) * sub_dt;
+            let mut obs =
+                StockFrameObs::basic(t, sub_dt, 0, MotorDir::Near, flat_cdaf(0.45, 1.0), &[], 2.8);
+            obs.vision_updated = sub == 0;
+            let _ = face_af.step_frame(&obs);
+            let r = face_af.as_ricoh().unwrap();
+            if frame <= 15 {
+                assert!(
+                    r.face_locked(),
+                    "face dropped early at live-view frame {frame} sub {sub}"
+                );
+                assert_eq!(
+                    r.face_miss_frames(),
+                    frame as u8,
+                    "miss_frames must tick once per live-view frame (frame {frame} sub {sub})"
+                );
+            } else {
+                assert!(!r.face_locked(), "face must drop on 16th missed frame");
+            }
+        }
+    }
+
+    // 2. Frozen 8x8 SSD tracker initializes after 5 live-view frames and drops on the 6th
+    //    > 150k SSD miss at 60 Hz cadence, NOT at 400 Hz sub-tick cadence.
+    let mut ssd_af = StockCameraAf::with_config(
+        &verified::RICOH_GR4,
+        StockAfConfig {
+            mode: StockFocusMode::AfC,
+            area: StockAreaMode::Tracking,
+            ricoh_face_mode: RicohFaceMode::Off,
+            ..StockAfConfig::default()
+        },
+    );
+    let dark = vec![0u8; 32 * 24];
+    let bright = vec![255u8; 32 * 24];
+    for frame in 0..5u32 {
+        for sub in 0..sub_n {
+            let mut obs = StockFrameObs::basic(
+                f64::from(frame * sub_n + sub) * sub_dt,
+                sub_dt,
+                0,
+                MotorDir::Near,
+                flat_cdaf(0.45, 1.0),
+                &[],
+                2.8,
+            );
+            obs.vision_updated = sub == 0;
+            obs.luma_grid = Some(StockLumaGrid {
+                cells: &dark,
+                width: 32,
+                height: 24,
+            });
+            let _ = ssd_af.step_frame(&obs);
+        }
+    }
+    assert!(ssd_af.as_ricoh().unwrap().tracker().is_initialized());
+    for miss_frame in 1..=6u32 {
+        for sub in 0..sub_n {
+            let mut obs = StockFrameObs::basic(
+                f64::from((5 + miss_frame) * sub_n + sub) * sub_dt,
+                sub_dt,
+                0,
+                MotorDir::Near,
+                flat_cdaf(0.45, 1.0),
+                &[],
+                2.8,
+            );
+            obs.vision_updated = sub == 0;
+            obs.luma_grid = Some(StockLumaGrid {
+                cells: &bright,
+                width: 32,
+                height: 24,
+            });
+            let _ = ssd_af.step_frame(&obs);
+            let tr = ssd_af.as_ricoh().unwrap().tracker();
+            if miss_frame <= 5 {
+                assert!(
+                    !tr.is_lost(),
+                    "SSD dropped early at live-view miss {miss_frame} sub {sub}"
+                );
+                assert_eq!(tr.miss_count(), miss_frame as u8);
+            } else {
+                assert!(tr.is_lost(), "SSD must drop on 6th >150k live-view miss");
+            }
+        }
+    }
+}
+
+#[test]
+fn ricoh_afc_fine_stride_peak_confirm_spike_reject_and_monotonic_fall() {
+    let prof = &verified::RICOH_GR4;
+    let ups = prof.lens.image_plane_um_per_step;
+    let cfg = StockAfConfig {
+        mode: StockFocusMode::AfC,
+        area: StockAreaMode::SinglePoint,
+        ricoh_face_mode: RicohFaceMode::Off,
+        ..StockAfConfig::default()
+    };
+
+    // (a) Half-sample-offset Gaussian peak at fine AF-C stride + 1-sample impulse spike on the
+    //     flat run-up plateau: must ignore the 1-sample spike and confirm the real peak without
+    //     sweeping to the near endstop.
+    let mut af = StockCameraAf::with_config(prof, cfg);
+    let mut plant = SimplePlant::new(-40, 0);
+    let true_p = -39.1_f64;
+    let true_z = true_p * ups;
+    let mut max_p = plant.cmd;
+    let mut locked = false;
+    let mut spike_injected = false;
+    for step in 0..80u32 {
+        let z = f64::from(plant.cmd) * ups;
+        let mut cdaf = gauss_cdaf(z, true_z, 38.0, 260.0, 8.0);
+        if !spike_injected && plant.cmd <= -54 && step >= 6 {
+            // Single-sample delta spike (e.g. ROI-boundary jump) on the flat backoff plateau.
+            cdaf.fv_hi += 120.0;
+            spike_injected = true;
+        }
+        let pd = [pdaf_zone(0, true_z - z, 0.92, 20.0, 1.0)];
+        let mut obs = StockFrameObs::basic(
+            f64::from(step) * 2.5,
+            2.5,
+            plant.cmd,
+            plant.dir,
+            cdaf,
+            &pd,
+            2.8,
+        );
+        obs.readout_hz = Some(400.0);
+        obs.vision_updated = step % 7 == 0;
+        let out = af.step_frame(&obs);
+        if let Some(st) = plant.apply(out.command).or(out.status) {
+            assert_eq!(st, AfStatus::Locked);
+            locked = true;
+            break;
+        }
+        max_p = max_p.max(plant.cmd);
+    }
+    assert!(spike_injected, "expected to inject 1-sample run-up spike");
+    assert!(locked, "GR IV AF-C must confirm half-sample-offset peak");
+    assert!(
+        (f64::from(plant.cmd) - true_p).abs() <= 6.0,
+        "locked at {} instead of near {true_p} (must reject spike)",
+        plant.cmd
+    );
+    assert!(
+        max_p < 0,
+        "must not run away toward near endstop (max_p={max_p})"
+    );
+
+    // (b) Pure-CDAF scan starting right on top of a real peak (peak_idx < 3, no PDAF): must
+    //     reverse on monotonic fall well before the near endstop and lock near the peak.
+    let mut af_cdaf = StockCameraAf::with_config(prof, cfg);
+    let mut plant_cdaf = SimplePlant::new(-40, 0);
+    let mut max_cdaf_p = plant_cdaf.cmd;
+    let mut locked_cdaf = false;
+    for step in 0..80u32 {
+        let z = f64::from(plant_cdaf.cmd) * ups;
+        let cdaf = gauss_cdaf(z, -40.0 * ups, 38.0, 260.0, 8.0);
+        let mut obs = StockFrameObs::basic(
+            f64::from(step) * 2.5,
+            2.5,
+            plant_cdaf.cmd,
+            plant_cdaf.dir,
+            cdaf,
+            &[],
+            2.8,
+        );
+        obs.readout_hz = Some(400.0);
+        obs.vision_updated = step % 7 == 0;
+        let out = af_cdaf.step_frame(&obs);
+        if let Some(st) = plant_cdaf.apply(out.command).or(out.status) {
+            assert_eq!(st, AfStatus::Locked);
+            locked_cdaf = true;
+            break;
+        }
+        max_cdaf_p = max_cdaf_p.max(plant_cdaf.cmd);
+    }
+    assert!(
+        locked_cdaf,
+        "pure-CDAF scan starting on peak must reverse and lock"
+    );
+    assert!(
+        max_cdaf_p < 0,
+        "monotonic-fall reversal must prevent near-endstop runaway (max_p={max_cdaf_p})"
+    );
+    assert!(
+        (plant_cdaf.cmd - (-40)).abs() <= 6,
+        "expected lock near -40, got {}",
+        plant_cdaf.cmd
+    );
+}
