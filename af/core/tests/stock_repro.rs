@@ -2033,3 +2033,324 @@ fn ricoh_afc_fine_stride_peak_confirm_spike_reject_and_monotonic_fall() {
         plant_cdaf.cmd
     );
 }
+
+#[test]
+fn ref_dual_pixel_center_anchor_post_hold_reseed_and_dropout_grace() {
+    let prof = &REF_FF_DUALPIXEL;
+    let ups = prof.lens.image_plane_um_per_step;
+    let cfg = StockAfConfig {
+        mode: StockFocusMode::AfC,
+        area: StockAreaMode::Tracking,
+        ..StockAfConfig::default()
+    };
+
+    // (a) Background-corner zones with low `roi_weight` must not pull the center-weighted
+    //     anchor off the subject, while a foreground occluder on the center zone still wins.
+    let mut af = StockCameraAf::with_config(prof, cfg);
+    let mut plant = SimplePlant::new(150, 0);
+    let cdaf = gauss_cdaf(0.0, 0.0, 40.0, 200.0, 4.0);
+    let pd_bg_corners = [
+        pdaf_zone(0, 0.0, 0.90, 20.0, 1.0),
+        pdaf_zone(1, -600.0, 0.95, 20.0, 0.25),
+        pdaf_zone(2, -600.0, 0.95, 20.0, 0.25),
+        pdaf_zone(3, -600.0, 0.95, 20.0, 0.25),
+    ];
+    let obs0 = StockFrameObs::basic(0.0, 8.33, plant.cmd, plant.dir, cdaf, &pd_bg_corners, 1.4);
+    let out0 = af.step_frame(&obs0);
+    let _ = plant.apply(out0.command);
+    assert!(
+        (plant.cmd - 150).abs() <= 1,
+        "background corners pulled Dual-Pixel off subject: cmd={}",
+        plant.cmd
+    );
+
+    // (c) Single-frame PDAF dropout during active AF-C holds instead of stepping 2*DoF CDAF.
+    let obs_drop = StockFrameObs::basic(8.33, 8.33, plant.cmd, plant.dir, cdaf, &[], 1.4);
+    let out_drop = af.step_frame(&obs_drop);
+    assert!(
+        matches!(out_drop.command, AfCommand::Capture { .. }),
+        "expected Capture on 1-frame active AF-C dropout, got {:?}",
+        out_drop.command
+    );
+
+    // Fresh phase-blind target (`!filter_init`) still enters CDAF fallback immediately.
+    let mut af_blind = StockCameraAf::with_config(prof, cfg);
+    let out_blind = af_blind.step_frame(&StockFrameObs::basic(
+        0.0,
+        8.33,
+        150,
+        MotorDir::Near,
+        cdaf,
+        &[],
+        1.4,
+    ));
+    assert!(
+        matches!(out_blind.command, AfCommand::MoveTo { .. }),
+        "fresh phase-blind target must step CDAF immediately, got {:?}",
+        out_blind.command
+    );
+
+    // Unmasked foreground occluder on the center zone still captures the anchor.
+    let mut af_fg = StockCameraAf::with_config(prof, cfg);
+    let pd_fg = [
+        pdaf_zone(0, 400.0, 0.92, 20.0, 1.0),
+        pdaf_zone(1, 0.0, 0.90, 20.0, 0.35),
+    ];
+    let out_fg = af_fg.step_frame(&StockFrameObs::basic(
+        0.0,
+        8.33,
+        150,
+        MotorDir::Near,
+        cdaf,
+        &pd_fg,
+        1.4,
+    ));
+    match out_fg.command {
+        AfCommand::MoveTo { target_pulse, .. } => assert!(
+            target_pulse > 190,
+            "unmasked center occluder should drive near, got {target_pulse}"
+        ),
+        other => panic!("expected MoveTo toward center occluder, got {other:?}"),
+    }
+
+    // (b) Step jump > 14*half_dof holds across DP_HOLD_MS, then re-seeds cleanly with zero
+    //     velocity/acceleration overshoot past the new target.
+    let target_p = 350;
+    let mut max_p = plant.cmd;
+    for step in 2..90u32 {
+        let dz = f64::from(target_p - plant.cmd) * ups;
+        let pd = [pdaf_zone(0, dz, 0.95, 20.0, 1.0)];
+        let obs = StockFrameObs::basic(
+            f64::from(step) * 8.33,
+            8.33,
+            plant.cmd,
+            plant.dir,
+            cdaf,
+            &pd,
+            1.4,
+        );
+        let out = af.step_frame(&obs);
+        let _ = plant.apply(out.command);
+        max_p = max_p.max(plant.cmd);
+    }
+    assert!(
+        (plant.cmd - target_p).abs() <= 3,
+        "Dual-Pixel did not settle on step target {target_p}: cmd={}",
+        plant.cmd
+    );
+    assert!(
+        max_p <= target_p + 6,
+        "post-hold re-seed overshot {target_p}: max_p={max_p}"
+    );
+}
+
+#[test]
+fn panasonic_unbracketed_start_reverses_and_wobble_escalates_on_deep_drop() {
+    let prof = verified::verified_profile_by_id("panasonic_gm1_12_32_tele").unwrap();
+    let ups = prof.lens.image_plane_um_per_step;
+    let cfg = StockAfConfig {
+        mode: StockFocusMode::AfC,
+        area: StockAreaMode::SinglePoint,
+        ..StockAfConfig::default()
+    };
+
+    // Start on both sides of the peak so at least one run sweeps immediately downhill from
+    // sample 0 and must reverse on pass 0 rather than latching an unbracketed shoulder.
+    let true_p = 300;
+    for start_p in [180, 420] {
+        let mut af = StockCameraAf::with_config(prof, cfg);
+        let mut plant = SimplePlant::new(start_p, 0);
+        let mut locked = false;
+        let mut hold_hz = 0.0_f32;
+        let mut step = 0u32;
+        while step < 120 {
+            let cdaf = gauss_cdaf(
+                f64::from(plant.cmd) * ups,
+                f64::from(true_p) * ups,
+                140.0,
+                320.0,
+                6.0,
+            );
+            let mut obs = StockFrameObs::basic(
+                f64::from(step) * 4.166,
+                4.166,
+                plant.cmd,
+                plant.dir,
+                cdaf,
+                &[],
+                5.6,
+            );
+            obs.readout_hz = Some(240.0);
+            let out = af.step_frame(&obs);
+            let st = plant.apply(out.command).or(out.status);
+            step += 1;
+            if st == Some(AfStatus::Locked) {
+                locked = true;
+                hold_hz = out.requested_readout_hz;
+                break;
+            }
+        }
+        assert!(locked, "GM1 tele start={start_p} failed to lock");
+        assert!(
+            (plant.cmd - true_p).abs() <= 45,
+            "GM1 tele start={start_p} locked at {} instead of near {true_p}",
+            plant.cmd
+        );
+        assert!(
+            hold_hz <= 60.0,
+            "GM1 tele hold/wobble must request <= 60 Hz, got {hold_hz}"
+        );
+
+        // On the first run, jump the target far away into the flat defocused tail and verify
+        // wobble escalates back to a scan and re-locks near the new peak.
+        if start_p == 180 {
+            let new_p = 800;
+            let mut relocked = false;
+            let mut req_hz = hold_hz.max(60.0);
+            let mut t_ms = f64::from(step) * 4.166;
+            for _ in 0..320u32 {
+                let dt_ms = 1_000.0 / f64::from(req_hz);
+                t_ms += dt_ms;
+                let cdaf = gauss_cdaf(
+                    f64::from(plant.cmd) * ups,
+                    f64::from(new_p) * ups,
+                    90.0,
+                    320.0,
+                    6.0,
+                );
+                let mut obs =
+                    StockFrameObs::basic(t_ms, dt_ms, plant.cmd, plant.dir, cdaf, &[], 5.6);
+                obs.readout_hz = Some(f64::from(req_hz));
+                let out = af.step_frame(&obs);
+                req_hz = out.requested_readout_hz.clamp(60.0, 240.0);
+                let st = plant.apply(out.command).or(out.status);
+                if st == Some(AfStatus::Locked) && (plant.cmd - new_p).abs() <= 75 {
+                    relocked = true;
+                    break;
+                }
+            }
+            assert!(
+                relocked,
+                "GM1 tele failed to escalate from flat tail and re-lock {new_p} (cmd={})",
+                plant.cmd
+            );
+        }
+    }
+}
+
+#[test]
+fn fuji_afc_dropout_gap_damping_and_compact_cdaf_pos_min_escape() {
+    // (a) Fuji X100VI Set 5 (STS=2): brief low-confidence dropout with modest target drift
+    //     must divide drift by the full gap rather than 1 frame, avoiding a velocity spike.
+    let fuji = verified::verified_profile_by_id("fuji_x100vi").unwrap();
+    let ups = fuji.lens.image_plane_um_per_step;
+    let cfg = StockAfConfig {
+        mode: StockFocusMode::AfC,
+        area: StockAreaMode::Tracking,
+        fuji_custom_set: FujiAfcCustomSet::Set5,
+        ..StockAfConfig::default()
+    };
+    let mut af = StockCameraAf::with_config(fuji, cfg);
+    let mut plant = SimplePlant::new(0, 0);
+    let cdaf = gauss_cdaf(0.0, 0.0, 40.0, 200.0, 5.0);
+    for s in 0..4u32 {
+        let pd = [pdaf_zone(0, 0.0, 0.85, 20.0, 1.0)];
+        let obs = StockFrameObs::basic(
+            f64::from(s) * 16.67,
+            16.67,
+            plant.cmd,
+            plant.dir,
+            cdaf,
+            &pd,
+            2.0,
+        );
+        let _ = plant.apply(af.step_frame(&obs).command);
+    }
+    // 10 frames (~167 ms) of PDAF dropout (< Set 5 hold_ms), then target drifted +80 um (~40 p).
+    for s in 4..14u32 {
+        let obs = StockFrameObs::basic(
+            f64::from(s) * 16.67,
+            16.67,
+            plant.cmd,
+            plant.dir,
+            cdaf,
+            &[],
+            2.0,
+        );
+        let _ = plant.apply(af.step_frame(&obs).command);
+    }
+    let drift_p = 40;
+    let dz = f64::from(drift_p - plant.cmd) * ups;
+    let pd = [pdaf_zone(0, dz, 0.85, 20.0, 1.0)];
+    let out = af.step_frame(&StockFrameObs::basic(
+        14.0 * 16.67,
+        16.67,
+        plant.cmd,
+        plant.dir,
+        cdaf,
+        &pd,
+        2.0,
+    ));
+    let _ = plant.apply(out.command);
+    assert!(
+        plant.cmd <= drift_p + 25,
+        "Fuji Set 5 spiked past drifted target {drift_p} after dropout: cmd={}",
+        plant.cmd
+    );
+
+    // (b) Ref Compact Contrast near `pos_min` under negative backlash must reverse instead of
+    //     stalling forever commanding `MoveTo(pos_min)`.
+    let cc = &REF_COMPACT_CDAF;
+    let cc_ups = cc.lens.image_plane_um_per_step;
+    let pos_min = cc.actuator().pos_min_steps;
+    let lash = cc.actuator().nominal_backlash_steps_i32();
+    let mut af_cc = StockCameraAf::with_config(
+        cc,
+        StockAfConfig {
+            mode: StockFocusMode::AfC,
+            area: StockAreaMode::SinglePoint,
+            ..StockAfConfig::default()
+        },
+    );
+    let mut plant_cc = SimplePlant::new(pos_min + 2, lash);
+    let mut rail_streak = 0u32;
+    let mut max_rail_streak = 0u32;
+    let mut moved_away = false;
+    for s in 0..40u32 {
+        // Slightly higher contrast on the far probe forces initial sweep toward `pos_min`.
+        let cdaf_cc = if s == 2 {
+            gauss_cdaf(0.0, 0.0, 40.0, 12.0, 8.0)
+        } else {
+            gauss_cdaf(f64::from(plant_cc.cmd) * cc_ups, 400.0, 40.0, 8.0, 8.0)
+        };
+        let obs = StockFrameObs::basic(
+            f64::from(s) * 16.67,
+            16.67,
+            plant_cc.cmd,
+            plant_cc.dir,
+            cdaf_cc,
+            &[],
+            2.0,
+        );
+        let out = af_cc.step_frame(&obs);
+        let _ = plant_cc.apply(out.command);
+        if plant_cc.cmd == pos_min {
+            rail_streak += 1;
+            max_rail_streak = max_rail_streak.max(rail_streak);
+        } else {
+            if max_rail_streak > 0 && plant_cc.cmd > pos_min + lash {
+                moved_away = true;
+            }
+            rail_streak = 0;
+        }
+    }
+    assert!(
+        max_rail_streak <= 4,
+        "Ref Compact Contrast stalled at pos_min={pos_min} for {max_rail_streak} steps"
+    );
+    assert!(
+        moved_away,
+        "Ref Compact Contrast never reversed away from pos_min (cmd={})",
+        plant_cc.cmd
+    );
+}

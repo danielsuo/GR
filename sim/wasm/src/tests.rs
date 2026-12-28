@@ -5157,3 +5157,336 @@ fn ricoh_erratic_sprint_and_stop_tracking_depth_and_transitions() {
     assert_eq!(lab.sys_a.total_safety_violations(), 0);
     assert_eq!(lab.sys_b.total_safety_violations(), 0);
 }
+
+#[test]
+fn all_non_ricoh_sprint_pursuit_wide_taps_fuji_sets_and_gr3_whip_pan() {
+    use gr_af_core::stock_repro::FujiAfcCustomSet;
+
+    // Signed past-infinity extension parity with `KpActuatorPose::opt_z_um`.
+    {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(9); // panasonic_gm1_12_32_tele
+        let inf = f64::from(lab.sys_a.lens.inf_pulse);
+        let z_past = lab.sys_a.lens.pulse_to_z_um(inf - 10.0);
+        assert!(
+            (z_past + 10.0 * lab.sys_a.lens.um_per_step).abs() < 1e-9,
+            "expected signed past-infinity z_um, got {z_past}"
+        );
+    }
+
+    let q7 = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../af/vision/weights/person_head_nano_v1.q7"
+    ))
+    .expect("read person_head_nano_v1.q7");
+    let dt = 1_000.0 / 60.0;
+    let frames = 330usize;
+
+    let make_lab = |cam: usize, scene: SceneKind, mode: ShootingMode| {
+        let mut lab = DualAfLab::new();
+        assert!(lab.weights.load_person_head_q7(&q7));
+        lab.set_camera(cam);
+        lab.set_preset(0, AfPreset::CameraStock);
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.set_scene(scene);
+        lab.set_shooting_mode(mode);
+        lab
+    };
+
+    // All 8 non-Ricoh cameras (23..64 mm eq.) on Erratic Sprint & Stop across auto/face/torso.
+    for (cam, name, min_a_auto, min_a_face, min_b_sharp) in [
+        (3usize, "fuji_x100vi", 90.0_f32, 90.0_f32, 95.0_f32),
+        (4usize, "fuji_xt30iii", 92.0_f32, 92.0_f32, 95.0_f32),
+        (5usize, "fuji_xt30iii_xc15_45", 92.0_f32, 88.0_f32, 92.0_f32),
+        (6usize, "ref_ff_dualpixel", 80.0_f32, 80.0_f32, 92.0_f32),
+        (7usize, "ref_compact_cdaf", 22.0_f32, 20.0_f32, 50.0_f32),
+        (8usize, "panasonic_gm1_12_32", 85.0_f32, 85.0_f32, 92.0_f32),
+        (
+            9usize,
+            "panasonic_gm1_12_32_tele",
+            60.0_f32,
+            40.0_f32,
+            92.0_f32,
+        ),
+        (10usize, "panasonic_gm5_12_32", 85.0_f32, 85.0_f32, 92.0_f32),
+    ] {
+        for tap_kind in ["auto", "face", "torso"] {
+            let mut lab = make_lab(cam, SceneKind::ErraticSprintAndStop, ShootingMode::Tracking);
+            let mut a_min_foc = f32::INFINITY;
+            let mut a_max_foc = 0.0_f32;
+            let mut b_min_foc = f32::INFINITY;
+            let mut b_max_foc = 0.0_f32;
+            for f in 0..frames {
+                if f == 5 && tap_kind != "auto" {
+                    let sf = lab.last_scene;
+                    let bx = if tap_kind == "face" {
+                        sf.face_box
+                    } else {
+                        sf.torso_box
+                    };
+                    lab.tap_focus(0.5 * (bx[0] + bx[2]), 0.5 * (bx[1] + bx[3]));
+                }
+                lab.tick(dt);
+                let t = lab.telemetry();
+                let (afoc, bfoc) = (t[64], t[192]);
+                assert!(
+                    afoc.is_finite()
+                        && bfoc.is_finite()
+                        && t[64 + 112].is_finite()
+                        && t[192 + 112].is_finite(),
+                    "{name}/{tap_kind} f={f} non-finite telemetry"
+                );
+                if f >= 10 {
+                    a_min_foc = a_min_foc.min(afoc);
+                    a_max_foc = a_max_foc.max(afoc);
+                    b_min_foc = b_min_foc.min(bfoc);
+                    b_max_foc = b_max_foc.max(bfoc);
+                }
+            }
+            let t = lab.telemetry();
+            assert_eq!(
+                lab.sys_a.total_safety_violations(),
+                0,
+                "{name}/{tap_kind} A violations"
+            );
+            assert_eq!(
+                lab.sys_b.total_safety_violations(),
+                0,
+                "{name}/{tap_kind} B violations"
+            );
+            let (b_held, b_sharp, b_swaps) = (t[192 + 111], t[192 + 112], t[192 + 114] as i32);
+            assert!(
+                b_held >= 90.0,
+                "{name}/{tap_kind} B held={b_held:.1}% < 90%"
+            );
+            assert!(
+                b_sharp >= min_b_sharp,
+                "{name}/{tap_kind} B sharp={b_sharp:.1}% < {min_b_sharp:.1}%"
+            );
+            assert_eq!(b_swaps, 0, "{name}/{tap_kind} B swaps={b_swaps}");
+            assert!(
+                b_min_foc > 0.45 && b_min_foc < 1.25 && b_max_foc > 3.0,
+                "{name}/{tap_kind} B focus range [{b_min_foc:.2}, {b_max_foc:.2}] m"
+            );
+            if tap_kind != "torso" {
+                let min_a = if tap_kind == "auto" {
+                    min_a_auto
+                } else {
+                    min_a_face
+                };
+                let a_sharp = t[64 + 112];
+                assert!(
+                    a_sharp >= min_a,
+                    "{name}/{tap_kind} A sharp={a_sharp:.1}% < {min_a:.1}%"
+                );
+                if cam != 7 {
+                    assert!(
+                        a_min_foc < 1.40 && a_max_foc > 3.0,
+                        "{name}/{tap_kind} A focus range [{a_min_foc:.2}, {a_max_foc:.2}] m"
+                    );
+                } else {
+                    assert!(
+                        a_max_foc > a_min_foc + 0.5,
+                        "{name}/{tap_kind} A focus stuck in [{a_min_foc:.2}, {a_max_foc:.2}] m"
+                    );
+                }
+            }
+        }
+    }
+
+    // Static background tap on wide-angle 23/24 mm cameras must never false-promote to Face/Person.
+    for cam in [5usize, 8, 10] {
+        let mut lab = make_lab(cam, SceneKind::ErraticSprintAndStop, ShootingMode::Tracking);
+        for _ in 0..5 {
+            lab.tick(dt);
+        }
+        lab.tap_focus(0.05, 0.05);
+        for _ in 0..10 {
+            lab.tick(dt);
+        }
+        assert!(
+            !(1..=5).contains(&lab.sys_b.target_kind_code),
+            "cam={cam} background tap false-promoted to kind={}",
+            lab.sys_b.target_kind_code
+        );
+    }
+
+    // Fujifilm X100VI & X-T30 III Custom Sets 1..5 stay sharp and preserve X-T30 III >= X100VI.
+    for set in [
+        FujiAfcCustomSet::Set1,
+        FujiAfcCustomSet::Set2,
+        FujiAfcCustomSet::Set3,
+        FujiAfcCustomSet::Set4,
+        FujiAfcCustomSet::Set5,
+    ] {
+        let mut scores = [0.0_f32; 2];
+        for (i, (cam, min_s)) in [(3usize, 80.0_f32), (4usize, 92.0_f32)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut lab = make_lab(cam, SceneKind::ErraticSprintAndStop, ShootingMode::Tracking);
+            lab.set_fuji_afc_set(set);
+            for _ in 0..frames {
+                lab.tick(dt);
+            }
+            scores[i] = lab.telemetry()[64 + 112];
+            assert!(
+                scores[i] >= min_s,
+                "cam={cam} {set:?} A sharp={:.1}% < {min_s:.1}%",
+                scores[i]
+            );
+            assert_eq!(lab.sys_a.total_safety_violations(), 0);
+        }
+        assert!(
+            scores[1] >= scores[0],
+            "{set:?} expected X-T30 III ({:.1}%) >= X100VI ({:.1}%)",
+            scores[1],
+            scores[0]
+        );
+    }
+
+    // GR III & GR IIIx Whip-Pan & Reframe: ReframeMemory must never compound 1/cos toward macro.
+    for (cam, name) in [(1usize, "ricoh_gr3"), (2usize, "ricoh_gr3x")] {
+        for (mode, n, min_sharp) in [
+            (ShootingMode::Continuous, 240usize, 95.0_f32),
+            (ShootingMode::Tracking, 330usize, 85.0_f32),
+        ] {
+            let mut lab = make_lab(cam, SceneKind::ReframeAndWhipPan, mode);
+            let mut b_min_foc = f32::INFINITY;
+            for f in 0..n {
+                lab.tick(dt);
+                if f >= 10 {
+                    b_min_foc = b_min_foc.min(lab.telemetry()[192]);
+                }
+            }
+            let b_sharp = lab.telemetry()[192 + 112];
+            assert!(
+                b_sharp >= min_sharp,
+                "{name}/{mode:?} WhipPan B sharp={b_sharp:.1}% < {min_sharp:.1}%"
+            );
+            if mode == ShootingMode::Continuous {
+                assert!(
+                    b_min_foc > 1.5,
+                    "{name}/Continuous WhipPan B drifted toward macro: min_foc={b_min_foc:.2} m"
+                );
+            }
+            assert_eq!(lab.sys_b.total_safety_violations(), 0);
+        }
+    }
+}
+
+#[test]
+fn exhausted_hold_hillclimb_heavy_defocus_no_false_lock_and_climbs_to_peak() {
+    use crate::system::LockBadge;
+
+    let dt = 16.67_f64;
+    let nf = (1.0_f64, 0.85_f64);
+    let make_tele = || {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(9); // panasonic_gm1_12_32_tele (long-stroke 30.72 mm CDAF)
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.set_scene(SceneKind::DimCafeWalk);
+        lab.set_shooting_mode(ShootingMode::Tracking);
+        let prof = *LAB_CAMERA_PROFILES[9];
+        let ap = lab.hw.aperture_f.unwrap_or(5.6);
+        let scene = lab.last_scene;
+        (lab, prof, ap, scene)
+    };
+
+    // (a) Constant heavy-defocus plateau (`fv_hi = 1.60 * nf`, `fv_lo = 6.60 * nf`, so blended
+    //     `3.91 > 2.5 * nf_hi`): must never flip scale, reverse on step 2, trap around `z0`, or
+    //     falsely latch `LockBadge::Locked`.
+    {
+        let (mut lab, prof, ap, scene) = make_tele();
+        let z0 = lab.sys_b.lens.estimated_open_loop_z_um(&prof);
+        let mut prev_z = z0;
+        let mut first_step_sign = 0.0_f64;
+        for s in 0..20u32 {
+            let t_ms = f64::from(s + 1) * dt;
+            lab.sys_b.step_exhausted_hold_hillclimb(
+                &prof,
+                ap,
+                &scene,
+                (1.60, 6.60),
+                nf,
+                (dt, t_ms),
+            );
+            for _ in 0..4 {
+                lab.sys_b.lens.advance(&prof, dt);
+            }
+            assert_ne!(
+                lab.sys_b.badge,
+                LockBadge::Locked,
+                "step {s}: false Locked on constant heavy-defocus plateau"
+            );
+            let z = lab.sys_b.lens.estimated_open_loop_z_um(&prof);
+            let dz = z - prev_z;
+            if s == 0 {
+                assert!(dz.abs() > 1.0, "expected initial probe move from z0={z0}");
+                first_step_sign = dz.signum();
+            } else if s < 10 {
+                assert!(
+                    dz * first_step_sign > 1.0,
+                    "step {s}: unexpected reversal/stall on flat heavy-defocus plateau (prev={prev_z:.1}, z={z:.1})"
+                );
+            }
+            prev_z = z;
+        }
+        assert!(
+            (prev_z - z0).abs() > 250.0,
+            "lens stayed trapped near z0={z0:.1} (final z={prev_z:.1})"
+        );
+    }
+
+    // (b) Heavy-defocus basin starting near `(1.60, 6.60)` and rising smoothly across
+    //     `fv_hi = 1.85 * nf_hi` to a true peak at `z0 + 450 um`: must climb to the peak, lock
+    //     near it, and stay locked without cycling into a 3-frame false-lock reset loop.
+    {
+        let (mut lab, prof, ap, scene) = make_tele();
+        let z0 = lab.sys_b.lens.estimated_open_loop_z_um(&prof);
+        let z_peak = z0 + 450.0;
+        let crit = prof.lens.critical_half_dof_um(ap).max(10.0);
+        let mut lock_streak = 0u32;
+        let mut max_lock_streak = 0u32;
+        let mut locked_z = f64::NAN;
+        for s in 0..60u32 {
+            let z = lab.sys_b.lens.estimated_open_loop_z_um(&prof);
+            let d = z - z_peak;
+            let g_lo = (-0.5 * (d / 380.0).powi(2)).exp();
+            let g_hi = (-0.5 * (d / 95.0).powi(2)).exp();
+            // At d = -450 um: g_lo ≈ 0.496, g_hi ≈ 0.0 -> fv_hi ≈ 1.60, fv_lo ≈ 6.60.
+            let fv_hi = 1.0 + 1.2 * g_lo + 14.0 * g_hi;
+            let fv_lo = 0.85 + 11.6 * g_lo;
+            let t_ms = f64::from(s + 1) * dt;
+            lab.sys_b.step_exhausted_hold_hillclimb(
+                &prof,
+                ap,
+                &scene,
+                (fv_hi, fv_lo),
+                nf,
+                (dt, t_ms),
+            );
+            for _ in 0..4 {
+                lab.sys_b.lens.advance(&prof, dt);
+            }
+            if lab.sys_b.badge == LockBadge::Locked {
+                lock_streak += 1;
+                if lock_streak > max_lock_streak {
+                    max_lock_streak = lock_streak;
+                    locked_z = lab.sys_b.lens.estimated_open_loop_z_um(&prof);
+                }
+            } else {
+                lock_streak = 0;
+            }
+        }
+        assert!(
+            max_lock_streak >= 10,
+            "expected stable lock (>= 10 consecutive frames), got {max_lock_streak} (final z={:.1}, peak={z_peak:.1})",
+            lab.sys_b.lens.estimated_open_loop_z_um(&prof)
+        );
+        assert!(
+            (locked_z - z_peak).abs() <= 1.5 * crit,
+            "locked at {locked_z:.1} um instead of near peak {z_peak:.1} um (crit={crit:.1})"
+        );
+    }
+}

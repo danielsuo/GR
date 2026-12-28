@@ -677,11 +677,13 @@ impl LensPlant {
             .clamp(self.inf_pulse, self.pos_max)
     }
 
-    /// Converts a physical optical pulse into image-plane extension `z_um >= 0` (exact match to
+    /// Converts a physical optical pulse into signed image-plane extension `z_um` (exact match to
     /// `KpActuatorPose`: `(pulse - inf_pulse) * image_plane_um_per_step`).
     #[inline]
     pub fn pulse_to_z_um(&self, optical_pulse: f64) -> f64 {
-        ((optical_pulse - f64::from(self.inf_pulse)) * self.um_per_step).max(0.0)
+        // Signed past infinity (`optical_pulse < inf_pulse`), matching `KpActuatorPose::opt_z_um`,
+        // so past-infinity defocus and phase/contrast gradients never flatten at `0.0`.
+        (optical_pulse - f64::from(self.inf_pulse)) * self.um_per_step
     }
 
     /// Returns whether this camera uses a non-zero `infinity_pos_steps` or distinct single-rate

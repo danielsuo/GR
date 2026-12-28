@@ -2530,17 +2530,79 @@ fn sample_torso_signature(
         return None;
     }
     let span_y = u32::from(person_box.y1_q16 - top);
-    let sy = (u32::from(top) + span_y / 3).min(Q16_ONE) as u16;
     let pw = u32::from(person_box.width_q16());
+    let head_ref = if head_box.is_valid() && head_box.area_u64() * 5 < person_box.area_u64() * 4 {
+        let hc = head_box.center();
+        frame.sample_ycbcr_q16(hc.x_q16, hc.y_q16)
+    } else {
+        let hx = person_box.center().x_q16;
+        let hy = (u32::from(person_box.y0_q16) + u32::from(person_box.height_q16()) / 5)
+            .min(Q16_ONE) as u16;
+        frame.sample_ycbcr_q16(hx, hy)
+    };
+    // On small distant faces (`span_y <= 1/6` frame height), `span_y / 3` is only a few pixels
+    // below `head_box.y1` and can land on the shaded chin/neck; on larger boxes `span_y / 3` is
+    // already deep on the chest (where skin chroma belongs to a crossing person's face, not neck).
+    let small_torso = span_y <= Q16_ONE / 6;
+    let is_outlier = |px: [i8; 3]| {
+        let dc = (i16::from(head_ref[1]) - i16::from(px[1])).abs()
+            + (i16::from(head_ref[2]) - i16::from(px[2])).abs();
+        let dy = (i16::from(head_ref[0]) - i16::from(px[0])).abs();
+        let is_skin = (-36..=-3).contains(&px[1]) && (8..=56).contains(&px[2]);
+        let is_neck = small_torso && is_skin && dc <= 12 && dy <= 52;
+        let is_glare = px[0] > 62 && px[1].unsigned_abs() < 6 && px[2].unsigned_abs() < 6;
+        is_neck || is_glare
+    };
+    // Keep the canonical two-point upper-chest average whenever both points are clean garment
+    // pixels (preserving tight crossover/distractor separation). Only when either point hits
+    // chin/neck skin (tight wide-angle face box) or a bright achromatic wire/glare outlier do we
+    // fall back to a filtered 3x3 upper-mid-torso median (still returning the original average
+    // if fewer than 2 non-outlier pixels exist, preserving solid white or skin-toned garments).
+    let sy = (u32::from(top) + span_y / 3).min(Q16_ONE) as u16;
     let sx0 = (u32::from(person_box.x0_q16) + (pw * 3) / 8).min(Q16_ONE) as u16;
     let sx1 = (u32::from(person_box.x0_q16) + (pw * 5) / 8).min(Q16_ONE) as u16;
     let a = frame.sample_ycbcr_q16(sx0, sy);
     let b = frame.sample_ycbcr_q16(sx1, sy);
-    Some([
+    let avg = [
         ((i16::from(a[0]) + i16::from(b[0])) / 2) as i8,
         ((i16::from(a[1]) + i16::from(b[1])) / 2) as i8,
         ((i16::from(a[2]) + i16::from(b[2])) / 2) as i8,
-    ])
+    ];
+    if !is_outlier(a) && !is_outlier(b) {
+        return Some(avg);
+    }
+    let mut filt = [[0i8; 3]; 9];
+    let mut n_filt = 0usize;
+    for ry in [3u32, 4, 5] {
+        let gy = (u32::from(top) + (span_y * ry) / 8).min(Q16_ONE) as u16;
+        for rx in [3u32, 4, 5] {
+            let gx = (u32::from(person_box.x0_q16) + (pw * rx) / 8).min(Q16_ONE) as u16;
+            let px = frame.sample_ycbcr_q16(gx, gy);
+            if !is_outlier(px) {
+                filt[n_filt] = px;
+                n_filt += 1;
+            }
+        }
+    }
+    if n_filt < 2 {
+        return Some(avg);
+    }
+    let src = &filt[..n_filt];
+    let median_ch = |ch: usize| -> i8 {
+        let mut buf = [0i8; 9];
+        let n = src.len();
+        for (i, px) in src.iter().enumerate() {
+            let v = px[ch];
+            let mut j = i;
+            while j > 0 && buf[j - 1] > v {
+                buf[j] = buf[j - 1];
+                j -= 1;
+            }
+            buf[j] = v;
+        }
+        buf[n / 2]
+    };
+    Some([median_ch(0), median_ch(1), median_ch(2)])
 }
 
 /// Bounds effective reframe anchor displacement by actual integrated camera gyro shift (`A2`) so

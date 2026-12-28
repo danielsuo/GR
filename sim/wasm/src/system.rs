@@ -1758,7 +1758,7 @@ impl AfSystemInstance {
 
     /// Effective combined back-focus extension (`µm` = true lens optical + axial sensor shift).
     pub fn effective_z_um(&self) -> f64 {
-        (self.lens.true_lens_z_um() + self.shift.z_um).max(0.0)
+        self.lens.true_lens_z_um() + self.shift.z_um
     }
 
     /// Effective focused subject distance (`m`).
@@ -3613,7 +3613,18 @@ impl AfSystemInstance {
 
         if fout.has_optical_support && !unverified_dfd && fout.target_z_um.is_finite() {
             self.last_good_fusion = Some((fout, scene.timestamp_ms));
-            if fout.lock_permitted && self.track_id != 0 {
+            // Never re-anchor `ReframeMemory` while `Reframed` or from `ReframeMemory`-blended
+            // sources (e.g. `BorrowedInnerPhase`), because `tracker.reframe_cosine()` stays
+            // relative to the pre-reframe lock angle and would otherwise compound another
+            // `1 / reframe_cosine` shift toward macro on every update.
+            if fout.lock_permitted
+                && self.track_id != 0
+                && !matches!(track_status, TrackStatus::Reframed)
+                && matches!(
+                    fout.source,
+                    FusionSource::DirectMaskedPhase | FusionSource::MaskedContrastPeak
+                )
+            {
                 self.fuser.notify_confirmed_lock(
                     self.track_id,
                     fout.target_z_um,
@@ -3720,13 +3731,17 @@ impl AfSystemInstance {
                 } else {
                     track_status
                 };
+            // Live continuous finder pursuit leads the main lens by one causal frame interval
+            // (`dt_ms`, matching `tracking_bench`); `FullPressSnap` leads to shutter-curtain
+            // opening (`profile.body.shutter_lag_ms()`).
+            let afc_lead_ms = dt_ms.clamp(4.0, 40.0);
             let afc_out = self.servo.step_with_contrast(
                 &AfcFrameInput {
                     timestamp_ms: sub_ts_ms,
                     commanded_pulse: self.lens.commanded_pulse,
                     motor_dir: self.lens.motor_dir,
                     aperture_f,
-                    shutter_release_lag_ms: profile.body.shutter_lag_ms(),
+                    shutter_release_lag_ms: afc_lead_ms,
                     macro_mode: true,
                     track_status: servo_track_status,
                     track_id: self.track_id,
@@ -3772,7 +3787,15 @@ impl AfSystemInstance {
                 // voice-coil stage; converge tightly within `0.55 * crit_half` on a fresh episode /
                 // tap before entering the wider StationaryHold/PanHold anti-wobble deadband.
                 if matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim) {
-                    let desired = afc_out.predicted_shutter_z_um.clamp(0.0, max_z);
+                    // The voice-coil vernier settles within the current frame (< 2 ms), so track
+                    // the filtered current-frame extension `z_est_um` (avoiding 1-frame+ over-lead
+                    // on fast shallow-DoF sprints, matching `tracking_bench`).
+                    let desired = if afc_out.z_est_um.is_finite() {
+                        afc_out.z_est_um
+                    } else {
+                        afc_out.predicted_shutter_z_um
+                    }
+                    .clamp(0.0, max_z);
                     let cur_eff = est_lens_z + self.shift.z_um;
                     if (desired - cur_eff).abs() <= crit_half * 0.55 {
                         self.afc_settled_once = true;
@@ -3898,27 +3921,13 @@ impl AfSystemInstance {
                     // heavy defocus after a long-stroke 30.72 mm tele sweep where only `fv_lo`
                     // remains above floor): finish cleanly with the canonical contrast hill-climb
                     // and its 0-wobble stationary hold deadband.
-                    let use_lo = masked_c.fv_hi <= masked_c.noise_floor_hi * 1.85;
-                    self.step_simple_contrast_hillclimb(
+                    self.step_exhausted_hold_hillclimb(
                         profile,
                         aperture_f,
                         scene,
-                        HillClimbObs {
-                            fv_hi: if use_lo {
-                                masked_c.fv_hi + 0.35 * masked_c.fv_lo
-                            } else {
-                                masked_c.fv_hi
-                            },
-                            noise_floor: if use_lo {
-                                masked_c.noise_floor_hi + 0.35 * masked_c.noise_floor_lo
-                            } else {
-                                masked_c.noise_floor_hi
-                            },
-                            canonical_seating: true,
-                            continuous: true,
-                            dt_ms,
-                            sub_ts_ms,
-                        },
+                        (masked_c.fv_hi, masked_c.fv_lo),
+                        (masked_c.noise_floor_hi, masked_c.noise_floor_lo),
+                        (dt_ms, sub_ts_ms),
                     );
                 } else if !matches!(self.badge, LockBadge::Locked) {
                     self.pending_settle = false;
@@ -3942,9 +3951,15 @@ impl AfSystemInstance {
             self.last_confidence = afc_out.in_dof_confidence.clamp(0.0, 1.0);
             let verified_optical = optical.is_some() && (has_phase_like_support || !low_contrast);
             let post_cmd_eff_z = self.lens.estimated_open_loop_z_um(profile) + self.shift.z_um;
+            let ref_z = if matches!(self.shift.active_mode, SensorShiftMode::AxialVernierTrim)
+                && afc_out.z_est_um.is_finite()
+            {
+                afc_out.z_est_um
+            } else {
+                afc_out.predicted_shutter_z_um
+            };
             let close_enough = verified_optical
-                && (afc_out.is_in_focus
-                    || (afc_out.predicted_shutter_z_um - post_cmd_eff_z).abs() <= std_half * 1.05);
+                && (afc_out.is_in_focus || (ref_z - post_cmd_eff_z).abs() <= std_half * 1.05);
             self.badge = if close_enough {
                 self.afc_settled_once = true;
                 self.request_settle(sub_ts_ms, dt_ms, false);
@@ -4328,6 +4343,36 @@ impl AfSystemInstance {
         }
     }
 
+    /// Feeds a single continuous blended contrast metric (`fv_hi + 0.35 * fv_lo`) and matched
+    /// noise floor (`nf_hi + 0.35 * nf_lo`) into the canonical continuous hill-climb after
+    /// `ContinuousAfServo` latches `ExhaustedHold`. Using one fixed scale avoids both upward and
+    /// downward discontinuities (and mixed-scale `best_contrast_fv` poisoning / false locks) when
+    /// entering or leaving heavy defocus.
+    pub(crate) fn step_exhausted_hold_hillclimb(
+        &mut self,
+        profile: &CameraProfile,
+        aperture_f: f64,
+        scene: &SceneFrame,
+        fv_hi_lo: (f64, f64),
+        nf_hi_lo: (f64, f64),
+        timing_ms: (f64, f64),
+    ) {
+        const LO_BLEND: f64 = 0.35;
+        self.step_simple_contrast_hillclimb(
+            profile,
+            aperture_f,
+            scene,
+            HillClimbObs {
+                fv_hi: fv_hi_lo.0.max(0.0) + LO_BLEND * fv_hi_lo.1.max(0.0),
+                noise_floor: nf_hi_lo.0.max(0.0) + LO_BLEND * nf_hi_lo.1.max(0.0),
+                canonical_seating: true,
+                continuous: true,
+                dt_ms: timing_ms.0,
+                sub_ts_ms: timing_ms.1,
+            },
+        );
+    }
+
     fn step_simple_contrast_hillclimb(
         &mut self,
         profile: &CameraProfile,
@@ -4465,10 +4510,16 @@ impl AfSystemInstance {
         let wrong_way_start = self.contrast_steps == 2
             && (!long_stroke_seating || self.prev_contrast_fv > noise_floor * 1.7)
             && fv_hi + drop_margin < self.prev_contrast_fv;
-        if self.prev_contrast_fv > 0.0 && (wrong_way_start || was_climbing) {
+        let drifted_past_best = canonical_seating
+            && hc.continuous
+            && self.contrast_steps > 2
+            && self.best_contrast_fv > noise_floor * 2.8
+            && fv_hi + noise_floor * 1.2 < self.best_contrast_fv
+            && (cur_z - self.best_contrast_z) * f64::from(self.contrast_dir) > step_um * 1.2;
+        if self.prev_contrast_fv > 0.0 && (wrong_way_start || was_climbing || drifted_past_best) {
             self.contrast_dir = -self.contrast_dir;
             // Only count true peak crossings (not the initial wrong-way direction discovery flip).
-            if was_climbing {
+            if was_climbing || drifted_past_best {
                 self.contrast_drops = self.contrast_drops.saturating_add(1);
             }
         }
@@ -5387,21 +5438,35 @@ fn causal_torso_tap_candidate(
     if w < 16 || h < 16 {
         return None;
     }
-    let patch_yuv = |nx: f64, ny: f64| -> [f64; 3] {
+    let is_skin_chroma = |p: [f64; 3]| {
+        p[0] >= -96.0 && (-36.0..=-3.0).contains(&p[1]) && (8.0..=56.0).contains(&p[2])
+    };
+    let patch_yuv = |nx: f64, ny: f64, skip_skin: bool| -> ([f64; 3], usize, usize) {
         let cx = ((nx.clamp(0.01, 0.989) * w as f64) as isize).clamp(1, w as isize - 2);
         let cy = ((ny.clamp(0.01, 0.989) * h as f64) as isize).clamp(1, h as isize - 2);
         let mut s = [0.0_f64; 3];
+        let mut kept = 0usize;
+        let mut skin_cnt = 0usize;
         for dy in -1..=1 {
             for dx in -1..=1 {
                 let p = frame.sample_ycbcr_i8((cx + dx) as usize, (cy + dy) as usize);
-                s[0] += f64::from(p[0]);
-                s[1] += f64::from(p[1]);
-                s[2] += f64::from(p[2]);
+                let pf = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+                if is_skin_chroma(pf) {
+                    skin_cnt += 1;
+                    if skip_skin {
+                        continue;
+                    }
+                }
+                s[0] += pf[0];
+                s[1] += pf[1];
+                s[2] += pf[2];
+                kept += 1;
             }
         }
-        [s[0] / 9.0, s[1] / 9.0, s[2] / 9.0]
+        let d = kept.max(1) as f64;
+        ([s[0] / d, s[1] / d, s[2] / d], kept, skin_cnt)
     };
-    let tap_c = patch_yuv(tx, ty);
+    let (tap_c, _, _) = patch_yuv(tx, ty, false);
     let mut best: Option<(gr_af_vision::tracker::SubjectCandidate, f64)> = None;
     for &c in cands {
         if !matches!(c.kind, TargetKind::Face | TargetKind::Head) || !c.bbox.is_valid() {
@@ -5422,23 +5487,25 @@ fn causal_torso_tap_candidate(
         if (tx - fcx).abs() > 1.05 * fw || ty < fb[3] - 0.02 || ty > max_y {
             continue;
         }
-        // Tight skin-oval face boxes can end above the lower chin/neck at distance, so if the
-        // initial `0.45 * fh` probe still sits on chin/neck skin, step down to the first non-skin
-        // upper-chest garment probe (never stepping past a non-skin garment into background).
-        let is_skin_chroma = |p: [f64; 3]| {
-            p[0] >= -96.0 && (-36.0..=-3.0).contains(&p[1]) && (8.0..=56.0).contains(&p[2])
-        };
+        // Tight skin-oval face boxes can end above the lower chin/neck at distance, and a 3x3
+        // probe can straddle the neck-to-collar seam (blending 1 row of skin into 2 rows of coat).
+        // Exclude skin-chroma pixels per sample (unless the tapped pixel itself is a skin-chroma
+        // collar or tan/beige garment) and keep stepping down while any pixel in the probe is
+        // still skin (never stepping past a pure non-skin garment into background).
+        let skip_skin = !is_skin_chroma(tap_c);
         let mut matched_chroma_d = None;
-        for rel in [0.45_f64, 0.85, 1.15] {
+        for rel in [0.45_f64, 0.85, 1.15, 1.45] {
             let py = (fb[3] + rel * fh).min(max_y).min(0.975);
-            let chest_c = patch_yuv(fcx, py);
-            let chroma_d = (tap_c[1] - chest_c[1]).abs() + (tap_c[2] - chest_c[2]).abs();
-            let luma_d = (tap_c[0] - chest_c[0]).abs();
-            if chroma_d <= 18.0 && luma_d <= 34.0 {
-                matched_chroma_d = Some(chroma_d);
-                break;
+            let (chest_c, kept, skin_cnt) = patch_yuv(fcx, py, skip_skin);
+            if kept >= 5 {
+                let chroma_d = (tap_c[1] - chest_c[1]).abs() + (tap_c[2] - chest_c[2]).abs();
+                let luma_d = (tap_c[0] - chest_c[0]).abs();
+                if chroma_d <= 18.0 && luma_d <= 34.0 {
+                    matched_chroma_d = Some(chroma_d);
+                    break;
+                }
             }
-            if !is_skin_chroma(chest_c) {
+            if skin_cnt == 0 {
                 break;
             }
         }
@@ -5533,8 +5600,16 @@ fn extract_causal_person_reid_q7(
     let hair = sample_zone(0.42, -0.10 * fh, 0.24 * fh);
     let face = sample_zone(0.36, 0.30 * fh, 0.84 * fh);
     let collar = sample_zone(0.44, 0.96 * fh, 1.24 * fh);
-    let chest = sample_zone(0.68, 1.26 * fh, 1.85 * fh);
-    let torso = sample_zone(0.76, 1.70 * fh, 2.40 * fh);
+    let mut chest = sample_zone(0.68, 1.26 * fh, 1.85 * fh);
+    let mut torso = sample_zone(0.76, 1.70 * fh, 2.40 * fh);
+    // Tight wide-angle face boxes can end above the chin/neck so `1.26..1.85 * fh` still samples
+    // neck skin while `torso` already sits on the garment; shift down once when `chest` matches
+    // `face` chroma and `torso` clearly differs (preserving skin-toned/beige garments).
+    let chroma_d = |a: [f64; 3], b: [f64; 3]| (a[1] - b[1]).abs() + (a[2] - b[2]).abs();
+    if chroma_d(chest, face) <= 14.0 && chroma_d(torso, face) >= 24.0 {
+        chest = torso;
+        torso = sample_zone(0.76, 2.05 * fh, 2.75 * fh);
+    }
 
     let mut feat = [0.0_f64; gr_af_vision::tracker::EMBED_DIM];
     // Hair/crown brightness & contrast against face (strongly separates dark vs. light hair).

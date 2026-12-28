@@ -1442,7 +1442,50 @@ impl PanasonicVenusStockAf {
                     self.drops = self.drops.saturating_add(1);
                 }
 
+                let coc_um = if is_afc {
+                    self.evaluate_afc_predictor(
+                        now_ms,
+                        cfg.panasonic_fast_afc,
+                        self.recovery_coarse,
+                    )
+                    .2
+                } else {
+                    self.select_afs_coc(cfg)
+                };
+                let plan = panasonic_scan_speed(self.zoom, coc_um, scan_fps, u32::from(integ));
+                let pps = panasonic_clamp_pps_outside_notch(plan.pps_actual, max_legal_pps);
+                let stride = (u32::from(pps) / scan_fps).max(1) as i32;
+
                 if self.drops >= 2 && f64::from(self.best_fv) > noise_thr && self.sample_len >= 3 {
+                    // If the scan immediately fell away from sample 0 (unbracketed peak, wrong
+                    // initial direction) and there is room behind it, reverse on pass 0 so the
+                    // 3-point equiangular fit receives a genuinely bracketed `(x_L, x_C, x_R)`.
+                    let s0 = self.samples[0];
+                    let behind = s0.pulse.saturating_sub(self.scan_dir * stride);
+                    let unbracketed_start =
+                        self.best_opt == s0.pulse && self.best_fv <= s0.fv && self.scan_pass < 1;
+                    if unbracketed_start && behind >= bounds.pos_min && behind <= bounds.pos_max {
+                        self.scan_pass += 1;
+                        self.scan_dir = -self.scan_dir;
+                        self.drops = 0;
+                        self.sample_len = 0;
+                        self.best_fv = -1.0;
+                        let tgt_opt =
+                            bounds.clamp_pos(cur_opt.saturating_add(self.scan_dir * stride));
+                        let tgt_m = self.motor_target_for_opt(tgt_opt, lash, bounds);
+                        return self.out(
+                            AfCommand::MoveTo {
+                                target_pulse: tgt_m,
+                                max_pps: pps,
+                                flyby: true,
+                            },
+                            None,
+                            scan_fps as f32,
+                            low_light,
+                            0,
+                            Self::move_ms(tgt_m.abs_diff(cur_m), pps),
+                        );
+                    }
                     let peak_opt = self.fit_peak(obs, dt_ms);
                     let pred = if is_afc {
                         self.push_afc_sample(
@@ -1494,26 +1537,16 @@ impl PanasonicVenusStockAf {
                     );
                 }
 
-                let coc_um = if is_afc {
-                    self.evaluate_afc_predictor(
-                        now_ms,
-                        cfg.panasonic_fast_afc,
-                        self.recovery_coarse,
-                    )
-                    .2
-                } else {
-                    self.select_afs_coc(cfg)
-                };
-                let plan = panasonic_scan_speed(self.zoom, coc_um, scan_fps, u32::from(integ));
-                let pps = panasonic_clamp_pps_outside_notch(plan.pps_actual, max_legal_pps);
-                let stride = (u32::from(pps) / scan_fps).max(1) as i32;
                 let next_opt = cur_opt.saturating_add(self.scan_dir * stride);
-                if next_opt > bounds.pos_max || next_opt < bounds.pos_min {
+                let next_m = self.motor_target_for_opt(bounds.clamp_pos(next_opt), lash, bounds);
+                // Treat a backlash-clamped no-op motor target at `pos_min` as hitting the rail.
+                if next_opt > bounds.pos_max || next_opt < bounds.pos_min || next_m == cur_m {
                     if self.scan_pass < 1 {
                         self.scan_pass += 1;
                         self.scan_dir = -self.scan_dir;
                         self.drops = 0;
                         self.sample_len = 0;
+                        self.best_fv = -1.0;
                         let tgt_opt =
                             bounds.clamp_pos(cur_opt.saturating_add(self.scan_dir * stride));
                         let tgt_m = self.motor_target_for_opt(tgt_opt, lash, bounds);
@@ -1754,11 +1787,41 @@ impl PanasonicVenusStockAf {
                         0.0,
                     );
                 }
+                let wob_peak_fv = fv_far.max(fv_near);
+                let deep_drop = self.locked_fv > noise_thr && wob_peak_fv < 0.70 * self.locked_fv;
+                let stalled_wobble = self.wobble_streak >= 16
+                    || matches!(
+                        vote,
+                        PanasonicWobbleVote::StopFar
+                            | PanasonicWobbleVote::StopNear
+                            | PanasonicWobbleVote::LowContrast
+                    ) && self.wobble_streak >= 6;
+                if (vote == PanasonicWobbleVote::Flat && deep_drop) || stalled_wobble {
+                    // Flat defocused tail or prolonged inconclusive wobble: escalate back to a
+                    // directional contrast scan instead of latching a false lock or looping.
+                    self.recovery_coarse = self.wobble_streak >= 16;
+                    self.wobble_streak = 0;
+                    self.wobble_same_votes = 0;
+                    self.wobble_alt_revs = 0;
+                    self.phase = VenusPhase::Init;
+                    return self.out(
+                        AfCommand::Capture { frames: 1 },
+                        None,
+                        scan_fps as f32,
+                        low_light,
+                        0,
+                        0.0,
+                    );
+                }
                 if self.wobble_alt_revs >= 3 || vote == PanasonicWobbleVote::Flat {
                     let tgt_m = self.motor_target_for_opt(self.wobble_center_opt, lash, bounds);
                     self.locked_opt = self.wobble_center_opt;
-                    self.locked_fv = fv_far.max(fv_near);
+                    self.locked_fv = wob_peak_fv;
                     self.locked_luma = y_dn;
+                    self.ref_box = Self::quantize_box(self.active_roi);
+                    self.wobble_streak = 0;
+                    self.wobble_same_votes = 0;
+                    self.wobble_alt_revs = 0;
                     self.gate1 = LeakyBucket::new();
                     self.gate2 = LeakyBucket::new();
                     self.phase = VenusPhase::Hold;

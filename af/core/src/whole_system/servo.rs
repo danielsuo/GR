@@ -2123,20 +2123,65 @@ impl ContinuousAfServo {
         let dr = best_v - band_val(self.cdaf.nodes[best_i + 1]);
         let step = if hi_active { stride } else { 1.8 * stride };
         let hi_crest = hi_active && (best.sig_lo <= 0.0 || best.sig_hi >= 0.35 * best.sig_lo);
-        let can_right = self.cdaf.nodes[len - 1].z_um + 0.85 * ups < bounds.1
-            && !(hi_crest
+        let right_span = self.cdaf.nodes[len - 1].z_um - best.z_um;
+        let left_span = best.z_um - self.cdaf.nodes[0].z_um;
+        let right_tail_done = (hi_crest && dr_snr >= 2.5 && right_span >= 2.0 * stride)
+            || (!hi_crest
                 && dr_snr >= 2.5
-                && (self.cdaf.nodes[len - 1].z_um - best.z_um) >= 2.0 * stride);
-        let can_left = self.cdaf.nodes[0].z_um - 0.85 * ups > bounds.0
-            && !(hi_crest
+                && right_span >= 4.0 * step
+                && band_val(self.cdaf.nodes[len - 1]) <= 0.55 * best_v);
+        let left_tail_done = (hi_crest && dl_snr >= 2.5 && left_span >= 2.0 * stride)
+            || (!hi_crest
                 && dl_snr >= 2.5
-                && (best.z_um - self.cdaf.nodes[0].z_um) >= 2.0 * stride);
+                && left_span >= 4.0 * step
+                && band_val(self.cdaf.nodes[0]) <= 0.55 * best_v);
+        let can_right = self.cdaf.nodes[len - 1].z_um + 0.85 * ups < bounds.1 && !right_tail_done;
+        let can_left = self.cdaf.nodes[0].z_um - 0.85 * ups > bounds.0 && !left_tail_done;
+        // When a coarse low-band stride straddles a narrow high-band crest (e.g. dim tele f/5.6),
+        // bisect a wide adjacent gap around `best_hi` instead of marching past it into the tail.
+        let bisect_gap = |idx: usize| -> Option<f64> {
+            let min_gap = (0.65 * stride).max(2.5 * ups);
+            let gl = if idx > 0 {
+                self.cdaf.nodes[idx].z_um - self.cdaf.nodes[idx - 1].z_um
+            } else {
+                0.0
+            };
+            let gr = if idx + 1 < len {
+                self.cdaf.nodes[idx + 1].z_um - self.cdaf.nodes[idx].z_um
+            } else {
+                0.0
+            };
+            if gl >= gr && gl > min_gap {
+                Some(0.5 * (self.cdaf.nodes[idx - 1].z_um + self.cdaf.nodes[idx].z_um))
+            } else if gr > min_gap {
+                Some(0.5 * (self.cdaf.nodes[idx].z_um + self.cdaf.nodes[idx + 1].z_um))
+            } else {
+                None
+            }
+        };
+        if !hi_active
+            && hi_node.sig_hi >= 3.0 * hi_node.eff_sd_hi()
+            && (hi_node.sig_lo <= 0.0 || hi_node.sig_hi >= 0.35 * hi_node.sig_lo)
+        {
+            if let Some(mid_z) = bisect_gap(best_hi) {
+                return clamp_ordered(mid_z, bounds.0, bounds.1);
+            }
+        }
         if dr <= dl && can_right {
             clamp_ordered(self.cdaf.nodes[len - 1].z_um + step, bounds.0, bounds.1)
         } else if can_left {
             clamp_ordered(self.cdaf.nodes[0].z_um - step, bounds.0, bounds.1)
         } else if can_right {
             clamp_ordered(self.cdaf.nodes[len - 1].z_um + step, bounds.0, bounds.1)
+        } else if let Some(mid_z) = bisect_gap(best_i) {
+            clamp_ordered(mid_z, bounds.0, bounds.1)
+        } else if hi_node.sig_hi >= 3.0 * hi_node.eff_sd_hi()
+            && (hi_node.sig_hi - cur.sig_hi) >= 2.0 * hi_node.eff_sd_hi()
+            && (hi_node.z_um - cur_z).abs() >= 0.85 * ups
+        {
+            // Both tails are exhausted without crossing the strict `4.8 * nf_hi` lock gate: return
+            // to the strongest observed high-band crest rather than parking out in the blurred tail.
+            clamp_ordered(hi_node.z_um, bounds.0, bounds.1)
         } else {
             cur_z
         }

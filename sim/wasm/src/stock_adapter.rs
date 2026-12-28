@@ -483,6 +483,11 @@ impl StockReproRunner {
             (16.6 * 2.0_f64.powf(((4.0 - ev) * 0.45).clamp(-3.0, 3.0))).clamp(1.0, 133.0);
         match self.family {
             StockFamily::Panasonic => {
+                // Scan at up to 240 Hz; hold and VSYNC-locked wobble run at <= 60 Hz
+                // (never 120/240 Hz on the 12-32 mm lens).
+                if self.has_stepped && f64::from(self.last_requested_hz) <= 75.0 {
+                    return 1;
+                }
                 let max_fps = profile.body.sensor.max_contrast_rate_hz.clamp(60.0, 240.0);
                 let fps_est = (1_000.0 / exp_ms_est.max(1_000.0 / max_fps)).clamp(7.5, max_fps);
                 (((fps_est + 1e-6) / 60.0).floor() as usize).clamp(1, 4)

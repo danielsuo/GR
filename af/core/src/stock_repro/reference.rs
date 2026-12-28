@@ -162,6 +162,8 @@ impl RefDualPixelStockAf {
             self.has_subject = false;
             self.selected_part = None;
             self.miss_ms = 0.0;
+            self.filter_init = false;
+            self.occl_ms = 0.0;
         }
         let now = finite_f64(obs.timestamp_ms, 0.0);
         let run_det = !self.detect_init || (now - self.last_detect_ms) >= DP_DETECT_PERIOD_MS - 0.5;
@@ -213,7 +215,8 @@ impl RefDualPixelStockAf {
         } else if self.has_subject {
             self.miss_ms += f64::from(elapsed_s) * 1_000.0;
             if self.miss_ms <= DP_HOLD_MS {
-                self.coast_roi(f64::from(elapsed_s) * 1_000.0);
+                // Non-detect sub-ticks already coasted by their own `dt_ms`.
+                self.coast_roi(dt_ms);
             } else if self.miss_ms > DP_EXIT_MS {
                 self.has_subject = false;
                 self.selected_part = None;
@@ -246,6 +249,7 @@ impl RefDualPixelStockAf {
         obs: &StockFrameObs<'_>,
         profile: &CameraProfile,
         roi: StockRoi,
+        dof_um: f64,
     ) -> Option<(f64, f64)> {
         let (cx, cy) = roi.center();
         if !profile
@@ -255,24 +259,44 @@ impl RefDualPixelStockAf {
         {
             return None;
         }
+        // Sub-cell center/pupil-weighted spatial binning: anchor on the strongest
+        // center-weighted valid zone, then pool only zones agreeing with that anchor
+        // within `3 * half_dof` so background corners inside a face/body box do not
+        // pull shallow-DoF focus off the subject (still unmasked: a foreground
+        // occluder covering the center zone still captures the anchor).
+        let zone_weight = |z: &crate::types::PdafZoneSample| -> Option<(f64, f64)> {
+            if !z.in_pdaf_region || !z.phase_defocus_um.is_finite() || !z.confidence.is_finite() {
+                return None;
+            }
+            let hv = finite_f64(z.hv_ratio, 1.0).clamp(0.0, 1.0);
+            if hv <= 0.05 {
+                return None;
+            }
+            let c_eff = (z.confidence.clamp(0.0, 1.0) * hv).clamp(0.0, 1.0);
+            let rw = finite_f64(z.roi_weight, 1.0).clamp(0.05, 1.0);
+            let w = c_eff * rw * rw;
+            (w > 0.0).then_some((c_eff, w))
+        };
+        let mut anchor: Option<(f64, f64)> = None;
+        for z in obs.pdaf_zones {
+            if let Some((_, w)) = zone_weight(z) {
+                if anchor.is_none_or(|(_, bw)| w > bw) {
+                    anchor = Some((z.phase_defocus_um, w));
+                }
+            }
+        }
+        let (anchor_z, _) = anchor?;
+        let gate_um = (3.0 * dof_um).max(15.0);
         let mut w_sum = 0.0;
         let mut z_sum = 0.0;
         let mut c_sum = 0.0;
         for z in obs.pdaf_zones {
-            if !z.in_pdaf_region || !z.phase_defocus_um.is_finite() || !z.confidence.is_finite() {
-                continue;
-            }
-            let hv = finite_f64(z.hv_ratio, 1.0).clamp(0.0, 1.0);
-            if hv <= 0.05 {
-                continue;
-            }
-            let c_eff = (z.confidence.clamp(0.0, 1.0) * hv).clamp(0.0, 1.0);
-            let rw = finite_f64(z.roi_weight, 1.0).clamp(0.05, 1.0);
-            let w = c_eff * rw;
-            if w > 0.0 {
-                w_sum += w;
-                z_sum += w * z.phase_defocus_um;
-                c_sum += w * c_eff;
+            if let Some((c_eff, w)) = zone_weight(z) {
+                if (z.phase_defocus_um - anchor_z).abs() <= gate_um {
+                    w_sum += w;
+                    z_sum += w * z.phase_defocus_um;
+                    c_sum += w * c_eff;
+                }
             }
         }
         if w_sum <= 0.0 {
@@ -338,7 +362,7 @@ impl RefDualPixelStockAf {
             );
         }
 
-        let pd = Self::reduce_pdaf(obs, profile, self.active_roi);
+        let pd = Self::reduce_pdaf(obs, profile, self.active_roi, dof_um);
         if let Some((dz_um, conf)) = pd {
             if conf >= DP_TAU_PD_LO {
                 self.state = DpState::Phase;
@@ -412,10 +436,27 @@ impl RefDualPixelStockAf {
                         + 0.5 * self.a_hat_um_s2 * dt_s * dt_s;
                     let v_pred = self.v_hat_um_s + self.a_hat_um_s2 * dt_s;
                     let innov = meas_z - z_pred;
-                    if innov.abs() > 14.0 * dof_um && self.occl_ms < DP_HOLD_MS {
+                    if innov.abs() > 14.0 * dof_um {
                         self.occl_ms += dt_ms;
-                        self.z_hat_um = z_pred;
-                        self.v_hat_um_s = v_pred * 0.98;
+                        if self.occl_ms < DP_HOLD_MS {
+                            // Coast with damped velocity and zeroed acceleration clamped to the
+                            // physical stroke so a held jump cannot integrate away to an endstop.
+                            let z_lo =
+                                f64::from(bounds.pos_min - bounds.inf_pulse) * bounds.um_per_pulse;
+                            let z_hi =
+                                f64::from(bounds.pos_max - bounds.inf_pulse) * bounds.um_per_pulse;
+                            self.a_hat_um_s2 = 0.0;
+                            self.v_hat_um_s *= 1.0 - (4.0 * dt_s).min(0.8);
+                            self.z_hat_um =
+                                (self.z_hat_um + self.v_hat_um_s * dt_s).clamp(z_lo, z_hi);
+                        } else {
+                            // Re-seed cleanly after occlusion hold expires instead of injecting
+                            // a multi-hundred-ms step jump into velocity and acceleration.
+                            self.occl_ms = 0.0;
+                            self.z_hat_um = meas_z;
+                            self.v_hat_um_s = 0.0;
+                            self.a_hat_um_s2 = 0.0;
+                        }
                     } else {
                         self.occl_ms = 0.0;
                         let scale = (0.6 + 0.4 * conf).clamp(0.4, 1.0);
@@ -467,7 +508,36 @@ impl RefDualPixelStockAf {
             }
         }
 
+        // In continuous AF with an active phase track, hold briefly across transient single-frame
+        // low-light PDAF dropouts (using the existing `DP_HOLD_MS` grace window) before stepping
+        // a `2 * DoF` CDAF sweep; fresh phase-blind targets (`!filter_init`, e.g. horizontal
+        // blinds) still enter CDAF fallback immediately on frame 0.
+        if is_cont && self.filter_init && self.state == DpState::Phase {
+            self.occl_ms += dt_ms;
+            if self.occl_ms < DP_HOLD_MS {
+                let dt_s = (dt_ms * 1e-3).clamp(0.001, 0.5);
+                let z_lo = f64::from(bounds.pos_min - bounds.inf_pulse) * bounds.um_per_pulse;
+                let z_hi = f64::from(bounds.pos_max - bounds.inf_pulse) * bounds.um_per_pulse;
+                self.a_hat_um_s2 = 0.0;
+                self.v_hat_um_s *= 1.0 - (4.0 * dt_s).min(0.8);
+                self.z_hat_um = (self.z_hat_um + self.v_hat_um_s * dt_s).clamp(z_lo, z_hi);
+                return self.out(
+                    AfCommand::Capture { frames: 1 },
+                    None,
+                    false,
+                    low_light,
+                    0.0,
+                );
+            }
+        }
+
         // CDAF fallback (pure horizontal edge / c_pd < 0.15).
+        if self.state != DpState::CdafFallback {
+            self.cdaf_best_fv = -1.0;
+            self.cdaf_best_p = cur_p;
+            self.cdaf_drops = 0;
+            self.cdaf_reversed = false;
+        }
         self.state = DpState::CdafFallback;
         let fv = cdaf_snr(
             obs.cdaf.fv_hi,
@@ -988,7 +1058,11 @@ impl RefCompactCdafStockAf {
                     return self.begin_fine(cur_m, lash, scan_pps, low_light, bounds);
                 }
                 let next_opt = cur_opt.saturating_add(self.dir * COMPACT_COARSE_STEPS);
-                if next_opt > bounds.pos_max || next_opt < bounds.pos_min {
+                let next_m = self.motor_for_opt(bounds.clamp_pos(next_opt), lash, bounds);
+                // Also treat a clamped no-op motor target (`next_m == cur_m`) as hitting the rail:
+                // when `cur_m == pos_min` under negative backlash, `cur_opt = pos_min + lash` can
+                // stay inside `[pos_min, pos_max]` while `motor_for_opt` clamps back to `pos_min`.
+                if next_opt > bounds.pos_max || next_opt < bounds.pos_min || next_m == cur_m {
                     if !self.coarse_reversed {
                         self.coarse_reversed = true;
                         self.dir = -self.dir;

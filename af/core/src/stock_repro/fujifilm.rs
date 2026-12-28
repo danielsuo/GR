@@ -1523,26 +1523,34 @@ impl FujiXProc5StockAf {
             );
         };
 
+        let gap_ms = self.lost_lock_ms;
         self.low_conf_streak = 0;
         self.lost_lock_ms = 0.0;
         let meas_z = cur_z + dz_um;
-        if !self.filter_init {
+        if !self.filter_init || gap_ms >= params.hold_ms {
             self.z_hat_um = meas_z;
             self.v_hat_um_s = 0.0;
             self.a_hat_um_s2 = 0.0;
             self.filter_init = true;
             self.innov_hold_ms = 0.0;
         } else {
+            // Span any brief low-confidence dropout so drift across multiple missed frames is not
+            // divided by a single-frame `dt_s` into a spurious velocity/acceleration spike.
+            let step_s = ((gap_ms + dt_ms) * 1e-3).clamp(0.001, 0.5);
             let z_pred =
-                self.z_hat_um + self.v_hat_um_s * dt_s + 0.5 * self.a_hat_um_s2 * dt_s * dt_s;
-            let v_pred = self.v_hat_um_s + self.a_hat_um_s2 * dt_s;
+                self.z_hat_um + self.v_hat_um_s * step_s + 0.5 * self.a_hat_um_s2 * step_s * step_s;
+            let v_pred = self.v_hat_um_s + self.a_hat_um_s2 * step_s;
             let innov = meas_z - z_pred;
             if innov.abs() > 12.0 * dof_um {
                 self.innov_hold_ms += dt_ms;
                 if self.innov_hold_ms < params.hold_ms {
-                    // Hold across brief occluder for T_hold(TS) before switching.
-                    self.z_hat_um = z_pred;
-                    self.v_hat_um_s = v_pred;
+                    // Hold across brief occluder for T_hold(TS) with damped velocity, zeroed
+                    // acceleration, and range-clamped extension so STS=1/2 cannot run away.
+                    let z_lo = f64::from(r_lo - bounds.inf_pulse) * ups;
+                    let z_hi = f64::from(r_hi - bounds.inf_pulse) * ups;
+                    self.a_hat_um_s2 = 0.0;
+                    self.v_hat_um_s *= 1.0 - (4.0 * dt_s).min(0.8);
+                    self.z_hat_um = (self.z_hat_um + self.v_hat_um_s * dt_s).clamp(z_lo, z_hi);
                 } else {
                     self.innov_hold_ms = 0.0;
                     self.z_hat_um = meas_z;
@@ -1553,9 +1561,9 @@ impl FujiXProc5StockAf {
                 self.innov_hold_ms = 0.0;
                 self.z_hat_um = z_pred + params.alpha * innov;
                 self.v_hat_um_s =
-                    (v_pred + (params.beta / dt_s) * innov).clamp(-60_000.0, 60_000.0);
+                    (v_pred + (params.beta / step_s) * innov).clamp(-60_000.0, 60_000.0);
                 self.a_hat_um_s2 = (self.a_hat_um_s2
-                    + (2.0 * params.gamma / (dt_s * dt_s)) * innov)
+                    + (2.0 * params.gamma / (step_s * step_s)) * innov)
                     .clamp(-150_000.0, 150_000.0);
             }
         }
