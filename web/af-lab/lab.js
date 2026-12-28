@@ -152,14 +152,16 @@ function shortSceneTitle(sceneIdx, ultraCompact = false) {
 
 const PRESET_TOGGLES = [
   // [tracking, maskGrid (0 = unmasked), phase, cross, dfd, dark, stripe, shift] — exact parity w/ AfSystemConfig::for_preset
-  [false, 0, true, false, true, false, false, 0], // 0: Center Zone (Phase + Contrast) / (Contrast)
-  [false, 0, false, false, true, false, false, 0], // 1: Center Zone (Contrast Climb)
+  [true, 0, true, false, true, false, false, 0], // 0: CameraStock (faithful per-camera StockCameraAf)
+  [false, 0, false, false, true, false, false, 0], // 1: Single-Point (Contrast Climb)
   [true, 0, true, false, true, false, false, 0], // 2: Face Track (Unmasked) / (Contrast)
   [true, 16, true, false, true, false, false, 0], // 3: Obstacle-Masked Track
-  [false, 0, true, false, true, true, true, 0], // 4: Center Zone + Kalman Servo
-  [true, 16, true, true, true, true, true, 0], // 5: Cooperative Track + Servo (Lens)
-  [true, 16, true, true, true, true, true, 3], // 6: Cooperative + Sensor Shift
-  [true, 16, true, true, true, true, true, 0], // 7: Oracle (internal diagnostic only)
+  [false, 0, true, false, true, true, true, 0], // 4: Single-Point + Kalman Servo
+  [true, 16, true, true, true, true, true, 0], // 5: Custom Cooperative (Lens)
+  [true, 16, true, true, true, true, true, 3], // 6: Custom Cooperative + Shift
+  [true, 16, true, true, true, true, true, 0], // 7: Internal diagnostic upper bound (not in UI)
+  [true, 16, true, true, true, true, true, 0], // 8: Custom (Manual Switches)
+  [false, 0, true, false, true, false, false, 0], // 9: Single-Point Baseline (Phase + Contrast) / (Contrast)
 ];
 
 const BATTERY_GATE_SHORT = [
@@ -241,28 +243,110 @@ function effectiveHardwareCaps(t = null) {
   };
 }
 
+// Active Fujifilm continuous-focus Custom Set (1..5) exported from WASM `FUJI_AFC_PRESETS`.
+function activeFujiSet() {
+  const list = state.fujiAfcSets || [];
+  return list.find((s) => Number(s.set) === state.fujiAfcSet) || list[0] || null;
+}
+
+// Expands raw technical acronyms inside WASM-exported `StockAfDescriptor` strings into plain
+// English while preserving every numeric parameter verbatim (zero duplicated descriptor text).
+function plainEnglishStockText(raw, fujiSet = null) {
+  if (!raw) return "";
+  const holdText = fujiSet
+    ? `Set ${fujiSet.set}: ${Math.round(fujiSet.holdMs)} ms`
+    : "Custom Set hold";
+  return String(raw)
+    .replace(/\b0\.0417 pair density\b/g, "4.17% phase-pair density")
+    .replace(/\bT_hold\b/g, holdText)
+    .replace(/\bPDAF\/DFD\b/g, "phase or depth-from-defocus")
+    .replace(/\bPDAF\b/g, "phase")
+    .replace(/\bCDAF\b/g, "contrast")
+    .replace(/\bCAF\b/g, "contrast scan")
+    .replace(/\bDFD\b/g, "depth-from-defocus")
+    .replace(/\bnon-DNN\b/g, "non-neural")
+    .replace(/\bDNN\b/g, "neural net")
+    .replace(/\bCNN\b/g, "neural net")
+    .replace(/\bSSD\b/g, "squared-difference match")
+    .replace(/\bLSQ\b/g, "least-squares")
+    .replace(/\bROI\b/g, "focus box")
+    .replace(/\bIoU\b/g, "box overlap")
+    .replace(/\bVCM\/USM\b/g, "voice-coil/ultrasonic")
+    .replace(/\bOIS PZ\b/g, "stabilized power-zoom")
+    .replace(/\bAF-C\b/g, "continuous focus")
+    .replace(/\bAF-S\b/g, "single-shot focus")
+    .replace(/\bAFC\b/g, "continuous focus")
+    .replace(/\bAFF\b/g, "flexible-focus")
+    .replace(/\bFace\/Eye AF\b/g, "face/eye focus")
+    .replace(/\bEye AF\b/g, "eye focus")
+    .replace(/\bcontrast AF\b/g, "contrast focus")
+    .replace(/\bDOF\/s\b/g, "depth-zones/s")
+    .replace(/\bDoF\b/g, "depth of focus")
+    .replace(/\bDOF\b/g, "depth of focus")
+    .replace(/\bEV\b/g, "light stops")
+    .replace(/\b1D\b/g, "one-axis")
+    .replace(/\bum\/pls\b/g, "µm/step")
+    .replace(/\bum\/st\b/g, "µm/step")
+    .replace(/\b(\d+(?:\.\d+)?)\s*um\b/g, "$1 µm")
+    .replace(/\b(\d+)-pls\b/g, "$1-step")
+    .replace(/\b(\d+)-pt\b/g, "$1-point")
+    .replace(/\b(?:pps|sps)\b/g, "steps/s")
+    .replace(/\bm\/s\^2\b/g, "m/s²")
+    .replace(/\b(\d+)x(\d+)\b/g, "$1×$2")
+    .replace(/\b(\d+)x\b/g, "$1×")
+    .replace(/\+\/-/g, "±")
+    .replace(/<=/g, "≤")
+    .replace(/>=/g, "≥")
+    .replace(/->/g, "→")
+    .replace(/\s@\s/g, " at ")
+    .replace(/\bluma\b/g, "brightness")
+    .replace(/\bn≥(\d+(?:\/\d+)?)\b/g, "$1+ samples");
+}
+
+function presetProvenanceLabel(presetIdx, caps, includeFujiSet = false) {
+  if (presetIdx === 0) {
+    const sa = caps.cam?.stockAf;
+    const base = sa?.provenanceLabel || "Firmware-verified";
+    if (includeFujiSet && sa?.isFuji) {
+      return `${base} · Set ${state.fujiAfcSet}`;
+    }
+    return base;
+  }
+  if (presetIdx === 5 || presetIdx === 6 || presetIdx === 8) {
+    return "Open custom";
+  }
+  return "Open baseline";
+}
+
 // Honest, capability-adapted preset menu name (never claims phase on 0%-phase bodies,
-// never claims shift on fixed-sensor bodies, and never implies closed vendor firmware).
+// never claims shift on fixed-sensor bodies, and reads camera-stock labels straight from WASM).
 function presetMenuLabel(presetIdx, caps) {
   switch (presetIdx) {
-    case 0:
-      return caps.hasPhase ? "Center Zone (Phase + Contrast)" : "Center Zone (Contrast)";
+    case 0: {
+      const sa = caps.cam?.stockAf;
+      const name = sa?.pillLabel || "Camera Stock";
+      return sa?.provenanceLabel ? `${name} (${sa.provenanceLabel})` : name;
+    }
+    case 9:
+      return caps.hasPhase
+        ? "Single-Point Baseline (Phase + Contrast)"
+        : "Single-Point Baseline (Contrast)";
     case 1:
-      return "Center Zone (Contrast Climb)";
+      return "Single-Point (Contrast Climb)";
     case 2:
       return caps.hasPhase ? "Face Track (Unmasked)" : "Face Track (Contrast)";
     case 3:
       return caps.hasPhase ? "Obstacle-Masked Track" : "Obstacle-Masked Track (Contrast)";
     case 4:
-      return "Center Zone + Kalman Servo";
+      return "Single-Point + Kalman Servo";
     case 5:
-      return "Cooperative Track + Servo (Lens)";
+      return "Custom Cooperative (Lens)";
     case 6:
       return caps.hasShift
-        ? "Cooperative + Sensor Shift"
-        : "Cooperative + Sensor Shift (Lens Only — Fixed Sensor)";
+        ? "Custom Cooperative + Shift"
+        : "Custom Cooperative + Shift (Lens Only)";
     default:
-      return "Custom (Manual Toggles)";
+      return "Custom (Manual Switches)";
   }
 }
 
@@ -271,19 +355,21 @@ function presetMenuLabel(presetIdx, caps) {
 function presetPillLabel(presetIdx, caps) {
   switch (presetIdx) {
     case 0:
-      return caps.hasPhase ? "Center Zone (Phase)" : "Center Zone (Contrast)";
+      return caps.cam?.stockAf?.pillLabel || "Camera Stock";
+    case 9:
+      return caps.hasPhase ? "Single-Point (Phase)" : "Single-Point (Contrast)";
     case 1:
-      return "Center Zone (Contrast)";
+      return "Single-Point (Contrast)";
     case 2:
       return caps.hasPhase ? "Face Track (Unmasked)" : "Face Track (Contrast)";
     case 3:
       return "Obstacle-Masked Track";
     case 4:
-      return "Center Zone + Kalman";
+      return "Single-Point + Kalman";
     case 5:
-      return "Cooperative Track + Servo";
+      return "Custom Cooperative";
     case 6:
-      return caps.hasShift ? "Cooperative + Sensor Shift" : "Cooperative Track + Servo";
+      return caps.hasShift ? "Custom Cooperative + Shift" : "Custom Cooperative";
     default:
       return "Custom (Manual)";
   }
@@ -294,65 +380,70 @@ function presetPillLabel(presetIdx, caps) {
 function presetCompactLabel(presetIdx, caps) {
   switch (presetIdx) {
     case 0:
-      return caps.hasPhase ? "Center (Phase)" : "Center (Contrast)";
+      return caps.cam?.stockAf?.compactLabel || "Stock";
+    case 9:
+      return caps.hasPhase ? "1-Pt (Phase)" : "1-Pt (Contrast)";
     case 1:
-      return "Center (Contrast)";
+      return "1-Pt (Contrast)";
     case 2:
       return caps.hasPhase ? "Face (Unmasked)" : "Face (Contrast)";
     case 3:
       return "Masked Track";
     case 4:
-      return "Center + Kalman";
+      return "1-Pt + Kalman";
     case 5:
-      return "Coop + Servo";
+      return "Custom Coop";
     case 6:
-      return caps.hasShift ? "Coop + Shift" : "Coop + Servo";
+      return caps.hasShift ? "Coop + Shift" : "Custom Coop";
     default:
       return "Custom";
   }
 }
 
-function readCustomBToggleConfig() {
-  const getCb = (id) => {
-    const el = dom.drawer?.querySelector(`[data-btog="${id}"]`);
-    return el ? Boolean(el.checked) : true;
-  };
+function toggleRowToConfig(row, reactive, cooperative) {
   return {
-    tracking: getCb(0),
-    maskGrid: Number(dom.selMaskGrid?.value ?? 16),
-    phase: getCb(2),
-    cross: getCb(3),
-    dfd: getCb(4),
-    dark: getCb(5),
-    stripe: getCb(6),
-    shift: Number(dom.selShiftMode?.value ?? 0),
-    reactive: false,
-    cooperative: true,
-  };
-}
-
-function presetStageConfig(presetIdx, side) {
-  if (presetIdx === 8 && side === 1) {
-    return readCustomBToggleConfig();
-  }
-  const row = PRESET_TOGGLES[presetIdx] || PRESET_TOGGLES[0];
-  const reactive = presetIdx === 0 || presetIdx === 1 || presetIdx === 2 || presetIdx === 3;
-  const cooperative = presetIdx === 5 || presetIdx === 6 || presetIdx === 7;
-  return {
-    tracking: row[0],
-    maskGrid: row[1],
-    phase: row[2],
-    cross: row[3],
-    dfd: row[4],
-    dark: row[5],
-    stripe: row[6],
-    shift: row[7],
+    tracking: Boolean(row[0]),
+    maskGrid: Number(row[1]),
+    phase: Boolean(row[2]),
+    cross: Boolean(row[3]),
+    dfd: Boolean(row[4]),
+    dark: Boolean(row[5]),
+    stripe: Boolean(row[6]),
+    shift: Number(row[7]),
     reactive,
     cooperative,
   };
 }
 
+function presetStageConfig(presetIdx, side) {
+  if (presetIdx === 8) {
+    const saved = state.customToggles?.[side] || PRESET_TOGGLES[8];
+    return toggleRowToConfig(saved, false, true);
+  }
+  const row = PRESET_TOGGLES[presetIdx] || PRESET_TOGGLES[9];
+  const reactive = presetIdx === 9 || presetIdx === 1 || presetIdx === 2 || presetIdx === 3;
+  const cooperative = presetIdx === 5 || presetIdx === 6 || presetIdx === 7;
+  return toggleRowToConfig(row, reactive, cooperative);
+}
+
+// Exact 4-stage comparison rows: [Detection, Tracking, Depth fusion, Drive & power].
 function describeFourStages(presetIdx, side, caps) {
+  if (presetIdx === 0 && caps.cam?.stockAf) {
+    const sa = caps.cam.stockAf;
+    const fuji = sa.isFuji ? activeFujiSet() : null;
+    const det = `${plainEnglishStockText(sa.detection, fuji)}; no obstacle mask`;
+    const trk = plainEnglishStockText(sa.tracking, fuji);
+    let fus = plainEnglishStockText(sa.fusion, fuji);
+    if (fuji) {
+      fus = `${fus} (${fuji.name})`;
+    }
+    if (state.hwPhasePct !== null && !caps.hasPhase && caps.cam.phaseAreaPct >= 0.5) {
+      fus = `${fus} · phase slider set to 0%`;
+    }
+    const drv = `${plainEnglishStockText(sa.drive, fuji)}; lens-only, no wake/rest power gate`;
+    return [det, trk, fus, drv];
+  }
+
   const cfg = presetStageConfig(presetIdx, side);
   const usePhase = cfg.phase && caps.hasPhase;
   const hasMask = cfg.tracking && cfg.maskGrid > 0;
@@ -362,17 +453,27 @@ function describeFourStages(presetIdx, side, caps) {
       ? "Unmasked box"
       : "Unmasked zone";
 
-  // 1. Target & Tracking
+  // 1. Detection
   let s1;
   if (!cfg.tracking) {
-    s1 = "Fixed center zone (or tap); no subject tracking or obstacle mask";
+    s1 = "Fixed single-point center zone (or tap); no subject detector or mask";
   } else if (!hasMask) {
-    s1 = "Single face/eye & tap box tracker; no obstacle mask";
+    s1 = "Face, eye & tap-spot detector; no foreground obstacle mask";
   } else {
-    s1 = `Face/eye/tap tracker + appearance re-ID + ${cfg.maskGrid}×${cfg.maskGrid} obstacle mask`;
+    s1 = `Face, eye, body & tap detector + ${cfg.maskGrid}×${cfg.maskGrid} foreground obstacle mask`;
   }
 
-  // 2. Focus Estimation
+  // 2. Tracking
+  let s2;
+  if (!cfg.tracking) {
+    s2 = "Stationary focus box (no subject tracking or occlusion coast)";
+  } else if (!hasMask) {
+    s2 = "Single-box follower; no appearance re-ID or obstacle-mask coast";
+  } else {
+    s2 = "Appearance re-ID + 950 ms occlusion coast across foreground cover";
+  }
+
+  // 3. Depth fusion
   let cue;
   if (usePhase && cfg.dfd) {
     cue = `${Math.round(caps.phasePct)}% phase + contrast`;
@@ -386,40 +487,26 @@ function describeFourStages(presetIdx, side, caps) {
   } else {
     cue = "distance backup only (phase & contrast off)";
   }
-  let s2;
+  let s3;
   if (cfg.reactive) {
     const noExtras =
       presetIdx === 2
         ? "; no torso borrow, blur-change, dark stack, or 2-peak probe"
         : "";
-    s2 = `${scopeWord}: ${cue}${noExtras}`;
+    s3 = `${scopeWord}: ${cue}; reactive step, no velocity lead${noExtras}`;
   } else {
     const extras = [];
     if (cfg.cross && usePhase && caps.phasePct < 95) extras.push("torso borrow");
     if (cfg.dfd) extras.push("2-frame blur-change");
     if (cfg.dark) extras.push("dark stack");
     if (cfg.stripe) extras.push("2-peak pattern probe");
-    s2 = `${scopeWord}: ${cue}${extras.length ? ` + ${extras.join(" + ")}` : ""}`;
+    const servo = usePhase
+      ? "Kalman velocity-lead servo"
+      : "Lorentzian contrast servo";
+    s3 = `${scopeWord}: ${cue}${extras.length ? ` + ${extras.join(" + ")}` : ""} + ${servo}`;
   }
 
-  // 3. Motion Servo
-  let s3;
-  if (cfg.reactive) {
-    s3 = hasMask
-      ? "Reactive frame-by-frame step + 950 ms occlusion coast (no velocity lead)"
-      : "Reactive frame-by-frame step; no predictive velocity-lead servo";
-  } else if (cfg.tracking) {
-    const base = usePhase
-      ? "Predictive Kalman velocity-lead servo"
-      : "2-frame blur & Lorentzian contrast servo";
-    s3 = hasMask ? `${base} + 950 ms occlusion coast` : `${base}; no obstacle-mask coast`;
-  } else {
-    s3 = usePhase
-      ? "Predictive Kalman depth & velocity-lead servo (fixed zone)"
-      : "2-frame blur & Lorentzian contrast servo (fixed zone)";
-  }
-
-  // 4. Actuation & Power
+  // 4. Drive & power
   const shiftStage = caps.hasShift ? cfg.shift : 0;
   const hwFixedNote = caps.hasShift ? "sensor shift off" : "fixed sensor";
   let act;
@@ -587,12 +674,16 @@ const state = {
   wasm: null,
   mem: null,
   cameras: [],
+  fujiAfcSets: [],
   cameraIdx: 0,
   sceneIdx: FLAGSHIP_TRACKING_SCENE,
   patternIdx: 0,
   obstacleBits: 0,
   presetA: 0,
   presetB: 6,
+  fujiAfcSet: 1,
+  editSide: 1,
+  customToggles: [PRESET_TOGGLES[0].slice(), PRESET_TOGGLES[6].slice()],
   modeIdx: 3,
   batteryIdx: 0,
   apertureOverride: null,
@@ -879,7 +970,14 @@ const dom = {
   singleSideRow: $("single-side-row"),
   selPresetA: $("sel-preset-a"),
   selPresetB: $("sel-preset-b"),
+  fujiSetField: $("fuji-set-field"),
+  selFujiSet: $("sel-fuji-set"),
+  fujiSetHint: $("fuji-set-hint"),
   algoHw: $("algo-hw"),
+  algoProvBadge: $("algo-prov-badge"),
+  algoProvTitle: $("algo-prov-title"),
+  algoProvNote: $("algo-prov-note"),
+  algoSummary: $("algo-summary"),
   algoAS: [$("algo-a-s1"), $("algo-a-s2"), $("algo-a-s3"), $("algo-a-s4")],
   algoBS: [$("algo-b-s1"), $("algo-b-s2"), $("algo-b-s3"), $("algo-b-s4")],
   btnPlay: $("btn-play"),
@@ -889,6 +987,8 @@ const dom = {
   selShiftMode: $("sel-shift-mode"),
   lblShiftProv: $("lbl-shift-prov"),
   selBattery: $("sel-battery"),
+  whyTagA: $("why-tag-a"),
+  whyTagB: $("why-tag-b"),
   whyA: $("why-a"),
   whyB: $("why-b"),
   st1: $("st-1"),
@@ -973,7 +1073,7 @@ function currentCam() {
       equiv35Mm: 28,
       minF: 2.8,
       maxF: 16,
-      phaseAreaPct: 64,
+      phaseAreaPct: 62.5,
       phaseKind: "masked_1d",
       hasIbis: true,
       ibisMaxUm: 650,
@@ -3706,7 +3806,8 @@ function syncLiveReadouts(t) {
   }
 
   const bOff = TELEM_GLOBAL + TELEM_SYS;
-  const prov = Math.round(t[bOff + 27]);
+  const editOff = state.editSide === 0 ? TELEM_GLOBAL : bOff;
+  const prov = Math.round(t[editOff + 27]);
   setText(dom.lblShiftProv, SHIFT_PROV_NAMES[prov] || "Off");
   syncAlgorithmAndOpticsUi(t);
 
@@ -3770,6 +3871,60 @@ function syncAlgorithmAndOpticsUi(t = null) {
       `${optText} · ${caps.phaseLabel} · ${caps.hasShift ? "±160 µm shift" : "fixed sensor"}`
     );
   }
+  const sa = caps.cam?.stockAf || null;
+  const usesStock = state.presetA === 0 || state.presetB === 0;
+  const showFuji = Boolean(sa?.isFuji && usesStock);
+  const fuji = showFuji ? activeFujiSet() : null;
+  if (dom.fujiSetField) setHidden(dom.fujiSetField, !showFuji);
+  if (showFuji && dom.selFujiSet && dom.selFujiSet.value !== String(state.fujiAfcSet)) {
+    dom.selFujiSet.value = String(state.fujiAfcSet);
+  }
+  if (showFuji && fuji && dom.fujiSetHint) {
+    setText(
+      dom.fujiSetHint,
+      `Tracking sensitivity ${fuji.trackingSensitivity}/4 · Speed ${fuji.speedTrackingSensitivity}/2 · ${fuji.zoneSwitch} zone · ${Math.round(fuji.holdMs)} ms hold`
+    );
+  }
+  if (dom.algoProvBadge) {
+    if (usesStock && sa) {
+      if (dom.algoProvBadge.dataset.prov !== sa.provenance) {
+        dom.algoProvBadge.dataset.prov = sa.provenance;
+      }
+      setText(dom.algoProvBadge, sa.provenanceLabel);
+      const sideWord =
+        state.presetA === 0 && state.presetB === 0
+          ? "A & B"
+          : state.presetA === 0
+            ? "System A"
+            : "System B";
+      const setSuffix = fuji ? ` · Set ${fuji.set}` : "";
+      if (dom.algoProvTitle) setText(dom.algoProvTitle, `${sideWord}: ${sa.pillLabel}${setSuffix}`);
+      if (dom.algoProvNote) setText(dom.algoProvNote, sa.provenanceNote || "");
+      if (dom.algoSummary) setText(dom.algoSummary, plainEnglishStockText(sa.mechanismSummary, fuji));
+    } else {
+      if (dom.algoProvBadge.dataset.prov !== "open_custom") {
+        dom.algoProvBadge.dataset.prov = "open_custom";
+      }
+      setText(dom.algoProvBadge, "Open algorithms");
+      if (dom.algoProvTitle) {
+        setText(dom.algoProvTitle, `Verified ${displayCameraName(caps.cam.name)} hardware`);
+      }
+      if (dom.algoProvNote) {
+        setText(
+          dom.algoProvNote,
+          sa
+            ? `Manual preset override active; choose ${sa.pillLabel} (${sa.provenanceLabel}) to compare against this camera's stock model.`
+            : "Manual preset override active on both sides."
+        );
+      }
+      if (dom.algoSummary) {
+        setText(
+          dom.algoSummary,
+          "Both sides are running open baseline or custom focus presets on the same verified camera plant."
+        );
+      }
+    }
+  }
   const stA = describeFourStages(state.presetA, 0, caps);
   const stB = describeFourStages(state.presetB, 1, caps);
   for (let i = 0; i < 4; i++) {
@@ -3778,11 +3933,21 @@ function syncAlgorithmAndOpticsUi(t = null) {
   }
   const colA = `A · ${presetPillLabel(state.presetA, caps)}`;
   const colB = `B · ${presetPillLabel(state.presetB, caps)}`;
+  const provA = presetProvenanceLabel(state.presetA, caps, true);
+  const provB = presetProvenanceLabel(state.presetB, caps, true);
+  if (dom.whyTagA) setText(dom.whyTagA, `${colA} · ${provA}`);
+  if (dom.whyTagB) setText(dom.whyTagB, `${colB} · ${provB}`);
   if (dom.inspectThA) setText(dom.inspectThA, colA);
   if (dom.inspectThB) setText(dom.inspectThB, colB);
   if (dom.batchThA && !state.batchResultsLocked) setText(dom.batchThA, colA);
   if (dom.batchThB && !state.batchResultsLocked) setText(dom.batchThB, colB);
 }
+function formatFocusSource(rawSrc, targetCode, hasMask) {
+  if (targetCode === 0) return rawSrc.replace(/^(?:subject-)?masked /, "unmasked zone ");
+  if (!hasMask) return rawSrc.replace(/^(?:subject-)?masked /, "unmasked box ");
+  return rawSrc;
+}
+
 function describeWhy(t, sOff) {
   const binfo = badgeInfo(t, sOff);
   const focus = fmtDist(t[sOff]);
@@ -3791,12 +3956,7 @@ function describeWhy(t, sOff) {
   const rawSrc = SOURCE_NAMES[Math.round(t[sOff + 69])] || "optical focus";
   const targetCode = Math.round(t[sOff + 50]);
   const hasMask = Math.round(t[sOff + 60]) > 0;
-  const src =
-    targetCode === 0
-      ? rawSrc.replace("subject-masked ", "unmasked zone ")
-      : !hasMask
-        ? rawSrc.replace("subject-masked ", "unmasked box ")
-        : rawSrc;
+  const src = formatFocusSource(rawSrc, targetCode, hasMask);
   const tkind = TARGET_NAMES[targetCode] || "focus area";
   const ign = Math.round(clamp(t[sOff + 59], 0, 1) * 100);
   const idMs = t[sOff + 106];
@@ -3874,7 +4034,8 @@ function renderInspectTab(t) {
         : `${tkind} #${tid} · unmasked box`
       : "Fixed center zone (unmasked)";
 
-  const src = SOURCE_NAMES[Math.round(t[bOff + 69])] || "optical focus";
+  const rawSrc = SOURCE_NAMES[Math.round(t[bOff + 69])] || "optical focus";
+  const src = formatFocusSource(rawSrc, Math.round(t[bOff + 50]), grid > 0);
   const conf = Math.round(clamp(t[bOff + 72], 0, 100));
   dom.st3.textContent = `${src[0].toUpperCase()}${src.slice(1)} · ${conf}%`;
 
@@ -3989,7 +4150,14 @@ function renderInspectTab(t) {
     return 0;
   };
 
+  const inspectCaps = effectiveHardwareCaps(t);
   const rows = [
+    [
+      "Model source",
+      presetProvenanceLabel(state.presetA, inspectCaps, true),
+      presetProvenanceLabel(state.presetB, inspectCaps, true),
+      0,
+    ],
     ["ID time", fmtMs(aId), fmtMs(bId), winLowerMs(aId, bId, 1)],
     ["Focus settle", fmtMs(aSettle), fmtMs(bSettle), winLowerMs(aSettle, bSettle, 2)],
     ["Optical & motor delta", fmtDeltaMs(aId, aSettle), fmtDeltaMs(bId, bSettle), 0],
@@ -4806,9 +4974,27 @@ function cycleViewMode() {
   setViewMode(order[(idx + 1) % order.length]);
 }
 
-function syncBTogglesFromPreset(presetIdx) {
+function populateFujiSetOptions() {
+  if (!dom.selFujiSet || !state.fujiAfcSets.length) return;
+  dom.selFujiSet.replaceChildren(
+    ...state.fujiAfcSets.map((fp) => {
+      const opt = document.createElement("option");
+      opt.value = String(fp.set);
+      opt.textContent = fp.name;
+      opt.selected = Number(fp.set) === state.fujiAfcSet;
+      return opt;
+    })
+  );
+}
+
+function syncSideTogglesFromPreset(side, presetIdx) {
   const row = PRESET_TOGGLES[presetIdx];
-  if (!row) return;
+  if (row) state.customToggles[side] = row.slice();
+  if (state.editSide === side) renderEditSideToggles();
+}
+
+function renderEditSideToggles() {
+  const row = state.customToggles[state.editSide] || PRESET_TOGGLES[6];
   const [tracking, maskGrid, phase, cross, dfd, dark, stripe, shift] = row;
   const map = { 0: tracking, 2: phase, 3: cross, 4: dfd, 5: dark, 6: stripe };
   for (const cb of dom.drawer.querySelectorAll("[data-btog]")) {
@@ -4816,6 +5002,38 @@ function syncBTogglesFromPreset(presetIdx) {
   }
   dom.selMaskGrid.value = String(maskGrid);
   dom.selShiftMode.value = String(shift);
+  for (const btn of dom.drawer.querySelectorAll("[data-edit-side]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.editSide) === state.editSide));
+  }
+}
+
+function setEditSide(side) {
+  state.editSide = side === 0 ? 0 : 1;
+  renderEditSideToggles();
+  if (state.wasm) renderViewfinders();
+}
+
+function applyManualToggle(toggleId, value) {
+  const side = state.editSide;
+  const row = state.customToggles[side];
+  if (toggleId === 1 || toggleId === 7) {
+    row[toggleId] = Number(value);
+  } else {
+    row[toggleId] = Boolean(value);
+  }
+  if (side === 0) {
+    state.presetA = 8;
+    dom.selPresetA.value = "8";
+  } else {
+    state.presetB = 8;
+    dom.selPresetB.value = "8";
+  }
+  if (typeof state.wasm.lab_set_toggle === "function") {
+    state.wasm.lab_set_toggle(side, toggleId, value);
+  } else if (side === 1) {
+    state.wasm.lab_set_b_toggle(toggleId, value);
+  }
+  renderViewfinders();
 }
 
 function setTheme(theme, persist = true) {
@@ -4965,16 +5183,19 @@ function openCaptureLoupe() {
   const loupeCaps = effectiveHardwareCaps(t);
   const nameA = presetPillLabel(state.presetA, loupeCaps);
   const nameB = presetPillLabel(state.presetB, loupeCaps);
+  const provA = presetProvenanceLabel(state.presetA, loupeCaps, true);
+  const provB = presetProvenanceLabel(state.presetB, loupeCaps, true);
   const latA = `ID ${fmtMs(t[aOff + 106])} · Settle ${fmtMs(t[aOff + 107])}`;
   const latB = `ID ${fmtMs(t[bOff + 106])} · Settle ${fmtMs(t[bOff + 107])}`;
-  dom.loupeCapA.textContent = `A · ${nameA}: ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
-  dom.loupeCapB.textContent = `B · ${nameB}: ${biB.word} · ${latB} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
+  dom.loupeCapA.textContent = `A · ${nameA} (${provA}): ${biA.word} · ${latA} · ${fmtDist(t[aOff])} (${fmtPct(t[aOff + 3])} sharp)`;
+  dom.loupeCapB.textContent = `B · ${nameB} (${provB}): ${biB.word} · ${latB} · ${fmtDist(t[bOff])} (${fmtPct(t[bOff + 3])} sharp)`;
 
   const tapped = t[42] > 0.5;
   const layer = LAYER_NAMES[Math.round(t[46])] || "target";
+  const camShort = displayCameraName(loupeCaps.cam.name);
   dom.loupeSub.textContent = tapped
-    ? `Magnified 1:1 crop at your tapped ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`
-    : `Magnified 1:1 crop at the ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`;
+    ? `Magnified 1:1 crop on ${camShort} at your tapped ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`
+    : `Magnified 1:1 crop on ${camShort} at the ${layer} (${fmtDist(t[45])}) at ${fmtF(t[1])}.`;
 
   closePopovers();
   state.loupeOpen = true;
@@ -5193,6 +5414,8 @@ function startBatch() {
   state.batchRunLabels = {
     labelA: `A · ${presetPillLabel(state.presetA, caps)}`,
     labelB: `B · ${presetPillLabel(state.presetB, caps)}`,
+    provA: presetProvenanceLabel(state.presetA, caps, true),
+    provB: presetProvenanceLabel(state.presetB, caps, true),
     camShort: displayCameraName(caps.cam.name),
   };
   state.batchTotal = state.wasm.lab_batch_begin(100, state.batchScope, state.batchSeed);
@@ -5251,18 +5474,22 @@ function renderBatchReport(rep) {
   const snap = state.batchRunLabels || {
     labelA: `A · ${presetPillLabel(state.presetA, caps)}`,
     labelB: `B · ${presetPillLabel(state.presetB, caps)}`,
+    provA: presetProvenanceLabel(state.presetA, caps, true),
+    provB: presetProvenanceLabel(state.presetB, caps, true),
     camShort: displayCameraName(caps.cam.name),
   };
-  const { labelA, labelB, camShort } = snap;
+  const { labelA, labelB, provA, provB, camShort } = snap;
+  const labelAWithProv = provA ? `${labelA} (${provA})` : labelA;
+  const labelBWithProv = provB ? `${labelB} (${provB})` : labelB;
   state.batchResultsLocked = true;
   if (dom.batchThA) setText(dom.batchThA, labelA);
   if (dom.batchThB) setText(dom.batchThB, labelB);
 
   if (rep.trackingStress && b.heldPct !== null && a.heldPct !== null) {
     dom.batchSummary.textContent =
-      `Across ${rep.trials} paired tracking runs on ${scopeWord} (${camShort}), ${labelB} held the target ` +
+      `Across ${rep.trials} paired tracking runs on ${scopeWord} (${camShort}), ${labelBWithProv} held the target ` +
       `${Math.round(b.heldPct)}% of frames (${Math.round(b.trackingSharpPct ?? 0)}% sharp, ` +
-      `${Math.round(b.swapsPer100 ?? 0)} swaps/100; ${bIdText}${bSettleText}) vs ${labelA} at ` +
+      `${Math.round(b.swapsPer100 ?? 0)} swaps/100; ${bIdText}${bSettleText}) vs ${labelAWithProv} at ` +
       `${Math.round(a.heldPct)}% held (${Math.round(a.trackingSharpPct ?? 0)}% sharp, ` +
       `${Math.round(a.swapsPer100 ?? 0)} swaps/100, settle ${aSettleText}; ${b.safetyViolations} safety issues).`;
   } else {
@@ -5271,8 +5498,8 @@ function renderBatchReport(rep) {
     const fgCount = Math.round(b.falseGreenPer100);
     const fgWord = fgCount === 1 ? "false green lock" : "false green locks";
     dom.batchSummary.textContent =
-      `Across ${rep.trials} paired shots on ${scopeWord} (${camShort}), ${labelB} delivered ` +
-      `${b.sharpPer100.toFixed(0)} sharp photos vs ${a.sharpPer100.toFixed(0)} for ${labelA} ` +
+      `Across ${rep.trials} paired shots on ${scopeWord} (${camShort}), ${labelBWithProv} delivered ` +
+      `${b.sharpPer100.toFixed(0)} sharp photos vs ${a.sharpPer100.toFixed(0)} for ${labelAWithProv} ` +
       `(${sign}${deltaSharp.toFixed(0)}), typical ${bIdText}${bSettleText} (vs ${aSettleText}), ` +
       `${fgCount} ${fgWord}, and ~${Math.round(b.estShots)} shots per charge (${b.safetyViolations} safety issues).`;
   }
@@ -5369,6 +5596,7 @@ function renderBatchReport(rep) {
       : [];
 
   const rows = [
+    ["Model source", provA || "—", provB || "—", 0],
     msRow("Target ID time (median)", a.medianIdMs, b.medianIdMs, 1),
     msRow("Target ID time (slowest 5%)", a.slowIdMs, b.slowIdMs, 2),
     msRow("Focus settle time (median)", a.medianSettleMs, b.medianSettleMs, 3),
@@ -5660,33 +5888,40 @@ function bindControls() {
   dom.selPresetA.addEventListener("change", () => {
     state.presetA = Number(dom.selPresetA.value);
     state.wasm.lab_set_preset(0, state.presetA);
-    renderViewfinders();
+    syncSideTogglesFromPreset(0, state.presetA);
+    if (state.presetA === 8) setEditSide(0);
+    else renderViewfinders();
   });
   dom.selPresetB.addEventListener("change", () => {
     state.presetB = Number(dom.selPresetB.value);
     state.wasm.lab_set_preset(1, state.presetB);
-    syncBTogglesFromPreset(state.presetB);
-    renderViewfinders();
+    syncSideTogglesFromPreset(1, state.presetB);
+    if (state.presetB === 8) setEditSide(1);
+    else renderViewfinders();
   });
-  for (const cb of dom.drawer.querySelectorAll("[data-btog]")) {
-    cb.addEventListener("change", () => {
-      state.presetB = 8;
-      dom.selPresetB.value = "8";
-      state.wasm.lab_set_b_toggle(Number(cb.dataset.btog), cb.checked ? 1 : 0);
+  if (dom.selFujiSet) {
+    dom.selFujiSet.addEventListener("change", () => {
+      state.fujiAfcSet = clamp(Math.round(Number(dom.selFujiSet.value) || 1), 1, 5);
+      if (typeof state.wasm.lab_set_fuji_afc_set === "function") {
+        state.wasm.lab_set_fuji_afc_set(state.fujiAfcSet);
+      }
+      state.timeline.length = 0;
       renderViewfinders();
     });
   }
+  for (const btn of dom.drawer.querySelectorAll("[data-edit-side]")) {
+    btn.addEventListener("click", () => setEditSide(Number(btn.dataset.editSide)));
+  }
+  for (const cb of dom.drawer.querySelectorAll("[data-btog]")) {
+    cb.addEventListener("change", () => {
+      applyManualToggle(Number(cb.dataset.btog), cb.checked ? 1 : 0);
+    });
+  }
   dom.selMaskGrid.addEventListener("change", () => {
-    state.presetB = 8;
-    dom.selPresetB.value = "8";
-    state.wasm.lab_set_b_toggle(1, Number(dom.selMaskGrid.value));
-    renderViewfinders();
+    applyManualToggle(1, Number(dom.selMaskGrid.value));
   });
   dom.selShiftMode.addEventListener("change", () => {
-    state.presetB = 8;
-    dom.selPresetB.value = "8";
-    state.wasm.lab_set_b_toggle(7, Number(dom.selShiftMode.value));
-    renderViewfinders();
+    applyManualToggle(7, Number(dom.selShiftMode.value));
   });
   dom.selBattery.addEventListener("change", () => {
     state.batteryIdx = Number(dom.selBattery.value);
@@ -5904,20 +6139,24 @@ async function boot() {
   const catLen = state.wasm.lab_build_catalog();
   const cat = readJson(catLen);
   state.cameras = cat.cameras || [];
+  state.fujiAfcSets = cat.fujiAfcSets || [];
   state.personHeadLoaded = Boolean(cat.personHeadLoaded);
   state.maskHeadLoaded = Boolean(cat.maskHeadLoaded);
+  populateFujiSetOptions();
   updateWeightsStatus();
 
   // Boot straight into Erratic Sprint & Stop in Tracking mode with A|B dual view across all screens.
   state.sceneIdx = FLAGSHIP_TRACKING_SCENE;
   state.presetA = 0;
   state.presetB = 6;
+  state.fujiAfcSet = 1;
   state.wasm.lab_set_camera(0);
   state.wasm.lab_set_scene(FLAGSHIP_TRACKING_SCENE);
   state.wasm.lab_set_preset(0, 0);
   state.wasm.lab_set_preset(1, 6);
   applyFocusMode(3);
-  syncBTogglesFromPreset(6);
+  syncSideTogglesFromPreset(0, 0);
+  syncSideTogglesFromPreset(1, 6);
 
   initGrainOverlays();
   buildCameraList();

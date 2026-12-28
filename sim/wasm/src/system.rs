@@ -10,6 +10,12 @@ use crate::scene::{AuditTarget, SceneFrame, GT_VISIBLE_THRESH, LV_HEIGHT, LV_RGB
 use crate::sensor_shift::{
     SensorShiftCapability, SensorShiftMode, SensorShiftStage, ShiftProvenance,
 };
+use crate::stock_adapter::{
+    StockObsAudit, StockReproRunner, StockSubtickInput, StockTapBinding, StockVisionInput,
+};
+use gr_af_core::stock_repro::{
+    FujiAfcCustomSet, StockAfDescriptor, StockCameraAf, StockSubjectPart,
+};
 use gr_af_core::{
     plan_canonical_near_via, reduce_masked_contrast, AfCommand, AfController, AfFrameRateTier,
     AfObservation, AfStatus, AfcFrameInput, AfcOpticalObs, BaselineAfController, BayesAfController,
@@ -92,14 +98,16 @@ impl VisionWeightsBank {
 }
 
 /// Named Autofocus Lab algorithm presets (all open, capability-adaptive algorithms compared on the
-/// selected camera's real optical/sensor/motor/battery hardware — never claiming closed vendor AF).
+/// selected camera's verified optical/sensor/motor/battery hardware, with `CameraStock` running
+/// the clean-room mathematical [`StockCameraAf`] reproduction — zero proprietary vendor code).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum AfPreset {
-    /// Fixed center zone (or tapped spot), unmasked reactive phase + contrast (`Center Zone`).
+    /// Faithful per-camera clean-room [`StockCameraAf`] reproduction (default System A;
+    /// auto-switches to the active camera's verified stock model, zero obstacle mask, zero shift).
     #[default]
-    StockCamera = 0,
-    /// Fixed center zone, unmasked 3-point contrast hill-climb (`Center Zone (Contrast Climb)`).
+    CameraStock = 0,
+    /// Fixed single-point zone, unmasked 3-point contrast hill-climb (`Single-Point Contrast Climb`).
     ContrastOnly = 1,
     /// Fair modern single-face/subject box-tracking baseline (`Face Track (Unmasked)`): 2D face/eye
     /// & tap box tracker with uniform unmasked weights, no cross-zone phase borrow, no DfD/dark-stack
@@ -109,23 +117,27 @@ pub enum AfPreset {
     /// Subject/eye/tap tracker + appearance re-ID + `16×16` foreground-obstacle suppression mask on
     /// the reactive lens focus loop (`Obstacle-Masked Track`).
     StockPlusMask = 3,
-    /// Fixed center zone (unmasked) with Bayesian phase + 2-frame blur-change DfD + dark-frame stack
-    /// + repeating-pattern guard + Kalman depth/velocity servo (`Center Zone + Kalman Servo`).
+    /// Fixed single-point zone (unmasked) with Bayesian phase + 2-frame blur-change DfD + dark-frame
+    /// stack + repeating-pattern guard + Kalman depth/velocity servo (`Single-Point + Kalman Servo`).
     UpgradedFocusLoopOnly = 4,
-    /// Full cooperative 4-stage pipeline on the main lens (`Cooperative Track + Servo (Lens)`).
+    /// Full cooperative 4-stage pipeline on the main lens (`Custom Cooperative (Lens)`).
     FullWholeSystem = 5,
     /// Full cooperative 4-stage pipeline + lateral & `±160 µm` axial sensor shift on IBIS bodies
-    /// (`Cooperative + Sensor Shift`, automatic lens-only execution on fixed-sensor bodies).
+    /// (`Custom Cooperative + Shift`, automatic lens-only execution on fixed-sensor bodies).
     FullWholeSystemSensorShift = 6,
     /// Internal-only diagnostic oracle-mask upper bound (excluded from user-facing UI presets).
     PerfectMaskCeiling = 7,
-    /// User-customized modular stage toggle mix (`Custom (Manual Toggles)`).
+    /// User-customized modular stage toggle mix (`Custom (Manual Switches)`).
     Custom = 8,
+    /// Fixed single-point center zone (or tapped spot), unmasked reactive phase + contrast
+    /// (`Single-Point Baseline`, generic `BaselineAfController`).
+    SinglePointBaseline = 9,
 }
 
 impl AfPreset {
-    pub const NAMED: [Self; 8] = [
-        Self::StockCamera,
+    pub const NAMED: [Self; 9] = [
+        Self::CameraStock,
+        Self::SinglePointBaseline,
         Self::ContrastOnly,
         Self::FaceTrackUnmasked,
         Self::StockPlusMask,
@@ -135,9 +147,10 @@ impl AfPreset {
         Self::PerfectMaskCeiling,
     ];
 
-    /// All 7 user-facing causal named presets (excluding internal diagnostic `PerfectMaskCeiling`).
-    pub const CAUSAL_NAMED: [Self; 7] = [
-        Self::StockCamera,
+    /// All 8 user-facing causal named presets (excluding internal diagnostic `PerfectMaskCeiling`).
+    pub const CAUSAL_NAMED: [Self; 8] = [
+        Self::CameraStock,
+        Self::SinglePointBaseline,
         Self::ContrastOnly,
         Self::FaceTrackUnmasked,
         Self::StockPlusMask,
@@ -148,7 +161,7 @@ impl AfPreset {
 
     pub const fn from_u8(v: u8) -> Self {
         match v {
-            0 => Self::StockCamera,
+            0 => Self::CameraStock,
             1 => Self::ContrastOnly,
             2 => Self::FaceTrackUnmasked,
             3 => Self::StockPlusMask,
@@ -156,6 +169,7 @@ impl AfPreset {
             5 => Self::FullWholeSystem,
             6 => Self::FullWholeSystemSensorShift,
             7 => Self::PerfectMaskCeiling,
+            9 => Self::SinglePointBaseline,
             _ => Self::Custom,
         }
     }
@@ -274,16 +288,38 @@ pub struct AfSystemConfig {
     pub sensor_shift: SensorShiftMode,
     /// Diagnostic-only ground-truth mask ceiling (`true` exclusively on `PerfectMaskCeiling`).
     pub oracle_mask: bool,
+    /// Runs the faithful per-camera clean-room [`StockCameraAf`] (`true` exclusively on `CameraStock`).
+    pub stock_repro: bool,
     /// Uses reactive `BaselineAfController` focus loop (no predictive Kalman velocity lead, no DfD).
     pub stock_focus_loop: bool,
     /// Enables cooperative 4-stage coupling (Stage-1 wake/rest power gate + cross-stage servo/shift).
     pub cooperative_stages: bool,
+    /// Fujifilm continuous-focus Custom Setting (Sets 1–5; applied on Fujifilm `CameraStock`).
+    pub fuji_afc_set: FujiAfcCustomSet,
 }
 
 impl AfSystemConfig {
     pub const fn for_preset(preset: AfPreset) -> Self {
+        let fuji_afc_set = FujiAfcCustomSet::Set1;
         match preset {
-            AfPreset::StockCamera => Self {
+            AfPreset::CameraStock => Self {
+                preset,
+                tracking_enabled: true,
+                obstacle_mask_enabled: false,
+                mask_grid: MaskGridSize::Grid16x16,
+                phase_enabled: true,
+                cross_zone_enabled: false,
+                contrast_dfd_enabled: true,
+                dark_stack_enabled: false,
+                anti_stripe_enabled: false,
+                sensor_shift: SensorShiftMode::Off,
+                oracle_mask: false,
+                stock_repro: true,
+                stock_focus_loop: false,
+                cooperative_stages: false,
+                fuji_afc_set,
+            },
+            AfPreset::SinglePointBaseline => Self {
                 preset,
                 tracking_enabled: false,
                 obstacle_mask_enabled: false,
@@ -295,8 +331,10 @@ impl AfSystemConfig {
                 anti_stripe_enabled: false,
                 sensor_shift: SensorShiftMode::Off,
                 oracle_mask: false,
+                stock_repro: false,
                 stock_focus_loop: true,
                 cooperative_stages: false,
+                fuji_afc_set,
             },
             AfPreset::ContrastOnly => Self {
                 preset,
@@ -310,8 +348,10 @@ impl AfSystemConfig {
                 anti_stripe_enabled: false,
                 sensor_shift: SensorShiftMode::Off,
                 oracle_mask: false,
+                stock_repro: false,
                 stock_focus_loop: true,
                 cooperative_stages: false,
+                fuji_afc_set,
             },
             AfPreset::FaceTrackUnmasked => Self {
                 preset,
@@ -325,8 +365,10 @@ impl AfSystemConfig {
                 anti_stripe_enabled: false,
                 sensor_shift: SensorShiftMode::Off,
                 oracle_mask: false,
+                stock_repro: false,
                 stock_focus_loop: true,
                 cooperative_stages: false,
+                fuji_afc_set,
             },
             AfPreset::StockPlusMask => Self {
                 preset,
@@ -340,8 +382,10 @@ impl AfSystemConfig {
                 anti_stripe_enabled: false,
                 sensor_shift: SensorShiftMode::Off,
                 oracle_mask: false,
+                stock_repro: false,
                 stock_focus_loop: true,
                 cooperative_stages: false,
+                fuji_afc_set,
             },
             AfPreset::UpgradedFocusLoopOnly => Self {
                 preset,
@@ -355,8 +399,10 @@ impl AfSystemConfig {
                 anti_stripe_enabled: true,
                 sensor_shift: SensorShiftMode::Off,
                 oracle_mask: false,
+                stock_repro: false,
                 stock_focus_loop: false,
                 cooperative_stages: false,
+                fuji_afc_set,
             },
             AfPreset::FullWholeSystem => Self {
                 preset,
@@ -370,8 +416,10 @@ impl AfSystemConfig {
                 anti_stripe_enabled: true,
                 sensor_shift: SensorShiftMode::Off,
                 oracle_mask: false,
+                stock_repro: false,
                 stock_focus_loop: false,
                 cooperative_stages: true,
+                fuji_afc_set,
             },
             AfPreset::FullWholeSystemSensorShift => Self {
                 preset,
@@ -385,8 +433,10 @@ impl AfSystemConfig {
                 anti_stripe_enabled: true,
                 sensor_shift: SensorShiftMode::AxialVernierTrim,
                 oracle_mask: false,
+                stock_repro: false,
                 stock_focus_loop: false,
                 cooperative_stages: true,
+                fuji_afc_set,
             },
             AfPreset::PerfectMaskCeiling => Self {
                 preset,
@@ -400,18 +450,25 @@ impl AfSystemConfig {
                 anti_stripe_enabled: true,
                 sensor_shift: SensorShiftMode::Off,
                 oracle_mask: true,
+                stock_repro: false,
                 stock_focus_loop: false,
                 cooperative_stages: true,
+                fuji_afc_set,
             },
-            AfPreset::Custom => Self::for_preset(AfPreset::FullWholeSystem),
+            AfPreset::Custom => {
+                let mut c = Self::for_preset(AfPreset::FullWholeSystem);
+                c.preset = AfPreset::Custom;
+                c
+            }
         }
     }
 
-    /// Promotes to cooperative 4-stage execution and clears diagnostic `oracle_mask` whenever the
-    /// user flips an individual modular switch manually.
+    /// Promotes to cooperative 4-stage execution and clears diagnostic `oracle_mask` and
+    /// `stock_repro` whenever the user flips an individual modular switch manually.
     pub fn mark_custom_toggle(&mut self) {
         self.preset = AfPreset::Custom;
         self.oracle_mask = false;
+        self.stock_repro = false;
         self.stock_focus_loop = false;
         self.cooperative_stages = true;
     }
@@ -1207,6 +1264,7 @@ pub struct AfSystemInstance {
     servo: ContinuousAfServo,
     snap_resolver: FullPressSnapResolver,
     stock_ctrl: BaselineAfController,
+    stock_repro: Option<Box<StockReproRunner>>,
     bayes_ctrl: Option<Box<BayesAfController>>,
     // Causal episode state:
     pub badge: LockBadge,
@@ -1347,7 +1405,10 @@ impl AfSystemInstance {
         if cfg.stock_focus_loop {
             stock_ctrl.reset(&ctx);
         }
-        let bayes_ctrl = if !cfg.stock_focus_loop && !cfg.cooperative_stages {
+        let stock_repro = cfg
+            .stock_repro
+            .then(|| Box::new(StockReproRunner::new(profile, aperture_f, cfg.fuji_afc_set)));
+        let bayes_ctrl = if !cfg.stock_repro && !cfg.stock_focus_loop && !cfg.cooperative_stages {
             let mut b = Box::new(BayesAfController::for_mode(
                 profile,
                 OperatingMode::Balanced,
@@ -1370,6 +1431,7 @@ impl AfSystemInstance {
             servo,
             snap_resolver,
             stock_ctrl,
+            stock_repro,
             bayes_ctrl,
             badge: LockBadge::Standby,
             terminal_status: None,
@@ -1491,9 +1553,34 @@ impl AfSystemInstance {
             .with_operating_mode(OperatingMode::Balanced);
         ctx.macro_mode = true;
         self.stock_ctrl.reset(&ctx);
+        if let Some(ref mut sr) = self.stock_repro {
+            sr.restart(profile, aperture_f);
+            self.track_state = TrackState::Searching;
+            self.target_kind_code = 0;
+            self.track_id = 0;
+        }
         if let Some(ref mut b) = self.bayes_ctrl {
             b.reset(&ctx);
         }
+    }
+
+    /// Returns the active [`StockAfDescriptor`] when running [`AfPreset::CameraStock`].
+    pub fn stock_descriptor(&self) -> Option<&'static StockAfDescriptor> {
+        self.stock_repro
+            .as_deref()
+            .map(StockReproRunner::descriptor)
+    }
+
+    /// Borrows the live [`StockCameraAf`] when running [`AfPreset::CameraStock`].
+    pub fn stock_camera_af(&self) -> Option<&StockCameraAf> {
+        self.stock_repro
+            .as_deref()
+            .map(StockReproRunner::controller)
+    }
+
+    /// Returns the per-episode causal capability-gating audit for [`AfPreset::CameraStock`].
+    pub fn stock_obs_audit(&self) -> Option<StockObsAudit> {
+        self.stock_repro.as_deref().map(|sr| sr.audit)
     }
 
     /// Resets the post-hoc live Tracking HUD session counters (e.g. on a fresh user tap or Auto).
@@ -1739,18 +1826,25 @@ impl AfSystemInstance {
             self.xray.frame_cpu_ms = 0.0;
             self.stage2_id_cpu_ms = 0.0;
         }
-        let is_fast_cdaf = matches!(profile.body.phase_detect, PhaseDetectSpec::None)
-            && profile.body.sensor.max_contrast_rate_hz >= 200.0
-            && inp.s1_active
+        let can_substep = inp.s1_active
             && !inp.af_locked
             && !already_done
             && !matches!(inp.shooting_mode, ShootingMode::FullPressSnap);
-        let sub_n: usize = if is_fast_cdaf {
-            let exp_ms_est =
-                (16.6 * 2.0_f64.powf(((4.0 - scene.ev) * 0.45).clamp(-3.0, 3.0))).clamp(1.0, 133.0);
-            let max_fps = profile.body.sensor.max_contrast_rate_hz.clamp(60.0, 240.0);
-            let fps_est = (1_000.0 / exp_ms_est.max(1_000.0 / max_fps)).clamp(7.5, max_fps);
-            ((fps_est / 60.0).floor() as usize).clamp(1, 4)
+        let is_fast_cdaf = can_substep
+            && matches!(profile.body.phase_detect, PhaseDetectSpec::None)
+            && profile.body.sensor.max_contrast_rate_hz >= 200.0;
+        let sub_n: usize = if can_substep {
+            if let Some(ref sr) = self.stock_repro {
+                sr.desired_sub_n(profile, scene.ev)
+            } else if is_fast_cdaf {
+                let exp_ms_est = (16.6 * 2.0_f64.powf(((4.0 - scene.ev) * 0.45).clamp(-3.0, 3.0)))
+                    .clamp(1.0, 133.0);
+                let max_fps = profile.body.sensor.max_contrast_rate_hz.clamp(60.0, 240.0);
+                let fps_est = (1_000.0 / exp_ms_est.max(1_000.0 / max_fps)).clamp(7.5, max_fps);
+                (((fps_est + 1e-6) / 60.0).floor() as usize).clamp(1, 4)
+            } else {
+                1
+            }
         } else {
             1
         };
@@ -1872,7 +1966,11 @@ impl AfSystemInstance {
 
         // --- Stage 2: Subject / Eye / Obstacle Mask & Sticky ID Tracker (causal 128×96 RGB) ---
         let mut tracker_out: Option<TrackerOutput> = None;
-        if self.cfg.tracking_enabled {
+        if self.cfg.stock_repro {
+            let cpu_before = f64::from(self.xray.frame_cpu_ms);
+            self.run_stock_repro_vision(&mut inp);
+            self.stage2_id_cpu_ms = (f64::from(self.xray.frame_cpu_ms) - cpu_before).max(0.05);
+        } else if self.cfg.tracking_enabled {
             self.ensure_tracker_mode(profile, matches!(inp.shooting_mode, ShootingMode::Tracking));
             let cpu_before = f64::from(self.xray.frame_cpu_ms);
             if let Some(out) = self.run_stage2_tracker(&mut inp, dt_ms) {
@@ -1983,11 +2081,26 @@ impl AfSystemInstance {
                     continue;
                 }
             }
-            let obs_frame_idx = if sub_n > 1 {
+            let obs_frame_idx = if sub_n > 4 {
+                inp.frame_idx.wrapping_mul(8).wrapping_add(sub_i as u64)
+            } else if sub_n > 1 {
                 inp.frame_idx.wrapping_mul(4).wrapping_add(sub_i as u64)
             } else {
                 inp.frame_idx
             };
+            // On extra `CameraStock` sub-ticks while waiting for a discrete non-flyby move to
+            // arrive, skip redundant `observe_roi` work until the lens lands (keep `sub_i == 0`
+            // for live X-Ray telemetry).
+            if sub_i > 0
+                && self.lens.is_slewing()
+                && self
+                    .stock_repro
+                    .as_deref()
+                    .is_some_and(StockReproRunner::should_skip_while_slewing)
+            {
+                self.shift.hold_axial_tick(sub_dt_ms, true);
+                continue;
+            }
             let mut roi_obs = {
                 let obs_params = ObserveParams {
                     profile,
@@ -2104,8 +2217,14 @@ impl AfSystemInstance {
                 }
             }
 
-            // Wait for multi-frame dark stack completion if accumulating, or active coarse lens slew.
-            if self.lens.is_slewing() {
+            // Wait for multi-frame dark stack completion if accumulating, or active coarse lens slew
+            // (`CameraStock` keeps stepping during fly-by scans and continuous phase servo moves).
+            let skip_slew = if let Some(ref sr) = self.stock_repro {
+                sr.should_skip_while_slewing()
+            } else {
+                true
+            };
+            if self.lens.is_slewing() && skip_slew {
                 self.shift.hold_axial_tick(sub_dt_ms, true);
                 continue;
             }
@@ -2139,7 +2258,27 @@ impl AfSystemInstance {
                         .has_valid_causal_target_id()
                         .then(|| (self.frame_arrival_ms + self.stage2_id_cpu_ms).clamp(0.4, dt_ms));
                 }
-                self.execute_full_press_snap(profile, inp.aperture_f, scene, sub_ts_ms, sub_dt_ms);
+                if self.cfg.stock_repro {
+                    let dctx = DispatchCtx {
+                        profile,
+                        aperture_f: inp.aperture_f,
+                        shooting_mode: inp.shooting_mode,
+                        scene,
+                        roi_obs: &roi_obs,
+                        coadd_frames,
+                        dt_ms: sub_dt_ms,
+                        sub_ts_ms,
+                    };
+                    self.step_stock_repro(&dctx, sub_n, dt_ms);
+                } else {
+                    self.execute_full_press_snap(
+                        profile,
+                        inp.aperture_f,
+                        scene,
+                        sub_ts_ms,
+                        sub_dt_ms,
+                    );
+                }
                 break;
             }
 
@@ -2171,7 +2310,9 @@ impl AfSystemInstance {
                 dt_ms: sub_dt_ms,
                 sub_ts_ms,
             };
-            if self.cfg.stock_focus_loop {
+            if self.cfg.stock_repro {
+                self.step_stock_repro(&dctx, sub_n, dt_ms);
+            } else if self.cfg.stock_focus_loop {
                 self.step_stock_controller(&dctx);
             } else if !self.cfg.cooperative_stages {
                 self.step_bayes_only_controller(&dctx);
@@ -2707,6 +2848,303 @@ impl AfSystemInstance {
             }
         }
         Some(out)
+    }
+
+    fn run_stock_repro_vision(&mut self, inp: &mut StepInput<'_>) {
+        let profile = inp.profile;
+        let scene = inp.scene;
+        let tap_changed =
+            self.applied_tap_seq != scene.tap_seq || self.applied_tap != scene.user_tap;
+        if tap_changed {
+            self.applied_tap_seq = scene.tap_seq;
+            self.applied_tap = scene.user_tap;
+        }
+        let Some(ref mut sr) = self.stock_repro else {
+            return;
+        };
+        let has_dnn = sr.descriptor().has_subject_dnn;
+        let bank = &mut *inp.weights;
+        let ph_view = if inp.use_neural_weights && has_dnn {
+            bank.person_head
+                .as_deref()
+                .map(OwnedPersonHeadWeights::as_weights)
+        } else {
+            None
+        };
+        // Never attach `MaskEmbedHead`: stock reproductions apply zero obstacle-mask weighting.
+        let mut backend = ClassicalMaskBackend::new();
+        if let Some(ref pw) = ph_view {
+            if let Ok(valid) = pw.validate() {
+                backend = backend.with_person_head(
+                    valid,
+                    &mut bank.person_arena,
+                    DecodeConfig::default(),
+                );
+            }
+        }
+        let prep = sr.prepare_vision(
+            &StockVisionInput {
+                profile,
+                aperture_f: inp.aperture_f,
+                shooting_mode: inp.shooting_mode,
+                now_ms: scene.timestamp_ms,
+                ev: scene.ev,
+                user_tap: scene.user_tap,
+                tap_changed,
+                lv_rgb: inp.lv_rgb,
+            },
+            &mut backend,
+        );
+        if let Some(roi) = prep.seed_roi {
+            self.active_roi = roi;
+            self.track_box = roi;
+        }
+        self.anchor_count = 0;
+        self.last_cross_zone = CrossZoneLink::default();
+        self.last_size_prior = SizeDistancePrior::default();
+        self.last_mask = MaskWeights::fine_16x16([255u8; ROI_GRID_CELLS], [0u8; ROI_GRID_CELLS]);
+        self.last_tile_proj = TileMaskProjection::empty(16, 16);
+        self.xray.appearance_sim = 0.0;
+        self.xray.velocity_xy = [0.0, 0.0];
+        self.xray.size_est_m = 0.0;
+        self.xray.size_sigma_m = 0.0;
+        if prep.cpu_us_at_800mhz > 0.0 {
+            self.bill_cpu_us(profile, prep.cpu_us_at_800mhz);
+        }
+    }
+
+    fn step_stock_repro(&mut self, dc: &DispatchCtx<'_>, sub_n: usize, frame_dt_ms: f64) {
+        let (profile, aperture_f, shooting_mode, scene, roi_obs, sub_dt_ms, sub_ts_ms) = (
+            dc.profile,
+            dc.aperture_f,
+            dc.shooting_mode,
+            dc.scene,
+            dc.roi_obs,
+            dc.dt_ms,
+            dc.sub_ts_ms,
+        );
+        let elapsed = (sub_ts_ms - self.s1_start_ms).max(0.0);
+        let (out, binding, has_live_det, det_conf, det_id, person_box) = {
+            let Some(ref mut sr) = self.stock_repro else {
+                return;
+            };
+            let out = sr.step_subtick(&StockSubtickInput {
+                timestamp_ms: elapsed,
+                frame_dt_ms: sub_dt_ms,
+                commanded_pulse: self.lens.commanded_pulse,
+                motor_dir: self.lens.motor_dir,
+                lens_moving: self.lens.is_slewing(),
+                sampled_roi: self.active_roi,
+                roi_obs,
+                ev: scene.ev,
+                aperture_f,
+                gyro_rad_s: scene.gyro_rad_s,
+                sub_n,
+            });
+            (
+                out,
+                sr.binding(),
+                sr.has_live_detection,
+                sr.last_det_conf,
+                sr.last_det_id,
+                sr.last_person_box,
+            )
+        };
+        self.bill_cpu_us(profile, 140.0);
+
+        let roi = out.active_roi.to_xyxy_f64();
+        self.active_roi = roi;
+        self.track_box = roi;
+        self.person_box = person_box;
+        self.xray.det_confidence = det_conf;
+        if let Some(part) = out.selected_part {
+            self.target_kind_code = match part {
+                StockSubjectPart::EyeLeft => 1,
+                StockSubjectPart::EyeRight => 2,
+                StockSubjectPart::Face => 3,
+                StockSubjectPart::Head => 4,
+                StockSubjectPart::Body
+                | StockSubjectPart::Whole
+                | StockSubjectPart::Helmet
+                | StockSubjectPart::Cockpit => 5,
+            };
+            self.track_id = u32::from(det_id.max(1));
+            self.track_state = if out.waiting_target_switch || !has_live_det {
+                TrackState::CoastingOccluded
+            } else {
+                TrackState::Locked
+            };
+        } else if binding == StockTapBinding::Patch && out.has_active_roi && !out.tracker_lost {
+            self.target_kind_code = 6;
+            self.track_id = 1;
+            self.track_state = TrackState::Locked;
+        } else {
+            self.target_kind_code = 0;
+            self.track_id = 0;
+            self.track_state = TrackState::Searching;
+        }
+
+        if sub_n > 1 {
+            let eff_hz = (1_000.0 / sub_dt_ms.max(1.0))
+                .min(f64::from(out.requested_readout_hz).max(roi_obs.readout_fps));
+            self.xray.readout_fps = eff_hz.max(roi_obs.readout_fps) as f32;
+        }
+        self.fusion_source = if out.pdaf_active {
+            FusionSource::DirectMaskedPhase
+        } else {
+            FusionSource::MaskedContrastPeak
+        };
+        self.last_confidence = if out.pdaf_active {
+            roi_obs
+                .pdaf_zones
+                .iter()
+                .filter(|z| z.in_pdaf_region)
+                .map(|z| z.confidence)
+                .fold(0.0_f64, f64::max)
+        } else {
+            let snr = (roi_obs.cdaf.fv_hi - roi_obs.cdaf.noise_floor_est).max(0.0)
+                / roi_obs.cdaf.noise_floor_est.max(0.1);
+            (snr / (snr + 3.0)).clamp(0.0, 0.95)
+        };
+
+        // Latch causal `id_ms` before `request_settle` so `0 < id_ms <= settle_ms` always holds
+        // (never latch on a non-semantic fixed-distance Full-Press Snap).
+        let is_snap = matches!(shooting_mode, ShootingMode::FullPressSnap);
+        if !is_snap && self.id_ms.is_none() && self.has_valid_causal_target_id() {
+            let elapsed_start = (scene.timestamp_ms - self.s1_start_ms).max(0.0);
+            let id_within = (self.frame_arrival_ms + self.stage2_id_cpu_ms).clamp(0.4, frame_dt_ms);
+            let tid = elapsed_start + id_within;
+            self.id_ms = Some(tid);
+            if self.settle_ms.is_some_and(|st| st < tid) {
+                self.settle_ms = None;
+                self.lock_time_ms = None;
+                self.pending_settle = false;
+            }
+        }
+
+        // Issue `StockCameraAf` commands directly to `LensPlant::command_move` (already sanitized
+        // in `StockCameraAf::step_frame`) so `LensPlant` surfaces any OOB or slew defect directly.
+        let mut issue_move = |via: Option<i32>, target: i32, max_pps: u16| {
+            self.lens.command_move(profile, via, target, max_pps);
+        };
+        if is_snap {
+            match out.command {
+                AfCommand::MoveTo {
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => issue_move(None, target_pulse, max_pps),
+                AfCommand::MoveVia {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                } => issue_move(Some(via_pulse), target_pulse, max_pps),
+                AfCommand::MoveAndFinish {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => issue_move(via_pulse, target_pulse, max_pps),
+                AfCommand::Capture { .. } | AfCommand::Finish(_) => {}
+            }
+            // Fixed-distance stock snap reports an honest amber `Snap` badge (never a false green
+            // lock when the subject is away from the preset snap distance).
+            self.finish_single_shot(AfStatus::SnapFallback, sub_ts_ms, sub_dt_ms, true);
+            return;
+        }
+
+        if shooting_mode.is_continuous_like() {
+            match out.command {
+                AfCommand::MoveTo {
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => issue_move(None, target_pulse, max_pps),
+                AfCommand::MoveVia {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                } => issue_move(Some(via_pulse), target_pulse, max_pps),
+                AfCommand::MoveAndFinish {
+                    via_pulse,
+                    target_pulse,
+                    max_pps,
+                    ..
+                } => issue_move(via_pulse, target_pulse, max_pps),
+                AfCommand::Capture { .. } | AfCommand::Finish(_) => {}
+            }
+            match out.status {
+                Some(AfStatus::Locked) => {
+                    self.request_settle(sub_ts_ms, sub_dt_ms, false);
+                    self.badge = if self.pending_settle && self.settle_ms.is_none() {
+                        LockBadge::Focusing
+                    } else {
+                        LockBadge::Locked
+                    };
+                }
+                Some(AfStatus::Failed) => {
+                    self.pending_settle = false;
+                    self.badge = LockBadge::Failed;
+                }
+                Some(AfStatus::SnapFallback) => {
+                    self.pending_settle = false;
+                    self.badge = LockBadge::SnapFallback;
+                }
+                None => {
+                    self.pending_settle = false;
+                    self.badge = if out.waiting_target_switch {
+                        LockBadge::Coasting
+                    } else {
+                        LockBadge::Focusing
+                    };
+                }
+            }
+            return;
+        }
+
+        // Single-shot: execute native `StockCameraAf` FSM command in physical pulse coordinates.
+        match out.command {
+            AfCommand::MoveTo {
+                target_pulse,
+                max_pps,
+                ..
+            } => {
+                issue_move(None, target_pulse, max_pps);
+                self.badge = LockBadge::Focusing;
+            }
+            AfCommand::MoveVia {
+                via_pulse,
+                target_pulse,
+                max_pps,
+            } => {
+                issue_move(Some(via_pulse), target_pulse, max_pps);
+                self.badge = LockBadge::Focusing;
+            }
+            AfCommand::Capture { frames } => {
+                self.coadd_pending = frames.clamp(1, 8);
+                self.badge = LockBadge::Focusing;
+            }
+            AfCommand::Finish(status) => {
+                if matches!(status, AfStatus::Locked) {
+                    self.lens.freeze_at_current();
+                }
+                self.finish_single_shot(status, sub_ts_ms, sub_dt_ms, false);
+            }
+            AfCommand::MoveAndFinish {
+                via_pulse,
+                target_pulse,
+                max_pps,
+                status,
+            } => {
+                issue_move(via_pulse, target_pulse, max_pps);
+                self.finish_single_shot(status, sub_ts_ms, sub_dt_ms, false);
+            }
+        }
+        // Generous safety cap so Ricoh's 3-pass flat-wall scan completes and parks at 2.5 m
+        // naturally before any fallback timeout fires.
+        if elapsed > 3_500.0 && self.terminal_status.is_none() {
+            self.finish_single_shot(AfStatus::Failed, sub_ts_ms, sub_dt_ms, false);
+        }
     }
 
     fn step_stock_controller(&mut self, dc: &DispatchCtx<'_>) {
@@ -3447,6 +3885,41 @@ impl AfSystemInstance {
                 {
                     self.pending_settle = false;
                     self.badge = LockBadge::Failed;
+                } else if matches!(afc_out.state, gr_af_core::AfcState::Uninitialized)
+                    && matches!(afc_out.command, AfCommand::Capture { .. })
+                    && !low_contrast
+                    && self.xray.curve_len >= 3
+                    && masked_c.valid
+                    && (masked_c.fv_hi > masked_c.noise_floor_hi * 1.85
+                        || masked_c.fv_lo > masked_c.noise_floor_lo * 1.6)
+                {
+                    // `ContinuousAfServo` latched `ExhaustedHold` on a textured above-floor ROI
+                    // (either straddling the infinity stop on a wide 12.48 mm lens, or stalled in
+                    // heavy defocus after a long-stroke 30.72 mm tele sweep where only `fv_lo`
+                    // remains above floor): finish cleanly with the canonical contrast hill-climb
+                    // and its 0-wobble stationary hold deadband.
+                    let use_lo = masked_c.fv_hi <= masked_c.noise_floor_hi * 1.85;
+                    self.step_simple_contrast_hillclimb(
+                        profile,
+                        aperture_f,
+                        scene,
+                        HillClimbObs {
+                            fv_hi: if use_lo {
+                                masked_c.fv_hi + 0.35 * masked_c.fv_lo
+                            } else {
+                                masked_c.fv_hi
+                            },
+                            noise_floor: if use_lo {
+                                masked_c.noise_floor_hi + 0.35 * masked_c.noise_floor_lo
+                            } else {
+                                masked_c.noise_floor_hi
+                            },
+                            canonical_seating: true,
+                            continuous: true,
+                            dt_ms,
+                            sub_ts_ms,
+                        },
+                    );
                 } else if !matches!(self.badge, LockBadge::Locked) {
                     self.pending_settle = false;
                     self.badge = LockBadge::Focusing;
@@ -3640,12 +4113,14 @@ impl AfSystemInstance {
                 } else {
                     est_lens_z
                 };
-                let lock_resid_um =
-                    if is_vernier && (target_z - est_lens_z).abs() <= self.shift.axial_limit_um() {
-                        (target_z - cur_z).abs()
-                    } else {
-                        dither_obs.defocus_um.abs()
-                    };
+                let lock_resid_um = if is_vernier
+                    && self.dfd_jumps >= 1
+                    && (target_z - est_lens_z).abs() <= self.shift.axial_limit_um()
+                {
+                    (target_z - cur_z).abs()
+                } else {
+                    dither_obs.defocus_um.abs()
+                };
                 let lock_tol = crit_half.max(16.0) * 0.88;
                 if lock_resid_um <= lock_tol
                     && dither_obs.confidence >= 0.25
@@ -4304,8 +4779,14 @@ impl AfSystemInstance {
     ) {
         let gt = scene.audit_target();
         let tracking_sys = self.cfg.tracking_enabled || self.cfg.oracle_mask;
-        let has_active_roi = !matches!(self.badge, LockBadge::Failed)
-            && (!tracking_sys || self.track_state.has_active_track());
+        let has_active_roi = if let Some(ref sr) = self.stock_repro {
+            !matches!(self.badge, LockBadge::Failed)
+                && sr.last_has_active_roi
+                && !sr.last_tracker_lost
+        } else {
+            !matches!(self.badge, LockBadge::Failed)
+                && (!tracking_sys || self.track_state.has_active_track())
+        };
         let focus_m = self.focused_distance_m(profile, aperture_f);
         let std_coc_um = standard_coc_um(profile);
         let (target_coc_um, _) = self.plane_blur_and_sharpness(profile, aperture_f, gt.distance_m);

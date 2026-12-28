@@ -49,7 +49,7 @@
           <canvas class="vf-grain" width="256" height="192" aria-hidden="true"></canvas>
           <div class="vf-pill vf-pill-left" id="pill-dual-a" aria-label="System A focus latency">
             <span class="vf-dot dot-idle" id="dot-dual-a" aria-hidden="true"></span>
-            <span class="vf-pill-text" id="txt-dual-a">A · Center Zone (Phase) · Focusing…</span>
+            <span class="vf-pill-text" id="txt-dual-a">A · GR IV Stock · Focusing…</span>
           </div>
           <div class="vf-track-hud vf-hud-left" id="hud-dual-a" aria-label="System A tracking metrics" hidden></div>
         </div>
@@ -58,7 +58,7 @@
           <canvas class="vf-grain" width="256" height="192" aria-hidden="true"></canvas>
           <div class="vf-pill vf-pill-left" id="pill-dual-b" aria-label="System B focus latency">
             <span class="vf-dot dot-idle" id="dot-dual-b" aria-hidden="true"></span>
-            <span class="vf-pill-text" id="txt-dual-b">B · Cooperative + Sensor Shift · Focusing…</span>
+            <span class="vf-pill-text" id="txt-dual-b">B · Custom Cooperative + Shift · Focusing…</span>
           </div>
           <div class="vf-track-hud vf-hud-left" id="hud-dual-b" aria-label="System B tracking metrics" hidden></div>
         </div>
@@ -350,58 +350,81 @@
         <div class="field">
           <label for="sel-preset-a">System A (baseline algorithm)</label>
           <select id="sel-preset-a">
-            <option value="0" selected>Center Zone (Phase + Contrast)</option>
-            <option value="1">Center Zone (Contrast Climb)</option>
+            <option value="0" selected>GR IV Stock (Firmware-verified)</option>
+            <option value="9">Single-Point Baseline (Phase + Contrast)</option>
+            <option value="1">Single-Point (Contrast Climb)</option>
             <option value="2">Face Track (Unmasked)</option>
             <option value="3">Obstacle-Masked Track</option>
-            <option value="4">Center Zone + Kalman Servo</option>
-            <option value="5">Cooperative Track + Servo (Lens)</option>
-            <option value="6">Cooperative + Sensor Shift</option>
+            <option value="4">Single-Point + Kalman Servo</option>
+            <option value="5">Custom Cooperative (Lens)</option>
+            <option value="6">Custom Cooperative + Shift</option>
+            <option value="8">Custom (Manual Switches)</option>
           </select>
         </div>
 
         <div class="field">
           <label for="sel-preset-b">System B (comparison algorithm)</label>
           <select id="sel-preset-b">
-            <option value="0">Center Zone (Phase + Contrast)</option>
-            <option value="1">Center Zone (Contrast Climb)</option>
+            <option value="0">GR IV Stock (Firmware-verified)</option>
+            <option value="9">Single-Point Baseline (Phase + Contrast)</option>
+            <option value="1">Single-Point (Contrast Climb)</option>
             <option value="2">Face Track (Unmasked)</option>
             <option value="3">Obstacle-Masked Track</option>
-            <option value="4">Center Zone + Kalman Servo</option>
-            <option value="5">Cooperative Track + Servo (Lens)</option>
-            <option value="6" selected>Cooperative + Sensor Shift</option>
-            <option value="8" disabled>Custom (Manual Toggles)</option>
+            <option value="4">Single-Point + Kalman Servo</option>
+            <option value="5">Custom Cooperative (Lens)</option>
+            <option value="6" selected>Custom Cooperative + Shift</option>
+            <option value="8">Custom (Manual Switches)</option>
           </select>
+        </div>
+
+        <div class="field" id="fuji-set-field" hidden>
+          <label for="sel-fuji-set">Fujifilm continuous-focus Custom Set</label>
+          <select id="sel-fuji-set">
+            <option value="1" selected>Set 1 · Multi-purpose</option>
+            <option value="2">Set 2 · Ignore obstacles</option>
+            <option value="3">Set 3 · Accelerating / decelerating</option>
+            <option value="4">Set 4 · Suddenly appearing subjects</option>
+            <option value="5">Set 5 · Erratically moving subjects</option>
+          </select>
+          <p class="hint-text" id="fuji-set-hint">Tracking sensitivity 2/4 · Speed 0/2 · Auto zone · 350 ms hold</p>
         </div>
 
         <section class="algo-card" id="algo-card" aria-label="Four-stage algorithm breakdown for System A and System B">
           <div class="algo-head">
-            <span class="sub-label">Active 4-stage algorithms</span>
+            <span class="sub-label">Active 4-stage comparison</span>
             <span class="algo-hw" id="algo-hw">18.3 mm (28 mm eq. · 65°)</span>
+          </div>
+          <div class="algo-prov" id="algo-prov-block">
+            <div class="algo-prov-row">
+              <span class="prov-badge" id="algo-prov-badge" data-prov="firmware_verified">Firmware-verified</span>
+              <span class="algo-prov-title" id="algo-prov-title">GR IV Stock</span>
+            </div>
+            <p class="algo-prov-note" id="algo-prov-note">State machine, timing, and numeric tables from verified firmware parameters</p>
+            <p class="algo-summary" id="algo-summary">Loading camera stock mechanism summary…</p>
           </div>
           <div class="algo-stages">
             <div class="algo-stage">
-              <div class="algo-stage-title">1. Target &amp; Tracking</div>
-              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s1">Fixed center zone (or tap); no tracking or mask</span></div>
-              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s1">Eye/face/tap + re-ID + 16×16 obstacle mask</span></div>
+              <div class="algo-stage-title">1. Detection</div>
+              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s1">Classical non-neural face and dual-eye (15-frame hold)</span></div>
+              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s1">Face, eye, body &amp; tap target + 16×16 obstacle mask</span></div>
             </div>
             <div class="algo-stage">
-              <div class="algo-stage-title">2. Focus Estimation</div>
-              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s2">63% phase + contrast in unmasked zone</span></div>
-              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s2">Masked 63% phase + torso borrow + blur-change + dark stack + pattern guard</span></div>
+              <div class="algo-stage-title">2. Tracking</div>
+              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s2">Frozen 8×8 brightness patch match; no obstacle mask</span></div>
+              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s2">Appearance re-ID + 950 ms occlusion coast</span></div>
             </div>
             <div class="algo-stage">
-              <div class="algo-stage-title">3. Motion Servo</div>
-              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s3">Reactive frame-by-frame step; no velocity lead</span></div>
-              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s3">Kalman depth &amp; velocity-lead servo + occlusion coast</span></div>
+              <div class="algo-stage-title">3. Depth fusion</div>
+              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s3">62.5% phase pre-slew into up to 400 Hz contrast scan</span></div>
+              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s3">Masked phase + torso borrow + blur-change + Kalman lead</span></div>
             </div>
             <div class="algo-stage">
-              <div class="algo-stage-title">4. Actuation &amp; Power</div>
-              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s4">Lens motor only (shift off); no wake/rest gate</span></div>
-              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s4">Seated lens + ±160 µm sensor shift + zero-idle wake/rest gate</span></div>
+              <div class="algo-stage-title">4. Drive &amp; power</div>
+              <div class="algo-pair"><span class="algo-badge algo-a">A</span><span class="algo-desc" id="algo-a-s4">2,500 steps/s stepper, lens-only; no wake/rest power gate</span></div>
+              <div class="algo-pair"><span class="algo-badge algo-b">B</span><span class="algo-desc" id="algo-b-s4">Seated lens + ±160 µm sensor shift; zero-idle wake/rest gate</span></div>
             </div>
           </div>
-          <p class="algo-note" id="algo-note">Camera sets real optical, sensor, motor, and battery hardware; System A &amp; B select the open focus algorithms compared on that hardware — not closed vendor firmware.</p>
+          <p class="algo-note" id="algo-note">Clean-room mathematical reproduction from verified firmware parameters and primary specs — zero proprietary vendor code. System A and System B share the exact same verified lens, sensor, phase coverage, readout rate, and battery plant.</p>
         </section>
 
         <div class="field">
@@ -419,8 +442,12 @@
         </div>
 
         <div class="field">
-          <div class="sub-label">System B modules</div>
-          <div class="toggle-list">
+          <div class="sub-label">Manual module switches</div>
+          <div class="seg-row" role="group" aria-label="Choose system to customize with manual switches">
+            <button type="button" class="seg-btn" data-edit-side="0" aria-pressed="false">Edit System A</button>
+            <button type="button" class="seg-btn" data-edit-side="1" aria-pressed="true">Edit System B</button>
+          </div>
+          <div class="toggle-list mt-gap">
             <label class="toggle-row" for="tog-tracking">
               <span>Subject &amp; eye tracking</span>
               <input type="checkbox" id="tog-tracking" data-btog="0" checked>
@@ -486,11 +513,11 @@
       <div class="tab-pane" id="pane-inspect" role="tabpanel" aria-labelledby="tab-inspect" hidden>
         <div class="why-card">
           <div class="why-row">
-            <span class="sys-tag tag-a">System A</span>
+            <span class="sys-tag tag-a" id="why-tag-a">A · GR IV Stock · Firmware-verified</span>
             <p class="why-text" id="why-a">Acquiring focus on subject.</p>
           </div>
           <div class="why-row">
-            <span class="sys-tag tag-b">System B</span>
+            <span class="sys-tag tag-b" id="why-tag-b">B · Custom Cooperative + Shift · Open custom</span>
             <p class="why-text" id="why-b">Acquiring focus on subject.</p>
           </div>
         </div>
@@ -604,7 +631,7 @@
 
         <div class="sub-block">
           <div class="sub-label">About this lab</div>
-          <p class="hint-text" id="engine-status">Compares open 4-stage autofocus algorithms side by side on real camera optical, sensor, motor, and battery profiles (not closed vendor firmware). Runs locally in your browser with zero network uploads.</p>
+          <p class="hint-text" id="engine-status">Compares clean-room mathematical stock autofocus reproductions (from verified firmware parameters and primary specs, zero proprietary vendor code) against open custom 4-stage autofocus on identical verified camera optical, sensor, motor, and battery profiles. Runs locally in your browser with zero network uploads.</p>
           <a class="ghost-btn full-btn mt-gap link-btn" href="../">Back to Camera Firmware Lab</a>
         </div>
       </div>

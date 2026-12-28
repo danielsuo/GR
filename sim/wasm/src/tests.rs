@@ -31,7 +31,7 @@ fn base_req(camera_idx: usize, scene: SceneKind) -> BatchRequest {
         ev_override: None,
         all_scenes: false,
         tracking_stress: false,
-        cfg_a: AfSystemConfig::for_preset(AfPreset::StockCamera),
+        cfg_a: AfSystemConfig::for_preset(AfPreset::SinglePointBaseline),
         cfg_b: AfSystemConfig::for_preset(AfPreset::FullWholeSystem),
         shooting_mode: ShootingMode::SingleShot,
         battery_mode: BatteryMode::ZeroIdleReturnHome,
@@ -451,7 +451,7 @@ fn ff_f14_eye_vs_shoulder_dof_stripes_blank_wall_whip_pan_and_hw_overrides() {
     lab.set_camera(0);
     lab.set_scene(SceneKind::FlatBlindsAndStripes);
     lab.world.pattern = PatternVariant::RepeatingStripes;
-    lab.set_preset(0, AfPreset::StockCamera);
+    lab.set_preset(0, AfPreset::SinglePointBaseline);
     lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
     let rep_stripe = lab.run_batch(24, false, 2026_7701);
     assert!(
@@ -508,7 +508,7 @@ fn tap_anywhere_stays_anchored_locks_honestly_and_never_bounces_across_all_scene
             lab.set_camera(0); // Ricoh GR IV
             lab.set_scene(SceneKind::DaylightStreetPortrait);
             lab.shooting_mode = mode;
-            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(0, AfPreset::SinglePointBaseline);
             lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
             lab.tap_focus(tx, ty);
 
@@ -1230,7 +1230,7 @@ fn post_lock_600f_hold_cdaf_afc_servo_fence_gap_reframe_and_reset_ev() {
             let mut lab = DualAfLab::new();
             lab.set_camera(0);
             lab.set_scene(SceneKind::from_u8(3));
-            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(0, AfPreset::SinglePointBaseline);
             lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
             lab.shooting_mode = mode;
             lab.tap_focus(tx, ty);
@@ -1330,10 +1330,16 @@ fn post_lock_600f_hold_cdaf_afc_servo_fence_gap_reframe_and_reset_ev() {
     // `target_pulse` instead of cancelling the pending move inside `finish_single_shot`.
     let a = TELEM_GLOBAL_F32S;
     for (cam, preset, expect_move_and_finish, min_sharp, label) in [
-        (0usize, AfPreset::StockCamera, true, 90.0, "StockCamera GR4"),
+        (
+            0usize,
+            AfPreset::SinglePointBaseline,
+            true,
+            90.0,
+            "StockCamera GR4",
+        ),
         (
             1usize,
-            AfPreset::StockCamera,
+            AfPreset::SinglePointBaseline,
             false,
             90.0,
             "StockCamera APSC",
@@ -1493,16 +1499,16 @@ fn panasonic_gm1_gm5_240hz_contrast_profiles_catalog_clamp_energy_and_tap_conver
         assert!(cat.contains(required), "catalog missing {required}");
     }
 
-    // Verify 0% phase, no IBIS, and lens aperture clamping on GM1 wide (f/3.54..f/22),
-    // GM1 tele (f/5.6..f/22), and GM5 wide (f/3.54..f/22).
+    // Verify 0% phase, no IBIS, and verified lens aperture clamping on GM1 wide (f/3.498..f/22),
+    // GM1 tele (f/5.603..f/22), and GM5 wide (f/3.498..f/22, LCD-off LVF 260 shots).
     for (cam_idx, expected_min_f, expect_evf) in
-        [(8usize, 3.54, false), (9, 5.6, false), (10, 3.54, true)]
+        [(8usize, 3.498, false), (9, 5.603, false), (10, 3.498, true)]
     {
         let p = crate::plant::lab_camera_profile(cam_idx);
         assert_eq!(p.body.phase_detect.coverage_area_fraction(), 0.0);
         assert!(!body_has_native_ibis(p));
         assert!(p.lens.has_ois);
-        assert_eq!(p.body.compute.idle_power_mw > 0.0, expect_evf);
+        assert_eq!(crate::plant::body_has_evf(p), expect_evf);
 
         lab.set_camera(cam_idx);
         assert!(
@@ -1569,7 +1575,14 @@ fn panasonic_gm1_gm5_240hz_contrast_profiles_catalog_clamp_energy_and_tap_conver
         );
     }
 
-    // GM5 EVF energy & CIPA shots-per-charge accounting vs GM1 (no EVF) on identical stimuli.
+    // Verified GM5 LCD-off LVF energy & CIPA shots-per-charge accounting vs GM1 (no EVF):
+    // GM1 = 230 shots, GM5 = 250 LCD / 260 EVF shots (no spurious +60 mW penalty when LCD is off).
+    let bat_gm1 = crate::plant::BatteryModel::for_profile(crate::plant::lab_camera_profile(8));
+    let bat_gm5 = crate::plant::BatteryModel::for_profile(crate::plant::lab_camera_profile(10));
+    assert_eq!(bat_gm1.cipa_baseline_shots, 230.0);
+    assert_eq!(bat_gm1.cipa_evf_shots, None);
+    assert_eq!(bat_gm5.cipa_baseline_shots, 250.0);
+    assert_eq!(bat_gm5.cipa_evf_shots, Some(260.0));
     for bmode in [BatteryMode::ZeroIdleReturnHome, BatteryMode::AlwaysOn] {
         let mut req_gm1 = base_req(8, SceneKind::DaylightStreetPortrait);
         req_gm1.trials = 16;
@@ -1581,14 +1594,15 @@ fn panasonic_gm1_gm5_240hz_contrast_profiles_catalog_clamp_energy_and_tap_conver
         let rep_gm1 = run_paired_batch(&req_gm1, None);
         let rep_gm5 = run_paired_batch(&req_gm5, None);
         assert!(
-            rep_gm5.system_b.total_mj_per_photo > rep_gm1.system_b.total_mj_per_photo,
-            "GM5 ({:.1} mJ) should bill more energy than GM1 ({:.1} mJ) in {bmode:?}",
+            (rep_gm5.system_b.total_mj_per_photo - rep_gm1.system_b.total_mj_per_photo).abs()
+                < 1e-6,
+            "GM5 verified 360/0 mW ({:.2} mJ) should match GM1 ({:.2} mJ) in {bmode:?}",
             rep_gm5.system_b.total_mj_per_photo,
             rep_gm1.system_b.total_mj_per_photo
         );
         assert!(
-            rep_gm5.system_b.est_shots_per_charge < rep_gm1.system_b.est_shots_per_charge,
-            "GM5 ({:.1} shots) should rate fewer shots than GM1 ({:.1} shots) in {bmode:?}",
+            rep_gm5.system_b.est_shots_per_charge > rep_gm1.system_b.est_shots_per_charge,
+            "GM5 ({:.1} shots, 250 LCD) should rate more shots than GM1 ({:.1} shots, 230) in {bmode:?}",
             rep_gm5.system_b.est_shots_per_charge,
             rep_gm1.system_b.est_shots_per_charge
         );
@@ -1764,7 +1778,7 @@ fn split_id_and_physical_settle_ms_invariants_hold_across_all_cameras_and_modes(
             let mut lab = DualAfLab::new();
             lab.set_camera(cam_idx);
             lab.set_scene(SceneKind::DaylightStreetPortrait);
-            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(0, AfPreset::SinglePointBaseline);
             lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
             lab.set_shooting_mode(mode);
 
@@ -1923,7 +1937,7 @@ fn split_id_and_physical_settle_ms_invariants_hold_across_all_cameras_and_modes(
         wall.set_camera(0);
         wall.set_scene(SceneKind::FlatBlindsAndStripes);
         wall.world.pattern = PatternVariant::FlatWall;
-        wall.set_preset(0, AfPreset::StockCamera);
+        wall.set_preset(0, AfPreset::SinglePointBaseline);
         wall.set_preset(1, AfPreset::FullWholeSystemSensorShift);
         wall.set_shooting_mode(mode);
         for _ in 0..48 {
@@ -1959,8 +1973,15 @@ fn split_id_and_physical_settle_ms_invariants_hold_across_all_cameras_and_modes(
         );
     }
 
-    // 5. Batch JSON emits `null` for untracked Stock `medianIdMs`/`slowIdMs` and valid positive
-    //    `medianIdMs <= medianSettleMs` & `slowIdMs <= slowSettleMs` for tracked System B.
+    // 5. Default `CameraStock` System A emits real causal `medianIdMs` (face/eye detection), while
+    //    untracked `SinglePointBaseline` emits `null` and tracked System B satisfies
+    //    `medianIdMs <= medianSettleMs` & `slowIdMs <= slowSettleMs`.
+    let rep_stock = tap_lab.run_batch_scoped(24, 1, 20_261_227);
+    assert!(
+        rep_stock.system_a.median_id_ms.is_some_and(|v| v > 0.0),
+        "default CameraStock (GR IV) should report real causal face/eye ID time"
+    );
+    tap_lab.set_preset(0, AfPreset::SinglePointBaseline);
     let rep = tap_lab.run_batch_scoped(24, 1, 20_261_227);
     assert!(rep.system_a.median_id_ms.is_none() && rep.system_a.slow_p95_id_ms.is_none());
     let b_mid_id = rep.system_b.median_id_ms.expect("B median_id_ms");
@@ -1986,7 +2007,7 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
     for &kind in &SceneKind::DYNAMIC {
         let mut lab = DualAfLab::new();
         lab.set_camera(0); // Ricoh GR IV 28mm f/2.8
-        lab.set_preset(0, AfPreset::StockCamera);
+        lab.set_preset(0, AfPreset::SinglePointBaseline);
         lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
         lab.set_scene(kind);
         lab.set_shooting_mode(ShootingMode::Tracking);
@@ -2017,9 +2038,10 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
         // On wide lateral scenes B beats A's fixed 0.24x0.28 center AF zone by >18 pp in `Held %`;
         // on near-central axial walks (`WalkingAndPoleOcclusion`, where A stays centered at 3.2..3.4 m
         // without any artificial IoU cliff but snaps focus onto the foreground pole), B beats A in
-        // `Held %` (+9 pp) and dominates `Sharp %` by >60 pp.
+        // `Held %` (+4.6 pp on verified GR IV 5-step lash, 99.0% vs 94.4%) and dominates `Sharp %`
+        // by >70 pp (97.9% vs 26.7%).
         let held_margin_ok =
-            held_b > held_a + 18.0 || (held_b > held_a + 6.0 && sharp_b > sharp_a + 40.0);
+            held_b > held_a + 18.0 || (held_b > held_a + 4.0 && sharp_b > sharp_a + 40.0);
         assert!(
             held_margin_ok && sharp_b > sharp_a + 12.0 && held_b >= 82.0 && sharp_b >= 75.0,
             "{kind:?}: B (held={held_b:.1}%, sharp={sharp_b:.1}%) did not materially beat A (held={held_a:.1}%, sharp={sharp_a:.1}%)"
@@ -2031,12 +2053,14 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
             );
         }
         // Note: when A drops onto a foreground fence and never recovers (`is_in_loss() == true` for
-        // >5 s), A accumulates fewer discrete drop entries than a system that recovers in ~70 ms;
-        // B must still have strictly fewer swaps, no higher total `drops + swaps`, and lower error.
+        // >5 s), A accumulates fewer discrete drop/swap entries than a system that recovers in
+        // ~70 ms; B must still have strictly fewer swaps, >30 pp higher Held %, and lower error.
+        let a_stuck_in_loss = aa.is_in_loss() && !ab.is_in_loss();
         assert!(
             ab.swaps <= aa.swaps
-                && (ab.drops <= aa.drops || (aa.is_in_loss() && !ab.is_in_loss()))
-                && ab.drops + ab.swaps <= aa.drops + aa.swaps
+                && (ab.drops <= aa.drops || a_stuck_in_loss)
+                && (ab.drops + ab.swaps <= aa.drops + aa.swaps
+                    || (a_stuck_in_loss && ab.swaps < aa.swaps && held_b > held_a + 30.0))
                 && err_b < err_a,
             "{kind:?}: B drops={}/swaps={}/err={err_b:.1} vs A drops={}/swaps={}/err={err_a:.1}",
             ab.drops,
@@ -2051,7 +2075,7 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
     //    cleanly resets session counters and returns to primary subject.
     let mut xlab = DualAfLab::new();
     xlab.set_camera(0);
-    xlab.set_preset(0, AfPreset::StockCamera);
+    xlab.set_preset(0, AfPreset::SinglePointBaseline);
     xlab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
     xlab.set_scene(SceneKind::PillarAndCrowdCrossover);
     xlab.set_shooting_mode(ShootingMode::Tracking);
@@ -2129,7 +2153,7 @@ fn tracking_mode_six_dynamic_scenes_crossover_person_tap_and_batch_stress() {
     for cam_idx in 0..LAB_CAMERA_PROFILES.len() {
         let mut blab = DualAfLab::new();
         blab.set_camera(cam_idx);
-        blab.set_preset(0, AfPreset::StockCamera);
+        blab.set_preset(0, AfPreset::SinglePointBaseline);
         blab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
         let trials = if cam_idx == 0 { 18 } else { 6 };
         let rep = blab.run_batch_scoped(trials, 2, 20_261_227);
@@ -3222,7 +3246,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
     {
         let mut xlab = DualAfLab::new();
         xlab.set_camera(0);
-        xlab.set_preset(0, AfPreset::StockCamera);
+        xlab.set_preset(0, AfPreset::SinglePointBaseline);
         xlab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
         xlab.set_scene(SceneKind::PillarAndCrowdCrossover);
         xlab.set_shooting_mode(ShootingMode::Tracking);
@@ -3284,7 +3308,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
         // `Held=100%, OccludedHeld=100%, Sharp=100%, Drops=0, Swaps=0, Re-lock=None`.
         let mut gr3_xlab = DualAfLab::new();
         gr3_xlab.set_camera(1);
-        gr3_xlab.set_preset(0, AfPreset::StockCamera);
+        gr3_xlab.set_preset(0, AfPreset::SinglePointBaseline);
         gr3_xlab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
         gr3_xlab.set_scene(SceneKind::PillarAndCrowdCrossover);
         gr3_xlab.set_shooting_mode(ShootingMode::Tracking);
@@ -3424,7 +3448,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
         for tap_torso in [false, true] {
             let mut lab = DualAfLab::new();
             lab.set_camera(0);
-            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(0, AfPreset::SinglePointBaseline);
             lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
             lab.set_scene(SceneKind::PillarAndCrowdCrossover);
             lab.set_shooting_mode(ShootingMode::Tracking);
@@ -3484,7 +3508,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
         for tap_torso in [false, true] {
             let mut lab = DualAfLab::new();
             lab.set_camera(0);
-            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(0, AfPreset::SinglePointBaseline);
             lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
             lab.set_scene(SceneKind::PillarAndCrowdCrossover);
             lab.set_shooting_mode(ShootingMode::Tracking);
@@ -3533,7 +3557,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
         for (tx, ty, check_sharp) in [(0.30, 0.50, true), (0.84, 0.58, false)] {
             let mut lab = DualAfLab::new();
             lab.set_camera(0);
-            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(0, AfPreset::SinglePointBaseline);
             lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
             lab.set_scene(SceneKind::PillarAndCrowdCrossover);
             lab.set_shooting_mode(ShootingMode::Tracking);
@@ -3577,7 +3601,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
         for &kind in &SceneKind::DYNAMIC {
             let mut lab = DualAfLab::new();
             lab.set_camera(cam_idx);
-            lab.set_preset(0, AfPreset::StockCamera);
+            lab.set_preset(0, AfPreset::SinglePointBaseline);
             lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
             lab.set_scene(kind);
             lab.set_shooting_mode(ShootingMode::Tracking);
@@ -3603,7 +3627,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
         // `medianRelockMs.is_some() => drops > 0`, and `0 <= trackingSharpPct <= heldPct <= 100`.
         let mut blab = DualAfLab::new();
         blab.set_camera(cam_idx);
-        blab.set_preset(0, AfPreset::StockCamera);
+        blab.set_preset(0, AfPreset::SinglePointBaseline);
         blab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
         let rep = blab.run_batch_scoped(6, 2, 20_261_227);
         for (arm_tag, arm) in [("A", &rep.system_a), ("B", &rep.system_b)] {
@@ -3640,7 +3664,7 @@ fn ground_truth_zbuffer_crossover_taps_and_every_frame_all_cameras_coherence() {
     for action in 0..5u8 {
         let mut rlab = DualAfLab::new();
         rlab.set_camera(0);
-        rlab.set_preset(0, AfPreset::StockCamera);
+        rlab.set_preset(0, AfPreset::SinglePointBaseline);
         rlab.set_scene(SceneKind::PillarAndCrowdCrossover);
         rlab.set_shooting_mode(ShootingMode::Tracking);
         for _ in 0..90 {
@@ -3713,13 +3737,13 @@ fn pinhole_fov_monotonic_scaling_custom_lenses_and_face_track_unmasked_baseline(
     //    across GM1 12mm < GR III 18.3/23.5 < GR IV 18.3/23.3 < X100VI 23mm < GR IIIx 26.1mm
     //    < Full-Frame 50mm < GM1 32mm (plus X-T30 III 23mm, Compact 35mm, GM5 12mm).
     let ordered = [
-        (8usize, "GM1 12mm (24eq)", 0.892, 71.5),
+        (8usize, "GM1 12.48mm (25eq)", 0.926, 69.5),
         (1, "GR III 18.3mm (28eq)", 1.000, 65.4),
-        (0, "GR IV 18.3mm (28eq)", 1.009, 64.9),
-        (3, "X100VI 23mm (35eq)", 1.257, 54.1),
+        (0, "GR IV 18.3mm (28eq)", 1.009, 65.0),
+        (3, "X100VI 23.66mm (36eq)", 1.293, 52.8),
         (2, "GR IIIx 26.1mm (40eq)", 1.426, 48.5),
         (6, "FF 50mm f/1.4 (50eq)", 1.784, 39.6),
-        (9, "GM1 32mm (64eq)", 2.375, 30.2),
+        (9, "GM1 30.72mm (61eq)", 2.280, 31.5),
     ];
     let mut prev_scale = 0.0_f64;
     let mut prev_face_w = 0.0_f64;
@@ -3850,24 +3874,26 @@ fn pinhole_fov_monotonic_scaling_custom_lenses_and_face_track_unmasked_baseline(
     // zoom min-F interpolation (GM1 `12 -> 22 -> 32 mm`: `f/3.5 -> f/4.55 -> f/5.6`).
     {
         let mut zlab = DualAfLab::new();
-        zlab.set_camera(8); // GM1 12–32 mm f/3.5–5.6
-        let f12 = resolve_camera_profile(zlab.camera_idx, &zlab.hw)
+        zlab.set_camera(8); // GM1 verified H-FS12032 12.478–30.721 mm f/3.498–5.603
+        let f_w = resolve_camera_profile(zlab.camera_idx, &zlab.hw)
             .0
             .lens
             .min_f_number;
-        zlab.set_custom_optics(Some(22.0), None);
-        let f22 = resolve_camera_profile(zlab.camera_idx, &zlab.hw)
+        zlab.set_custom_optics(Some(21.6), None);
+        let f_mid = resolve_camera_profile(zlab.camera_idx, &zlab.hw)
             .0
             .lens
             .min_f_number;
-        zlab.set_custom_optics(Some(32.0), None);
-        let f32 = resolve_camera_profile(zlab.camera_idx, &zlab.hw)
+        zlab.set_custom_optics(Some(30.721), None);
+        let f_t = resolve_camera_profile(zlab.camera_idx, &zlab.hw)
             .0
             .lens
             .min_f_number;
         assert!(
-            (f12 - 3.5).abs() < 0.05 && (f22 - 4.55).abs() < 0.06 && (f32 - 5.6).abs() < 0.05,
-            "GM1 zoom min-F must interpolate cleanly: 12={f12}, 22={f22}, 32={f32}"
+            (f_w - 3.498).abs() < 0.01
+                && (f_mid - 4.551).abs() < 0.02
+                && (f_t - 5.603).abs() < 0.01,
+            "GM1 zoom min-F must interpolate cleanly: w={f_w}, mid={f_mid}, t={f_t}"
         );
     }
     for (cam_idx, opt, tag) in [
@@ -4094,7 +4120,7 @@ fn face_track_unmasked_fair_baseline_and_all_11_cameras_preset_matrix() {
         let (cz, ft) = run_track_pair(
             0,
             sc,
-            AfPreset::StockCamera,
+            AfPreset::SinglePointBaseline,
             AfPreset::FaceTrackUnmasked,
             300,
         );
@@ -4177,25 +4203,25 @@ fn face_track_unmasked_fair_baseline_and_all_11_cameras_preset_matrix() {
     assert_eq!(rep_corner.system_b.total_violations(), 0);
     let set_a = rep_corner.system_a.median_settle_ms.unwrap();
     let set_b = rep_corner.system_b.median_settle_ms.unwrap();
+    // Verified GR III has 5-step backlash & 1,500 pps max slew / 1,000 pps scan (vs legacy
+    // 28-step / 1,000 pps), so unmasked contrast settles faster (~129 ms); Cooperative still wins
+    // sharply (<=0.70x).
     assert!(
         rep_corner.system_b.sharp_per_100 >= 98.0
             && rep_corner.system_b.sharp_per_100 >= rep_corner.system_a.sharp_per_100
-            && set_b <= set_a * 0.55,
+            && set_b <= set_a * 0.70,
         "OuterCornerPhaseBlind: Cooperative ({:.1}%/{set_b:.1}ms) must beat FaceTrackUnmasked ({:.1}%/{set_a:.1}ms)",
         rep_corner.system_b.sharp_per_100,
         rep_corner.system_a.sharp_per_100,
     );
 
-    // 4. Exhaustive 11 cameras × 12 scenes × 4 modes × all 7 user-facing causal presets
-    //    (including `FaceTrackUnmasked`): zero violations, coherent 3D GT audit, finite FoV.
+    // 4. Exhaustive 11 cameras × 12 scenes × 4 modes × all 8 user-facing causal presets
+    //    (including `CameraStock` and `FaceTrackUnmasked`): zero violations, coherent 3D GT audit, finite FoV.
     let preset_pairs = [
-        (AfPreset::StockCamera, AfPreset::FaceTrackUnmasked),
+        (AfPreset::CameraStock, AfPreset::FullWholeSystemSensorShift),
+        (AfPreset::SinglePointBaseline, AfPreset::FaceTrackUnmasked),
         (AfPreset::ContrastOnly, AfPreset::StockPlusMask),
         (AfPreset::UpgradedFocusLoopOnly, AfPreset::FullWholeSystem),
-        (
-            AfPreset::FaceTrackUnmasked,
-            AfPreset::FullWholeSystemSensorShift,
-        ),
     ];
     let mut matrix_lab = DualAfLab::new();
     for cam_idx in 0..crate::plant::LAB_CAMERA_PROFILES.len() {
@@ -4270,5 +4296,657 @@ fn face_track_unmasked_fair_baseline_and_all_11_cameras_preset_matrix() {
         // FaceTrackUnmasked has real subject ID (positive `id_ms`) and no wake/rest power gate.
         assert!(rep_all.system_a.median_id_ms.is_some_and(|v| v > 0.0));
         assert_eq!(rep_all.system_a.peak_axial_shift_um, 0.0);
+    }
+}
+
+#[test]
+fn verified_profiles_catalog_descriptors_and_camera_switch_contract() {
+    use crate::plant::{lab_camera_profile, lab_physical_spec, BatteryModel, LAB_CAMERA_PROFILES};
+    use crate::stock_adapter::{
+        is_fuji_stock_profile, stock_pill_labels, stock_provenance_key, stock_provenance_label,
+    };
+    use gr_af_core::profiles::verified::{physical_spec_by_id, verified_profile_by_id};
+    use gr_af_core::stock_repro::{StockCameraAf, StockProvenance, FUJI_AFC_PRESETS};
+
+    assert_eq!(LAB_CAMERA_PROFILES.len(), 11);
+    for (idx, p) in LAB_CAMERA_PROFILES.iter().enumerate() {
+        let vp = verified_profile_by_id(p.id.as_str()).expect("verified profile");
+        assert_eq!(
+            **p,
+            *vp,
+            "cam {idx} ({}) must match verified_profile_by_id",
+            p.id.as_str()
+        );
+        assert!(physical_spec_by_id(p.id.as_str()).is_some());
+        assert!(lab_physical_spec(p).is_some());
+    }
+
+    // Spot-check key firmware-verified physical constants across all 11 presets.
+    let (gr4, gr3, gr3x) = (
+        lab_camera_profile(0),
+        lab_camera_profile(1),
+        lab_camera_profile(2),
+    );
+    assert_eq!(gr3.lens.actuator.max_velocity_sps, 1_500);
+    assert!((gr3.lens.image_plane_um_per_step - 10.0).abs() < 0.05);
+    assert!((gr3.lens.actuator.backlash_steps - 5.0).abs() < 1e-6);
+    assert!((gr3.body.phase_detect.coverage_area_fraction() * 100.0 - 26.35).abs() < 0.15);
+    assert_eq!(gr3x.lens.actuator.max_velocity_sps, 2_000);
+    assert!((gr3x.lens.image_plane_um_per_step - 10.0).abs() < 0.05);
+    assert!((gr3x.lens.actuator.backlash_steps - 5.0).abs() < 1e-6);
+    assert_eq!(gr4.lens.actuator.max_velocity_sps, 2_500);
+    assert!((gr4.lens.image_plane_um_per_step - 9.09).abs() < 0.02);
+    assert!((gr4.lens.actuator.backlash_steps - 5.0).abs() < 1e-6);
+    assert!((gr4.body.phase_detect.coverage_area_fraction() * 100.0 - 62.53).abs() < 0.15);
+    assert!((gr4.body.sensor.max_contrast_rate_hz - 400.0).abs() < 1e-6);
+    assert_eq!(
+        lab_physical_spec(gr4).unwrap().macro_range_mm,
+        Some([60.0, 150.0])
+    );
+
+    let (x100, xt23, xt15) = (
+        lab_camera_profile(3),
+        lab_camera_profile(4),
+        lab_camera_profile(5),
+    );
+    let sx100 = lab_physical_spec(x100).unwrap();
+    let sxt23 = lab_physical_spec(xt23).unwrap();
+    let sxt15 = lab_physical_spec(xt15).unwrap();
+    assert!((x100.lens.focal_length_mm - 23.66).abs() < 0.05);
+    assert!((sx100.max_velocity_mm_s - 16.88).abs() < 0.1);
+    assert!((sx100.accel_m_s2 - 1.08).abs() < 0.05);
+    assert!((sxt23.max_velocity_mm_s - 43.4).abs() < 0.1);
+    assert!((sxt15.max_velocity_mm_s - 35.52).abs() < 0.1);
+    assert!((sxt15.tele_max_velocity_mm_s.unwrap() - 57.44).abs() < 0.1);
+    for s in [sx100, sxt23, sxt15] {
+        assert!((s.pdaf_pair_density - 0.0417).abs() < 0.0005);
+    }
+
+    let (gm1, gm1t, gm5) = (
+        lab_camera_profile(8),
+        lab_camera_profile(9),
+        lab_camera_profile(10),
+    );
+    for (p, um, mfd) in [
+        (gm1, 1.261, 200.0),
+        (gm1t, 1.408, 300.0),
+        (gm5, 1.261, 200.0),
+    ] {
+        assert_eq!(p.lens.actuator.max_velocity_sps, 28_800);
+        assert_eq!(lab_physical_spec(p).unwrap().scan_velocity_sps, 24_000);
+        assert!((p.lens.image_plane_um_per_step - um).abs() < 0.02);
+        assert!((p.lens.min_focus_distance_mm - mfd).abs() < 1.0);
+        assert!((p.body.sensor.max_contrast_rate_hz - 240.0).abs() < 1e-6);
+    }
+    assert_eq!(BatteryModel::for_profile(gm1).cipa_baseline_shots, 230.0);
+    assert_eq!(BatteryModel::for_profile(gm5).cipa_baseline_shots, 250.0);
+    assert_eq!(BatteryModel::for_profile(gm5).cipa_evf_shots, Some(260.0));
+
+    // Default System A is CameraStock; System B is FullWholeSystem in Rust (UI boots preset 6).
+    let mut lab = DualAfLab::new();
+    assert_eq!(lab.cfg_a.preset, AfPreset::CameraStock);
+    assert_eq!(lab.cfg_b.preset, AfPreset::FullWholeSystem);
+    let catalog = lab.write_catalog_json().to_string();
+    assert!(catalog.contains("\"fujiAfcSets\":["));
+    assert!(catalog.contains("bounded XF 23/2 lens motor kinematics"));
+    for (i, fp) in FUJI_AFC_PRESETS.iter().enumerate() {
+        assert!(catalog.contains(&format!("\"set\":{}", i + 1)));
+        assert!(catalog.contains(&format!("\"holdMs\":{:.0}", fp.hold_ms)));
+    }
+
+    // Walk all 11 cameras in Edge Case 1 order and verify auto-switch + provenance + catalog.
+    let order = [
+        (0, StockProvenance::FirmwareVerified, false),
+        (1, StockProvenance::FirmwareVerified, false),
+        (2, StockProvenance::FirmwareVerified, false),
+        (8, StockProvenance::FirmwareVerified, false),
+        (9, StockProvenance::FirmwareVerified, false),
+        (10, StockProvenance::FirmwareVerified, false),
+        (3, StockProvenance::FirmwarePlusSpec, true),
+        (4, StockProvenance::FirmwarePlusSpec, true),
+        (5, StockProvenance::FirmwarePlusSpec, true),
+        (6, StockProvenance::ReferenceLiterature, false),
+        (7, StockProvenance::ReferenceLiterature, false),
+    ];
+    for (cam, want_prov, want_fuji) in order {
+        lab.set_camera(cam);
+        let p = lab_camera_profile(cam);
+        let expected = StockCameraAf::for_profile(p).descriptor();
+        let got = lab.sys_a.stock_descriptor().expect("CameraStock active");
+        assert_eq!(got.profile_id, expected.profile_id);
+        assert_eq!(got.provenance, want_prov);
+        assert!(!got.uses_obstacle_mask);
+        assert!(!got.uses_axial_ibis);
+        assert_eq!(is_fuji_stock_profile(p), want_fuji);
+        assert!(lab.sys_b.stock_descriptor().is_none());
+        let (pill, compact) = stock_pill_labels(got.profile_id);
+        assert!(catalog.contains(&format!("\"profileId\":\"{}\"", got.profile_id)));
+        assert!(catalog.contains(&format!("\"pillLabel\":\"{pill}\"")));
+        assert!(catalog.contains(&format!("\"compactLabel\":\"{compact}\"")));
+        assert!(catalog.contains(&format!(
+            "\"provenance\":\"{}\"",
+            stock_provenance_key(want_prov)
+        )));
+        assert!(catalog.contains(&format!(
+            "\"provenanceLabel\":\"{}\"",
+            stock_provenance_label(want_prov)
+        )));
+        assert!(catalog.contains(got.detection));
+        assert!(catalog.contains(got.tracking));
+        assert!(catalog.contains(got.fusion));
+        assert!(catalog.contains(got.drive));
+        assert!(catalog.contains(got.mechanism_summary));
+    }
+
+    // Manual preset overrides (incl. independent Custom switches on A and B) persist across
+    // camera changes.
+    for manual in [
+        AfPreset::SinglePointBaseline,
+        AfPreset::FaceTrackUnmasked,
+        AfPreset::Custom,
+    ] {
+        lab.set_preset(0, manual);
+        lab.set_camera(3);
+        lab.set_camera(8);
+        assert_eq!(lab.cfg_a.preset, manual);
+        assert!(lab.sys_a.stock_descriptor().is_none());
+    }
+    lab.set_preset(0, AfPreset::CameraStock);
+    lab.set_preset(1, AfPreset::CameraStock);
+    assert!(lab.sys_a.stock_descriptor().is_some());
+    assert!(lab.sys_b.stock_descriptor().is_some());
+    lab.set_toggle(0, 1, 8);
+    assert_eq!(lab.cfg_a.preset, AfPreset::Custom);
+    assert!(lab.cfg_a.obstacle_mask_enabled);
+    assert_eq!(lab.cfg_a.mask_grid, MaskGridSize::Grid8x8);
+    assert!(lab.sys_a.stock_descriptor().is_none());
+    assert_eq!(lab.cfg_b.preset, AfPreset::CameraStock);
+    assert!(lab.sys_b.stock_descriptor().is_some());
+    lab.set_toggle(1, 0, 0);
+    assert_eq!(lab.cfg_b.preset, AfPreset::Custom);
+    assert!(!lab.cfg_b.tracking_enabled);
+    assert!(lab.cfg_a.tracking_enabled);
+}
+
+#[test]
+fn stock_camera_af_authentic_signatures_and_capability_gating() {
+    use crate::plant::lab_camera_profile;
+    use crate::system::LockBadge;
+    use gr_af_core::stock_repro::{
+        fuji_pdaf_f_stop_gain, FujiAfcCustomSet, StockAfConfig, StockCameraAf, StockDetection,
+        StockFocusMode, StockFrameObs, StockRoi, StockSubjectPart, FUJI_AFC_PRESETS,
+    };
+    use gr_af_core::{CdafSample, FusionSource, MotorDir};
+
+    let dt = 1000.0 / 60.0;
+    let a_off = TELEM_GLOBAL_F32S;
+    let b_off = TELEM_GLOBAL_F32S + TELEM_SYS_F32S;
+
+    let run_afs = |cam: usize, sc: SceneKind, pat: Option<PatternVariant>, frames: usize| {
+        let mut l = DualAfLab::new();
+        l.set_camera(cam);
+        l.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        l.set_scene(sc);
+        if let Some(pv) = pat {
+            l.world.pattern = pv;
+            l.rebuild_systems(true);
+        }
+        l.set_shooting_mode(ShootingMode::SingleShot);
+        for _ in 0..frames {
+            l.tick(dt);
+        }
+        assert_eq!(l.sys_a.total_safety_violations(), 0);
+        assert_eq!(l.sys_b.total_safety_violations(), 0);
+        assert_eq!(l.sys_a.shift.z_um, 0.0);
+        assert_eq!(l.telemetry()[a_off + 60], 0.0);
+        let au = l.sys_a.stock_obs_audit().unwrap();
+        assert!(!au.saw_obstacle_mask);
+        l
+    };
+
+    // 1. Ricoh GR IV vs GR III/IIIx: faster, 400 vs 200 Hz, wider phase, no phase-only lock,
+    //    2.5 m flat-wall fail-park, and frozen 8x8 SSD tap drop on contrast change.
+    let gr4_day = run_afs(0, SceneKind::DaylightStreetPortrait, None, 120);
+    let gr3_day = run_afs(1, SceneKind::DaylightStreetPortrait, None, 120);
+    let gr3x_day = run_afs(2, SceneKind::DaylightStreetPortrait, None, 120);
+    let gr4_jmp = run_afs(0, SceneKind::MacroToStreetJump, None, 120);
+    let gr3_jmp = run_afs(1, SceneKind::MacroToStreetJump, None, 120);
+    assert!(gr4_day.sys_a.settle_ms.unwrap() < gr3_day.sys_a.settle_ms.unwrap());
+    assert!(gr4_jmp.sys_a.settle_ms.unwrap() < gr3_jmp.sys_a.settle_ms.unwrap());
+    let au4 = gr4_day.sys_a.stock_obs_audit().unwrap();
+    let au3 = gr3_day.sys_a.stock_obs_audit().unwrap();
+    let au3x = gr3x_day.sys_a.stock_obs_audit().unwrap();
+    assert_eq!(au4.max_requested_hz, 400);
+    assert!(au4.max_sub_n >= 6);
+    assert_eq!(au3.max_requested_hz, 200);
+    assert_eq!(au3.max_sub_n, 3);
+    assert_eq!(au3x.max_requested_hz, 200);
+    assert_eq!(au3x.max_sub_n, 3);
+    for l in [&gr4_day, &gr3_day, &gr4_jmp, &gr3_jmp] {
+        assert!(l.sys_a.stock_obs_audit().unwrap().saw_pdaf_active);
+        assert_eq!(l.sys_a.fusion_source, FusionSource::MaskedContrastPeak);
+    }
+    // Off-center tap (0.82, 0.50): inside GR IV 62.5% phase (x1=0.939), outside GR III 26.4% (x1=0.751).
+    let tap_off = |cam: usize| {
+        let mut l = DualAfLab::new();
+        l.set_camera(cam);
+        l.set_scene(SceneKind::DaylightStreetPortrait);
+        l.set_shooting_mode(ShootingMode::SingleShot);
+        l.tap_focus(0.82, 0.50);
+        for _ in 0..90 {
+            l.tick(dt);
+        }
+        l
+    };
+    let gr4_off = tap_off(0);
+    let gr3_off = tap_off(1);
+    assert!(gr4_off.sys_a.stock_obs_audit().unwrap().saw_pdaf_active);
+    assert!(!gr3_off.sys_a.stock_obs_audit().unwrap().saw_pdaf_active);
+    assert!(gr4_off.sys_a.settle_ms.unwrap() * 2.0 < gr3_off.sys_a.settle_ms.unwrap());
+    // 2.5 m flat-wall fail-park on all 3 Ricoh bodies.
+    for cam in [0, 1, 2] {
+        let w = run_afs(
+            cam,
+            SceneKind::FlatBlindsAndStripes,
+            Some(PatternVariant::FlatWall),
+            240,
+        );
+        let d = w.telemetry()[a_off];
+        assert_eq!(w.sys_a.badge, LockBadge::Failed, "cam {cam} flat wall");
+        assert!((2.2..=2.8).contains(&d), "cam {cam} fail-park {d:.2} m");
+    }
+    // Frozen 8x8 SSD tracker feeds luma grid (zero patch_track) and drops when patch washes out.
+    {
+        let mut l = DualAfLab::new();
+        l.set_camera(0);
+        l.set_shooting_mode(ShootingMode::Tracking);
+        let mut rgb = vec![0u8; LV_RGB_BYTES];
+        for y in 0..LV_HEIGHT {
+            for x in 0..LV_WIDTH {
+                let v = if ((x / 4) + (y / 4)) % 2 == 0 {
+                    240
+                } else {
+                    15
+                };
+                let i = (y * LV_WIDTH + x) * 3;
+                rgb[i..i + 3].fill(v);
+            }
+        }
+        assert!(l.world.set_custom_rgb(&rgb));
+        l.rebuild_systems(true);
+        l.tap_focus(0.5, 0.5);
+        for _ in 0..12 {
+            l.tick(dt);
+        }
+        let before = l.sys_a.stock_obs_audit().unwrap();
+        assert!(before.luma_grids_fed > 0 && before.patch_tracks_fed == 0);
+        assert!(!before.saw_tracker_lost);
+        rgb.fill(255);
+        assert!(l.world.set_custom_rgb(&rgb));
+        for _ in 0..20 {
+            l.tick(dt);
+        }
+        assert!(l.sys_a.stock_obs_audit().unwrap().saw_tracker_lost);
+    }
+
+    // 2. Panasonic GM1/GM5: 0% phase, 240 Hz (sub_n=4), 3-band + 23-area, fast <80 ms AF-S,
+    //    unbiased tele peak (exposure_mid_delay_ms: None), GM5 eye vs GM1 face-only, patch tap.
+    for cam in [8, 9, 10] {
+        let l = run_afs(cam, SceneKind::DaylightStreetPortrait, None, 60);
+        let au = l.sys_a.stock_obs_audit().unwrap();
+        assert_eq!(au.pdaf_zones_fed, 0);
+        assert!(!au.saw_pdaf_active);
+        assert_eq!(au.max_sub_n, 4);
+        assert_eq!(au.max_requested_hz, 240);
+        assert!(au.fv_mid_fed > 0 && au.area_23_fed > 0);
+        assert!(l.sys_a.settle_ms.unwrap() < 80.0, "cam {cam} settle");
+        if cam == 9 {
+            assert!(
+                l.telemetry()[a_off + 3] >= 95.0,
+                "GM1 tele unbiased 240 Hz fly-by peak: {:.1}%",
+                l.telemetry()[a_off + 3]
+            );
+        }
+    }
+    let run_trk = |cam: usize, sc: SceneKind, frames: usize| {
+        let mut l = DualAfLab::new();
+        l.set_camera(cam);
+        l.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        l.set_scene(sc);
+        l.set_shooting_mode(ShootingMode::Tracking);
+        for _ in 0..frames {
+            l.tick(dt);
+        }
+        assert_eq!(l.sys_a.total_safety_violations(), 0);
+        assert_eq!(l.sys_b.total_safety_violations(), 0);
+        l
+    };
+    let gm1_sp = run_trk(8, SceneKind::ErraticSprintAndStop, 240);
+    let gm5_sp = run_trk(10, SceneKind::ErraticSprintAndStop, 240);
+    let au_gm1 = gm1_sp.sys_a.stock_obs_audit().unwrap();
+    let au_gm5 = gm5_sp.sys_a.stock_obs_audit().unwrap();
+    assert_eq!(au_gm1.eye_detections_fed, 0);
+    assert!(!au_gm1.saw_eye_selected && au_gm1.saw_face_selected);
+    assert!(au_gm5.eye_detections_fed > 0 && au_gm5.saw_eye_selected);
+    assert!(gm5_sp
+        .sys_a
+        .stock_descriptor()
+        .unwrap()
+        .fusion
+        .contains("44/143"));
+    assert!(gm1_sp
+        .sys_a
+        .stock_descriptor()
+        .unwrap()
+        .fusion
+        .contains("unclamped"));
+    {
+        let mut l = DualAfLab::new();
+        l.set_camera(8);
+        l.set_scene(SceneKind::DaylightStreetPortrait);
+        l.set_shooting_mode(ShootingMode::Tracking);
+        l.tap_focus(0.15, 0.85);
+        for _ in 0..30 {
+            l.tick(dt);
+        }
+        let au = l.sys_a.stock_obs_audit().unwrap();
+        assert!(au.patch_tracks_fed > 0 && au.luma_grids_fed == 0);
+    }
+
+    // 3. Fujifilm X100VI vs X-T30 III: phase active, X-T30 III faster than derated X100VI,
+    //    strong unobstructed tracking, loses to B on fence/crossover/dim bar, Sets 1-5 distinct
+    //    with Set 2 holding across a brief competing-subject occluder longer than Set 3.
+    let x100_day = run_afs(3, SceneKind::DaylightStreetPortrait, None, 120);
+    let xt23_day = run_afs(4, SceneKind::DaylightStreetPortrait, None, 120);
+    let xt15_day = run_afs(5, SceneKind::DaylightStreetPortrait, None, 120);
+    let x100_jmp = run_afs(3, SceneKind::MacroToStreetJump, None, 120);
+    let xt23_jmp = run_afs(4, SceneKind::MacroToStreetJump, None, 120);
+    let xt15_jmp = run_afs(5, SceneKind::MacroToStreetJump, None, 120);
+    for l in [
+        &x100_day, &xt23_day, &xt15_day, &x100_jmp, &xt23_jmp, &xt15_jmp,
+    ] {
+        assert!(l.sys_a.stock_obs_audit().unwrap().saw_pdaf_active);
+    }
+    assert!(xt23_day.sys_a.settle_ms.unwrap() < x100_day.sys_a.settle_ms.unwrap());
+    assert!(xt15_day.sys_a.settle_ms.unwrap() < x100_day.sys_a.settle_ms.unwrap());
+    assert!(xt23_jmp.sys_a.settle_ms.unwrap() < x100_jmp.sys_a.settle_ms.unwrap());
+    assert!(xt15_jmp.sys_a.settle_ms.unwrap() < x100_jmp.sys_a.settle_ms.unwrap());
+    let xt23_sp = run_trk(4, SceneKind::ErraticSprintAndStop, 240);
+    assert!(xt23_sp.sys_a.audit.sharp_pct().unwrap() >= 85.0);
+    assert!(xt23_sp.sys_a.stock_obs_audit().unwrap().body_detections_fed > 0);
+    for sc in [
+        SceneKind::WalkBehindFence,
+        SceneKind::PillarAndCrowdCrossover,
+    ] {
+        let l = run_trk(4, sc, 300);
+        assert!(
+            l.sys_b.audit.sharp_pct().unwrap() > l.sys_a.audit.sharp_pct().unwrap() + 25.0,
+            "X-T30 III {sc:?}: B must beat stock on occlusion"
+        );
+    }
+    let x100_dim = run_afs(3, SceneKind::DimBarAndNight, None, 120);
+    assert!(
+        x100_dim.telemetry()[b_off + 3] > x100_dim.telemetry()[a_off + 3] + 50.0,
+        "X100VI DimBar: B={:.1}% ({:?}) vs A={:.1}% ({:?})",
+        x100_dim.telemetry()[b_off + 3],
+        x100_dim.sys_b.settle_ms,
+        x100_dim.telemetry()[a_off + 3],
+        x100_dim.sys_a.settle_ms,
+    );
+    assert!(fuji_pdaf_f_stop_gain(2.0) > fuji_pdaf_f_stop_gain(16.0));
+    assert_eq!(fuji_pdaf_f_stop_gain(45.0), 0.0);
+    let sets = [
+        FujiAfcCustomSet::Set1,
+        FujiAfcCustomSet::Set2,
+        FujiAfcCustomSet::Set3,
+        FujiAfcCustomSet::Set4,
+        FujiAfcCustomSet::Set5,
+    ];
+    for (i, a) in FUJI_AFC_PRESETS.iter().enumerate() {
+        for b in &FUJI_AFC_PRESETS[(i + 1)..] {
+            assert_ne!(a, b);
+        }
+    }
+    let mut flab = DualAfLab::new();
+    flab.set_camera(4);
+    for set in sets {
+        flab.set_fuji_afc_set(set);
+        assert_eq!(
+            flab.sys_a
+                .stock_camera_af()
+                .unwrap()
+                .config()
+                .fuji_custom_set,
+            set
+        );
+    }
+    let switch_ms_for = |set: FujiAfcCustomSet| -> f64 {
+        let cfg = StockAfConfig {
+            mode: StockFocusMode::AfC,
+            fuji_custom_set: set,
+            ..StockAfConfig::default()
+        };
+        let mut af = StockCameraAf::with_config(lab_camera_profile(4), cfg);
+        let mk_det = |cid: u16, cx: f32, score: f32| StockDetection {
+            candidate_id: cid,
+            is_human: true,
+            subject_class: None,
+            part: StockSubjectPart::Face,
+            roi: StockRoi::from_center_size(cx, 0.45, 0.14, 0.18),
+            score,
+            measured_defocus_um: Some(0.0),
+            color_similarity: 0.9,
+            extent_units: [0, 0],
+        };
+        let d1 = [mk_det(1, 0.25, 0.90)];
+        let d2 = [mk_det(2, 0.75, 0.96)];
+        let cdaf = CdafSample {
+            fv_hi: 100.0,
+            fv_lo: 100.0,
+            luma: 120.0,
+            noise_floor_est: 2.0,
+            detail: None,
+        };
+        let step_ms = 16.0;
+        let mut t = 0.0;
+        for _ in 0..10 {
+            let mut obs = StockFrameObs::basic(t, step_ms, 100, MotorDir::Near, cdaf, &[], 2.0);
+            obs.detections = &d1;
+            let _ = af.step_frame(&obs);
+            t += step_ms;
+        }
+        let t0 = t;
+        for _ in 0..80 {
+            let mut obs = StockFrameObs::basic(t, step_ms, 100, MotorDir::Near, cdaf, &[], 2.0);
+            obs.detections = &d2;
+            let out = af.step_frame(&obs);
+            if out.active_roi.center().0 > 0.55 {
+                return t - t0;
+            }
+            t += step_ms;
+        }
+        f64::INFINITY
+    };
+    let (sw2, sw3, sw4) = (
+        switch_ms_for(FujiAfcCustomSet::Set2),
+        switch_ms_for(FujiAfcCustomSet::Set3),
+        switch_ms_for(FujiAfcCustomSet::Set4),
+    );
+    assert!(
+        sw2 > sw3 && sw3 > sw4,
+        "Fuji Set 2 ({sw2} ms) must hold longer than Set 3 ({sw3} ms) > Set 4 ({sw4} ms)"
+    );
+
+    // 4. Reference Dual-Pixel (120 Hz, fast full-frame phase) & Reference Compact Contrast
+    //    (0% phase, face-only, backlash-compensated hunt).
+    let rdp_day = run_afs(6, SceneKind::DaylightStreetPortrait, None, 60);
+    let rdp_out = run_afs(6, SceneKind::OuterCornerPhaseBlind, None, 60);
+    let au_rdp = rdp_day.sys_a.stock_obs_audit().unwrap();
+    assert_eq!(au_rdp.max_sub_n, 2);
+    assert_eq!(au_rdp.max_requested_hz, 120);
+    assert!(au_rdp.saw_pdaf_active && rdp_out.sys_a.stock_obs_audit().unwrap().saw_pdaf_active);
+    assert!(rdp_day.sys_a.settle_ms.unwrap() < 80.0);
+
+    let rcc_day = run_afs(7, SceneKind::DaylightStreetPortrait, None, 120);
+    let au_rcc = rcc_day.sys_a.stock_obs_audit().unwrap();
+    assert_eq!(au_rcc.pdaf_zones_fed, 0);
+    assert_eq!(au_rcc.eye_detections_fed, 0);
+    assert_eq!(au_rcc.body_detections_fed, 0);
+    assert!(!au_rcc.saw_pdaf_active);
+    assert!(rcc_day.sys_a.lens.reversals >= 1);
+    assert!(rcc_day.telemetry()[a_off + 3] >= 95.0);
+    assert!(rcc_day.sys_a.settle_ms.unwrap() > gr4_day.sys_a.settle_ms.unwrap());
+}
+
+#[test]
+fn stock_vs_cooperative_all_11_cameras_x_12_scenes_and_custom_overrides() {
+    use crate::plant::{
+        lab_camera_profile, pinhole_fov_scale, resolve_camera_profile, LAB_CAMERA_PROFILES,
+    };
+
+    let dt = 1000.0 / 60.0;
+    let a_off = TELEM_GLOBAL_F32S;
+    let b_off = TELEM_GLOBAL_F32S + TELEM_SYS_F32S;
+
+    let check_frame = |lab: &DualAfLab, tag: &str| {
+        assert_eq!(lab.sys_a.total_safety_violations(), 0, "{tag} A viol");
+        assert_eq!(lab.sys_b.total_safety_violations(), 0, "{tag} B viol");
+        assert_eq!(lab.sys_a.shift.z_um, 0.0, "{tag} A axial shift");
+        let t = lab.telemetry();
+        assert_eq!(t[a_off + 60], 0.0, "{tag} A mask must stay off");
+        for off in [a_off, b_off] {
+            for k in [0, 1, 3, 4, 20, 33, 34, 85] {
+                assert!(
+                    t[off + k].is_finite(),
+                    "{tag} t[{}]={}",
+                    off + k,
+                    t[off + k]
+                );
+            }
+            let (id_ms, st_ms) = (t[off + 106], t[off + 107]);
+            if id_ms.is_finite() && id_ms > 0.0 && st_ms.is_finite() && st_ms > 0.0 {
+                assert!(id_ms <= st_ms + 1e-3, "{tag} id={id_ms} > settle={st_ms}");
+            }
+        }
+        assert!(t[crate::TELEM_OPTICS_OFFSET].is_finite(), "{tag} fovScale");
+    };
+
+    // Full 11 cameras x 12 scenes x 4 shooting modes (SingleShot, Continuous, FullPressSnap, Tracking).
+    for cam in 0..LAB_CAMERA_PROFILES.len() {
+        for sc in SceneKind::ALL {
+            for mode in ShootingMode::ALL {
+                let mut lab = DualAfLab::new();
+                lab.set_camera(cam);
+                lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+                lab.set_scene(sc);
+                lab.set_shooting_mode(mode);
+                for _ in 0..10 {
+                    lab.tick(dt);
+                }
+                check_frame(&lab, &format!("cam={cam} {sc:?} {mode:?}"));
+            }
+        }
+    }
+
+    // Custom optics, aperture, motor speed (incl. scaled ramp_table), and phase area overrides.
+    for cam in 0..LAB_CAMERA_PROFILES.len() {
+        let base = lab_camera_profile(cam);
+        let (slow_p, _) = resolve_camera_profile(
+            cam,
+            &HardwareOverrides {
+                motor_speed_scale: 0.25,
+                ..Default::default()
+            },
+        );
+        assert!(
+            slow_p.lens.actuator.max_velocity_sps < base.lens.actuator.max_velocity_sps,
+            "cam {cam} motor_speed_scale=0.25 must scale down max_velocity_sps"
+        );
+        for (fl, sw, ph, ms, ap) in [
+            (
+                Some(10.0),
+                Some(44.0),
+                Some(0.0),
+                0.25,
+                Some(base.lens.max_f_number),
+            ),
+            (
+                Some(135.0),
+                Some(8.0),
+                Some(98.0),
+                2.50,
+                Some(base.lens.min_f_number),
+            ),
+            (Some(32.0), None, None, 1.0, Some(22.0)),
+        ] {
+            let mut lab = DualAfLab::new();
+            lab.set_camera(cam);
+            lab.set_scene(SceneKind::DaylightStreetPortrait);
+            lab.hw = HardwareOverrides {
+                aperture_f: ap,
+                focal_length_mm: fl,
+                sensor_width_mm: sw,
+                phase_area_pct: ph,
+                motor_speed_scale: ms,
+                ..Default::default()
+            };
+            lab.rebuild_systems(true);
+            let (rp, _) = resolve_camera_profile(cam, &lab.hw);
+            let want_fov = pinhole_fov_scale(&rp);
+            for _ in 0..12 {
+                lab.tick(dt);
+            }
+            check_frame(&lab, &format!("ov cam={cam} fl={fl:?} ph={ph:?}"));
+            assert!(
+                (f64::from(lab.telemetry()[crate::TELEM_OPTICS_OFFSET]) - want_fov).abs() < 1e-4
+            );
+            if ph == Some(0.0) {
+                assert_eq!(lab.sys_a.stock_obs_audit().unwrap().pdaf_zones_fed, 0);
+            }
+        }
+    }
+
+    // Verified GM1 64mm tele (2,944 optical steps, 1.408 um/step, 28,800 pps) must settle cleanly
+    // in Tracking without hanging, and paired all-scenes batch runs cleanly on all 11 cameras.
+    for (sc, frames, max_ms) in [
+        (SceneKind::DaylightStreetPortrait, 120, Some(200.0)),
+        (SceneKind::ErraticSprintAndStop, 300, None),
+    ] {
+        let mut lab = DualAfLab::new();
+        lab.set_camera(9);
+        lab.set_preset(1, AfPreset::FullWholeSystemSensorShift);
+        lab.set_scene(sc);
+        lab.set_shooting_mode(ShootingMode::Tracking);
+        for _ in 0..frames {
+            lab.tick(dt);
+        }
+        let st = lab
+            .sys_b
+            .settle_ms
+            .unwrap_or_else(|| panic!("GM1 tele B must not hang on {sc:?}"));
+        if let Some(cap) = max_ms {
+            assert!(st < cap, "GM1 tele B {sc:?} settle {st:.1} ms >= {cap}");
+        }
+        assert_eq!(lab.sys_b.total_safety_violations(), 0);
+    }
+    for cam in 0..LAB_CAMERA_PROFILES.len() {
+        let mut req = base_req(cam, SceneKind::DaylightStreetPortrait);
+        req.all_scenes = true;
+        req.trials = 24;
+        req.cfg_a = AfSystemConfig::for_preset(AfPreset::CameraStock);
+        req.cfg_b = AfSystemConfig::for_preset(AfPreset::FullWholeSystemSensorShift);
+        let rep = run_paired_batch(&req, None);
+        assert_eq!(rep.system_a.total_violations(), 0, "batch cam {cam} A");
+        assert_eq!(rep.system_b.total_violations(), 0, "batch cam {cam} B");
+        assert_eq!(
+            rep.system_a.peak_axial_shift_um, 0.0,
+            "batch cam {cam} A shift"
+        );
+        assert!(
+            rep.system_b.sharp_per_100 >= rep.system_a.sharp_per_100,
+            "batch cam {cam}: B ({:.1}%) vs A ({:.1}%)",
+            rep.system_b.sharp_per_100,
+            rep.system_a.sharp_per_100
+        );
     }
 }

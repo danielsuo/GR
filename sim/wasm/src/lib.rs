@@ -17,6 +17,7 @@ mod fmt_num;
 pub mod plant;
 pub mod scene;
 pub mod sensor_shift;
+pub mod stock_adapter;
 pub mod system;
 
 #[cfg(test)]
@@ -24,17 +25,24 @@ mod tests;
 
 use batch::{run_paired_batch, BatchReport, BatchRequest, BatchRunner};
 use fmt_num::JsonBuf;
+use gr_af_core::stock_repro::{FujiAfcCustomSet, FUJI_AFC_PRESETS};
 use gr_af_core::PhaseDetectSpec;
 use plant::{
-    body_has_native_ibis, coc_um_to_sensor_and_vf_px, compute_dof_band, distance_m_to_extension_um,
-    equiv35_focal_mm, false_lock_coc_um, horizontal_fov_deg, pdaf_rect_norm, pinhole_fov_scale,
-    resolve_camera_profile, standard_coc_um, BatteryModel, HardwareOverrides, LAB_CAMERA_PROFILES,
-    ROI_GRID_CELLS,
+    body_has_evf, body_has_native_ibis, coc_um_to_sensor_and_vf_px, compute_dof_band,
+    distance_m_to_extension_um, equiv35_focal_mm, false_lock_coc_um, horizontal_fov_deg,
+    lab_physical_spec, pdaf_rect_norm, pinhole_fov_scale, resolve_camera_profile, standard_coc_um,
+    BatteryModel, HardwareOverrides, LAB_CAMERA_PROFILES, ROI_GRID_CELLS,
 };
 use scene::{SceneFrame, SceneKind, SceneWorld, LV_RGB_BYTES};
 #[cfg(target_arch = "wasm32")]
 use sensor_shift::SensorShiftCapability;
 use sensor_shift::SensorShiftMode;
+#[cfg(target_arch = "wasm32")]
+use stock_adapter::fuji_afc_set_from_u8;
+use stock_adapter::{
+    fuji_afc_set_name, fuji_zone_switch_label, is_fuji_stock_profile, stock_descriptor_for,
+    stock_pill_labels, stock_provenance_key, stock_provenance_label, stock_provenance_note,
+};
 use system::{
     AfPreset, AfSystemConfig, AfSystemInstance, BatteryMode, MaskGridSize, ShootingMode, StepInput,
     VisionWeightsBank,
@@ -109,6 +117,7 @@ pub struct DualAfLab {
     pub world: SceneWorld,
     pub cfg_a: AfSystemConfig,
     pub cfg_b: AfSystemConfig,
+    pub fuji_afc_set: FujiAfcCustomSet,
     pub shooting_mode: ShootingMode,
     pub battery_mode: BatteryMode,
     pub sys_a: AfSystemInstance,
@@ -143,8 +152,9 @@ impl DualAfLab {
         let (profile, aperture_f) = resolve_camera_profile(camera_idx, &hw);
         // Boot synchronized into Scene 1 (`DaylightStreetPortrait`, matching UI selector 1:1).
         let mut world = SceneWorld::new(SceneKind::DaylightStreetPortrait);
-        let cfg_a = AfSystemConfig::for_preset(AfPreset::StockCamera);
+        let cfg_a = AfSystemConfig::for_preset(AfPreset::CameraStock);
         let cfg_b = AfSystemConfig::for_preset(AfPreset::FullWholeSystem);
+        let fuji_afc_set = FujiAfcCustomSet::Set1;
         let shooting_mode = ShootingMode::SingleShot;
         let battery_mode = BatteryMode::ZeroIdleReturnHome;
         let seed = DEFAULT_LAB_SEED;
@@ -176,6 +186,7 @@ impl DualAfLab {
             world,
             cfg_a,
             cfg_b,
+            fuji_afc_set,
             shooting_mode,
             battery_mode,
             sys_a,
@@ -264,7 +275,8 @@ impl DualAfLab {
     }
 
     pub fn set_preset(&mut self, side: u8, preset: AfPreset) {
-        let cfg = AfSystemConfig::for_preset(preset);
+        let mut cfg = AfSystemConfig::for_preset(preset);
+        cfg.fuji_afc_set = self.fuji_afc_set;
         if side == 0 {
             self.cfg_a = cfg;
         } else {
@@ -273,27 +285,47 @@ impl DualAfLab {
         self.rebuild_systems(true);
     }
 
-    pub fn set_b_toggle(&mut self, toggle_id: u8, value: u8) {
-        self.cfg_b.mark_custom_toggle();
+    /// Selects the Fujifilm continuous-focus Custom Set (`Set1..=Set5`) for any active Fujifilm
+    /// `CameraStock` instance (and preserves it across preset/camera changes and paired batches).
+    pub fn set_fuji_afc_set(&mut self, set: FujiAfcCustomSet) {
+        self.fuji_afc_set = set;
+        self.cfg_a.fuji_afc_set = set;
+        self.cfg_b.fuji_afc_set = set;
+        self.rebuild_systems(true);
+    }
+
+    /// Flips an individual modular stage switch on System A (`side == 0`) or System B (`side != 0`),
+    /// promoting that side to [`AfPreset::Custom`].
+    pub fn set_toggle(&mut self, side: u8, toggle_id: u8, value: u8) {
+        let cfg = if side == 0 {
+            &mut self.cfg_a
+        } else {
+            &mut self.cfg_b
+        };
+        cfg.mark_custom_toggle();
         match toggle_id {
-            0 => self.cfg_b.tracking_enabled = value != 0,
+            0 => cfg.tracking_enabled = value != 0,
             1 => {
                 if value == 0 {
-                    self.cfg_b.obstacle_mask_enabled = false;
+                    cfg.obstacle_mask_enabled = false;
                 } else {
-                    self.cfg_b.obstacle_mask_enabled = true;
-                    self.cfg_b.mask_grid = MaskGridSize::from_u8(value);
+                    cfg.obstacle_mask_enabled = true;
+                    cfg.mask_grid = MaskGridSize::from_u8(value);
                 }
             }
-            2 => self.cfg_b.phase_enabled = value != 0,
-            3 => self.cfg_b.cross_zone_enabled = value != 0,
-            4 => self.cfg_b.contrast_dfd_enabled = value != 0,
-            5 => self.cfg_b.dark_stack_enabled = value != 0,
-            6 => self.cfg_b.anti_stripe_enabled = value != 0,
-            7 => self.cfg_b.sensor_shift = SensorShiftMode::from_u8(value),
+            2 => cfg.phase_enabled = value != 0,
+            3 => cfg.cross_zone_enabled = value != 0,
+            4 => cfg.contrast_dfd_enabled = value != 0,
+            5 => cfg.dark_stack_enabled = value != 0,
+            6 => cfg.anti_stripe_enabled = value != 0,
+            7 => cfg.sensor_shift = SensorShiftMode::from_u8(value),
             _ => {}
         }
         self.rebuild_systems(true);
+    }
+
+    pub fn set_b_toggle(&mut self, toggle_id: u8, value: u8) {
+        self.set_toggle(1, toggle_id, value);
     }
 
     /// Updates optical shooting aperture within the mounted lens's physical `[min_f, max_f]` range
@@ -531,7 +563,7 @@ impl DualAfLab {
 
     /// Builds static + live multi-vendor camera body + lens catalog JSON from [`LAB_CAMERA_PROFILES`].
     pub fn write_catalog_json(&mut self) -> &str {
-        let mut jb = JsonBuf::with_capacity(5_400);
+        let mut jb = JsonBuf::with_capacity(20_480);
         jb.raw("{\"cameras\":[");
         for (i, p) in LAB_CAMERA_PROFILES.iter().enumerate() {
             if i > 0 {
@@ -569,11 +601,11 @@ impl DualAfLab {
             jb.kv_str("mount", mount_kind);
             jb.kv_str("sensorFormat", sensor_format);
             for (k, v, dec) in [
-                ("focalMm", p.lens.focal_length_mm, 1u8),
+                ("focalMm", p.lens.focal_length_mm, 3u8),
                 ("equiv35Mm", equiv35, 0),
                 ("hfovDeg", hfov_deg, 2),
                 ("fovScale", fov_scale, 3),
-                ("minF", p.lens.min_f_number, 2),
+                ("minF", p.lens.min_f_number, 3),
                 ("maxF", p.lens.max_f_number, 1),
                 ("sensorW", p.body.sensor.width_mm, 1),
                 ("sensorH", p.body.sensor.height_mm, 1),
@@ -587,26 +619,91 @@ impl DualAfLab {
                 ("ratedShots", bat.cipa_baseline_shots, 0),
                 ("snapDistM", p.body.default_snap_distance_m(), 1),
                 ("maxContrastHz", p.body.sensor.max_contrast_rate_hz, 0),
+                ("umPerStep", p.lens.image_plane_um_per_step, 3),
+                ("backlashSteps", p.lens.actuator.backlash_steps, 1),
+                ("mfdMm", p.lens.min_focus_distance_mm, 0),
             ] {
                 jb.kv_fixed(k, v, dec);
+            }
+            if let Some(evf_shots) = bat.cipa_evf_shots {
+                jb.kv_fixed("ratedEvfShots", evf_shots, 0);
+            }
+            if let Some(spec) = lab_physical_spec(p) {
+                jb.kv_fixed("maxVelMmS", spec.max_velocity_mm_s, 2);
+                jb.kv_fixed("accelMS2", spec.accel_m_s2, 2);
+                jb.kv_fixed("pdafPairDensity", spec.pdaf_pair_density, 4);
+                jb.kv_u64("scanSps", u64::from(spec.scan_velocity_sps), false);
+                if let Some([m_lo, m_hi]) = spec.macro_range_mm {
+                    jb.kv_fixed("macroMinMm", m_lo, 0);
+                    jb.kv_fixed("macroMaxMm", m_hi, 0);
+                }
             }
             jb.kv_str("phaseKind", pd_kind);
             if let (Some([fw, ft]), Some([nw, nt])) =
                 (p.lens.focal_range_mm, p.lens.zoom_min_f_range)
             {
-                jb.kv_fixed("zoomFocalW", fw, 2);
-                jb.kv_fixed("zoomFocalT", ft, 2);
-                jb.kv_fixed("zoomMinFW", nw, 2);
-                jb.kv_fixed("zoomMinFT", nt, 2);
+                jb.kv_fixed("zoomFocalW", fw, 3);
+                jb.kv_fixed("zoomFocalT", ft, 3);
+                jb.kv_fixed("zoomMinFW", nw, 3);
+                jb.kv_fixed("zoomMinFT", nt, 3);
             }
-            jb.raw(",\"hasIbis\":");
-            jb.boolean(body_has_native_ibis(p));
-            jb.raw(",\"hasOis\":");
-            jb.boolean(p.lens.has_ois);
-            jb.raw(",\"hasEvf\":");
-            jb.boolean(p.body.compute.idle_power_mw > 0.0);
+            jb.kv_bool("hasIbis", body_has_native_ibis(p));
+            jb.kv_bool("hasOis", p.lens.has_ois);
+            jb.kv_bool("hasEvf", body_has_evf(p));
             jb.kv_u64("maxSps", u64::from(p.lens.actuator.max_velocity_sps), false);
             jb.kv_str("batteryName", bat.pack_name);
+
+            // Single-source-of-truth `StockAfDescriptor` + `StockProvenance` straight from
+            // `gr_af_core::stock_repro` (zero duplicated per-camera tables in JS).
+            let desc = stock_descriptor_for(p);
+            let (pill_label, compact_label) = stock_pill_labels(desc.profile_id);
+            jb.raw(",\"stockAf\":{");
+            jb.kv_str_at("profileId", desc.profile_id, true);
+            jb.kv_str("label", desc.label);
+            jb.kv_str("shortLabel", desc.short_label);
+            jb.kv_str("pillLabel", pill_label);
+            jb.kv_str("compactLabel", compact_label);
+            jb.kv_str("provenance", stock_provenance_key(desc.provenance));
+            jb.kv_str("provenanceLabel", stock_provenance_label(desc.provenance));
+            jb.kv_str(
+                "provenanceNote",
+                stock_provenance_note(desc.profile_id, desc.provenance),
+            );
+            jb.kv_str("mechanismSummary", desc.mechanism_summary);
+            jb.kv_str("detection", desc.detection);
+            jb.kv_str("tracking", desc.tracking);
+            jb.kv_str("fusion", desc.fusion);
+            jb.kv_str("drive", desc.drive);
+            jb.kv_bool("hasEyeAf", desc.has_eye_af);
+            jb.kv_bool("hasSubjectDnn", desc.has_subject_dnn);
+            jb.kv_bool("usesObstacleMask", desc.uses_obstacle_mask);
+            jb.kv_bool("usesAxialIbis", desc.uses_axial_ibis);
+            jb.kv_bool("isFuji", is_fuji_stock_profile(p));
+            jb.raw("}}");
+        }
+        jb.raw("],\"fujiAfcSets\":[");
+        for (idx, fp) in FUJI_AFC_PRESETS.iter().enumerate() {
+            if idx > 0 {
+                jb.raw(",");
+            }
+            jb.raw("{");
+            jb.kv_u64("set", (idx + 1) as u64, true);
+            jb.kv_str("name", fuji_afc_set_name(idx));
+            jb.kv_u64(
+                "trackingSensitivity",
+                u64::from(fp.tracking_sensitivity),
+                false,
+            );
+            jb.kv_u64(
+                "speedTrackingSensitivity",
+                u64::from(fp.speed_tracking_sensitivity),
+                false,
+            );
+            jb.kv_str("zoneSwitch", fuji_zone_switch_label(fp.zone_area_switching));
+            jb.kv_fixed("holdMs", fp.hold_ms, 0);
+            jb.kv_fixed("alpha", fp.alpha, 2);
+            jb.kv_fixed("beta", fp.beta, 2);
+            jb.kv_fixed("gamma", fp.gamma, 2);
             jb.raw("}");
         }
         jb.raw("],\"personHeadLoaded\":");
@@ -1169,6 +1266,24 @@ mod wasm_ffi {
             lab.set_preset(
                 side.min(1) as u8,
                 AfPreset::from_u8(preset_idx.min(255) as u8),
+            );
+        });
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_set_fuji_afc_set(set_num: u32) {
+        with_lab((), |lab| {
+            lab.set_fuji_afc_set(fuji_afc_set_from_u8(set_num.min(255) as u8));
+        });
+    }
+
+    #[no_mangle]
+    pub extern "C" fn lab_set_toggle(side: u32, toggle_id: u32, value: u32) {
+        with_lab((), |lab| {
+            lab.set_toggle(
+                side.min(1) as u8,
+                toggle_id.min(255) as u8,
+                value.min(255) as u8,
             );
         });
     }

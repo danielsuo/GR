@@ -15,27 +15,38 @@ const CIPA_INTER_SHOT_S: f64 = 30.0;
 pub const ROI_GRID_SIDE: usize = 16;
 pub const ROI_GRID_CELLS: usize = ROI_GRID_SIDE * ROI_GRID_SIDE;
 
-/// Ordered Autofocus Lab camera profiles: indices `0..=7` preserve `gr_af_core::profiles::ALL`
-/// identically, and indices `8..=10` append the firmware-verified 240 Hz contrast-only Panasonic
-/// Lumix GM1 (wide + tele) and GM5 Micro Four Thirds presets.
+/// Ordered Autofocus Lab camera profiles backed by the firmware-verified / primary-spec physical
+/// constants in [`gr_af_core::profiles::verified`]: indices `0..=7` preserve the canonical
+/// `gr_af_core::profiles::ALL` ordering, and indices `8..=10` append the 240 Hz contrast-only
+/// Panasonic Lumix GM1 (wide + tele) and GM5 Micro Four Thirds presets.
 pub const LAB_CAMERA_PROFILES: [&CameraProfile; 11] = [
-    &profiles::RICOH_GR4,
-    &profiles::RICOH_GR3,
-    &profiles::RICOH_GR3X,
-    &profiles::FUJI_X100VI,
-    &profiles::FUJI_XT30III,
-    &profiles::FUJI_XT30III_XC15_45,
-    &profiles::REF_FF_DUALPIXEL,
-    &profiles::REF_COMPACT_CDAF,
-    &profiles::PANASONIC_GM1_12_32,
-    &profiles::PANASONIC_GM1_12_32_TELE,
-    &profiles::PANASONIC_GM5_12_32,
+    &profiles::verified::RICOH_GR4,
+    &profiles::verified::RICOH_GR3,
+    &profiles::verified::RICOH_GR3X,
+    &profiles::verified::FUJI_X100VI,
+    &profiles::verified::FUJI_XT30III,
+    &profiles::verified::FUJI_XT30III_XC15_45,
+    &profiles::verified::REF_FF_DUALPIXEL,
+    &profiles::verified::REF_COMPACT_CDAF,
+    &profiles::verified::PANASONIC_GM1_12_32,
+    &profiles::verified::PANASONIC_GM1_12_32_TELE,
+    &profiles::verified::PANASONIC_GM5_12_32,
 ];
 
-/// Resolves an Autofocus Lab camera profile by index (clamped safely to [`LAB_CAMERA_PROFILES`]).
+/// Resolves an Autofocus Lab verified camera profile by index via
+/// [`profiles::verified::verified_profile_by_id`] (clamped safely to [`LAB_CAMERA_PROFILES`]).
 #[inline]
 pub fn lab_camera_profile(camera_idx: usize) -> &'static CameraProfile {
-    LAB_CAMERA_PROFILES[camera_idx.min(LAB_CAMERA_PROFILES.len() - 1)]
+    let fallback = LAB_CAMERA_PROFILES[camera_idx.min(LAB_CAMERA_PROFILES.len() - 1)];
+    profiles::verified::verified_profile_by_id(fallback.id.as_str()).unwrap_or(fallback)
+}
+
+/// Resolves the extended [`profiles::verified::VerifiedPhysicalSpec`] for a camera profile.
+#[inline]
+pub fn lab_physical_spec(
+    profile: &CameraProfile,
+) -> Option<&'static profiles::verified::VerifiedPhysicalSpec> {
+    profiles::verified::physical_spec_by_id(profile.id.as_str())
 }
 
 /// Canonical `28 mm`-equivalent rectilinear pinhole reference (18.3 mm on 23.5×15.6 mm APS-C).
@@ -192,13 +203,22 @@ pub fn resolve_camera_profile(camera_idx: usize, ov: &HardwareOverrides) -> (Cam
     };
     if (speed - 1.0).abs() > 1e-4 {
         let scale_sps =
-            |v: u16| -> u16 { ((f64::from(v) * speed).round()).clamp(120.0, 40_000.0) as u16 };
+            |v: u16| -> u16 { ((f64::from(v) * speed).round()).clamp(120.0, 65_000.0) as u16 };
         let max_v = scale_sps(base.lens.actuator.max_velocity_sps);
         profile.lens.actuator.max_velocity_sps = max_v;
         profile.lens.actuator.scan_velocity_sps =
             scale_sps(base.lens.actuator.scan_velocity_sps).min(max_v);
         profile.lens.actuator.cold_max_velocity_sps =
             scale_sps(base.lens.actuator.cold_max_velocity_sps).min(max_v);
+        for (dst, src) in profile
+            .lens
+            .actuator
+            .ramp_table
+            .iter_mut()
+            .zip(base.lens.actuator.ramp_table.iter())
+        {
+            dst.velocity_sps = scale_sps(src.velocity_sps).min(max_v);
+        }
     }
 
     // 2. Phase-detect coverage area override (`0%` -> pure contrast-only; `> 0%` -> centered rect).
@@ -252,6 +272,15 @@ pub const fn body_has_native_ibis(profile: &CameraProfile) -> bool {
         profile.body.stabilization,
         Stabilization::Ibis | Stabilization::CoordinatedIbisOis
     ) && profile.body.ibis_max_shift_um > 0.0
+}
+
+/// Returns whether a built-in body exposes a verified electronic viewfinder rating or idle budget
+/// (e.g. Panasonic GM5's LCD-off LVF, whose verified `idle_power_mw` is `0.0` with `260` LVF shots).
+pub fn body_has_evf(profile: &CameraProfile) -> bool {
+    lab_physical_spec(profile)
+        .and_then(|s| s.cipa_lvf_shots)
+        .is_some()
+        || profile.body.compute.idle_power_mw > 0.0
 }
 
 /// Returns the active phase-detect coverage rectangle `[x0, y0, x1, y1]` (`[0; 4]` if none).
@@ -411,12 +440,14 @@ pub struct BatteryModel {
     pub pack_name: &'static str,
     pub capacity_mwh: f64,
     pub cipa_baseline_shots: f64,
+    /// Optional published electronic-viewfinder (LCD-off) CIPA shot rating (e.g. GM5 `260`).
+    pub cipa_evf_shots: Option<f64>,
     pub cipa_base_mj_per_shot: f64,
 }
 
 impl BatteryModel {
     pub fn for_profile(profile: &CameraProfile) -> Self {
-        let (pack_name, capacity_mwh, cipa_baseline_shots) = match profile.id.as_str() {
+        let (pack_name, capacity_mwh, default_lcd_shots) = match profile.id.as_str() {
             "ricoh_gr4" => ("Ricoh DB-120 (6.9 Wh)", 6_930.0, 250.0),
             "ricoh_gr3" | "ricoh_gr3x" => ("Ricoh DB-110 (4.9 Wh)", 4_860.0, 200.0),
             "fuji_x100vi" => ("Fujifilm NP-W126S (8.7 Wh)", 8_700.0, 310.0),
@@ -429,15 +460,21 @@ impl BatteryModel {
                 ("Panasonic DMW-BLH7 (5.0 Wh)", 5_000.0, 230.0)
             }
             "panasonic_gm5_12_32" | "panasonic_gm5_12_32_tele" => {
-                ("Panasonic DMW-BLH7 (5.0 Wh)", 5_000.0, 210.0)
+                ("Panasonic DMW-BLH7 (5.0 Wh)", 5_000.0, 250.0)
             }
             _ => ("Standard 6.0 Wh", 6_000.0, 250.0),
         };
+        let spec = lab_physical_spec(profile);
+        let cipa_baseline_shots = spec
+            .and_then(|s| s.cipa_lcd_shots)
+            .map_or(default_lcd_shots, f64::from);
+        let cipa_evf_shots = spec.and_then(|s| s.cipa_lvf_shots).map(f64::from);
         let cap_mj = capacity_mwh * MWH_TO_MJ;
         Self {
             pack_name,
             capacity_mwh,
             cipa_baseline_shots,
+            cipa_evf_shots,
             cipa_base_mj_per_shot: cap_mj / cipa_baseline_shots,
         }
     }
@@ -879,6 +916,9 @@ pub struct RoiOpticalObs {
     pub multi_peak: Option<MultiPeakPhaseObs>,
     pub pdaf_zones: Vec<PdafZoneSample>,
     pub cdaf: CdafSample,
+    /// Unmasked physical mid-band contrast focus value (`sigma_mid = sqrt(sigma_hi * sigma_lo)`)
+    /// drawn from an independent RNG slot (`1_300 + idx`) for 3-band stock contrast AF.
+    pub fv_mid: f64,
     pub roi_pdaf_fraction: f64,
     pub exposure_us: u32,
     pub iso: u32,
@@ -957,6 +997,7 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
     let dof_scale = (crit_half / 14.0).clamp(0.45, 3.2);
     let sigma_hi = 38.0 * (p.aperture_f / 2.8).clamp(0.45, 4.0);
     let sigma_lo = 215.0 * dof_scale;
+    let sigma_mid = (sigma_hi * sigma_lo).sqrt();
     let noise_floor = (0.76 + 5.2 / cell_snr_base.max(0.25)) / coadd.sqrt();
 
     let rx0 = p.roi[0].clamp(0.0, 0.96);
@@ -986,6 +1027,7 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
     let mut sub_lo_h = 0.0;
     let mut sub_lo_v = 0.0;
     let mut sub_lo_sum = 0.0;
+    let mut sub_mid_sum = 0.0;
     let mut clip_sum = 0.0;
     let mut z_pd_def = [0.0_f64; 9];
     let mut z_pd_w = [0.0_f64; 9];
@@ -1026,6 +1068,15 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
                 .max(0.05);
             let fv_lo = (amp * 1.15 * clip_boost * g_lo + noise_floor * 0.85 * (1.0 + 0.24 * n_lo))
                 .max(0.05);
+            // Independent-slot physical mid-band response for 3-band stock contrast AF (keeps
+            // `fv_hi`, `fv_lo`, and phase RNG draws bit-identical).
+            let n_mid = unit_normal(p.seed, p.frame_idx, 1_300 + idx as u64);
+            let r_mid = true_def / sigma_mid;
+            let g_mid = 0.80 * (-0.5 * r_mid * r_mid).exp() + 0.20 / (1.0 + 0.55 * r_mid * r_mid);
+            let fv_mid_cell = (amp * 1.05 * clip_boost * g_mid
+                + noise_floor * 0.92 * (1.0 + 0.26 * n_mid))
+                .max(0.05);
+            sub_mid_sum += fv_mid_cell;
             let hv = sp.hv_ratio.clamp(0.0, 1.0);
             contrast_cells[idx] = ContrastCellObs {
                 fv_hi_h: fv_hi * hv,
@@ -1174,7 +1225,12 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
             if z_pd_in[zi] && z_pd_w[zi] > 0.0 {
                 let w = z_pd_w[zi];
                 let contrast_lr = (z_pd_contrast[zi] / w).clamp(0.5, 95.0);
-                let conf = ((contrast_lr - 4.0) / (contrast_lr + 10.0)).clamp(0.05, 0.97);
+                // Power-SNR zone correlation confidence `net^2 / (net^2 + 8^2)`: preserves the
+                // low-light `~0.30` threshold near `contrast_lr = 10` while letting bright-daylight
+                // zones (`contrast_lr = 40..95`) reach the true `0.95..0.97` ceiling instead of
+                // stalling at `0.867` below `StockCameraAf`'s `conf * hv_ratio` phase-jump gate.
+                let net_c = (contrast_lr - 4.5).max(0.0);
+                let conf = ((net_c * net_c) / (net_c * net_c + 64.0)).clamp(0.05, 0.97);
                 pdaf_zones.push(PdafZoneSample {
                     zone_id: zi as u8,
                     in_pdaf_region: true,
@@ -1262,6 +1318,7 @@ pub fn observe_roi(p: &ObserveParams<'_>) -> RoiOpticalObs {
         multi_peak,
         pdaf_zones,
         cdaf,
+        fv_mid: sub_mid_sum / n_cells,
         roi_pdaf_fraction: pdaf_in_count as f64 / n_cells,
         exposure_us,
         iso,

@@ -40,7 +40,8 @@ impl JsonBuf {
             0 => 1,
             1 => 10,
             2 => 100,
-            _ => 1_000,
+            3 => 1_000,
+            _ => 10_000,
         };
         let scaled = (val * (scale as f64)).round();
         let neg = scaled < 0.0;
@@ -78,15 +79,35 @@ impl JsonBuf {
         self.fixed(v, decimals);
     }
 
-    pub fn kv_str(&mut self, key: &str, v: &str) {
+    pub fn kv_bool(&mut self, key: &str, v: bool) {
         self.0.push_str(",\"");
+        self.0.push_str(key);
+        self.0.push_str("\":");
+        self.boolean(v);
+    }
+
+    pub fn kv_str(&mut self, key: &str, v: &str) {
+        self.kv_str_at(key, v, false);
+    }
+
+    pub fn kv_str_at(&mut self, key: &str, v: &str, first: bool) {
+        if !first {
+            self.0.push(',');
+        }
+        self.0.push('"');
         self.0.push_str(key);
         self.0.push_str("\":\"");
         for ch in v.chars() {
-            if ch == '"' || ch == '\\' {
-                self.0.push('\\');
+            match ch {
+                '"' | '\\' => {
+                    self.0.push('\\');
+                    self.0.push(ch);
+                }
+                '\n' => self.0.push_str("\\n"),
+                '\r' => self.0.push_str("\\r"),
+                '\t' => self.0.push_str("\\t"),
+                _ => self.0.push(ch),
             }
-            self.0.push(ch);
         }
         self.0.push('"');
     }
