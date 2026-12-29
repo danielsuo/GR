@@ -7,8 +7,8 @@ lenses — currently Ricoh GR (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`), Panasoni
 Fujifilm X (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`, `fujifilm-xc15-45`), and
 reference optical profiles (`ref_ff_dualpixel`, `ref_compact_cdaf`).
 
-The repository keeps its canonical URLs ([`github.com/danielsuo/GR`](https://github.com/danielsuo/GR),
-[`danielsuo.com/GR`](https://danielsuo.com/GR)) and existing `gr-*` Cargo package names while
+The repository lives at [`github.com/libimg/camera`](https://github.com/libimg/camera)
+([`libimg.github.io/camera/`](https://libimg.github.io/camera/)) and keeps existing `gr-*` Cargo package names while
 enforcing strict vendor-agnostic interfaces at every layer. See
 [`docs/adding_a_camera.md`](docs/adding_a_camera.md) for the target onboarding workflow.
 

@@ -594,7 +594,7 @@ pub fn build_stage_a_pack(req: &StageARequest<'_>) -> Result<StageAPack, Install
          Verified stock firmware: {} (SHA-256: {})\n\
          Permanently fenced partitions: BOOTPARA, DRAMPARA, PARTPARA, M0, BOOT,\n\
          CPU, SRIC, FDRVPARA.\n\n\
-         To remove: use \"Clean SD card\" at https://danielsuo.com/GR or delete the\n\
+         To remove: use \"Clean SD card\" at https://libimg.github.io/camera/ or delete the\n\
          GR/ folder (and GR_BACKUP/ once your off-card backup .zip is saved).\n",
         rel.card_kind,
         rel.display_name,

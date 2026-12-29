@@ -1,4 +1,4 @@
-//! `gr` — multi-camera local CLI for `https://danielsuo.com/GR`, sharing 100%
+//! `gr` — multi-camera local CLI for `https://libimg.github.io/camera/`, sharing 100%
 //! of its target catalog, read-only firmware inspection, verification,
 //! zero-flash safety fences, stock backup, and reversible SD staging logic with
 //! `gr-fw` and `gr-wasm`.

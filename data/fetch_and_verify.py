@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Idempotent fetcher and verifier for the Ricoh GR AF benchmark suite.
 
-Designed to live at `data/fetch_and_verify.py` inside `github.com/danielsuo/gr`
+Designed to live at `data/fetch_and_verify.py` inside `github.com/libimg/camera`
 (or standalone in `~/data/gr_bench/`).
 
 Verification uses ONLY the Python 3 standard library (with an optional numpy

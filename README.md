@@ -3,15 +3,15 @@
 Clean-room, zero-flash multi-camera firmware inspection, tethered testing, and whole-system
 autofocus in Rust.
 
-- **Web app:** [https://danielsuo.com/GR](https://danielsuo.com/GR) — 100% client-side,
+- **Web app:** [https://libimg.github.io/camera/](https://libimg.github.io/camera/) — 100% client-side,
   offline-ready WebAssembly PWA for multi-camera firmware inspection (read-only Panasonic Lumix
   `.bin`/`.lin` and Fujifilm X `.DAT` reports) plus Ricoh GR III/IIIx/IV pinned verification,
   checked stock backups, reversible Stage A SD trial packs, and safety-fenced in-RAM patch-manifest
   dry-runs (adapted from [`danielsuo/x.5`](https://github.com/danielsuo/x.5)).
-- **Autofocus Lab:** [https://danielsuo.com/GR/af-lab/](https://danielsuo.com/GR/af-lab/) —
+- **Autofocus Lab:** [https://libimg.github.io/camera/af-lab/](https://libimg.github.io/camera/af-lab/) —
   interactive 60 fps browser lab running the production `#![no_std]` Rust/WASM autofocus stack.
-- **Repository:** [https://github.com/danielsuo/GR](https://github.com/danielsuo/GR) (existing
-  `gr-*` Cargo package names and URLs are preserved for stability).
+- **Repository:** [https://github.com/libimg/camera](https://github.com/libimg/camera) (existing
+  `gr-*` Cargo package names are preserved for stability).
 
 Every layer separates a shared, vendor-agnostic core (`fw`, `fw/hooks`, `af`, `sim`, `cli`,
 `wasm`, `web`) from strictly isolated per-vendor and per-body targets. No proprietary firmware

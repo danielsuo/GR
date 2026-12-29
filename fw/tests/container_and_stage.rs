@@ -679,6 +679,10 @@ fn stage_a_pack_cleanup_readback_gates_and_diagnostics() {
     assert!(!mf.writes_camera_flash);
     assert!(!mf.flash_install_enabled);
     assert!(!mf.contains_debug_tokens);
+    let readme_entry = entries.iter().find(|e| e.name == "GR/README.txt").unwrap();
+    let readme_raw = extract_zip_entry(&zip_bytes, readme_entry, 65536).unwrap();
+    let readme_text = std::str::from_utf8(&readme_raw).unwrap();
+    assert!(readme_text.contains("https://libimg.github.io/camera/"));
 
     // Dirty SD root detection.
     assert!(check_sd_root_clean(&["notes.txt".to_owned(), "R0001.DNG".to_owned()]).is_ok());
@@ -801,7 +805,7 @@ fn stage_a_pack_cleanup_readback_gates_and_diagnostics() {
     let bundle = build_diagnostics_bundle(
         &snap,
         IssueCategory::BugReport,
-        "https://github.com/danielsuo/GR",
+        "https://github.com/libimg/camera",
         true,
     )
     .unwrap();
@@ -810,7 +814,7 @@ fn stage_a_pack_cleanup_readback_gates_and_diagnostics() {
     assert!(!bundle.github_url.contains("alice"));
     assert!(bundle
         .github_url
-        .starts_with("https://github.com/danielsuo/GR/issues/new?"));
+        .starts_with("https://github.com/libimg/camera/issues/new?"));
     assert!(bundle.github_url.len() <= MAX_GITHUB_ISSUE_URL_BYTES);
     assert!(build_diagnostics_bundle(
         &snap,

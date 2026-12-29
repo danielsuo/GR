@@ -292,7 +292,7 @@ for rel_html in ("index.html", "af-lab/index.html"):
     for bad in re.findall(r'<(?:script|link|img)[^>]+(?:src|href)="https?://[^"]+"', html, re.I):
         raise SystemExit(f"forbidden external subresource in {rel_html}: {bad}")
     for bad in re.findall(r'(?:src|href)="/[^/]', html):
-        raise SystemExit(f"forbidden root-relative URL in {rel_html} (breaks /GR/ subpath): {bad}")
+        raise SystemExit(f"forbidden root-relative URL in {rel_html} (breaks /camera/ subpath): {bad}")
     assert 'style="' not in html, f"inline style attribute violates style-src 'self' in {rel_html}"
 
 for rel_css in ("styles.css", "af-lab/lab.css"):

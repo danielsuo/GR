@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str = "gr-af-data/0.1 (+https://github.com/danielsuo/GR)";
+const USER_AGENT: &str = "gr-af-data/0.1 (+https://github.com/libimg/camera)";
 const DISK_CHECK_INTERVAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CATALOG_BYTES: u64 = 32 * 1024 * 1024;
 

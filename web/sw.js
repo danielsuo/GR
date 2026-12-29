@@ -2,7 +2,7 @@
 //
 // Invariants:
 // 1. All precached URLs are strictly relative (`./...`) so the identical bundle operates cleanly
-//    under a subpath (`https://www.danielsuo.com/GR/`) or a root origin.
+//    under a subpath (`https://libimg.github.io/camera/`) or a root origin.
 // 2. Never calls `skipWaiting()` automatically during `install`: a newly fetched revision stays in
 //    `waiting` state until the next idle launch or an explicit user click on "Update available"
 //    when zero firmware verification, backup, or SD-card work is active.

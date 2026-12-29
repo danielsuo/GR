@@ -1,7 +1,7 @@
 # Ricoh GR AF Benchmark Suite (`ricoh-gr-af-bench-v1`) — Coverage & Provenance
 
 Real-photograph metric-depth RGB-D, human street/portrait detection, and Ricoh GR raw DNG
-sensor noise/MTF50 calibration suite. Structured to copy 1:1 into `github.com/danielsuo/gr/data/`:
+sensor noise/MTF50 calibration suite. Structured to copy 1:1 into `github.com/libimg/camera/data/`:
 top-level metadata and `fetch_and_verify.py` are git-committable (`<= 2 MiB`, zero binary blobs);
 all downloaded/standardized binaries and third-party published PTC tables live under gitignored
 `cache/{rgbd,human,dng}/` (`<= 2.5 GB`).
