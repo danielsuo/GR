@@ -1,5 +1,5 @@
 // Main UI controller for the GR 3-step client-side WebAssembly PWA.
-// Adapted from danielsuo/x.5: zero external dependencies, zero uploads,
+// Shared lineage with web/x.5/: zero external dependencies, zero uploads,
 // strict CSP (no inline styles or scripts), and all safety/verification logic
 // delegated to `gr-wasm` (`gr-fw`) inside `worker.js`.
 
@@ -36,6 +36,7 @@ const SHORT_TARGET_LABELS = Object.freeze({
   "fujifilm-xt30iii": "X-T30 III",
   "fujifilm-xf23f2": "XF 23mm f/2",
   "fujifilm-xc15-45": "XC 15–45mm",
+  "fujifilm-xhalf": "X half (x.5)",
 });
 
 const TARGET_KIND_LABELS = Object.freeze({
@@ -48,6 +49,7 @@ const SUPPORT_TIER_LABELS = Object.freeze({
   container_verify_and_ram_trial: "Verify & SD trial",
   container_inspect_read_only: "Inspect read-only",
   tether_and_sim_only: "Tether & sim only",
+  isolated_gated_patcher: "Isolated x.5 (G1–G8)",
 });
 
 const VENDOR_COPY = Object.freeze({
@@ -466,7 +468,10 @@ function renderTargetsCatalogTable() {
     const tdTier = document.createElement("td");
     const tierTag = document.createElement("span");
     tierTag.className =
-      t.support_tier === "container_verify_and_ram_trial" ? "tag tag-ok" : "tag tag-warn";
+      t.support_tier === "container_verify_and_ram_trial" ||
+      t.support_tier === "isolated_gated_patcher"
+        ? "tag tag-ok"
+        : "tag tag-warn";
     tierTag.textContent = SUPPORT_TIER_LABELS[t.support_tier] || t.support_tier;
     tierTag.title = t.support_tier;
     tdTier.appendChild(tierTag);
@@ -477,7 +482,16 @@ function renderTargetsCatalogTable() {
 
     const tdFlash = document.createElement("td");
     tdFlash.className = "mono";
-    tdFlash.textContent = t.safety_policy && t.safety_policy.flash_write_allowed ? "Blocked" : "Never";
+    if (t.support_tier === "isolated_gated_patcher") {
+      const a = document.createElement("a");
+      a.href = "./x.5/";
+      a.textContent = "x.5 only";
+      a.title = "Blocked in shared gr app; isolated G1–G8-gated workflow in ./x.5/";
+      tdFlash.appendChild(a);
+    } else {
+      tdFlash.textContent =
+        t.safety_policy && t.safety_policy.flash_write_allowed ? "Blocked" : "Never";
+    }
 
     tr.append(tdName, tdKind, tdTier, tdExt, tdFlash);
     tbody.appendChild(tr);
@@ -583,8 +597,19 @@ function applyVendorCopy() {
 
   $("fw-dropzone-title").textContent = copy.dropTitle;
   $("fw-dropzone-hint").textContent = copy.dropHint;
-  $("readonly-gate-tier").textContent = copy.gateTier;
-  $("readonly-gate-copy").textContent = copy.gateCopy;
+  if (pinned && pinned.slug === "fujifilm-xhalf") {
+    $("readonly-gate-tier").textContent = "isolated_gated_patcher · Read-only here";
+    const gateEl = $("readonly-gate-copy");
+    gateEl.textContent =
+      "This shared inspector is strictly read-only for Fujifilm X half (X-HF1). For mandatory-backup G1–G8-gated v2.0.0-x.5.1 DNG 1.4 setup, restore, and offline RAW → DNG conversion, ";
+    const x5Link = document.createElement("a");
+    x5Link.href = "./x.5/";
+    x5Link.textContent = "open the dedicated x.5 web app →";
+    gateEl.appendChild(x5Link);
+  } else {
+    $("readonly-gate-tier").textContent = copy.gateTier;
+    $("readonly-gate-copy").textContent = copy.gateCopy;
+  }
 }
 
 function clearInspectionUi({ keepLastFile = false } = {}) {
@@ -902,13 +927,25 @@ function renderReadonlyInspection(report) {
   const container = detail.container || null;
   const st = report.structure;
   const sf = report.safety;
-  const checksumOk = report.status === "read_only_container_checksum_verified";
+  const checksumOk =
+    report.status === "read_only_container_checksum_verified" ||
+    report.status === "verified_pinned_release";
 
   box.className = `callout callout-readonly${checksumOk ? " is-checksum-ok" : ""}`;
   $("fw-readonly-title").textContent = report.display_name;
 
   const intBadge = $("fw-readonly-integrity-badge");
-  if (container && container.container_kind === "upd_body") {
+  if (detail.vendor_format === "fujifilm_xhalf") {
+    if (detail.gate_g1_verified) {
+      intBadge.className = "fw-match-badge";
+      intBadge.textContent = `Gate G1 verified · ${detail.matching_x5_release || "x.5"}`;
+      setStateLabel("fw-state-label", `Read-only · ${detail.matching_x5_release || "verified"}`, "ok");
+    } else {
+      intBadge.className = "fw-match-badge is-neutral";
+      intBadge.textContent = "Unpinned X half BRN";
+      setStateLabel("fw-state-label", "Read-only · unpinned");
+    }
+  } else if (container && container.container_kind === "upd_body") {
     intBadge.className = "fw-match-badge";
     intBadge.textContent = "CRC-32 verified";
     setStateLabel("fw-state-label", `Read-only · v${container.version_display}`, "ok");
@@ -1038,6 +1075,44 @@ function renderReadonlyInspection(report) {
       `flags    : ${container.format_flags_hex} (sentinel=${container.payload_end_sentinel_present})`,
       `payload  : sha256=${container.payload_sha256}`,
     );
+    $("fw-readonly-details-summary").textContent = "Digests & entropy layout";
+    populateReadonlyTable(
+      [
+        { label: "Offset" },
+        { label: "Length", num: true },
+        { label: "Regime" },
+        { label: "Entropy (b/B)", num: true },
+      ],
+      (st.sections || []).map((sec) => [
+        { text: `0x${sec.offset_bytes.toString(16)}`, cls: "mono" },
+        { text: formatBytes(sec.len_bytes), cls: "mono num" },
+        { text: sec.regime, cls: "mono" },
+        { text: sec.mean_entropy_bits_per_byte.toFixed(4), cls: "mono num" },
+      ]),
+    );
+  } else if (detail.vendor_format === "fujifilm_xhalf") {
+    const bodyEl = $("fw-readonly-body");
+    bodyEl.textContent = `${report.analysis_provenance} `;
+    const x5Link = document.createElement("a");
+    x5Link.href = "./x.5/";
+    x5Link.textContent = "Open x.5 installer & RAW → DNG →";
+    bodyEl.appendChild(x5Link);
+    appendKv(dl, "Container / project", `SUNP BURN FILE · ${detail.project_id || "KC36D10"}`);
+    appendKv(dl, "Gate G1 status", detail.gate_g1_verified ? "Verified (pinned)" : "Unpinned (blocked)");
+    if (detail.matching_x5_release) {
+      appendKv(dl, "Matching x.5 release", detail.matching_x5_release);
+    }
+    if (detail.brn_checksum_hex) {
+      appendKv(
+        dl,
+        "BRN checksum",
+        `${detail.brn_checksum_hex} (${detail.brn_sum32_zero ? "sum32 == 0" : "mismatch"})`,
+      );
+    }
+    if (typeof detail.hdr3_entry_count === "number") {
+      appendKv(dl, "HDR3 cal entries", `${detail.hdr3_entry_count}`);
+    }
+    appendKv(dl, "Safety tier", sf.support_tier);
     $("fw-readonly-details-summary").textContent = "Digests & entropy layout";
     populateReadonlyTable(
       [

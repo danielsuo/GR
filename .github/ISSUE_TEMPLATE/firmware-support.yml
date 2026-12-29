@@ -1,0 +1,53 @@
+name: "x.5: Request Firmware Version Support"
+description: Request x.5 support for another official Fujifilm X half (X-HF1) firmware version.
+title: "Request: Support Fujifilm X half firmware"
+labels: ["firmware-support", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **x.5** verifies every official Fujifilm X half (`X-HF1`) firmware release byte-for-byte before enabling camera setup. Please **do not attach `FPUPDATE.DAT`** or any firmware binary — the public version string, byte size, and SHA-256 checksum below are all that's needed.
+
+  - type: input
+    id: fw_version
+    attributes:
+      label: Detected Fujifilm firmware version
+      description: Version reported on Fujifilm's download page or in the x.5 Firmware Match card.
+      placeholder: "e.g. 2.10"
+    validations:
+      required: true
+
+  - type: input
+    id: fw_internal_version
+    attributes:
+      label: Internal package version (optional)
+      description: Pre-filled automatically when opened from the x.5 web app or CLI.
+      placeholder: "e.g. 2.10.00"
+    validations:
+      required: false
+
+  - type: input
+    id: fw_sha256
+    attributes:
+      label: Official FPUPDATE.DAT SHA-256 checksum
+      description: 64-character lowercase hex SHA-256 of the unmodified official FPUPDATE.DAT file.
+      placeholder: "64-character hex SHA-256"
+    validations:
+      required: true
+
+  - type: input
+    id: fw_size_bytes
+    attributes:
+      label: Official FPUPDATE.DAT size in bytes
+      placeholder: "e.g. 165795434"
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Setup diagnostics (non-personal, pre-filled by x.5)
+      description: Contains only coarse browser/OS flags and the public FPUPDATE.DAT fingerprint — zero firmware bytes, serial numbers, paths, or photos.
+      render: text
+    validations:
+      required: false

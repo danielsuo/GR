@@ -1,0 +1,40 @@
+name: "x.5: Request Windows Support"
+description: Let us know you would like one-click Windows camera setup support in x.5.
+title: "Request: Windows support"
+labels: ["windows", "enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for letting us know you use Windows with a Fujifilm X half! **x.5** does not upload any photos, firmware files, camera serial numbers, or personal data. Click **Create** below to register your request (or add a 👍 reaction to an existing open Windows support issue).
+
+  - type: dropdown
+    id: windows_version
+    attributes:
+      label: Windows version
+      description: Optional — helps prioritize testing across Windows releases.
+      options:
+        - Windows 11 (64-bit)
+        - Windows 11 on ARM
+        - Windows 10 (64-bit)
+        - Other / Not sure
+    validations:
+      required: false
+
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else you'd like to share?
+      description: Optional — for example, your RAW editor (Lightroom, Capture One, Photoshop) or workflow.
+      placeholder: "Optional notes..."
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Setup diagnostics (non-personal, pre-filled by x.5)
+      description: Coarse OS/browser/capability flags only — never filenames, paths, serial numbers, photos, or calibration data. Feel free to leave as-is or clear.
+      render: text
+    validations:
+      required: false

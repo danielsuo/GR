@@ -1,0 +1,36 @@
+name: "x.5: Report a Bug or Setup Problem"
+description: Report a problem setting up your Fujifilm X half or converting RAW photos to DNG in x.5.
+labels: ["bug", "web"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with **x.5**. Please **never attach** `FPUPDATE.DAT`, your camera backup `.zip`, calibration files, or private information.
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Tell us which step you were on and what message you saw on screen or on the camera.
+      placeholder: "I clicked Connect Camera in Step 3 and saw..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce (optional)
+      placeholder: |
+        1. Open x.5 in Chrome
+        2. ...
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Setup diagnostics (non-personal, pre-filled by x.5)
+      description: Coarse OS/browser, step, safety-gate status, and error code only — never filenames, paths, serial numbers, photos, or calibration data.
+      render: text
+    validations:
+      required: false

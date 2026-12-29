@@ -6,6 +6,7 @@ members = [
     "cli",
     "cli/x5",
     "wasm",
+    "wasm/x5",
     "af/core",
     "af/data",
     "af/hil",

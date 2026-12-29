@@ -1,0 +1,25 @@
+name: "x.5: General Feedback or Idea"
+description: Share feedback, confusing wording, RAW editor notes, or suggestions for x.5.
+labels: ["feedback", "web"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We'd love to hear how **x.5** worked for you — confusing steps, RAW photo editor compatibility (Lightroom, Capture One, Apple Photos, Darktable), or ideas for future releases.
+
+  - type: textarea
+    id: feedback
+    attributes:
+      label: Your feedback
+      placeholder: "Share your experience, suggestion, or question..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Setup diagnostics (optional, non-personal, pre-filled by x.5)
+      description: Coarse OS/browser and step flags only — feel free to leave as-is or clear.
+      render: text
+    validations:
+      required: false

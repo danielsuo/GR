@@ -1,10 +1,11 @@
 # Architecture, Safety & Evaluation Specification
 
-Multi-camera, zero-flash open firmware inspection, tethered hardware-in-the-loop (HIL) testing,
+Multi-camera open firmware tooling, tethered hardware-in-the-loop (HIL) testing,
 and whole-system autofocus workspace spanning multiple vendors, camera bodies, and interchangeable
 lenses — currently Ricoh GR (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`), Panasonic Lumix
 (`panasonic-gm1`, `panasonic-gm5`, `panasonic-h-fs12032` 12–32 mm f/3.5–5.6 MEGA O.I.S.),
-Fujifilm X (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`, `fujifilm-xc15-45`), and
+Fujifilm X (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`, `fujifilm-xc15-45`),
+Fujifilm X half (`fujifilm-xhalf`, `X-HF1` / `x.5`), and
 reference optical profiles (`ref_ff_dualpixel`, `ref_compact_cdaf`).
 
 The repository lives at [`github.com/libimg/camera`](https://github.com/libimg/camera)
@@ -17,15 +18,19 @@ enforcing strict vendor-agnostic interfaces at every layer. See
 ```text
 fw/                  gr-fw               #![no_std] (+ std) multi-camera target catalog, SupportTier, CapabilitySet,
                                          non-bypassable FlashSafetyPolicy, read-only inspect_firmware_bytes dispatch,
-                                         and isolated fw/src/targets/{ricoh_gr,panasonic_lumix,fujifilm_x} modules
+                                         and isolated fw/src/targets/{ricoh_gr,panasonic_lumix,fujifilm_x,fujifilm_xhalf} modules
 fw/hooks/            gr-fw-hooks         #![no_std] (+ std) vendor-agnostic AF hook, cave, actuator-fence & shared-RAM
                                          mailbox/telemetry contract (contract.rs) + isolated targets::{ricoh_gr3,ricoh_gr4}
                                          + freestanding ARMv7 C++17 cave builder (zero GPL dependency)
 fw/hil/ricoh_gr4/    gr-fw-hil-ricoh-gr4 Isolated zero-flash Ricoh GR IV v1.21 stock tether & volatile RAM daemon target
 cli/                 gr-cli              Multi-camera `gr` CLI (targets, inspect, profiles, verify, backup, stage-trial, ...)
+cli/x5/              x5-cli              Isolated Fujifilm X half `x5` CLI (probe, identify-fw, verify-fw, trial, backup,
+                                         stage, install, revert-stage, raw2dng; confines vendored rusb/libusb)
 wasm/                gr-wasm             #![forbid(unsafe_code)] wasm-bindgen bridge (list_camera_targets, inspect_firmware_any,
                                          plus preserved Ricoh GR verification/staging and AF profile exports)
-web/                                     Self-hosted offline multi-camera verifier/inspector PWA + Autofocus Lab (web/af-lab/)
+wasm/x5/             x5-wasm             Isolated #![forbid(unsafe_code)] wasm-bindgen bridge for web/x.5/ WebUSB & DNG worker
+web/                                     Self-hosted offline multi-camera verifier/inspector PWA, x.5 PWA (web/x.5/),
+                                         and Autofocus Lab (web/af-lab/)
 af/core/             gr-af-core          #![no_std] (+ alloc/std/embedded-abi) CameraProfile, AfController, whole-system AF
 af/vision/           gr-af-vision        #![no_std] (+ alloc/std/neon) quantized INT8 AF/subject networks (scalar + ARMv7 NEON)
 af/hil/              gr-af-hil           Vendor-agnostic zero-flash tethered transport, sysid, bracket & A/B engine
@@ -53,13 +58,15 @@ data/ & docs/                            Dataset manifest/calibration metadata (
    partition, stock backup, Stage A SD trial-pack, and `A7RTOS` extractor code lives strictly
    inside `fw/src/targets/ricoh_gr`. Panasonic Lumix `.bin`/`.lin` inspection lives in
    `fw/src/targets/panasonic_lumix.rs`; Fujifilm X `.DAT` inspection lives in
-   `fw/src/targets/fujifilm_x.rs`. Camera-agnostic hook and mailbox contracts live in
+   `fw/src/targets/fujifilm_x.rs`; Fujifilm X half (`X-HF1`, `x.5`) `SUNP BURN FILE` verification,
+   `G1`–`G8`-gated `v2.0.0-x.5.1` patching, SD staging/recovery, and offline `raw2dng` live in
+   `fw/src/targets/fujifilm_xhalf{,.rs}`. Camera-agnostic hook and mailbox contracts live in
    `fw/hooks/src/contract.rs`, free of Ricoh virtual addresses or partition names, while Ricoh
    hook targets live under `fw/hooks/src/targets/{ricoh_gr3,ricoh_gr4}.rs` and tethered hardware
    adapters under `fw/hil/<target>/`.
 3. **Simulation & GPL confinement:** `gr-fw`, `gr-fw-hooks`, `gr-fw-hil-ricoh-gr4`, `gr-cli`,
-   `gr-wasm`, `gr-af-lab-wasm`, `gr-af-core`, and `gr-af-vision` have zero dependency on `sim/*`
-   or Unicorn. `unicorn-engine` is confined exclusively to `gr-sim-cpu-rtos`.
+   `x5-cli`, `gr-wasm`, `x5-wasm`, `gr-af-lab-wasm`, `gr-af-core`, and `gr-af-vision` have zero
+   dependency on `sim/*` or Unicorn. `unicorn-engine` is confined exclusively to `gr-sim-cpu-rtos`.
 
 ## 2. Multi-Camera Target Catalog & Capability Tiers
 
@@ -88,6 +95,12 @@ registered hardware in `CAMERA_TARGETS`:
   - `TetherAndSimOnly` — closed-loop `af/` physics/controller evaluation, stock-protocol tether
     testing, and read-only file-level `.DAT` SHA-256/entropy/safety inspection with zero container
     unpacking (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`, `fujifilm-xc15-45`).
+  - `IsolatedGatedPatcher` — read-only pinned `SUNP BURN FILE` inspection inside the shared
+    zero-flash `gr`/`gr-wasm` dispatcher (`flash_write == false`, `flash_write_allowed == false`,
+    `allows_trial_staging() == false`), paired with a strictly isolated, mandatory-backup
+    reversible patcher/installer governed by its own `I1`–`I6` / `G1`–`G8` contract
+    (`fujifilm-xhalf` via `fw/src/targets/fujifilm_xhalf`, `cli/x5`, `wasm/x5`, and `web/x.5/`;
+    see [`docs/fujifilm_xhalf.md`](docs/fujifilm_xhalf.md)).
 - **`TargetCapability` & `CapabilitySet`:** `ContainerInspect`, `ContainerVerify`,
   `StockBackupArchive`, `SdRamTrialPack`, `InRamPatchDryRun`, `StockTetherHil`, `AfSimulation`, and
   `FlashWrite`. A compile-time assertion verifies across all entries in `CAMERA_TARGETS` that
@@ -110,6 +123,7 @@ Every vendor defines a constant `FlashSafetyPolicy` verified at compile time:
 | Ricoh (`RICOH_FLASH_SAFETY_POLICY`) | `false` | `fwdc*.bin`, `gr*_fw.bin`, `firmware.bin` | `BOOTPARA`, `DRAMPARA`, `PARTPARA`, `M0`, `BOOT`, `CPU`, `SRIC`, `FDRVPARA` (enforced by `PatchSpec`) | `sd_root_firmware_updater`, `unadvertised_vendor_factory_ptp`, `persistent_mtd_or_emmc_flash`, `debug_unlock_token` |
 | Panasonic Lumix (`PANASONIC_FLASH_SAFETY_POLICY`) | `false` | `*.bin` (body), `*.lin` (MFT lens) | `ALL_BODY_FLASH`, `ALL_LENS_MCU_FLASH`, `ALL_EEPROM_CAL` (`fence_all_partitions = true`) | `sd_root_body_bin_updater`, `sd_root_lens_lin_updater`, `rom_backup_service_mode`, `factory_eeprom_adjustment` |
 | Fujifilm (`FUJIFILM_FLASH_SAFETY_POLICY`) | `false` | `FPUPDATE.DAT`, `XF*.DAT`, `GF*.DAT`, `XC*.DAT`, `FWUP*.DAT` | `ALL_BODY_FLASH`, `ALL_LENS_MCU_FLASH`, `ALL_EEPROM_CAL` (`fence_all_partitions = true`) | `sd_root_fpupdate_dat_updater`, `sd_root_lens_dat_updater`, `disp_back_firmware_update_mode`, `factory_service_calibration` |
+| Fujifilm X half (`FUJIFILM_XHALF_FLASH_SAFETY_POLICY`, shared `gr` dispatcher) | `false` | `FPUPDATE.DAT`, `firmware.brn`, `*.brn` | `ISP`, `DRAMPAR`, `LINUX`, `RES_A`, `RES_B`, `HDR3_CAL` | `sd_root_fpupdate_dat_updater`, `sd_root_firmware_brn_isp_recovery`, `ungated_clbt_service_mode`, `direct_stage1_isp_or_hdr3_write` |
 
 - **Blocked non-volatile paths (all vendors):** `/dev/mtd*`, `/dev/nand*`, `/dev/mmcblk0*`,
   `/dev/ubi*`, `/dev/spidev*`, `/dev/block/mtd*`, `/dev/block/mmcblk0*`, `/sys/class/mtd*`,

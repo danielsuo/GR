@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="x.5 maskable icon">
+  <rect width="512" height="512" fill="#181715"/>
+  <!-- Centered comfortably inside the 80% maskable safe zone -->
+  <rect x="112" y="164" width="132" height="188" rx="16" fill="#F6F4EF"/>
+  <rect x="123" y="175" width="110" height="166" rx="10" fill="#181715"/>
+  <rect x="268" y="164" width="132" height="188" rx="16" fill="#D94A24"/>
+  <rect x="279" y="175" width="110" height="166" rx="10" fill="#261915"/>
+  <circle cx="384" cy="134" r="11" fill="#D94A24"/>
+  <text x="178" y="282" text-anchor="middle" font-family="sans-serif" font-size="76" font-weight="700" fill="#F6F4EF">x</text>
+  <text x="334" y="282" text-anchor="middle" font-family="sans-serif" font-size="72" font-weight="700" fill="#F6F4EF">.5</text>
+</svg>

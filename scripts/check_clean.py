@@ -44,6 +44,7 @@ REQUIRED_DOCS = (
     "README.md",
     "SPEC.md",
     "docs/adding_a_camera.md",
+    "docs/fujifilm_xhalf.md",
     "docs/harnessed_functions.md",
 )
 MAX_FILE_BYTES = 256 * 1024

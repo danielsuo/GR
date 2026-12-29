@@ -28,10 +28,10 @@ jobs:
 
       - name: Run firmware, WASM, AF Lab & CLI safety checks
         run: |
-          cargo clippy --locked -p gr-fw -p gr-wasm -p gr-af-lab-wasm -p gr-cli --all-targets -- -D warnings
-          cargo clippy --locked -p gr-wasm -p gr-af-lab-wasm --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p gr-fw -p gr-wasm -p x5-wasm -p gr-af-lab-wasm -p gr-cli -p x5-cli --all-targets -- -D warnings
+          cargo clippy --locked -p gr-wasm -p x5-wasm -p gr-af-lab-wasm --target wasm32-unknown-unknown -- -D warnings
           cargo clippy --locked -p gr-fw --no-default-features -- -D warnings
-          env -u GR_FW_DIR -u GR_FW_ROOT cargo test --locked -p gr-fw -p gr-wasm -p gr-af-lab-wasm -p gr-cli
+          env -u GR_FW_DIR -u GR_FW_ROOT -u X5_TEST_FPUPDATE_DAT cargo test --locked -p gr-fw -p gr-wasm -p x5-wasm -p gr-af-lab-wasm -p gr-cli -p x5-cli
 
       - name: Install locked wasm-bindgen-cli & binaryen (wasm-opt)
         run: |
@@ -48,11 +48,18 @@ jobs:
           ./web/build.sh
           cmp -s web/index.html web/dist/index.html
           cmp -s web/af-lab/index.html web/dist/af-lab/index.html
+          cmp -s web/x.5/index.html web/dist/x.5/index.html
           test -f web/dist/af-lab/index.html
           test -f web/dist/af-lab/lab.css
           test -f web/dist/af-lab/lab.js
           test -f web/dist/af-lab/gr_af_lab_wasm.wasm
           test -f web/dist/af-lab/person_head_nano_v1.q7
+          test -f web/dist/x.5/pkg/x5_wasm.js
+          test -f web/dist/x.5/pkg/x5_wasm_bg.wasm
+          test -f web/dist/x.5/sw.js
+          test -f web/dist/x.5/manifest.webmanifest
+          test -f web/dist/x.5/icons/icon-192.png
+          test -f web/dist/x.5/icons/icon-512.png
           python3 -B scripts/check_clean.py
 
       - name: Configure GitHub Pages

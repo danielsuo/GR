@@ -20,6 +20,11 @@ shared crates.
    - `SupportTier::ContainerVerifyAndRamTrial` — promote only after official container framing,
      checksums, partition write fences, verified off-card backup, and reversible SD/RAM-only trial
      behavior (remove card + power-cycle = 100% stock) are clean-room proven and covered by tests.
+   - `SupportTier::IsolatedGatedPatcher` — reserved for targets with a separately audited,
+     mandatory-backup, reversible patcher isolated in its own target module, CLI, and WASM/PWA
+     (e.g. `fujifilm-xhalf` / `x.5`, [`docs/fujifilm_xhalf.md`](fujifilm_xhalf.md)); the shared
+     `gr`/`gr-wasm` dispatcher still keeps `flash_write = false`, `flash_write_allowed = false`,
+     and `allows_trial_staging() = false`.
 3. **Zero proprietary bytes or keys in git:** Never commit vendor firmware images (`.bin`, `.lin`,
    `.DAT`, `.fw`, `.rom`, `.elf`), extracted sections, hex dumps, decryption keys, or debug unlock
    tokens. Optional real-firmware tests must read user-supplied paths from environment variables and

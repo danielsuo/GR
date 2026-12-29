@@ -73,10 +73,16 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (!url.href.startsWith(self.registration.scope)) return;
 
+  // Let the standalone x.5 PWA and its own scoped Service Worker (`./x.5/sw.js`)
+  // handle every request under `x.5/` without root-shell interception.
+  const scopePath = new URL(self.registration.scope).pathname;
+  if (url.pathname === `${scopePath}x.5` || url.pathname.startsWith(`${scopePath}x.5/`)) {
+    return;
+  }
+
   event.respondWith(
     caches.open(CACHE_NAME).then(async (cache) => {
       if (request.mode === "navigate") {
-        const scopePath = new URL(self.registration.scope).pathname;
         const isAfLab =
           url.pathname === `${scopePath}af-lab` ||
           url.pathname.startsWith(`${scopePath}af-lab/`);
