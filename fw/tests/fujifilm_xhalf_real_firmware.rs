@@ -93,8 +93,8 @@ fn real_ver200_verification_streaming_patches_recovery_and_fif1_dng() {
     }
     for hunk in &gr_fw::targets::fujifilm_xhalf::patch_v1::V1_PATCH_HUNKS {
         let stock = read_slice(&fw_path, hunk.fw_offset, hunk.patched.len());
-        for (i, ch) in stock.chunks_exact(4).enumerate() {
-            let w = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        for (i, ch) in stock.as_chunks::<4>().0.iter().enumerate() {
+            let w = u32::from_le_bytes(*ch);
             assert_eq!(w, hunk.expected_stock.word_at(i * 4), "hunk {}", hunk.id);
         }
     }
@@ -409,7 +409,12 @@ fn real_ver200_verification_streaming_patches_recovery_and_fif1_dng() {
     // (applies calibrated fallback `LSCIQ2.BIN` to `OpcodeList2` and fitted `LDC` to `OpcodeList3`).
     let trailer = encode_icatch_trailer(32, 24, CfaPattern::Rggb).unwrap();
     let mut raw = vec![0u8; 32 * 24 * 2 + RAW_TRAILER_SIZE];
-    for (i, px) in raw[..32 * 24 * 2].chunks_exact_mut(2).enumerate() {
+    for (i, px) in raw[..32 * 24 * 2]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         let v = 256u16 + ((i * 13) % 3500) as u16;
         px.copy_from_slice(&v.to_le_bytes());
     }

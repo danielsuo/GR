@@ -561,10 +561,10 @@ pub fn v1_word_patches() -> Vec<WordPatch> {
             hunk.fw_offset,
             DRAM_CODE_OFFSET + (hunk.va - DRAM_LOAD_BASE_VA) as u64
         );
-        for (idx, chunk) in hunk.patched.chunks_exact(4).enumerate() {
+        for (idx, chunk) in hunk.patched.as_chunks::<4>().0.iter().enumerate() {
             let byte_off = idx * 4;
             let stock_w = hunk.expected_stock.word_at(byte_off);
-            let patched_w = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let patched_w = u32::from_le_bytes(*chunk);
             if stock_w != patched_w {
                 out.push(WordPatch::new(
                     hunk.va + byte_off as u32,

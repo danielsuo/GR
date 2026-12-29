@@ -55,12 +55,11 @@ impl BrnChecksumHasher {
                 self.tail_len = 0;
             }
         }
-        let mut chunks = data.chunks_exact(4);
-        for word in &mut chunks {
-            let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        let (chunks, rem) = data.as_chunks::<4>();
+        for word in chunks {
+            let w = u32::from_le_bytes(*word);
             self.sum = self.sum.wrapping_add(w);
         }
-        let rem = chunks.remainder();
         if !rem.is_empty() {
             self.tail[..rem.len()].copy_from_slice(rem);
             self.tail_len = rem.len();

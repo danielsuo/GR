@@ -670,8 +670,8 @@ fn detect_levels(
 ) -> ([u16; 4], u16) {
     let mut max_val = 0u16;
     let mut low4_or = 0u16;
-    for pair in pixels_le.chunks_exact(2) {
-        let v = u16::from_le_bytes([pair[0], pair[1]]);
+    for pair in pixels_le.as_chunks::<2>().0 {
+        let v = u16::from_le_bytes(*pair);
         if v > max_val {
             max_val = v;
         }
@@ -1680,8 +1680,8 @@ fn audit_opcode_list2(buf: &[u8]) -> Result<u32> {
                 "GainMap grid byte mismatch".to_string(),
             ));
         }
-        for gbytes in params[76..].chunks_exact(4) {
-            let g = f32::from_be_bytes([gbytes[0], gbytes[1], gbytes[2], gbytes[3]]);
+        for gbytes in params[76..].as_chunks::<4>().0 {
+            let g = f32::from_be_bytes(*gbytes);
             if !g.is_finite() || g <= 0.0 {
                 return Err(X5Error::DngSelfCheck(format!(
                     "invalid non-positive/NaN GainMap value {g}"

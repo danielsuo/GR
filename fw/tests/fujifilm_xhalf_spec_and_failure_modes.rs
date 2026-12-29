@@ -1850,8 +1850,8 @@ fn raw2dng_full_pipeline_cfa_dak_exif_gps_lsc_odd_width_and_tamper_checks() {
 
     // 16-bit auto-detection: 12-bit MSB-shifted (`low4 == 0` -> `65520`) vs full 16-bit (`65535`).
     let mut msb_raw = build_synthetic_raw(16, 12, CfaPattern::Rggb, 4096, 60_000);
-    for px in msb_raw[..16 * 12 * 2].chunks_exact_mut(2) {
-        let v = u16::from_le_bytes([px[0], px[1]]) & 0xFFF0;
+    for px in msb_raw[..16 * 12 * 2].as_chunks_mut::<2>().0 {
+        let v = u16::from_le_bytes(*px) & 0xFFF0;
         px.copy_from_slice(&v.to_le_bytes());
     }
     let msb_out = convert_raw_to_dng(
