@@ -39,13 +39,15 @@ pub const MAX_PACKED_LEN: usize = 64 * 1024 * 1024;
 /// Hard upper bound for a Ricoh GR unpacked partition stream / LZSS output (96 MiB).
 pub const MAX_RICOH_UNPACKED_LEN: usize = 96 * 1024 * 1024;
 
-/// Hard upper bound for a crate-wide firmware input buffer (128 MiB).
+/// Hard upper bound for a crate-wide firmware input buffer (192 MiB).
 ///
-/// Covers official Fujifilm X-Processor 5 `type=8` `.DAT` containers
-/// (~104–106 MiB) while Ricoh unpacked/LZSS streams remain strictly capped at
-/// [`MAX_RICOH_UNPACKED_LEN`] (96 MiB) and Ricoh/Panasonic packed containers at
-/// [`MAX_PACKED_LEN`] (64 MiB).
-pub const MAX_UNPACKED_LEN: usize = 128 * 1024 * 1024;
+/// Covers official Fujifilm X half (`X-HF1`) `SUNP BURN FILE` `.DAT` containers
+/// (`165,795,434` B / `158.12` MiB) while Fujifilm X-Processor/lens `.DAT`
+/// containers remain capped at 128 MiB (`MAX_FUJIFILM_DAT_LEN`), Ricoh
+/// unpacked/LZSS streams remain strictly capped at [`MAX_RICOH_UNPACKED_LEN`]
+/// (96 MiB), and Ricoh/Panasonic packed containers at [`MAX_PACKED_LEN`]
+/// (64 MiB).
+pub const MAX_UNPACKED_LEN: usize = 192 * 1024 * 1024;
 
 pub const CONTAINER_HEADER_LEN: usize = 0x80;
 pub const CONTAINER_FOOTER_LEN: usize = 0x18;

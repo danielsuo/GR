@@ -1,22 +1,26 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 
-//! Multi-camera, zero-flash firmware inspection, verification, capability-tier
-//! registry, non-bypassable per-vendor safety fences, and isolated target
-//! modules across Ricoh GR (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`), Panasonic
-//! Lumix (`panasonic-gm1`, `panasonic-gm5`, `panasonic-h-fs12032`), and
-//! Fujifilm X (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`,
-//! `fujifilm-xc15-45`).
+//! Multi-camera firmware inspection, verification, capability-tier registry,
+//! non-bypassable per-vendor safety fences, and isolated target modules across
+//! Ricoh GR (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`), Panasonic Lumix
+//! (`panasonic-gm1`, `panasonic-gm5`, `panasonic-h-fs12032`), Fujifilm X
+//! (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`,
+//! `fujifilm-xc15-45`), and Fujifilm X half (`fujifilm-xhalf`, `x.5`).
 //!
 //! With `default-features = false`, the pure `#![no_std]` target catalog,
 //! [`FlashSafetyPolicy`] enforcement, and clean-room camera parameter specs are
 //! exposed with zero heap or OS dependencies.
 //!
 //! All vendor-specific container, manifest, partition, extraction, and
-//! reversible SD trial-pack logic is isolated under [`targets`] (with existing
-//! Ricoh GR public items re-exported at the crate root for backwards
-//! compatibility). This crate contains **no** proprietary firmware bytes, **no**
-//! debug unlock tokens, and **no** flashable-image writer or packer.
+//! staging logic is isolated under [`targets`] (with existing Ricoh GR public
+//! items re-exported at the crate root for backwards compatibility). This crate
+//! contains **no** proprietary firmware bytes and **no** debug unlock tokens.
+//! The shared catalog dispatcher, Ricoh GR (`FLASH_INSTALL_ENABLED = false`),
+//! Panasonic Lumix, and Fujifilm X targets remain strictly zero-flash; the
+//! Fujifilm X half (`X-HF1`) `v2.0.0-x.5.1` `DRAM CODE`-only patcher is
+//! isolated strictly inside [`targets::fujifilm_xhalf`] behind mandatory
+//! `G1`–`G8` safety gates and exact stock SHA-256 verification.
 
 pub mod catalog;
 #[cfg(feature = "std")]
@@ -30,7 +34,7 @@ pub use catalog::{
     CameraTargetDescriptor, CameraTargetId, CapabilitySet, CpuArch, FlashSafetyPolicy, OsKind,
     SupportTier, TargetCapability, TargetKind, VendorId, CAMERA_TARGETS,
     COMMON_BLOCKED_FLASH_DEVICES, COMMON_BLOCKED_FLASH_TOOLS, FUJIFILM_FLASH_SAFETY_POLICY,
-    PANASONIC_FLASH_SAFETY_POLICY, RICOH_FLASH_SAFETY_POLICY,
+    FUJIFILM_XHALF_FLASH_SAFETY_POLICY, PANASONIC_FLASH_SAFETY_POLICY, RICOH_FLASH_SAFETY_POLICY,
 };
 #[cfg(feature = "std")]
 pub use error::{DiagnosticErrorCode, InstallerError};

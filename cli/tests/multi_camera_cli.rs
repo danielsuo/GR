@@ -105,14 +105,14 @@ fn synthetic_ricoh_gr4_container() -> Vec<u8> {
 
 #[test]
 fn targets_subcommand_lists_all_vendors_tiers_capabilities_and_safety_policies() {
-    // JSON listing across all 10 targets.
+    // JSON listing across all 11 targets.
     let out = gr_bin().args(["targets", "--json"]).output().unwrap();
     assert!(out.status.success(), "{:?}", out);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["flash_install_enabled"], false);
-    assert_eq!(v["target_count"], 10);
+    assert_eq!(v["target_count"], 11);
     let targets = v["targets"].as_array().unwrap();
-    assert_eq!(targets.len(), 10);
+    assert_eq!(targets.len(), 11);
     for t in targets {
         assert_eq!(t["capabilities"]["flash_write"], false);
         assert_eq!(t["safety_policy"]["flash_write_allowed"], false);
@@ -147,9 +147,11 @@ fn targets_subcommand_lists_all_vendors_tiers_capabilities_and_safety_policies()
         "fujifilm-xt30iii",
         "fujifilm-xf23f2",
         "fujifilm-xc15-45",
+        "fujifilm-xhalf",
         "container_verify_and_ram_trial",
         "container_inspect_read_only",
         "tether_and_sim_only",
+        "isolated_gated_patcher",
         "fwdc*.bin",
         "*.lin",
         "FPUPDATE.DAT",

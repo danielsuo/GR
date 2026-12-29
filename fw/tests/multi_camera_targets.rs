@@ -133,12 +133,12 @@ fn synthetic_pinned_gr4_report() -> FirmwareVerificationReport {
 
 #[test]
 fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
-    assert_eq!(CAMERA_TARGETS.len(), 10);
+    assert_eq!(CAMERA_TARGETS.len(), 11);
     assert_eq!(VendorId::ALL.len(), 3);
     assert_eq!(TargetKind::ALL.len(), 3);
     assert_eq!(CpuArch::ALL.len(), 7);
     assert_eq!(OsKind::ALL.len(), 3);
-    assert_eq!(SupportTier::ALL.len(), 3);
+    assert_eq!(SupportTier::ALL.len(), 4);
     assert_eq!(TargetCapability::ALL.len(), 8);
 
     let expected = [
@@ -201,6 +201,12 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
             VendorId::Fujifilm,
             TargetKind::InterchangeableLens,
             SupportTier::TetherAndSimOnly,
+        ),
+        (
+            "fujifilm-xhalf",
+            VendorId::Fujifilm,
+            TargetKind::FixedLensBody,
+            SupportTier::IsolatedGatedPatcher,
         ),
     ];
 
@@ -816,6 +822,28 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
         DiagnosticErrorCode::EFwSizeMismatch
     );
     drop(over_ricoh);
+    // Fujifilm X-Processor/lens `.DAT` stays strictly capped at 128 MiB even
+    // though global/X half `MAX_UNPACKED_LEN` is 192 MiB.
+    let over_fuji_x = vec![0u8; gr_fw::targets::fujifilm_x::MAX_FUJIFILM_DAT_LEN + 1];
+    assert_eq!(
+        inspect_firmware_bytes(Some("fujifilm-x100vi"), Some("FPUPDATE.DAT"), &over_fuji_x)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::EFwSizeMismatch
+    );
+    assert_eq!(
+        inspect_firmware_bytes(None, Some("FPUPDATE.DAT"), &over_fuji_x)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::EFwSizeMismatch
+    );
+    assert_eq!(
+        gr_fw::targets::fujifilm_x::parse_fujifilm_dat_container(&over_fuji_x)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::EFwSizeMismatch
+    );
+    drop(over_fuji_x);
     let over_global = vec![0u8; MAX_UNPACKED_LEN + 1];
     assert_eq!(
         inspect_firmware_bytes(Some("fujifilm-x100vi"), Some("FPUPDATE.DAT"), &over_global)
@@ -824,7 +852,7 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
         DiagnosticErrorCode::EFwSizeMismatch
     );
     assert_eq!(
-        gr_fw::targets::fujifilm_x::parse_fujifilm_dat_container(&over_global)
+        inspect_firmware_bytes(Some("fujifilm-xhalf"), Some("FPUPDATE.DAT"), &over_global)
             .unwrap_err()
             .diagnostic_code(),
         DiagnosticErrorCode::EFwSizeMismatch
@@ -926,4 +954,203 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
     let alt_s = compute_structural_summary(&alt);
     assert_eq!(alt_s.entropy.overall_bits_per_byte, 1.0);
     assert_eq!(alt_s.distinct_byte_values, 2);
+}
+
+#[test]
+fn fujifilm_xhalf_autodetect_safety_fence_and_cross_target_rejection() {
+    use gr_fw::targets::fujifilm_xhalf::{
+        build_patched_brn_streaming, constants::BRN_MAGIC, identify_firmware_bytes,
+        verify_stock_fpupdate, FirmwareMatch, PatchProfile, MAX_XHALF_DAT_LEN,
+    };
+    use std::io::{sink, Cursor};
+
+    // Ricoh's global zero-flash fence stays unconditionally false.
+    const { assert!(!gr_fw::FLASH_INSTALL_ENABLED) };
+    assert_eq!(MAX_XHALF_DAT_LEN, 192 * 1024 * 1024);
+    assert_eq!(
+        gr_fw::targets::fujifilm_x::MAX_FUJIFILM_DAT_LEN,
+        128 * 1024 * 1024
+    );
+    assert_eq!(MAX_RICOH_UNPACKED_LEN, 96 * 1024 * 1024);
+    assert_eq!(MAX_PACKED_LEN, 64 * 1024 * 1024);
+
+    // Aliases, updater classification, and shared-dispatcher SD staging blocks.
+    for alias in [
+        "fujifilm-xhalf",
+        "xhalf",
+        "x-half",
+        "x-hf1",
+        "xhf1",
+        "x.5",
+        "x5",
+        "kc36d10",
+    ] {
+        let t = resolve_camera_target(alias).expect(alias);
+        assert_eq!(t.id, CameraTargetId::FujifilmXhalf);
+        assert_eq!(t.support_tier, SupportTier::IsolatedGatedPatcher);
+        assert!(!t.support_tier.allows_trial_staging());
+        assert!(!t.capabilities.flash_write);
+        assert!(!t.safety_policy.flash_write_allowed);
+    }
+    assert_eq!(
+        classify_updater_filename("firmware.brn"),
+        Some(VendorId::Fujifilm)
+    );
+    for blocked in ["FPUPDATE.DAT", "firmware.brn", "sub/firmware.brn"] {
+        assert_eq!(
+            validate_target_sd_staging_path(CameraTargetId::FujifilmXhalf, blocked)
+                .unwrap_err()
+                .diagnostic_code(),
+            DiagnosticErrorCode::ESafetyPolicyBlocked
+        );
+    }
+
+    // Shared `gr` Stage A trial pack and FlashWrite fail closed on fujifilm-xhalf.
+    let report = synthetic_pinned_gr4_report();
+    let req = StageARequest {
+        report: &report,
+        config: &StageAConfig::default(),
+        created_at_utc: "2026-12-29T00:00:00Z",
+        backup: None,
+        include_stock_backup_on_sd: false,
+        packed_bytes: None,
+    };
+    assert_eq!(
+        stage_trial_pack_for_target(CameraTargetId::FujifilmXhalf, &req)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::ETargetUnsupported
+    );
+    for cap in [
+        TargetCapability::FlashWrite,
+        TargetCapability::SdRamTrialPack,
+        TargetCapability::ContainerVerify,
+        TargetCapability::StockBackupArchive,
+        TargetCapability::InRamPatchDryRun,
+    ] {
+        assert_eq!(
+            ensure_target_capability(CameraTargetId::FujifilmXhalf.descriptor(), cap)
+                .unwrap_err()
+                .diagnostic_code(),
+            DiagnosticErrorCode::ETargetUnsupported
+        );
+    }
+
+    // Synthetic unpinned X half `SUNP BURN FILE` (v2.01.00) auto-detects both
+    // with and without a filename hint, and inside a .zip, while rejecting
+    // explicit X-Processor/lens targets and shared `gr` gating.
+    let mut xhalf_unpinned = vec![0u8; 1024];
+    xhalf_unpinned[..16].copy_from_slice(&BRN_MAGIC);
+    xhalf_unpinned[0x10..0x14].copy_from_slice(&(1024u32).to_le_bytes());
+    let banner = b"FFSD_BRN:KC36D10 v2.0x01.0x00@HW_KC36D10_B0";
+    xhalf_unpinned[0x220..0x220 + banner.len()].copy_from_slice(banner);
+
+    for (hint, name) in [
+        (None, Some("FPUPDATE.DAT")),
+        (None, None),
+        (Some("fujifilm-xhalf"), Some("FPUPDATE.DAT")),
+        (Some("x-hf1"), Some("FPUPDATE.DAT")),
+    ] {
+        let rep = inspect_firmware_bytes(hint, name, &xhalf_unpinned).expect("inspect xhalf");
+        assert_eq!(rep.target_id, Some(CameraTargetId::FujifilmXhalf));
+        assert_eq!(rep.status, InspectionStatus::UnverifiedContainerRecognized);
+        assert!(!rep.safety.flash_write_allowed);
+        assert!(!rep.safety.trial_staging_allowed);
+        match rep.detail {
+            VendorInspectionDetail::FujifilmXhalf(summary) => {
+                assert!(!summary.gate_g1_verified);
+                assert!(matches!(
+                    summary.firmware_match,
+                    FirmwareMatch::UnsupportedVersion {
+                        ref detected_internal_version,
+                        ..
+                    } if detected_internal_version.as_deref() == Some("2.01.00")
+                ));
+            }
+            other => panic!("expected FujifilmXhalf detail, got {other:?}"),
+        }
+    }
+    let zipped = write_store_zip(&[("FPUPDATE.DAT", &xhalf_unpinned)]).expect("zip");
+    let zrep = inspect_firmware_bytes(None, Some("xhalf.zip"), &zipped).expect("inspect zip");
+    assert_eq!(zrep.target_id, Some(CameraTargetId::FujifilmXhalf));
+
+    for other_fuji in [
+        "fujifilm-x100vi",
+        "fujifilm-xt30iii",
+        "fujifilm-xf23f2",
+        "fujifilm-xc15-45",
+    ] {
+        assert_eq!(
+            inspect_firmware_bytes(Some(other_fuji), Some("FPUPDATE.DAT"), &xhalf_unpinned)
+                .unwrap_err()
+                .diagnostic_code(),
+            DiagnosticErrorCode::ETargetMismatch,
+            "expected mismatch for {other_fuji}"
+        );
+    }
+    assert_eq!(
+        gate_target_capability_for_input(
+            None,
+            Some("FPUPDATE.DAT"),
+            &xhalf_unpinned,
+            TargetCapability::SdRamTrialPack,
+        )
+        .unwrap_err()
+        .diagnostic_code(),
+        DiagnosticErrorCode::ETargetUnsupported
+    );
+
+    // Cross-target negative rejection: Ricoh GR, Panasonic UPD/PL, Fujifilm
+    // X-Processor/lens, foreign-project SUNP BURN FILE, and unpinned X half
+    // can NEVER pass X half's Gate G1 verifier or v2.0.0-x.5.1 patcher.
+    let ricoh = build_synthetic_ricoh_container("GR IV", 0x027c, 0x1320e, [1, 21, 0, 0]);
+    let mut pana_upd = vec![0u8; 1024];
+    pana_upd[..4].copy_from_slice(b"UPD\0");
+    pana_upd[4..14].copy_from_slice(b"panasonic\0");
+    let mut pana_lin = vec![0u8; 1024];
+    pana_lin[..2].copy_from_slice(b"PL");
+    let mut fuji_x_type8 = vec![0xffu8; 1024];
+    fuji_x_type8[..4].copy_from_slice(&(8u32 ^ 0xffff_ffff).to_le_bytes());
+    let mut foreign_brn = vec![0u8; 1024];
+    foreign_brn[..16].copy_from_slice(&BRN_MAGIC);
+    foreign_brn[0x10..0x14].copy_from_slice(&(1024u32).to_le_bytes());
+    let foreign_banner = b"FFSD_BRN:OTHER99 v1.0x00.0x01@HW_OTHER_A0";
+    foreign_brn[0x220..0x220 + foreign_banner.len()].copy_from_slice(foreign_banner);
+
+    for (label, fname, blob) in [
+        ("ricoh", "FPUPDATE.DAT", ricoh.as_slice()),
+        ("panasonic-upd", "GM1__V11.bin", pana_upd.as_slice()),
+        ("panasonic-lin", "FS12032.lin", pana_lin.as_slice()),
+        ("fuji-x-type8", "FPUPDATE.DAT", fuji_x_type8.as_slice()),
+        ("fuji-xf-lens", "XFUP0009.DAT", fuji_x_type8.as_slice()),
+        ("foreign-brn", "FPUPDATE.DAT", foreign_brn.as_slice()),
+    ] {
+        assert_eq!(
+            inspect_firmware_bytes(Some("fujifilm-xhalf"), Some(fname), blob)
+                .unwrap_err()
+                .diagnostic_code(),
+            DiagnosticErrorCode::ETargetMismatch,
+            "inspect should reject {label}"
+        );
+        assert!(
+            matches!(
+                identify_firmware_bytes(blob),
+                FirmwareMatch::NotXHalfFirmware { .. }
+            ),
+            "identify should reject {label}"
+        );
+        assert!(
+            verify_stock_fpupdate(Cursor::new(blob)).is_err(),
+            "Gate G1 must reject {label}"
+        );
+        assert!(
+            build_patched_brn_streaming(Cursor::new(blob), sink(), &PatchProfile::v1()).is_err(),
+            "v1 patcher must reject {label}"
+        );
+    }
+    assert!(verify_stock_fpupdate(Cursor::new(&xhalf_unpinned)).is_err());
+    assert!(
+        build_patched_brn_streaming(Cursor::new(&xhalf_unpinned), sink(), &PatchProfile::v1())
+            .is_err()
+    );
 }

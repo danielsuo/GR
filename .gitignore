@@ -3,12 +3,15 @@
 **/target/
 /web/dist/
 /web/pkg/
+/web/x.5/pkg/
 *.wasm
 *.rs.bk
 
 # Strictly forbid proprietary firmware images, archives, dumps, and camera blobs
 *.bin
 *.BIN
+*.brn
+*.BRN
 *.zip
 *.ZIP
 *.fw

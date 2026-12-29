@@ -686,7 +686,7 @@ mod tests {
         assert!(!raw.contains("ricoh_model"));
         let targets: serde_json::Value = serde_json::from_str(&raw).expect("parse");
         let arr = targets.as_array().expect("array");
-        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.len(), 11);
         let slugs: Vec<&str> = arr.iter().map(|t| t["slug"].as_str().unwrap()).collect();
         for expected in [
             "ricoh-gr3",
@@ -699,6 +699,7 @@ mod tests {
             "fujifilm-xt30iii",
             "fujifilm-xf23f2",
             "fujifilm-xc15-45",
+            "fujifilm-xhalf",
         ] {
             assert!(slugs.contains(&expected), "missing {expected}");
         }

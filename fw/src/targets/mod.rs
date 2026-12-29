@@ -22,16 +22,25 @@
 //!   accounting; zero keys embedded, zero unpacking) and `type=4/5` raw
 //!   plaintext XF/XC lens `.DAT` containers, plus structural/SHA-256/entropy
 //!   fallback for unrecognized-header payloads (trial staging fails closed).
+//! - [`fujifilm_xhalf`] — Fujifilm X half (`fujifilm-xhalf`, `X-HF1` /
+//!   `KC36D10`, `x.5`): distinct Sunplus/iCatch `SPCA6500` `SUNP BURN FILE`
+//!   (`.DAT`/`.brn`) target. Read-only inspection in the shared dispatcher
+//!   (`SupportTier::IsolatedGatedPatcher`, `flash_write_allowed = false`);
+//!   mandatory-backup `G1`–`G8`-gated `v2.0.0-x.5.1` `DRAM CODE`-only patcher,
+//!   SD stager/recovery, and offline `raw2dng` DNG 1.4 converter isolated to
+//!   [`fujifilm_xhalf`], `cli/x5`, and `wasm/x5` (`web/x.5/`).
 
 #[cfg(feature = "std")]
 pub mod fujifilm_x;
+#[cfg(feature = "std")]
+pub mod fujifilm_xhalf;
 #[cfg(feature = "std")]
 pub mod panasonic_lumix;
 pub mod ricoh_gr;
 
 #[cfg(feature = "std")]
 mod dispatch {
-    use super::{fujifilm_x, panasonic_lumix, ricoh_gr};
+    use super::{fujifilm_x, fujifilm_xhalf, panasonic_lumix, ricoh_gr};
     use crate::catalog::{
         resolve_camera_target, CameraTargetDescriptor, CameraTargetId, CapabilitySet,
         FlashSafetyPolicy, SupportTier, TargetCapability, TargetKind, VendorId,
@@ -213,6 +222,7 @@ mod dispatch {
         },
         PanasonicLumix(panasonic_lumix::PanasonicPackageSummary),
         FujifilmX(fujifilm_x::FujifilmPackageSummary),
+        FujifilmXhalf(Box<fujifilm_xhalf::FujifilmXhalfPackageSummary>),
     }
 
     /// Unified read-only firmware inspection report across all registered camera
@@ -396,7 +406,8 @@ mod dispatch {
             return Ok(None);
         }
         if !ricoh_gr::looks_like_ricoh_payload(clean_name, bytes) {
-            if let Some(id) = fujifilm_x::infer_fujifilm_gate_target_from_bytes(bytes)
+            if let Some(id) = fujifilm_xhalf::infer_xhalf_gate_target_from_bytes(bytes)
+                .or_else(|| fujifilm_x::infer_fujifilm_gate_target_from_bytes(bytes))
                 .or_else(|| clean_name.and_then(infer_non_ricoh_gate_target))
                 .or_else(|| panasonic_lumix::infer_panasonic_gate_target_from_bytes(bytes))
             {
@@ -507,7 +518,7 @@ mod dispatch {
             };
             return match vendor {
                 VendorId::Panasonic => panasonic_lumix::inspect_firmware(None, payload),
-                VendorId::Fujifilm => fujifilm_x::inspect_firmware(None, payload),
+                VendorId::Fujifilm => dispatch_fujifilm_inspection(None, payload),
                 VendorId::Ricoh => ricoh_gr::inspect_for_catalog(None, clean_name, bytes),
             };
         }
@@ -517,7 +528,7 @@ mod dispatch {
         }
 
         let vendor = detect_non_ricoh_vendor(clean_name, bytes)?;
-        let max_len = max_container_len_for_vendor(vendor);
+        let max_len = max_container_len_for_input(vendor, None, bytes);
         if bytes.len() > max_len {
             return Err(InstallerError::SizeMismatch {
                 component: "firmware container",
@@ -533,19 +544,53 @@ mod dispatch {
         };
         match vendor {
             VendorId::Panasonic => panasonic_lumix::inspect_firmware(None, payload),
-            VendorId::Fujifilm => fujifilm_x::inspect_firmware(None, payload),
+            VendorId::Fujifilm => dispatch_fujifilm_inspection(None, payload),
             VendorId::Ricoh => ricoh_gr::inspect_for_catalog(None, clean_name, bytes),
         }
     }
 
     const _: () = assert!(fujifilm_x::MAX_FUJIFILM_DAT_LEN <= ricoh_gr::MAX_UNPACKED_LEN);
+    const _: () = assert!(fujifilm_xhalf::MAX_XHALF_DAT_LEN <= ricoh_gr::MAX_UNPACKED_LEN);
     const _: () = assert!(ricoh_gr::MAX_RICOH_UNPACKED_LEN <= ricoh_gr::MAX_UNPACKED_LEN);
 
-    const fn max_container_len_for_vendor(vendor: VendorId) -> usize {
+    fn max_container_len_for_input(
+        vendor: VendorId,
+        explicit_target: Option<&CameraTargetDescriptor>,
+        bytes: &[u8],
+    ) -> usize {
         match vendor {
-            VendorId::Fujifilm => fujifilm_x::MAX_FUJIFILM_DAT_LEN,
+            VendorId::Fujifilm => match explicit_target.map(|t| t.id) {
+                Some(CameraTargetId::FujifilmXhalf) => fujifilm_xhalf::MAX_XHALF_DAT_LEN,
+                Some(_) => fujifilm_x::MAX_FUJIFILM_DAT_LEN,
+                None if fujifilm_xhalf::has_xhalf_brn_magic(bytes) => {
+                    fujifilm_xhalf::MAX_XHALF_DAT_LEN
+                }
+                None => fujifilm_x::MAX_FUJIFILM_DAT_LEN,
+            },
             VendorId::Panasonic | VendorId::Ricoh => ricoh_gr::MAX_PACKED_LEN,
         }
+    }
+
+    fn dispatch_fujifilm_inspection(
+        explicit_target: Option<&'static CameraTargetDescriptor>,
+        payload: InspectionPayload<'_>,
+    ) -> Result<MultiCameraInspection, InstallerError> {
+        let is_xhalf_magic = fujifilm_xhalf::has_xhalf_brn_magic(payload.bytes);
+        if matches!(
+            explicit_target.map(|t| t.id),
+            Some(CameraTargetId::FujifilmXhalf)
+        ) || is_xhalf_magic
+        {
+            return fujifilm_xhalf::inspect_firmware(explicit_target, payload);
+        }
+        if payload.bytes.len() > fujifilm_x::MAX_FUJIFILM_DAT_LEN {
+            return Err(InstallerError::SizeMismatch {
+                component: "firmware container",
+                expected: fujifilm_x::MAX_FUJIFILM_DAT_LEN,
+                actual: payload.bytes.len(),
+            });
+        }
+        fujifilm_x::inspect_firmware(explicit_target, payload)
     }
 
     fn inspect_non_ricoh_with_target(
@@ -553,7 +598,7 @@ mod dispatch {
         clean_name: Option<&str>,
         bytes: &[u8],
     ) -> Result<MultiCameraInspection, InstallerError> {
-        let max_len = max_container_len_for_vendor(target.vendor);
+        let max_len = max_container_len_for_input(target.vendor, Some(target), bytes);
         if bytes.len() > max_len {
             return Err(InstallerError::SizeMismatch {
                 component: "firmware container",
@@ -594,7 +639,7 @@ mod dispatch {
             };
             return match target.vendor {
                 VendorId::Panasonic => panasonic_lumix::inspect_firmware(Some(target), payload),
-                VendorId::Fujifilm => fujifilm_x::inspect_firmware(Some(target), payload),
+                VendorId::Fujifilm => dispatch_fujifilm_inspection(Some(target), payload),
                 VendorId::Ricoh => ricoh_gr::inspect_for_catalog(Some(target), clean_name, bytes),
             };
         }
@@ -608,7 +653,7 @@ mod dispatch {
         };
         match target.vendor {
             VendorId::Panasonic => panasonic_lumix::inspect_firmware(Some(target), payload),
-            VendorId::Fujifilm => fujifilm_x::inspect_firmware(Some(target), payload),
+            VendorId::Fujifilm => dispatch_fujifilm_inspection(Some(target), payload),
             VendorId::Ricoh => ricoh_gr::inspect_for_catalog(Some(target), clean_name, bytes),
         }
     }
@@ -649,7 +694,9 @@ mod dispatch {
             if panasonic_lumix::detect_package_kind_from_bytes(bytes).is_some() {
                 return Ok(VendorId::Panasonic);
             }
-            if fujifilm_x::detect_package_kind_from_bytes(bytes).is_some() {
+            if fujifilm_xhalf::has_xhalf_brn_magic(bytes)
+                || fujifilm_x::detect_package_kind_from_bytes(bytes).is_some()
+            {
                 return Ok(VendorId::Fujifilm);
             }
             return Err(InstallerError::UnknownTarget(
@@ -710,7 +757,7 @@ mod dispatch {
             [] => Ok(None),
             [single] => {
                 let max_len = if single.name.to_ascii_lowercase().ends_with(".dat") {
-                    fujifilm_x::MAX_FUJIFILM_DAT_LEN
+                    fujifilm_xhalf::MAX_XHALF_DAT_LEN
                 } else {
                     ricoh_gr::MAX_PACKED_LEN
                 };

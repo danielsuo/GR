@@ -13,7 +13,7 @@ from pathlib import Path
 # .lin, Fujifilm .dat, generic .fw/.img/.rom/.upd/.elf), archives, images, and
 # unpinned binary/weight artifacts (matched case-insensitively).
 FORBIDDEN_EXT = {
-    ".bin", ".lin", ".dat", ".upd", ".img", ".fw", ".elf", ".rom", ".so", ".o", ".a", ".wasm",
+    ".bin", ".brn", ".lin", ".dat", ".upd", ".img", ".fw", ".elf", ".rom", ".so", ".o", ".a", ".wasm",
     ".cpio", ".sqsh", ".squashfs", ".gz", ".xz", ".lz4", ".bz2", ".zst",
     ".dng", ".raw", ".rw2", ".raf", ".zip", ".tar", ".7z",
     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico",
@@ -35,6 +35,10 @@ FORBIDDEN_FW_NAME_RES = [
         "fujifilm updater",
         re.compile(r"^(?:fpupdate|(?:xf|gf|xc|fwup)[a-z0-9_.-]*)\.dat$"),
     ),
+    (
+        "fujifilm x half brn recovery image",
+        re.compile(r"^firmware\.brn$"),
+    ),
 ]
 REQUIRED_DOCS = (
     "README.md",
@@ -55,6 +59,18 @@ MAX_SELF_TRAINED_Q7_BYTES = 131072
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 HEX_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){16,}")
+# Exact SHA-256 & byte-length pins for the 4 original clean-room hand-written
+# ARM32 code caves and DNG 1.4.0.0 TIFF/IFD template in Fujifilm X half
+# `v2.0.0-x.5.1` (zero proprietary firmware bytes; every cave patches an
+# all-zero DRAM CODE span). Any extra hex array or 1-byte drift fails closed.
+PINNED_CLEAN_ROOM_HEX_ARRAYS = {
+    "fw/src/targets/fujifilm_xhalf/patch_v1.rs": (
+        ("CAVE_C1_DNG14_CODE", 712, "5fa425bcea348f43decf2e41d768b54f4c4c0b5dc49e152bea116ba32585a742"),
+        ("CAVE_C2_DNG14_TMPL", 1120, "22b440aaa49bd637d8fa4c0d8e410cbb5bbfff01e1c01983181b74a305a465d1"),
+        ("CAVE_C3_MENU_HUD_RAW", 1192, "aba78dac40adf9957de904da9ac4a94595b3f3635dd458d4e7611c0278d530dc"),
+        ("CAVE_C3B_DNG14_ENRICH", 968, "0f0d9ff0b7777b4ef2cce5effdbfb30579e4cecd9a7b4b4ca80d50d2eb4193af"),
+    ),
+}
 INT_DUMP_RE = re.compile(r"(?:-?\d+\s*,\s*){64,}")
 LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{128,}")
 RUST_ROOTS = ("fw/", "af/", "sim/", "wasm/", "cli/")
@@ -153,7 +169,34 @@ def check_files(root: Path) -> tuple[int, int]:
         if b"\x00" in raw:
             raise SystemExit(f"FAIL: NUL byte (binary blob) in {rel}")
         text = raw.decode("utf-8")
-        if HEX_ARRAY_RE.search(text):
+        if rel in PINNED_CLEAN_ROOM_HEX_ARRAYS:
+            expected_pins = PINNED_CLEAN_ROOM_HEX_ARRAYS[rel]
+            found = list(HEX_ARRAY_RE.finditer(text))
+            if len(found) != len(expected_pins):
+                raise SystemExit(
+                    f"FAIL: expected exactly {len(expected_pins)} pinned hex arrays in {rel}, "
+                    f"found {len(found)}"
+                )
+            for (name, exp_len, exp_sha), match in zip(expected_pins, found):
+                decl_re = re.compile(
+                    rf"pub const {re.escape(name)}: \[u8; {exp_len}\] = \[\s*$"
+                )
+                if not decl_re.search(text[: match.start()]):
+                    raise SystemExit(
+                        f"FAIL: unpinned hex byte-dump array (expected {name}[{exp_len}]) in {rel}"
+                    )
+                if not text[match.end() :].lstrip().startswith("];"):
+                    raise SystemExit(
+                        f"FAIL: trailing bytes after pinned hex array {name} in {rel}"
+                    )
+                arr_bytes = bytes(int(tok, 16) for tok in re.findall(r"0x[0-9a-fA-F]{2}", match.group(0)))
+                arr_sha = hashlib.sha256(arr_bytes).hexdigest()
+                if len(arr_bytes) != exp_len or arr_sha != exp_sha:
+                    raise SystemExit(
+                        f"FAIL: pinned hex array {name} mismatch in {rel} "
+                        f"(len={len(arr_bytes)}/{exp_len}, sha256={arr_sha})"
+                    )
+        elif HEX_ARRAY_RE.search(text):
             raise SystemExit(f"FAIL: hex byte-dump array (>=16 bytes) in {rel}")
         if rel != "Cargo.lock" and LONG_HEX_RE.search(text):
             raise SystemExit(f"FAIL: long hex blob (>=128 chars) in {rel}")
@@ -203,6 +246,8 @@ def check_af_isolation(root: Path) -> None:
             "gr-wasm",
             "gr-af-lab-wasm",
             "gr-cli",
+            "x5-cli",
+            "x5-wasm",
             "gr-af-core",
             "gr-fw-hooks",
             "gr-fw-hil-ricoh-gr4",
@@ -289,10 +334,14 @@ def check_af_isolation(root: Path) -> None:
         "fw/hooks/src/contract.rs",
         "fw/src/targets/panasonic_lumix.rs",
         "fw/src/targets/fujifilm_x.rs",
+        "fw/src/targets/fujifilm_xhalf.rs",
     ):
         iso_path = root / rel_isolated
         if not iso_path.is_file():
             raise SystemExit(f"FAIL: missing expected isolated module: {rel_isolated}")
+        assert_no_fw_leak(iso_path, ricoh_only_sym_re, "vendor-isolated")
+    xhalf_dir = root / "fw/src/targets/fujifilm_xhalf"
+    for iso_path in sorted(xhalf_dir.rglob("*.rs")):
         assert_no_fw_leak(iso_path, ricoh_only_sym_re, "vendor-isolated")
 
 

@@ -217,13 +217,22 @@ pub enum SupportTier {
     /// and read-only file-level SHA-256/entropy/safety inspection only. Zero
     /// container unpacking, zero SD trial-pack staging, and zero flash writes.
     TetherAndSimOnly,
+    /// Read-only pinned container inspection inside the shared zero-flash
+    /// `gr`/`gr-wasm` dispatcher (`flash_write == false`,
+    /// `flash_write_allowed == false`, `allows_trial_staging() == false`), with
+    /// a dedicated, strictly isolated, mandatory-backup reversible patcher and
+    /// installer module gated by its own exact stock SHA-256 and `G1`–`G8`
+    /// safety contract (currently Fujifilm X half `x.5` via
+    /// `targets::fujifilm_xhalf`, `cli/x5`, and `web/x.5/`).
+    IsolatedGatedPatcher,
 }
 
 impl SupportTier {
-    pub const ALL: [Self; 3] = [
+    pub const ALL: [Self; 4] = [
         Self::ContainerVerifyAndRamTrial,
         Self::ContainerInspectReadOnly,
         Self::TetherAndSimOnly,
+        Self::IsolatedGatedPatcher,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -231,6 +240,7 @@ impl SupportTier {
             Self::ContainerVerifyAndRamTrial => "container_verify_and_ram_trial",
             Self::ContainerInspectReadOnly => "container_inspect_read_only",
             Self::TetherAndSimOnly => "tether_and_sim_only",
+            Self::IsolatedGatedPatcher => "isolated_gated_patcher",
         }
     }
 
@@ -333,7 +343,9 @@ impl CapabilitySet {
                     && self.sd_ram_trial_pack
                     && self.in_ram_patch_dry_run
             }
-            SupportTier::ContainerInspectReadOnly | SupportTier::TetherAndSimOnly => {
+            SupportTier::ContainerInspectReadOnly
+            | SupportTier::TetherAndSimOnly
+            | SupportTier::IsolatedGatedPatcher => {
                 !self.container_verify
                     && !self.stock_backup_archive
                     && !self.sd_ram_trial_pack
@@ -571,6 +583,35 @@ pub const FUJIFILM_FLASH_SAFETY_POLICY: FlashSafetyPolicy = FlashSafetyPolicy {
         "Tether, simulation, and read-only host .DAT inspection only; never copy FPUPDATE.DAT, FWUP*.DAT, or XF*/GF*/XC*.DAT to an SD root, and power-cycling always boots 100% unmodified stock firmware.",
 };
 
+/// Non-bypassable safety policy for Fujifilm X half (`X-HF1`, `KC36D10`) in
+/// the shared `gr`/`gr-wasm` dispatcher.
+///
+/// The shared dispatcher remains strictly zero-flash (`flash_write_allowed =
+/// false`). Persistent `v2.0.0-x.5.1` `DRAM CODE`-only patching/staging is
+/// isolated exclusively inside `targets::fujifilm_xhalf` (`cli/x5`, `web/x.5/`)
+/// behind mandatory `I1`–`I6` invariants, `G1`–`G8` gates, verified backup, and
+/// exact stock SHA-256 matching; Stage-1 `ISP`, `DRAMPAR`, Linux, `RES A/B`,
+/// and all 21 `HDR3` calibration files remain immutable.
+pub const FUJIFILM_XHALF_FLASH_SAFETY_POLICY: FlashSafetyPolicy = FlashSafetyPolicy {
+    vendor: VendorId::Fujifilm,
+    flash_write_allowed: false,
+    persistent_nvram_write_allowed: false,
+    power_cycle_restores_stock: true,
+    blocked_device_nodes: COMMON_BLOCKED_FLASH_DEVICES,
+    blocked_flash_tools: COMMON_BLOCKED_FLASH_TOOLS,
+    blocked_updater_globs: &["FPUPDATE.DAT", "firmware.brn", "*.brn"],
+    blocked_service_modes: &[
+        "sd_root_fpupdate_dat_updater",
+        "sd_root_firmware_brn_isp_recovery",
+        "ungated_clbt_service_mode",
+        "direct_stage1_isp_or_hdr3_write",
+    ],
+    fenced_partitions: &["ISP", "DRAMPAR", "LINUX", "RES_A", "RES_B", "HDR3_CAL"],
+    fence_all_partitions: false,
+    power_cycle_invariant:
+        "Shared gr/gr-wasm inspection and x.5 Tier-0 RAM trial write zero bytes to flash (power-cycling restores 100% stock). Persistent v2.0.0-x.5.1 DRAM CODE-only setup runs solely through the isolated x.5 workflow (x5 CLI / web/x.5/) under mandatory G1-G8 gates, verified backup, and R1/R2/R3 stock recovery.",
+};
+
 /// Canonical vendor-prefixed identifier for every target in [`CAMERA_TARGETS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -587,10 +628,11 @@ pub enum CameraTargetId {
     FujifilmXf23f2,
     #[serde(rename = "fujifilm-xc15-45")]
     FujifilmXc1545,
+    FujifilmXhalf,
 }
 
 impl CameraTargetId {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::RicohGr3,
         Self::RicohGr3x,
         Self::RicohGr4,
@@ -601,6 +643,7 @@ impl CameraTargetId {
         Self::FujifilmXt30iii,
         Self::FujifilmXf23f2,
         Self::FujifilmXc1545,
+        Self::FujifilmXhalf,
     ];
 
     pub const fn slug(self) -> &'static str {
@@ -615,6 +658,7 @@ impl CameraTargetId {
             Self::FujifilmXt30iii => "fujifilm-xt30iii",
             Self::FujifilmXf23f2 => "fujifilm-xf23f2",
             Self::FujifilmXc1545 => "fujifilm-xc15-45",
+            Self::FujifilmXhalf => "fujifilm-xhalf",
         }
     }
 
@@ -630,6 +674,7 @@ impl CameraTargetId {
             Self::FujifilmXt30iii => &CAMERA_TARGETS[7],
             Self::FujifilmXf23f2 => &CAMERA_TARGETS[8],
             Self::FujifilmXc1545 => &CAMERA_TARGETS[9],
+            Self::FujifilmXhalf => &CAMERA_TARGETS[10],
         }
     }
 }
@@ -726,9 +771,20 @@ const FUJIFILM_SIM_CAPS: CapabilitySet = CapabilitySet {
     flash_write: false,
 };
 
+const FUJIFILM_XHALF_CAPS: CapabilitySet = CapabilitySet {
+    container_inspect: true,
+    container_verify: false,
+    stock_backup_archive: false,
+    sd_ram_trial_pack: false,
+    in_ram_patch_dry_run: false,
+    stock_tether_hil: false,
+    af_simulation: false,
+    flash_write: false,
+};
+
 /// Unified authoritative registry of all registered camera bodies and lenses
-/// across Ricoh GR, Panasonic Lumix, and Fujifilm X.
-pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
+/// across Ricoh GR, Panasonic Lumix, Fujifilm X, and Fujifilm X half.
+pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
     CameraTargetDescriptor {
         id: CameraTargetId::RicohGr3,
         slug: "ricoh-gr3",
@@ -945,6 +1001,38 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 10] = [
         ricoh_model: None,
         safety_policy: FUJIFILM_FLASH_SAFETY_POLICY,
     },
+    CameraTargetDescriptor {
+        id: CameraTargetId::FujifilmXhalf,
+        slug: "fujifilm-xhalf",
+        aliases: &[
+            "xhalf",
+            "x-half",
+            "x_half",
+            "x-hf1",
+            "xhf1",
+            "x_hf1",
+            "x.5",
+            "x5",
+            "fuji-xhalf",
+            "fuji_xhalf",
+            "fujifilm_xhalf",
+            "kc36d10",
+        ],
+        vendor: VendorId::Fujifilm,
+        display_name: "Fujifilm X half (X-HF1)",
+        kind: TargetKind::FixedLensBody,
+        mount: "Fixed",
+        hardware_summary: "17.7 MP 1-inch vertical 3:4 Bayer IMX283 (4864x3648), FUJINON 10.8 mm f/2.8, iCatchtek SPCA6500 (CA6500A) dual-core Cortex-A7 ThreadX + Linux (KC36D10; pinned Ver. 2.00 / 2.00.06, isolated x.5 v2.0.0-x.5.1)",
+        cpu_arch: CpuArch::Armv7aCortexA7,
+        os_kind: OsKind::HybridRtosLinux,
+        support_tier: SupportTier::IsolatedGatedPatcher,
+        capabilities: FUJIFILM_XHALF_CAPS,
+        firmware_extensions: &[".dat", ".zip"],
+        pinned_firmware_version: Some("2.00"),
+        af_profile_id: None,
+        ricoh_model: None,
+        safety_policy: FUJIFILM_XHALF_FLASH_SAFETY_POLICY,
+    },
 ];
 
 /// Resolves a canonical target slug (`ricoh-gr4`, `panasonic-gm1`,
@@ -971,7 +1059,9 @@ pub const fn target_for_ricoh_model(model: CameraModel) -> &'static CameraTarget
 pub fn classify_updater_filename(filename_or_path: &str) -> Option<VendorId> {
     if RICOH_FLASH_SAFETY_POLICY.matches_updater_filename(filename_or_path) {
         Some(VendorId::Ricoh)
-    } else if FUJIFILM_FLASH_SAFETY_POLICY.matches_updater_filename(filename_or_path) {
+    } else if FUJIFILM_FLASH_SAFETY_POLICY.matches_updater_filename(filename_or_path)
+        || FUJIFILM_XHALF_FLASH_SAFETY_POLICY.matches_updater_filename(filename_or_path)
+    {
         Some(VendorId::Fujifilm)
     } else if PANASONIC_FLASH_SAFETY_POLICY.matches_updater_filename(filename_or_path) {
         Some(VendorId::Panasonic)
