@@ -8,7 +8,7 @@ No proprietary camera firmware bytes are ever committed, uploaded, or redistribu
 
 | Camera | Slug | Latest Revision | Date | Pinned Stock Base | Stock SHA-256 | Patched SHA-256 | Details |
 |---|---|---|---|---|---|---|---|
-| Ricoh GR IV (incl. HDF) | `ricoh-gr-iv` | `v1.21-gr4.1` | 2026-12-29 | `v1.21` (`1.21.10.12`, `fwdc248b.bin`) | `bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99` | `deae208c64cf25d3b436cc4dcb6ff893359c64422b83667f9eac47c4dc77b649` | [`changelogs/ricoh-gr-iv.md`](changelogs/ricoh-gr-iv.md) |
+| Ricoh GR IV (incl. HDF) | `ricoh-gr-iv` | `v1.21-gr4.1` | 2026-12-29 | `v1.21` (`1.21.10.12`, `fwdc248b.bin`) | `bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99` | `913661a61322b0b0a45859ca964f5f9ebeb53b0074630b121148cfce94c77d5f` | [`changelogs/ricoh-gr-iv.md`](changelogs/ricoh-gr-iv.md) |
 | Fujifilm X half (`X-HF1`) | `fujifilm-x-half` | `v2.0.0-x.5.1` | 2026-12-29 | `Ver. 2.00` (`2.00.06`, `FPUPDATE.DAT`) | `3c1c662957003e5bab4f2a8fcb184180d72a92dbdec4fbeea030dac0df755d68` | `73b88bb20d50d9d0a4202bdd035b5b1a5ec6952860e88ecf7a86905151c4e16a` | [`changelogs/fujifilm-x-half.md`](changelogs/fujifilm-x-half.md) |
 
 ## 2026-12-29

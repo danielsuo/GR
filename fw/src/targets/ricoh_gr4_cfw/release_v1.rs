@@ -146,12 +146,12 @@ pub const PINNED_AF_CAMD_SHA256: &str =
     "eac269b28216536f6978116140a3d83d4334ae257cd457cee0a597c7d47da3cb";
 
 /// Pinned deterministic `v1.21-gr4.1` patched `fwdc248b.bin` size and digests.
-pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_270_288;
+pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_274_024;
 pub const PINNED_RELEASE_V1_PATCHED_SHA256: &str =
-    "deae208c64cf25d3b436cc4dcb6ff893359c64422b83667f9eac47c4dc77b649";
+    "913661a61322b0b0a45859ca964f5f9ebeb53b0074630b121148cfce94c77d5f";
 pub const PINNED_RELEASE_V1_UNPACKED_LEN: usize = 70_791_396;
 pub const PINNED_RELEASE_V1_UNPACKED_SHA256: &str =
-    "7f4d776ec42f866269eb052f69311b7190c71cc0499b2ced96a1702624d60407";
+    "a833001b7162595b3285042c108b9f92d852963c006d4a61a43b3c4c37805be9";
 
 /// Expected total disjoint 4-byte `A7RTOS` hook hunks in `v1.21-gr4.1`
 /// (`1` boot_gate + `23` AF + `22` UI + `13` BATT + `4` WIFI = `63`).

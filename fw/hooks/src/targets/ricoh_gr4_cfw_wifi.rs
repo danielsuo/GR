@@ -663,13 +663,16 @@ option lease  3600
 /// Uses strictly applets verified present in stock GR IV `v1.21` `INITFS`
 /// (BusyBox `v1.35.0` `ash` + `devmem2`, `pidof`, `start-stop-daemon`,
 /// `hostapd_cli`, `ip`, `ifconfig`, `lsmod`, `awk`, `sed`, `grep`, `usleep`,
-/// `mkdir`, `rm`, `mv`, `cat`, `chmod`, `touch`, `kill`).
+/// `mkdir`, `rmdir`, `rm`, `mv`, `ln`, `readlink`, `cat`, `chmod`, `touch`,
+/// `kill`).
 pub const GR4_WIFI_LIB_SH: &str = r##"#!/bin/sh
 # gr4-cfw-wifi: Pillar-4 Wi-Fi/BLE/GR World runtime helper (v1.21-gr4.1)
 # Invoked only from G4LX-gated hooks. Uses only stock v1.21 INITFS applets.
 
 GR4_WLAN_LOCK_DIR=/tmp/gr4_wlan.lock
+GR4_WLAN_GATE_LINK=/tmp/gr4_wlan.lock.gate
 GR4_WLAN_LOCK_OWNED=0
+GR4_WLAN_GATE_OWNED=0
 GR4_WLAN_LX_OWNED=0
 DEADLINE_CS=0
 
@@ -744,14 +747,81 @@ gr4_cap_cs() {
     fi
 }
 
+gr4_wlan_gate_release() {
+    if [ "${GR4_WLAN_GATE_OWNED:-0}" = "1" ]; then
+        if [ "$(readlink "$GR4_WLAN_GATE_LINK" 2>/dev/null || true)" = "$$" ]; then
+            rm -f "$GR4_WLAN_GATE_LINK" 2>/dev/null || true
+        fi
+        GR4_WLAN_GATE_OWNED=0
+    fi
+}
+
+# Short-lived atomic metadata gate serializing lockdir acquire, stale-owner
+# inspect/reclaim, and unlock so a reclaimer can never remove a live
+# successor's lockdir after a prior holder exits and is reaped. Uses
+# symlink(2) via `ln -sn` so creation and owner PID publication are atomic.
+gr4_wlan_gate_acquire() {
+    _gt=0
+    _gdead=""
+    _gdead_n=0
+    while :; do
+        if ln -sn "$$" "$GR4_WLAN_GATE_LINK" 2>/dev/null; then
+            GR4_WLAN_GATE_OWNED=1
+            return 0
+        fi
+        _go=$(readlink "$GR4_WLAN_GATE_LINK" 2>/dev/null || true)
+        case "$_go" in
+            ''|*[!0-9]*)
+                _gdead=""
+                _gdead_n=0
+                ;;
+            *)
+                if ! kill -0 "$_go" 2>/dev/null; then
+                    if [ "$_go" = "$_gdead" ]; then
+                        _gdead_n=$((_gdead_n + 1))
+                        if [ "$_gdead_n" -ge 3 ]; then
+                            if mkdir "${GR4_WLAN_GATE_LINK}.reap" 2>/dev/null; then
+                                if [ "$(readlink "$GR4_WLAN_GATE_LINK" 2>/dev/null || true)" = "$_go" ]; then
+                                    rm -f "$GR4_WLAN_GATE_LINK" 2>/dev/null || true
+                                fi
+                                rmdir "${GR4_WLAN_GATE_LINK}.reap" 2>/dev/null || true
+                                _gdead=""
+                                _gdead_n=0
+                                continue
+                            elif [ "$_gdead_n" -ge 20 ]; then
+                                rmdir "${GR4_WLAN_GATE_LINK}.reap" 2>/dev/null || true
+                            fi
+                        fi
+                    else
+                        _gdead="$_go"
+                        _gdead_n=1
+                    fi
+                else
+                    _gdead=""
+                    _gdead_n=0
+                fi
+                ;;
+        esac
+        if [ "$_gt" -ge 200 ]; then
+            return 1
+        fi
+        usleep 10000
+        _gt=$((_gt + 1))
+    done
+}
+
 gr4_wlan_unlock() {
     if [ "${GR4_WLAN_LOCK_OWNED:-0}" = "1" ]; then
-        _uowner=$(cat "$GR4_WLAN_LOCK_DIR/pid" 2>/dev/null || true)
-        if [ "$_uowner" = "$$" ]; then
-            rm -rf "$GR4_WLAN_LOCK_DIR" 2>/dev/null || true
+        if [ "${GR4_WLAN_GATE_OWNED:-0}" = "1" ] || gr4_wlan_gate_acquire; then
+            _uowner=$(cat "$GR4_WLAN_LOCK_DIR/pid" 2>/dev/null || true)
+            if [ "$_uowner" = "$$" ]; then
+                rm -rf "$GR4_WLAN_LOCK_DIR" 2>/dev/null || true
+            fi
+            gr4_wlan_gate_release
         fi
         GR4_WLAN_LOCK_OWNED=0
     fi
+    gr4_wlan_gate_release
 }
 
 # Only start_wlan and stop_wlan ever set GR4_WLAN_LX_OWNED=1 and write 0x50ac1050.
@@ -770,6 +840,9 @@ gr4_wlan_lock() {
         GR4_WLAN_LOCK_OWNED=0
         return 0
     fi
+    trap 'gr4_wlan_unlock' EXIT
+    trap 'gr4_wlan_unlock; exit 130' INT
+    trap 'gr4_wlan_unlock; exit 143' TERM
     _tmo="${1:-600}"
     case "$_tmo" in
         ''|*[!0-9]*) _tmo=600 ;;
@@ -779,38 +852,51 @@ gr4_wlan_lock() {
     _empty=0
     _reclaims=0
     while :; do
-        if mkdir "$GR4_WLAN_LOCK_DIR" 2>/dev/null; then
-            printf '%s\n' "$$" > "$GR4_WLAN_LOCK_DIR/pid"
-            GR4_WLAN_LOCK_OWNED=1
-            return 0
-        fi
-        _owner=$(cat "$GR4_WLAN_LOCK_DIR/pid" 2>/dev/null || true)
-        case "$_owner" in
-            '')
-                if [ "$_empty" -ge 10 ]; then
-                    rm -rf "$GR4_WLAN_LOCK_DIR" 2>/dev/null || true
+        if gr4_wlan_gate_acquire; then
+            if mkdir "$GR4_WLAN_LOCK_DIR" 2>/dev/null; then
+                printf '%s\n' "$$" > "$GR4_WLAN_LOCK_DIR/pid"
+                GR4_WLAN_LOCK_OWNED=1
+                gr4_wlan_gate_release
+                return 0
+            fi
+            _owner=$(cat "$GR4_WLAN_LOCK_DIR/pid" 2>/dev/null || true)
+            _reclaim=0
+            case "$_owner" in
+                '')
+                    if [ "$_empty" -ge 10 ]; then
+                        _reclaim=1
+                        _empty=0
+                    else
+                        _empty=$((_empty + 1))
+                    fi
+                    ;;
+                *[!0-9]*)
                     _empty=0
-                    _reclaims=$((_reclaims + 1))
-                    if [ "$_reclaims" -le 8 ]; then
-                        continue
+                    ;;
+                *)
+                    _empty=0
+                    if ! kill -0 "$_owner" 2>/dev/null; then
+                        _reclaim=1
                     fi
+                    ;;
+            esac
+            if [ "$_reclaim" = "1" ]; then
+                rm -rf "$GR4_WLAN_LOCK_DIR" 2>/dev/null || true
+                if mkdir "$GR4_WLAN_LOCK_DIR" 2>/dev/null; then
+                    printf '%s\n' "$$" > "$GR4_WLAN_LOCK_DIR/pid"
+                    GR4_WLAN_LOCK_OWNED=1
+                    gr4_wlan_gate_release
+                    return 0
                 fi
-                _empty=$((_empty + 1))
-                ;;
-            *[!0-9]*)
-                _empty=0
-                ;;
-            *)
-                _empty=0
-                if ! kill -0 "$_owner" 2>/dev/null; then
-                    rm -rf "$GR4_WLAN_LOCK_DIR" 2>/dev/null || true
-                    _reclaims=$((_reclaims + 1))
-                    if [ "$_reclaims" -le 8 ]; then
-                        continue
-                    fi
+                _reclaims=$((_reclaims + 1))
+                gr4_wlan_gate_release
+                if [ "$_reclaims" -le 8 ]; then
+                    continue
                 fi
-                ;;
-        esac
+            else
+                gr4_wlan_gate_release
+            fi
+        fi
         if [ "$_tries" -ge "$_max_tries" ] || gr4_deadline_expired; then
             return 1
         fi

@@ -1778,6 +1778,12 @@ fn setup_sandbox(sb: &Path, load_iw612: Option<&str>) {
          sig=\"$1\"; shift\n\
          if [ \"$sig\" = \"-0\" ]; then\n\
            p=\"$1\"\n\
+           if [ -n \"${KILL_PROBE_DELAY_S:-}\" ]; then\n\
+             if [ -z \"${KILL_PROBE_DELAY_PID:-}\" ] || [ \"$p\" = \"$KILL_PROBE_DELAY_PID\" ]; then\n\
+               if [ -n \"${KILL_PROBE_MARKER:-}\" ]; then : > \"$KILL_PROBE_MARKER\"; fi\n\
+               sleep \"$KILL_PROBE_DELAY_S\"\n\
+             fi\n\
+           fi\n\
            if [ -f \"$SB/pids/$p\" ]; then exit 0; fi\n\
            if [ -n \"${REAL_KILL_LOCK:-}\" ]; then\n\
              case \"$p\" in\n\
@@ -1802,7 +1808,13 @@ fn setup_sandbox(sb: &Path, load_iw612: Option<&str>) {
     );
     write_exec(
         &bin.join("ifconfig"),
-        "#!/bin/sh\necho \"ifconfig $*\" >> \"$MOCK_LOG\"\n",
+        "#!/bin/sh\n\
+         echo \"ifconfig $*\" >> \"$MOCK_LOG\"\n\
+         if [ -n \"${CS_CHECK:-}\" ]; then\n\
+           if ! mkdir \"$SB/cs_active\" 2>/dev/null; then echo OVERLAP >> \"$SB/cs_overlap\"; fi\n\
+           sleep \"${CS_IFCONFIG_SLEEP_S:-0.01}\"\n\
+           rmdir \"$SB/cs_active\" 2>/dev/null || true\n\
+         fi\n",
     );
     write_exec(
         &bin.join("mock_start_stop_daemon"),
@@ -1810,7 +1822,7 @@ fn setup_sandbox(sb: &Path, load_iw612: Option<&str>) {
          echo \"ssd $*\" >> \"$MOCK_LOG\"\n\
          if [ -n \"${CS_CHECK:-}\" ]; then\n\
            if ! mkdir \"$SB/cs_active\" 2>/dev/null; then echo OVERLAP >> \"$SB/cs_overlap\"; fi\n\
-           sleep 0.04\n\
+           sleep \"${CS_SLEEP_S:-0.04}\"\n\
            rmdir \"$SB/cs_active\" 2>/dev/null || true\n\
          fi\n\
          case \"$*\" in\n\
@@ -2905,6 +2917,11 @@ done
                     sh.name
                 );
                 assert!(!sb.join("tmp/gr4_wlan.lock").exists());
+                assert!(sb
+                    .join("tmp/gr4_wlan.lock.gate")
+                    .symlink_metadata()
+                    .is_err());
+                assert!(!sb.join("tmp/gr4_wlan.lock.gate.reap").exists());
             }
         }
     }
@@ -3666,4 +3683,187 @@ fn uc_wf_05_real_v121_initfs_transforms_dash_ash_and_overlays() {
     }
 
     verify_bundle_in_shells(&bundle, false);
+}
+
+#[test]
+fn synthetic_wlan_lock_stale_reclaim_toctou_and_gate_recovery() {
+    let rounds: usize = std::env::var("GR4_LOCK_STRESS_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let shells = available_shells();
+    for sh in shells {
+        // 1. Deterministic stale-PID reclaim TOCTOU: pause caller #1 inside `kill -0 444`,
+        //    then launch caller #2 with no delay. Without the atomic metadata gate, #2
+        //    reclaims and enters the critical section, and #1 then wipes #2's live lockdir.
+        {
+            let td = tempfile::tempdir().expect("td");
+            let sb = td.path();
+            setup_sandbox(sb, None);
+            let lib = sb.join("usr/bin/gr4_wifi_lib.sh");
+            fs::write(sb.join("tmp/gr4_wifi_tier"), "2\n").unwrap();
+            fs::write(sb.join("tmp/hostapd.conf"), "interface=uap0\n").unwrap();
+            fs::create_dir_all(sb.join("tmp/gr4_wlan.lock")).unwrap();
+            fs::write(sb.join("tmp/gr4_wlan.lock/pid"), "444\n").unwrap();
+            let marker = sb.join("kill_444_entered");
+
+            let mut k1 = Command::new(sh.prog)
+                .args(sh.args)
+                .args([lib.to_str().unwrap(), "start_wlan", "ap"])
+                .env("SB", sb)
+                .env("MOCK_LOG", sb.join("trace.log"))
+                .env("CS_CHECK", "1")
+                .env("CS_SLEEP_S", "0.08")
+                .env("REAL_KILL_LOCK", "1")
+                .env("REAL_USLEEP_S", "0.005")
+                .env("KILL_PROBE_DELAY_PID", "444")
+                .env("KILL_PROBE_DELAY_S", "0.10")
+                .env("KILL_PROBE_MARKER", &marker)
+                .spawn()
+                .expect("spawn k1");
+
+            for _ in 0..400 {
+                if marker.exists() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert!(marker.exists(), "{}: k1 never entered kill -0 444", sh.name);
+
+            let mut k2 = Command::new(sh.prog)
+                .args(sh.args)
+                .args([lib.to_str().unwrap(), "start_wlan", "ap"])
+                .env("SB", sb)
+                .env("MOCK_LOG", sb.join("trace.log"))
+                .env("CS_CHECK", "1")
+                .env("CS_SLEEP_S", "0.18")
+                .env("REAL_KILL_LOCK", "1")
+                .env("REAL_USLEEP_S", "0.005")
+                .spawn()
+                .expect("spawn k2");
+
+            assert!(k1.wait().expect("wait k1").success());
+            assert!(k2.wait().expect("wait k2").success());
+            assert!(
+                !sb.join("cs_overlap").exists(),
+                "{}: stale-PID reclaim TOCTOU overlap detected!",
+                sh.name
+            );
+            assert!(!sb.join("tmp/gr4_wlan.lock").exists());
+            assert!(sb
+                .join("tmp/gr4_wlan.lock.gate")
+                .symlink_metadata()
+                .is_err());
+            assert!(!sb.join("tmp/gr4_wlan.lock.gate.reap").exists());
+        }
+
+        // 2. Concurrent stale-gate + stale-lock recovery (simulated SIGKILL of a gate
+        //    holder leaving dangling `gr4_wlan.lock.gate -> 444` and `pid = 444`).
+        {
+            let td = tempfile::tempdir().expect("td");
+            let sb = td.path();
+            setup_sandbox(sb, None);
+            let lib = sb.join("usr/bin/gr4_wifi_lib.sh");
+            fs::write(sb.join("tmp/gr4_wifi_tier"), "2\n").unwrap();
+            fs::write(sb.join("tmp/hostapd.conf"), "interface=uap0\n").unwrap();
+            fs::create_dir_all(sb.join("tmp/gr4_wlan.lock")).unwrap();
+            fs::write(sb.join("tmp/gr4_wlan.lock/pid"), "444\n").unwrap();
+            std::os::unix::fs::symlink("444", sb.join("tmp/gr4_wlan.lock.gate")).unwrap();
+
+            let mut kids: Vec<_> = (0..3)
+                .map(|_| {
+                    Command::new(sh.prog)
+                        .args(sh.args)
+                        .args([lib.to_str().unwrap(), "start_wlan", "ap"])
+                        .env("SB", sb)
+                        .env("MOCK_LOG", sb.join("trace.log"))
+                        .env("CS_CHECK", "1")
+                        .env("CS_SLEEP_S", "0.03")
+                        .env("REAL_KILL_LOCK", "1")
+                        .env("REAL_USLEEP_S", "0.005")
+                        .spawn()
+                        .expect("spawn stale-gate caller")
+                })
+                .collect();
+            for k in &mut kids {
+                assert!(k.wait().expect("wait").success());
+            }
+            assert!(
+                !sb.join("cs_overlap").exists(),
+                "{}: stale-gate recovery overlap detected!",
+                sh.name
+            );
+            assert!(!sb.join("tmp/gr4_wlan.lock").exists());
+            assert!(sb
+                .join("tmp/gr4_wlan.lock.gate")
+                .symlink_metadata()
+                .is_err());
+            assert!(!sb.join("tmp/gr4_wlan.lock.gate.reap").exists());
+        }
+
+        // 3. Tight concurrent stress: short-lived `ble_prep` children (immediately reaped
+        //    by a wrapper shell, matching `ble_enable.sh`) racing with `start_wlan` (one
+        //    with delayed `kill -0` probes) and `stop_wlan` (instrumented via `ifconfig`).
+        for r in 0..rounds {
+            let td = tempfile::tempdir().expect("td");
+            let sb = td.path();
+            setup_sandbox(sb, None);
+            let lib = sb.join("usr/bin/gr4_wifi_lib.sh");
+            let ble_wrap = sb.join("usr/bin/ble_wrap.sh");
+            write_exec(
+                &ble_wrap,
+                &format!(
+                    "#!/bin/sh\n'{}' ble_prep 1 || exit 1\n'{}' ble_prep 1 || exit 1\n",
+                    lib.display(),
+                    lib.display()
+                ),
+            );
+            fs::write(sb.join("tmp/gr4_wifi_tier"), "2\n").unwrap();
+            fs::write(sb.join("tmp/hostapd.conf"), "interface=uap0\n").unwrap();
+            fs::write(sb.join("moal_loaded"), "").unwrap();
+
+            let spawn_cmd = |script: &Path, args: &[&str], delay: Option<&str>| {
+                let mut c = Command::new(sh.prog);
+                c.args(sh.args)
+                    .arg(script)
+                    .args(args)
+                    .env("SB", sb)
+                    .env("MOCK_LOG", sb.join("trace.log"))
+                    .env("CS_CHECK", "1")
+                    .env("CS_SLEEP_S", "0.02")
+                    .env("CS_IFCONFIG_SLEEP_S", "0.01")
+                    .env("REAL_KILL_LOCK", "1")
+                    .env("REAL_USLEEP_S", "0.005");
+                if let Some(d) = delay {
+                    c.env("KILL_PROBE_DELAY_S", d);
+                }
+                c.spawn().expect("spawn stress")
+            };
+            let mut kids = vec![
+                spawn_cmd(&ble_wrap, &[], None),
+                spawn_cmd(&ble_wrap, &[], None),
+                spawn_cmd(&lib, &["start_wlan", "ap"], Some("0.02")),
+                spawn_cmd(&lib, &["start_wlan", "ap"], None),
+                spawn_cmd(&lib, &["stop_wlan", "ap"], None),
+            ];
+            for k in &mut kids {
+                assert!(
+                    k.wait().expect("wait").success(),
+                    "{}: round {r} child failed",
+                    sh.name
+                );
+            }
+            assert!(
+                !sb.join("cs_overlap").exists(),
+                "{}: round {r} concurrent lock overlap detected!",
+                sh.name
+            );
+            assert!(!sb.join("tmp/gr4_wlan.lock").exists());
+            assert!(sb
+                .join("tmp/gr4_wlan.lock.gate")
+                .symlink_metadata()
+                .is_err());
+            assert!(!sb.join("tmp/gr4_wlan.lock.gate.reap").exists());
+        }
+    }
 }

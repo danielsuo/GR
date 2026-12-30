@@ -9,9 +9,9 @@ All notable clean-room custom-firmware revisions for the Ricoh GR IV (`KB636`, i
 - **Pinned stock firmware:** Official Ricoh GR IV `v1.21` (`1.21.10.12`, `fwdc248b.bin`, `38,917,288` bytes; official `gr4_v121.zip` `34,697,047` bytes, SHA-256 `ace9fc65f6e4fa3b1096d590ba4bddad4f4814e075a4d85a973cb943f166da73`).
 - **Pinned stock `fwdc248b.bin` SHA-256:** `bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99`
 - **Pinned stock unpacked stream SHA-256 (`69,638,884` bytes):** `38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf`
-- **Deterministic patched `fwdc248b.bin` size:** `41,270,288` bytes (`39.36 MiB`, `comp_len = 41,269,752` B)
-- **Deterministic patched `fwdc248b.bin` SHA-256:** `deae208c64cf25d3b436cc4dcb6ff893359c64422b83667f9eac47c4dc77b649`
-- **Deterministic patched unpacked stream SHA-256 (`70,791,396` bytes):** `7f4d776ec42f866269eb052f69311b7190c71cc0499b2ced96a1702624d60407`
+- **Deterministic patched `fwdc248b.bin` size:** `41,274,024` bytes (`39.36 MiB`, `comp_len = 41,273,486` B)
+- **Deterministic patched `fwdc248b.bin` SHA-256:** `913661a61322b0b0a45859ca964f5f9ebeb53b0074630b121148cfce94c77d5f`
+- **Deterministic patched unpacked stream SHA-256 (`70,791,396` bytes):** `a833001b7162595b3285042c108b9f92d852963c006d4a61a43b3c4c37805be9`
 - **Numeric firmware version:** Un-bumped `1.21.10.12` (so the stock updater's `new >= cur` check continues to accept official stock `v1.21` directly for one-step restore).
 - **Clean-room patch manifest:** `ricoh-gr-iv-v1.21-gr4.1.patch.json` (0 proprietary Ricoh bytes; 63 disjoint 4-byte `A7RTOS` hook hunks = `252` B `.text`/vtable span; `INITFS` composed in canonical `UI -> BATT -> AF -> WIFI` order).
 
@@ -61,14 +61,14 @@ Every pillar is independently toggled at boot via CRC-32-protected `C:\GR\ENABLE
 | `BOOT` | Yes | 22,264 | 22,264 | 0 | `406f8efa8cfb1ab55486efb5df3bbee0d8ad1b0a0c57e4475fc4145c5b211d55` |
 | `RTOS` | No | 21,024,256 | 21,365,760 | 352,627 | `177b20245e1369020e021187808feea914e8010dfefccfce7d75170d99c414e1` |
 | `LINUX` | Yes | 5,781,504 | 5,781,504 | 0 | `748caf5c3202effdbc6f593956f8b11c6aa6975960fc0de4832455ab0e71a0f9` |
-| `INITFS` | No | 21,975,040 | 22,786,048 | 22,443,910 | `7b3471f5945ac84af2f9e3d8ee60c27cd667518c08a9cba6fa14a6e4b0edec99` |
+| `INITFS` | No | 21,975,040 | 22,786,048 | 22,443,971 | `2dee8f10d3f06b4955e36d266b22069b6547168ba42010c7d821c7c872036f19` |
 | `SRIC` | Yes | 155,648 | 155,648 | 0 | `788d985db7e728faf50a6b394df5b3a1ac5999a6f1a4881acbc7ffa4395bba4e` |
 | `CPU` | Yes | 131,072 | 131,072 | 0 | `b24cf604ad0f72fad8706470ca11393d6d8fe5113ab5f0270e18a206b875d1a3` |
 | `SHELLCMD` | Yes | 42,240 | 42,240 | 0 | `5d91513d7fefd9be86919113f137c94f9df53efab9794a71253ab446867c0e83` |
 | `ICONBIN` | Yes | 15,790,304 | 15,790,304 | 0 | `3c4d2fed24859a96dc2fde5b2a51c27926867d3119db6367722719a202f73d04` |
 | `RES` | Yes | 4,641,128 | 4,641,128 | 0 | `59a77df14ec3aad9b88c76c92e69c482cf821659b5698008ba4817a94b5d2178` |
 
-- **Summary:** `11/13` partitions have `0` diff bytes (`FDRVPARA` absent and fenced by name). `RTOS` grows by `341,504` bytes (512-byte aligned, `41,730` sectors, `63` disjoint 4-byte hunks = `252` B `.text`/vtable span, `152,795` B changed/non-zero). `INITFS` has `916` inodes (`898` stock + `13` added files + `5` added parent directories; `5` stock scripts replaced, `18` total overlays; `22,783,864` B `bytes_used`, `9,719,808` B free under the `31 MiB` `slram0` cap), and **`0/25` `lib/firmware/*` regulatory/radio files touched**.
+- **Summary:** `11/13` partitions have `0` diff bytes (`FDRVPARA` absent and fenced by name). `RTOS` grows by `341,504` bytes (512-byte aligned, `41,730` sectors, `63` disjoint 4-byte hunks = `252` B `.text`/vtable span, `152,795` B changed/non-zero). `INITFS` has `916` inodes (`898` stock + `13` added files + `5` added parent directories; `5` stock scripts replaced, `18` total overlays; `22,785,719` B `bytes_used`, `9,719,808` B free under the `31 MiB` `slram0` cap), and **`0/25` `lib/firmware/*` regulatory/radio files touched**.
 
 ### Kill-Switch & One-Step Stock `v1.21` Restore
 
