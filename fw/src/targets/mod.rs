@@ -5,6 +5,11 @@
 //!   GR IV (`ricoh-gr4`): pinned container verification, 8-partition safety
 //!   fence, verified stock backup, reversible SD Stage A trial packs, in-RAM
 //!   patch dry-runs, and `A7RTOS` AF/lens extractors.
+//! - [`ricoh_gr4_cfw`] — Isolated Ricoh GR IV (`KB636`, `v1.21`) deterministic
+//!   silicon-`RELC`-safe Type-2 LZSS repacker, SquashFS 4.0 LZ4 `INITFS`
+//!   overlay engine, `I1`–`I6` / `G1`–`G8` safety auditor, and fail-closed
+//!   `C:\GR\ENABLE.CFG` opt-in kill-switch (`CFW_FLASH_STAGE_ENABLED = false`;
+//!   does not touch [`ricoh_gr`] or the shared zero-flash dispatcher).
 //! - [`panasonic_lumix`] — Panasonic Lumix DMC-GM1 (`panasonic-gm1`), DMC-GM5
 //!   (`panasonic-gm5`), and H-FS12032 12-32mm MEGA O.I.S. (`panasonic-h-fs12032`):
 //!   read-only byte-verified inspection of `UPD\0` + `panasonic\0` `.bin` body
@@ -37,6 +42,8 @@ pub mod fujifilm_xhalf;
 #[cfg(feature = "std")]
 pub mod panasonic_lumix;
 pub mod ricoh_gr;
+#[cfg(feature = "std")]
+pub mod ricoh_gr4_cfw;
 
 #[cfg(feature = "std")]
 mod dispatch {
