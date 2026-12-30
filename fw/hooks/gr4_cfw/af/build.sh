@@ -314,7 +314,7 @@ CXX_FLAGS=(
   -mfloat-abi=soft -mfpu=none
   -std=c++17 -Oz -ffreestanding -fno-builtin
   -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables
-  -fno-stack-protector -fno-pic -fno-pie -fno-plt
+  -fno-stack-protector -fno-pic -fno-pie
   -ffunction-sections -fdata-sections
   -Wall -Wextra -Werror -nostdinc++ -nostdlib
 )
