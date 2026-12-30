@@ -71,6 +71,12 @@ PINNED_CLEAN_ROOM_HEX_ARRAYS = {
         ("CAVE_C3_MENU_HUD_RAW", 1192, "aba78dac40adf9957de904da9ac4a94595b3f3635dd458d4e7611c0278d530dc"),
         ("CAVE_C3B_DNG14_ENRICH", 968, "0f0d9ff0b7777b4ef2cce5effdbfb30579e4cecd9a7b4b4ca80d50d2eb4193af"),
     ),
+    "fw/hooks/src/targets/ricoh_gr4_cfw_batt.rs": (
+        ("GR4_BATT_CAVE_BYTES", 980, "0118e716b55e18e1d38bffbe8fefe6c891b3b32a736a8c9b7dda01ba9da3dbdc"),
+    ),
+    "fw/hooks/src/targets/ricoh_gr4_cfw_gate.rs": (
+        ("GR4_BOOT_GATE_CAVE_BYTES", 1924, "16316c335d53f4a7cf4731d09e09dcf371976d2bc2c16f9c498a362595ee8a91"),
+    ),
     "fw/hooks/src/targets/ricoh_gr4_cfw_ui.rs": (
         ("GR4_UI_CAVE_BYTES", 1120, "da76cf2761a8dbfff747dc65feadcd7d0da87405f632011862912d8a32119bdf"),
     ),
