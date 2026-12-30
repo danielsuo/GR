@@ -1,4 +1,4 @@
-//! Isolated Ricoh GR IV (`ricoh-gr4`, `KB636`, `v1.21`) production on-camera
+//! Isolated Ricoh GR IV (`ricoh-gr-iv`, `KB636`, `v1.21`) production on-camera
 //! autofocus (`v1.21-gr4.1`) `#![no_std]` patch descriptor and `std`-gated
 //! reproducible `armv7a-none-eabi` `AP=6` RO cave + Core 3 Linux `af-camd`
 //! builder & auditor.
@@ -747,9 +747,9 @@ mod host {
         pub pl0_cntpct_mrrc_count: usize,
     }
 
-    /// Directory holding `fw/hooks/gr4_cfw/af/`.
+    /// Directory holding `fw/hooks/ricoh-gr-iv/af/`.
     pub fn gr4_cfw_af_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("gr4_cfw/af")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ricoh-gr-iv/af")
     }
 
     /// Idempotent, fail-closed `etc/rc.local` transform inserting the
@@ -978,7 +978,7 @@ fi";
         Ok(())
     }
 
-    /// Loads and strictly audits an already-built `fw/hooks/gr4_cfw/af/build.sh`
+    /// Loads and strictly audits an already-built `fw/hooks/ricoh-gr-iv/af/build.sh`
     /// output directory.
     pub fn load_and_audit_gr4_cfw_af_pack(
         out_dir: &Path,
@@ -1091,7 +1091,7 @@ fi";
     }
 
     /// Reproducibly builds and audits the complete `v1.21-gr4.1` `A7RTOS` AF
-    /// patch pack via `fw/hooks/gr4_cfw/af/build.sh`.
+    /// patch pack via `fw/hooks/ricoh-gr-iv/af/build.sh`.
     pub fn build_gr4_cfw_af_pack() -> Result<CompiledGr4CfwAfPack, CaveBuildError> {
         let work = tempfile::tempdir().map_err(|source| CaveBuildError::Io {
             program: "tempdir".into(),
@@ -1107,7 +1107,7 @@ fi";
         let script = gr4_cfw_af_dir().join("build.sh");
         let mut cmd = Command::new("bash");
         cmd.arg(&script).arg(out_dir);
-        run_checked(&mut cmd, "gr4_cfw/af/build.sh")?;
+        run_checked(&mut cmd, "ricoh-gr-iv/af/build.sh")?;
         load_and_audit_gr4_cfw_af_pack(out_dir)
     }
 
@@ -1120,7 +1120,7 @@ fi";
         let script = gr4_cfw_af_dir().join("build.sh");
         let mut cmd = Command::new("bash");
         cmd.arg(&script).arg(out_dir).arg("--with-af-camd");
-        run_checked(&mut cmd, "gr4_cfw/af/build.sh --with-af-camd")?;
+        run_checked(&mut cmd, "ricoh-gr-iv/af/build.sh --with-af-camd")?;
         let pack = load_and_audit_gr4_cfw_af_pack(out_dir)?;
 
         let objdump = find_tool(

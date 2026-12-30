@@ -55,10 +55,37 @@ pub const fn profile_for_model(model: CameraModel) -> &'static CameraProfile {
     }
 }
 
-/// Looks up a built-in [`CameraProfile`] by canonical ID or short CLI alias.
+/// Maps a built-in profile ID to its canonical Apotelyt-style `af/profiles/`
+/// TOML filename stem (e.g. `ricoh_gr4` -> `ricoh-gr-iv`; generic `ref_*`
+/// presets keep their existing stem).
+pub fn profile_toml_stem(id: &str) -> &str {
+    match id {
+        "ricoh_gr3" => "ricoh-gr-iii",
+        "ricoh_gr3x" => "ricoh-gr-iiix",
+        "ricoh_gr4" => "ricoh-gr-iv",
+        "fuji_x100vi" => "fujifilm-x100vi",
+        "fuji_xt30iii" => "fujifilm-x-t30-iii",
+        "fuji_xt30iii_xc15_45" => "fujifilm-x-t30-iii-xc15-45",
+        other => other,
+    }
+}
+
+/// Looks up a built-in [`CameraProfile`] by canonical ID, Apotelyt slug, or
+/// short CLI alias.
 #[inline]
 pub fn lookup_preset_profile(name: &str) -> Option<&'static CameraProfile> {
-    profiles::by_id_or_alias(name)
+    if let Some(p) = profiles::by_id_or_alias(name) {
+        return Some(p);
+    }
+    let mapped = match name.trim().to_ascii_lowercase().as_str() {
+        "ricoh-gr-iii" => "ricoh_gr3",
+        "ricoh-gr-iiix" => "ricoh_gr3x",
+        "ricoh-gr-iv" => "ricoh_gr4",
+        "fujifilm-x-t30-iii" => "fuji_xt30iii",
+        "fujifilm-x-t30-iii-xc15-45" => "fuji_xt30iii_xc15_45",
+        _ => return None,
+    };
+    profiles::by_id(mapped)
 }
 
 /// Parses and validates a [`CameraProfile`] from a TOML string (rejects unknown

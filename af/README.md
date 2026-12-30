@@ -10,7 +10,7 @@ Pareto benchmarking, and `#![no_std]` integer-only runtime crates.
 - **Clean boundary:** `af/` contains zero firmware addresses, register offsets,
   proprietary bytes, or stored training datasets. Camera-specific firmware
   integration lives strictly under `fw/hooks/` and `fw/hil/` (e.g.
-  `fw/hil/ricoh_gr4/`).
+  `fw/hil/ricoh-gr-iv/`).
 
 ## Directory Index
 

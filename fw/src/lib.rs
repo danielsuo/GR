@@ -3,10 +3,10 @@
 
 //! Multi-camera firmware inspection, verification, capability-tier registry,
 //! non-bypassable per-vendor safety fences, and isolated target modules across
-//! Ricoh GR (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`), Panasonic Lumix
+//! Ricoh GR (`ricoh-gr-iii`, `ricoh-gr-iiix`, `ricoh-gr-iv`), Panasonic Lumix
 //! (`panasonic-gm1`, `panasonic-gm5`, `panasonic-h-fs12032`), Fujifilm X
-//! (`fujifilm-x100vi`, `fujifilm-xt30iii`, `fujifilm-xf23f2`,
-//! `fujifilm-xc15-45`), and Fujifilm X half (`fujifilm-xhalf`, `x.5`).
+//! (`fujifilm-x100vi`, `fujifilm-x-t30-iii`, `fujifilm-xf23f2`,
+//! `fujifilm-xc15-45`), and Fujifilm X half (`fujifilm-x-half`, `x.5`).
 //!
 //! With `default-features = false`, the pure `#![no_std]` target catalog,
 //! [`FlashSafetyPolicy`] enforcement, and clean-room camera parameter specs are

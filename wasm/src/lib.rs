@@ -689,17 +689,17 @@ mod tests {
         assert_eq!(arr.len(), 11);
         let slugs: Vec<&str> = arr.iter().map(|t| t["slug"].as_str().unwrap()).collect();
         for expected in [
-            "ricoh-gr3",
-            "ricoh-gr3x",
-            "ricoh-gr4",
+            "ricoh-gr-iii",
+            "ricoh-gr-iiix",
+            "ricoh-gr-iv",
             "panasonic-gm1",
             "panasonic-gm5",
             "panasonic-h-fs12032",
             "fujifilm-x100vi",
-            "fujifilm-xt30iii",
+            "fujifilm-x-t30-iii",
             "fujifilm-xf23f2",
             "fujifilm-xc15-45",
-            "fujifilm-xhalf",
+            "fujifilm-x-half",
         ] {
             assert!(slugs.contains(&expected), "missing {expected}");
         }
@@ -710,6 +710,10 @@ mod tests {
         }
 
         // Canonical & legacy Ricoh slugs both work on preserved `parse_optional_model`.
+        assert_eq!(
+            parse_optional_model(Some("ricoh-gr-iv")).unwrap(),
+            Some(CameraModel::Kb636)
+        );
         assert_eq!(
             parse_optional_model(Some("ricoh-gr4")).unwrap(),
             Some(CameraModel::Kb636)

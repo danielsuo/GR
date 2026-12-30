@@ -46,16 +46,16 @@ trap 'rm -rf "${TMP_DIR}"' EXIT
 echo "=== [1/4] Build A7RTOS AF pack (armv7a-none-eabi) + Core 3 af-camd (NEON) ==="
 OUT_A="${TMP_DIR}/out_a"
 OUT_B="${TMP_DIR}/out_b"
-"${REPO_ROOT}/fw/hooks/gr4_cfw/af/build.sh" "${OUT_A}" --with-af-camd
+"${REPO_ROOT}/fw/hooks/ricoh-gr-iv/af/build.sh" "${OUT_A}" --with-af-camd
 GR4_CFW_AF_TARGET_DIR="${OUT_A}/_work/cargo_target" \
-  "${REPO_ROOT}/fw/hooks/gr4_cfw/af/build.sh" "${OUT_B}" > /dev/null
+  "${REPO_ROOT}/fw/hooks/ricoh-gr-iv/af/build.sh" "${OUT_B}" > /dev/null
 for f in cave_b.bin cave_a.bin hooks_ro.bin pyramid_ro.bin af_cdaf_ro.bin tracker_ro.bin af_ro_ext.bin; do
   cmp -s "${OUT_A}/${f}" "${OUT_B}/${f}" || { echo "FAIL: non-deterministic ${f}" >&2; exit 1; }
 done
 echo "PASS: bit-identical rebuild across all 7 A7RTOS binaries"
 
 echo "=== [2/4] Hard ELF/ISA/trampoline/slram0 audit ==="
-python3 - "${OUT_A}" "${OBJDUMP}" "${NM}" "${REPO_ROOT}/fw/hooks/gr4_cfw/af/manifest.json" <<'PY'
+python3 - "${OUT_A}" "${OBJDUMP}" "${NM}" "${REPO_ROOT}/fw/hooks/ricoh-gr-iv/af/manifest.json" <<'PY'
 import json, pathlib, re, struct, subprocess, sys, zlib
 out = pathlib.Path(sys.argv[1])
 objdump, nm, mpath = sys.argv[2], sys.argv[3], sys.argv[4]

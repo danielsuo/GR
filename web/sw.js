@@ -77,8 +77,8 @@ self.addEventListener("fetch", (event) => {
   // every request under their subpaths without root-shell interception.
   const scopePath = new URL(self.registration.scope).pathname;
   if (
-    url.pathname === `${scopePath}x.5` ||
-    url.pathname.startsWith(`${scopePath}x.5/`) ||
+    url.pathname === `${scopePath}fujifilm-x-half` ||
+    url.pathname.startsWith(`${scopePath}fujifilm-x-half/`) ||
     url.pathname === `${scopePath}ricoh-gr-iv` ||
     url.pathname.startsWith(`${scopePath}ricoh-gr-iv/`)
   ) {

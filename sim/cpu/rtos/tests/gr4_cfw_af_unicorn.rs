@@ -2,7 +2,7 @@
 
 //! Unicorn ARM32 (Cortex-A7) cold-emulation verification suite (`U01`–`U08`)
 //! for the Ricoh GR IV `v1.21-gr4.1` production on-camera AF patch pack
-//! (`fw/hooks/gr4_cfw/af/` + `gr_fw_hooks::targets::ricoh_gr4_cfw_af`).
+//! (`fw/hooks/ricoh-gr-iv/af/` + `gr_fw_hooks::targets::ricoh_gr4_cfw_af`).
 //!
 //! - `u01`..`u08` run 100% offline/hermetically in CI (zero firmware binaries)
 //!   against the freshly compiled & audited `armv7a-none-eabi` `CAVE_B`,

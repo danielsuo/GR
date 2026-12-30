@@ -110,7 +110,7 @@ For symmetric left/right semicircular half-pupils, centroid separation is
 
 ## Workflow & Commands
 
-1. Inspect built-in presets or add `af/profiles/<camera_id>.toml` (loaded and
+1. Inspect built-in presets or add `af/profiles/<manufacturer>-<model>.toml` (loaded and
    validated strictly by [`af/scripts/af_common.py`](../../scripts/af_common.py)).
 2. Mark any uncalibrated actuator specs with `actuator.is_estimated = true`.
 3. Verify physical scaling (CoC, `K_pd`, zoom, lens swap, stabilization) via

@@ -1,4 +1,4 @@
-//! Isolated Ricoh GR IV (`ricoh-gr4`, `KB636`, `v1.21`) Pillar-4 Wi-Fi, BLE &
+//! Isolated Ricoh GR IV (`ricoh-gr-iv`, `KB636`, `v1.21`) Pillar-4 Wi-Fi, BLE &
 //! GR World connectivity (`v1.21-gr4.1`) `#![no_std]` patch descriptor,
 //! reproducible `AP=6` RO ARM32 code cave (`0x5446_0000..0x5446_2000`),
 //! freestanding ARMv7 soft-float `LD_PRELOAD` socket-tuning shim
@@ -9,8 +9,8 @@
 //! Contains zero proprietary firmware dumps, zero debug tokens, zero sample
 //! SSID/PSK strings, and zero Unicorn/GPL dependencies:
 //! - `GR4_WIFI_CAVE_BYTES` (`676 B`, built from
-//!   `fw/hooks/gr4_cfw/wifi/gr4_wifi_cave.S`) and `LIBGR4_WIFI_SOCK_BYTES`
-//!   (`2,280 B`, built from `fw/hooks/gr4_cfw/wifi/libgr4_wifi_sock.c`) are
+//!   `fw/hooks/ricoh-gr-iv/wifi/gr4_wifi_cave.S`) and `LIBGR4_WIFI_SOCK_BYTES`
+//!   (`2,280 B`, built from `fw/hooks/ricoh-gr-iv/wifi/libgr4_wifi_sock.c`) are
 //!   pinned by exact byte length and SHA-256 in `scripts/check_clean.py`.
 //! - All 4 `A7RTOS` 4-byte `BL` hunks (`3` Tier 1 + `1` Tier 2, sorted by VA)
 //!   dual-gate on auto-zeroed `CFW_KILLSW` (`0x5505_84f4 == 0x4752_3431`,
@@ -1443,7 +1443,7 @@ esac
 "##;
 
 /// Clean-room ARM32 Wi-Fi cave binary assembled from
-/// `fw/hooks/gr4_cfw/wifi/gr4_wifi_cave.S` and linked at `0x5446_0000`.
+/// `fw/hooks/ricoh-gr-iv/wifi/gr4_wifi_cave.S` and linked at `0x5446_0000`.
 /// Pinned by exact byte length and SHA-256 in `scripts/check_clean.py`.
 #[rustfmt::skip]
 pub const GR4_WIFI_CAVE_BYTES: [u8; 676] = [
@@ -1493,7 +1493,7 @@ pub const GR4_WIFI_CAVE_BYTES: [u8; 676] = [
 ];
 
 /// Clean-room freestanding ARMv7-A EABI5 soft-float `LD_PRELOAD` socket-tuning
-/// shim compiled from `fw/hooks/gr4_cfw/wifi/libgr4_wifi_sock.c`.
+/// shim compiled from `fw/hooks/ricoh-gr-iv/wifi/libgr4_wifi_sock.c`.
 /// Pinned by exact byte length and SHA-256 in `scripts/check_clean.py`.
 #[rustfmt::skip]
 pub const LIBGR4_WIFI_SOCK_BYTES: [u8; 2280] = [
@@ -1784,10 +1784,10 @@ mod host {
     /// Directory containing `gr4_wifi_cave.{S,ld}`, `libgr4_wifi_sock.c`,
     /// `build.sh`, and `manifest.json`.
     pub fn wifi_cave_source_dir() -> PathBuf {
-        hooks_root_dir().join("gr4_cfw").join("wifi")
+        hooks_root_dir().join("ricoh-gr-iv").join("wifi")
     }
 
-    /// Path to `fw/hooks/gr4_cfw/wifi/manifest.json`.
+    /// Path to `fw/hooks/ricoh-gr-iv/wifi/manifest.json`.
     pub fn wifi_manifest_path() -> PathBuf {
         wifi_cave_source_dir().join("manifest.json")
     }

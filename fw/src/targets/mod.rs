@@ -1,8 +1,8 @@
 //! Isolated per-vendor camera & lens firmware target modules and unified
 //! fail-closed inspection and capability-gating dispatch.
 //!
-//! - [`ricoh_gr`] — Ricoh GR III (`ricoh-gr3`), GR IIIx (`ricoh-gr3x`), and
-//!   GR IV (`ricoh-gr4`): pinned container verification, 8-partition safety
+//! - [`ricoh_gr`] — Ricoh GR III (`ricoh-gr-iii`), GR IIIx (`ricoh-gr-iiix`), and
+//!   GR IV (`ricoh-gr-iv`): pinned container verification, 8-partition safety
 //!   fence, verified stock backup, reversible SD Stage A trial packs, in-RAM
 //!   patch dry-runs, and `A7RTOS` AF/lens extractors.
 //! - [`ricoh_gr4_cfw`] — Isolated Ricoh GR IV (`KB636`, `v1.21`) deterministic
@@ -19,7 +19,7 @@
 //!   plus structural/SHA-256/entropy fallback for unrecognized-magic payloads
 //!   (trial staging and flash writes always fail closed).
 //! - [`fujifilm_x`] — Fujifilm X100VI (`fujifilm-x100vi`), X-T30 III
-//!   (`fujifilm-xt30iii`), XF 23mm f/2 (`fujifilm-xf23f2`), and XC 15-45mm OIS
+//!   (`fujifilm-x-t30-iii`), XF 23mm f/2 (`fujifilm-xf23f2`), and XC 15-45mm OIS
 //!   PZ (`fujifilm-xc15-45`): tether/simulation + read-only byte-verified
 //!   inspection of `type=4/6/8` body `.DAT` containers (`b ^ 0xFF` transform,
 //!   one's-complement checksums, Method-4 LZ77 framing, `type=8` strict ASN.1
@@ -27,22 +27,28 @@
 //!   accounting; zero keys embedded, zero unpacking) and `type=4/5` raw
 //!   plaintext XF/XC lens `.DAT` containers, plus structural/SHA-256/entropy
 //!   fallback for unrecognized-header payloads (trial staging fails closed).
-//! - [`fujifilm_xhalf`] — Fujifilm X half (`fujifilm-xhalf`, `X-HF1` /
+//! - [`fujifilm_xhalf`] — Fujifilm X half (`fujifilm-x-half`, `X-HF1` /
 //!   `KC36D10`, `x.5`): distinct Sunplus/iCatch `SPCA6500` `SUNP BURN FILE`
 //!   (`.DAT`/`.brn`) target. Read-only inspection in the shared dispatcher
 //!   (`SupportTier::IsolatedGatedPatcher`, `flash_write_allowed = false`);
 //!   mandatory-backup `G1`–`G8`-gated `v2.0.0-x.5.1` `DRAM CODE`-only patcher,
 //!   SD stager/recovery, and offline `raw2dng` DNG 1.4 converter isolated to
-//!   [`fujifilm_xhalf`], `cli/x5`, and `wasm/x5` (`web/x.5/`).
+//!   [`fujifilm_xhalf`], `cli/fujifilm-x-half`, and `wasm/fujifilm-x-half`
+//!   (`web/fujifilm-x-half/`).
 
 #[cfg(feature = "std")]
+#[path = "fujifilm-x/mod.rs"]
 pub mod fujifilm_x;
 #[cfg(feature = "std")]
+#[path = "fujifilm-x-half/mod.rs"]
 pub mod fujifilm_xhalf;
 #[cfg(feature = "std")]
+#[path = "panasonic-lumix/mod.rs"]
 pub mod panasonic_lumix;
+#[path = "ricoh-gr/mod.rs"]
 pub mod ricoh_gr;
 #[cfg(feature = "std")]
+#[path = "ricoh-gr-iv/mod.rs"]
 pub mod ricoh_gr4_cfw;
 
 #[cfg(feature = "std")]

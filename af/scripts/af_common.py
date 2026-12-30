@@ -1537,6 +1537,24 @@ def parse_profile_toml(path: Path, fallback_id: str | None = None) -> CameraProf
     return profile
 
 
+# Canonical Apotelyt-style `<manufacturer>-<model>` TOML filename stems for
+# built-in camera profile IDs in `af/profiles/` (generic `ref_*` keep their ID).
+PROFILE_TOML_STEMS: dict[str, str] = {
+    "ricoh_gr3": "ricoh-gr-iii",
+    "ricoh_gr3x": "ricoh-gr-iiix",
+    "ricoh_gr4": "ricoh-gr-iv",
+    "fuji_x100vi": "fujifilm-x100vi",
+    "fuji_xt30iii": "fujifilm-x-t30-iii",
+    "fuji_xt30iii_xc15_45": "fujifilm-x-t30-iii-xc15-45",
+}
+PROFILE_SLUG_TO_ID: dict[str, str] = {v: k for k, v in PROFILE_TOML_STEMS.items()}
+
+
+def profile_toml_stem(camera_id_or_slug: str) -> str:
+    """Return the canonical `af/profiles/` TOML stem for a preset ID or slug."""
+    return PROFILE_TOML_STEMS.get(camera_id_or_slug, camera_id_or_slug)
+
+
 def load_camera_profile(
     spec: str,
     *,
@@ -1544,18 +1562,20 @@ def load_camera_profile(
     lens: str | None = None,
     focal_length_mm: float | None = None,
 ) -> CameraProfile:
-    """Resolve a camera preset or `.toml` path, preferring `af/profiles/<id>.toml`."""
+    """Resolve a camera preset, Apotelyt slug, or `.toml` path, preferring `af/profiles/<slug>.toml`."""
     if not spec or not spec.strip():
         raise ProfileError("--camera must be non-empty")
     spec = spec.strip()
     if spec.endswith(".toml") or "/" in spec or "\\" in spec:
         profile = parse_profile_toml(Path(spec))
     else:
-        toml_path = repo_root / "af" / "profiles" / f"{spec}.toml"
+        canonical_id = PROFILE_SLUG_TO_ID.get(spec, spec)
+        stem = profile_toml_stem(canonical_id)
+        toml_path = repo_root / "af" / "profiles" / f"{stem}.toml"
         if toml_path.is_file():
-            profile = parse_profile_toml(toml_path, fallback_id=spec)
-        elif spec in BUILTIN_PROFILES:
-            profile = BUILTIN_PROFILES[spec]
+            profile = parse_profile_toml(toml_path, fallback_id=canonical_id)
+        elif canonical_id in BUILTIN_PROFILES:
+            profile = BUILTIN_PROFILES[canonical_id]
         else:
             valid = ", ".join(sorted(BUILTIN_PROFILES))
             raise ProfileError(

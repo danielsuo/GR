@@ -659,7 +659,10 @@ def _load_profile_toml_raw(profile: Any) -> dict[str, Any]:
         p = Path(src[5:])
         if p.is_file():
             return tomllib.loads(p.read_text(encoding="utf-8"))
-    cand = Path(__file__).resolve().parent.parent / "profiles" / f"{profile.camera_id}.toml"
+    import af_common as ac
+
+    stem = ac.profile_toml_stem(profile.camera_id)
+    cand = Path(__file__).resolve().parent.parent / "profiles" / f"{stem}.toml"
     if cand.is_file():
         return tomllib.loads(cand.read_text(encoding="utf-8"))
     return {}

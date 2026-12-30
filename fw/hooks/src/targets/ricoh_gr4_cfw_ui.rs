@@ -1,10 +1,10 @@
-//! Isolated Ricoh GR IV (`ricoh-gr4`, `KB636`, `v1.21`) Instant UI On
+//! Isolated Ricoh GR IV (`ricoh-gr-iv`, `KB636`, `v1.21`) Instant UI On
 //! (`v1.21-gr4.1`) `#![no_std]` patch descriptor, reproducible `AP=6` RO ARM32
 //! code cave, and `std`-gated Core 3 Linux `INITFS` script transforms.
 //!
 //! Contains zero proprietary firmware dumps, zero debug tokens, and zero
 //! Unicorn/GPL dependencies: only the clean-room ARM32 shim pack built from
-//! `fw/hooks/gr4_cfw/ui/gr4_ui_cave.S` (pinned by exact SHA-256 in
+//! `fw/hooks/ricoh-gr-iv/ui/gr4_ui_cave.S` (pinned by exact SHA-256 in
 //! `scripts/check_clean.py` and verified by `scripts/verify_gr4_cfw_ui.sh`),
 //! 22 single-word 4-byte `A7RTOS` patch-hunk guards (`15` Tier 1 + `7` Tier 2,
 //! sorted by VA), and fail-closed `etc/rc.local` / `usr/bin/shutdown.sh`
@@ -167,12 +167,12 @@ pub const GR4_UI_CAVE_END_VA: u32 = GR4_UI_CAVE_VA + GR4_UI_CAVE_LEN as u32;
 pub const GR4_UI_CAVE_TIER1_END_VA: u32 = 0x5444_0314;
 /// VA of `ui_litpool_start` (4 trailing 32-bit literal-pool words).
 pub const GR4_UI_CAVE_LITPOOL_VA: u32 = 0x5444_0450;
-/// Exact SHA-256 of [`GR4_UI_CAVE_BYTES`] built from `fw/hooks/gr4_cfw/ui/gr4_ui_cave.S`.
+/// Exact SHA-256 of [`GR4_UI_CAVE_BYTES`] built from `fw/hooks/ricoh-gr-iv/ui/gr4_ui_cave.S`.
 pub const GR4_UI_CAVE_SHA256: &str =
     "da76cf2761a8dbfff747dc65feadcd7d0da87405f632011862912d8a32119bdf";
 
 /// Clean-room ARM32 (A32, soft-float, zero VFP/NEON) Instant UI On code cave
-/// assembled and linked reproducibly from `fw/hooks/gr4_cfw/ui/gr4_ui_cave.{S,ld}`.
+/// assembled and linked reproducibly from `fw/hooks/ricoh-gr-iv/ui/gr4_ui_cave.{S,ld}`.
 ///
 /// Delta vs the 960 B pre-cross-gate layout is `+160 B` (`1,120 / 2,048 B`,
 /// `928 B` spare): `ui_read_flags` `CFW_KILLSW` cross-gate + `b21` Tier 2 mask
@@ -954,12 +954,12 @@ esac"
         },
     }
 
-    /// Returns the path to `fw/hooks/gr4_cfw/ui/`.
+    /// Returns the path to `fw/hooks/ricoh-gr-iv/ui/`.
     pub fn gr4_ui_cave_dir() -> PathBuf {
-        hooks_root_dir().join("gr4_cfw").join("ui")
+        hooks_root_dir().join("ricoh-gr-iv").join("ui")
     }
 
-    /// Returns the path to `fw/hooks/gr4_cfw/ui/manifest.json`.
+    /// Returns the path to `fw/hooks/ricoh-gr-iv/ui/manifest.json`.
     pub fn gr4_ui_manifest_path() -> PathBuf {
         gr4_ui_cave_dir().join("manifest.json")
     }

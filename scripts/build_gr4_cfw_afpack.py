@@ -2,7 +2,7 @@
 """Reproducibly build or verify the clean-room GR4AFP1 AF artifact bundle.
 
 Compiles Pillar 1 `cave_b`, `cave_a`, and `af_ro_ext` via
-`fw/hooks/gr4_cfw/af/build.sh` plus a size-optimized, path-remapped, stripped
+`fw/hooks/ricoh-gr-iv/af/build.sh` plus a size-optimized, path-remapped, stripped
 static ARMv7 NEON `af-camd` (`-Oz`, `lto=fat`, `panic=abort`, `codegen-units=1`,
 `strip --strip-all`), verifies `0` PL0 `CNTPCT` (`mrrc ... c14`) instructions
 and `0` leaked host paths, and packs the four entries into a deterministic
@@ -18,11 +18,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import zlib
 from pathlib import Path
 
@@ -82,7 +84,7 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
 
     af_out = work_dir / "af_out"
     af_out.mkdir(parents=True, exist_ok=True)
-    af_script = repo_root / "fw/hooks/gr4_cfw/af/build.sh"
+    af_script = repo_root / "fw/hooks/ricoh-gr-iv/af/build.sh"
     if not af_script.is_file():
         raise SystemExit(f"FAIL: missing {af_script}")
 
@@ -96,17 +98,40 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
     subprocess.run(["bash", str(af_script), str(af_out)], cwd=repo_root, env=env, check=True)
 
     # Build size-optimized, path-remapped static ARMv7 NEON af-camd.
+    # Stage into a minimal scratch workspace inside work_dir using the historical
+    # v1.21-gr4.1 relative member path for fw/hil/ricoh-gr-iv: Cargo hashes the
+    # workspace-relative member path (and RUSTFLAGS) into `-C metadata`, which
+    # otherwise perturbs LLVM -Oz fat-LTO symbol ordering and .ARM.exidx by 16 B
+    # in addition to rustc panic-location strings. Drop on the next release.
+    camd_ws = work_dir / "camd_ws"
+    camd_ws.mkdir(parents=True, exist_ok=True)
+    for sub in (".cargo", "af/core", "af/hil", "af/vision"):
+        shutil.copytree(repo_root / sub, camd_ws / sub)
+    shutil.copytree(repo_root / "fw/hil/ricoh-gr-iv", camd_ws / "fw/hil/ricoh_gr4")
+    ws_toml, n_sub = re.subn(
+        r"members = \[.*?\]",
+        'members = [\n    "af/core",\n    "af/hil",\n    "af/vision",\n    "fw/hil/ricoh_gr4",\n]',
+        (repo_root / "Cargo.toml").read_text("utf-8"),
+        count=1,
+        flags=re.S,
+    )
+    if n_sub != 1:
+        raise SystemExit("FAIL: could not rewrite workspace members in scratch Cargo.toml")
+    (camd_ws / "Cargo.toml").write_text(ws_toml, encoding="utf-8")
+    shutil.copy2(repo_root / "Cargo.lock", camd_ws / "Cargo.lock")
+
     home = os.environ.get("HOME", "")
     home_real = os.path.realpath(home) if home else ""
     cargo_home = os.path.realpath(os.environ.get("CARGO_HOME", os.path.join(home_real, ".cargo")))
     repo_real = os.path.realpath(repo_root)
+    camd_ws_real = os.path.realpath(camd_ws)
     rustflags = [
         "-C", "target-cpu=cortex-a7",
         "-C", "target-feature=+crt-static",
         "-C", "link-self-contained=yes",
         "-C", "link-arg=--build-id=none",
         f"--remap-path-prefix={cargo_home}=/cargo",
-        f"--remap-path-prefix={repo_real}=/src",
+        f"--remap-path-prefix={camd_ws_real}=/src",
     ]
     if home_real:
         rustflags.append(f"--remap-path-prefix={home_real}=/build")
@@ -127,7 +152,7 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
         [
             cargo_bin,
             "build",
-            "--locked",
+            "--offline",
             "--release",
             "-p",
             "gr-fw-hil-ricoh-gr4",
@@ -137,10 +162,20 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
             "armv7-unknown-linux-musleabihf",
             "--quiet",
         ],
-        cwd=repo_root,
+        cwd=camd_ws,
         env=camd_env,
         check=True,
     )
+    def lock_pkgs(path: Path) -> set[tuple[str, str, str, str]]:
+        data = tomllib.loads(path.read_text("utf-8"))
+        return {
+            (p["name"], p["version"], p.get("source", ""), p.get("checksum", ""))
+            for p in data.get("package", [])
+        }
+
+    drift = lock_pkgs(camd_ws / "Cargo.lock") - lock_pkgs(repo_root / "Cargo.lock")
+    if drift:
+        raise SystemExit(f"FAIL: scratch af-camd Cargo.lock drifted from repo Cargo.lock: {sorted(drift)}")
     unstripped = camd_target / "armv7-unknown-linux-musleabihf/release/af-camd"
     dis = subprocess.check_output(
         [objdump, "-d", "--triple=armv7-unknown-linux-musleabihf", "--mcpu=cortex-a7", str(unstripped)],
@@ -169,7 +204,13 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
     if tmagic != AF_RO_EXT_TAIL_MAGIC or (zlib.crc32(ro[:-4]) & 0xFFFFFFFF) != tcrc:
         raise SystemExit("FAIL: af_ro_ext tail magic/CRC-32 mismatch")
 
-    forbidden = [b"/home/", b"/Users/", b"RICOH\x00\x00\x00", repo_real.encode("utf-8")]
+    forbidden = [
+        b"/home/",
+        b"/Users/",
+        b"RICOH\x00\x00\x00",
+        repo_real.encode("utf-8"),
+        camd_ws_real.encode("utf-8"),
+    ]
     for p in (home, home_real, cargo_home):
         if len(p) > 4:
             forbidden.append(p.encode("utf-8"))
@@ -191,7 +232,7 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
         "sha256": hashlib.sha256(packed).hexdigest(),
         "build_recipe": {
             "script": "scripts/build_gr4_cfw_afpack.py",
-            "af_cave_script": "fw/hooks/gr4_cfw/af/build.sh",
+            "af_cave_script": "fw/hooks/ricoh-gr-iv/af/build.sh",
             "rustc": rustc_ver,
             "clang": clang_ver,
             "af_camd_target": "armv7-unknown-linux-musleabihf",
@@ -220,7 +261,7 @@ def main() -> None:
     args = ap.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    art_dir = repo_root / "fw/src/targets/ricoh_gr4_cfw/artifacts"
+    art_dir = repo_root / "fw/src/targets/ricoh-gr-iv/artifacts"
     bundle_path = art_dir / BUNDLE_NAME
     meta_path = art_dir / META_NAME
 

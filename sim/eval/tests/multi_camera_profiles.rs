@@ -11,7 +11,7 @@ use gr_af_core::{
     HybridAfController, MountKind, OperatingMode, PhaseDetectSpec, Stabilization,
 };
 use gr_sim_camera::{
-    load_camera_profile, load_camera_profile_file, parse_camera_profile_toml,
+    load_camera_profile, load_camera_profile_file, parse_camera_profile_toml, profile_toml_stem,
     workspace_profiles_dir, AnalyticDefocusOptics,
 };
 use gr_sim_eval::{
@@ -26,7 +26,11 @@ fn all_eight_profiles_load_from_preset_and_toml_and_reject_invalid_specs() {
         let by_preset = load_camera_profile(id).unwrap_or_else(|e| panic!("preset {id}: {e}"));
         assert_eq!(&by_preset, expected, "preset mismatch for {id}");
 
-        let path = dir.join(format!("{id}.toml"));
+        let stem = profile_toml_stem(id);
+        let by_slug = load_camera_profile(stem).unwrap_or_else(|e| panic!("slug {stem}: {e}"));
+        assert_eq!(&by_slug, expected, "slug mismatch for {stem}");
+
+        let path = dir.join(format!("{stem}.toml"));
         let by_file =
             load_camera_profile_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         assert_eq!(
@@ -40,7 +44,7 @@ fn all_eight_profiles_load_from_preset_and_toml_and_reject_invalid_specs() {
     assert!(load_camera_profile("nonexistent_camera_xyz").is_err());
 
     let gr4_toml =
-        std::fs::read_to_string(dir.join("ricoh_gr4.toml")).expect("read ricoh_gr4.toml");
+        std::fs::read_to_string(dir.join("ricoh-gr-iv.toml")).expect("read ricoh-gr-iv.toml");
     for (label, bad) in [
         (
             "non_positive_focal",

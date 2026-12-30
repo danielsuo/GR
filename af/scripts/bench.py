@@ -61,6 +61,7 @@ from af_common import (  # noqa: E402
     load_afqw,
     load_camera_profile,
     load_shards,
+    profile_toml_stem,
 )
 
 SCHEMA_VERSION = "af-bench-report/v1"
@@ -1341,8 +1342,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         warnings: list[str] = []
         if profile.source.startswith("builtin:"):
+            stem = profile_toml_stem(profile.camera_id)
             warnings.append(
-                f"af/profiles/{profile.camera_id}.toml not present; using built-in profile '{profile.camera_id}'"
+                f"af/profiles/{stem}.toml not present; using built-in profile '{profile.camera_id}'"
             )
 
         closed_loop: dict[str, Any] | None = None

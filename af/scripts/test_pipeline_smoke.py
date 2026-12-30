@@ -272,13 +272,14 @@ class TestProfilesAndShards(unittest.TestCase):
             root = Path(td)
             pdir = root / "af" / "profiles"
             pdir.mkdir(parents=True)
-            (pdir / "ricoh_gr4.toml").write_text(
+            (pdir / "ricoh-gr-iv.toml").write_text(
                 'camera_id = "ricoh_gr4"\n[lens]\nfocal_length_mm = 18.5\nfocal_range_mm = [18.5, 18.5]\n',
                 "utf-8",
             )
-            prof = ac.load_camera_profile("ricoh_gr4", repo_root=root)
-            self.assertAlmostEqual(prof.lens.focal_length_mm, 18.5)
-            self.assertFalse(prof.source.startswith("builtin:"))
+            for key in ("ricoh_gr4", "ricoh-gr-iv"):
+                prof = ac.load_camera_profile(key, repo_root=root)
+                self.assertAlmostEqual(prof.lens.focal_length_mm, 18.5)
+                self.assertFalse(prof.source.startswith("builtin:"))
 
             bad = pdir / "bad.toml"
             bad.write_text('camera_id = "ricoh_gr4"\n[lens]\nfocal_length_mm = -5.0\n', "utf-8")

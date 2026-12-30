@@ -1,6 +1,6 @@
 # Fujifilm X half (`fujifilm-x-half`) Changelog
 
-All notable clean-room custom-firmware revisions for the Fujifilm X half (`FINEPIX X-HF1`, `KC36D10`, `x.5`) are recorded here. No proprietary Fujifilm, Ability Enterprise, or iCatchtek firmware bytes are distributed; users supply their own official `FPUPDATE.DAT`, verified and patched locally in WebAssembly or via the matching native CLI.
+All notable clean-room custom-firmware revisions for the Fujifilm X half (`FINEPIX X-HF1`, `KC36D10`, `x.5`) are recorded here. No proprietary Fujifilm, Ability Enterprise, or iCatchtek firmware bytes are distributed; users supply their own official `FPUPDATE.DAT`, verified and patched locally in the browser WebAssembly patcher (`https://libimg.github.io/camera/fujifilm-x-half/`) or via the matching native CLI (`cli/fujifilm-x-half`).
 
 ## `v2.0.0-x.5.1` — 2026-12-29
 
@@ -28,7 +28,7 @@ All notable clean-room custom-firmware revisions for the Fujifilm X half (`FINEP
 - Persists `L+RAW` across power cycles in an unused `UISETUPO.BIN` byte; `L`, `M`, `S`, Film Camera Mode, and 2-in-1 diptych capture stay 100% stock.
 
 #### Offline Tooling & Safety
-- Includes a temporary RAM-only Tier-0 RAW trial (resets on power-off) and an offline `RAW → DNG` converter in both the browser PWA and `x5` CLI.
+- Includes a temporary RAM-only Tier-0 RAW trial (resets on power-off) and an offline `RAW → DNG` converter in both the browser PWA and `fujifilm-x-half` CLI.
 - Enforces mandatory verified off-camera backup (`x.5-backup-xhalf-*.zip`, including all 21 `HDR3` per-camera calibration/user files, flash partitions, and emergency recovery `firmware.brn`), `>= 80%` battery, and `G1`–`G8` preflight gates.
 - Uses 17 pairwise-disjoint, 4-byte-aligned hunks (`4,044` B total span, `3,097` B differing from stock in `DRAM CODE` for `2.00.06`, `0.027%` of `DRAM CODE`) strictly inside 3 pre-verified all-zero `DRAM CODE` caves and hook words.
 
@@ -52,4 +52,4 @@ All notable clean-room custom-firmware revisions for the Fujifilm X half (`FINEP
 
 1. **Disable RAW immediately (no re-flash):** Switch `IMAGE SIZE` back to `L`, `M`, or `S` (or power off if running the temporary RAM-only Tier-0 trial).
 2. **One-step factory firmware restore (no USB cable):** Copy official unmodified Fujifilm `Ver. 2.00` `FPUPDATE.DAT` (SHA-256 `3c1c662957003e5bab4f2a8fcb184180d72a92dbdec4fbeea030dac0df755d68`) to the root of a formatted SD card with `>= 80%` battery, and boot holding `PLAY` + Power On to run the stock updater.
-3. **Emergency SD recovery:** Extract the verified stock `firmware.brn` (SHA-256 `8ccf347810832a1ea9c8785768a0a234c19de21081f987c7dfb04b6a37eca6bb`) from your `x.5-backup-xhalf-*.zip` to the SD card root and follow the Stage-1 `ISP` recovery procedure in [`docs/fujifilm_xhalf.md`](../docs/fujifilm_xhalf.md).
+3. **Emergency SD recovery:** Extract the verified stock `firmware.brn` (SHA-256 `8ccf347810832a1ea9c8785768a0a234c19de21081f987c7dfb04b6a37eca6bb`) from your `x.5-backup-xhalf-*.zip` to the SD card root and follow the Stage-1 `ISP` recovery procedure in [`docs/fujifilm-x-half.md`](../docs/fujifilm-x-half.md).

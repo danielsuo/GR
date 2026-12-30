@@ -1,5 +1,5 @@
-//! Isolated Ricoh GR III (`ricoh-gr3`, `KB588`, `v2.21`) and GR IIIx
-//! (`ricoh-gr3x`, `KB609`, `v1.71`) `#![no_std]` code-cave layout, hook-site
+//! Isolated Ricoh GR III (`ricoh-gr-iii`, `KB588`, `v2.21`) and GR IIIx
+//! (`ricoh-gr-iiix`, `KB609`, `v1.71`) `#![no_std]` code-cave layout, hook-site
 //! SHA-256 constants, and `std`-gated freestanding ARMv7 C++17 cave builders.
 
 use crate::contract::{CaveIsa, CaveRegionDescriptor, HookSiteSpec, TargetHookContract};
@@ -68,10 +68,10 @@ pub const RICOH_GR3_HOOK_SITES: [HookSiteSpec; 2] = [
 /// Exported freestanding C++17 cave entry points for GR III / GR IIIx.
 pub const RICOH_GR3_HOOK_EXPORTS: [&str; 2] = ["gr_cave_sw_focus_limiter", "gr_cave_zaf_conf_neon"];
 
-/// Registered `#![no_std]` hook contract for Ricoh GR III (`ricoh-gr3`, `v2.21`).
+/// Registered `#![no_std]` hook contract for Ricoh GR III (`ricoh-gr-iii`, `v2.21`).
 pub const RICOH_GR3_V221_HOOK_CONTRACT: TargetHookContract = TargetHookContract {
-    target_slug: "ricoh-gr3",
-    aliases: &["gr3", "gr-iii", "gr_iii", "ricoh_gr3", "kb588"],
+    target_slug: "ricoh-gr-iii",
+    aliases: &["ricoh-gr3", "gr3", "gr-iii", "gr_iii", "ricoh_gr3", "kb588"],
     vendor_slug: "ricoh",
     firmware_version: "2.21",
     controller_exports: &[],
@@ -82,10 +82,17 @@ pub const RICOH_GR3_V221_HOOK_CONTRACT: TargetHookContract = TargetHookContract 
     mailbox: None,
 };
 
-/// Registered `#![no_std]` hook contract for Ricoh GR IIIx (`ricoh-gr3x`, `v1.71`).
+/// Registered `#![no_std]` hook contract for Ricoh GR IIIx (`ricoh-gr-iiix`, `v1.71`).
 pub const RICOH_GR3X_V171_HOOK_CONTRACT: TargetHookContract = TargetHookContract {
-    target_slug: "ricoh-gr3x",
-    aliases: &["gr3x", "gr-iiix", "gr_iiix", "ricoh_gr3x", "kb609"],
+    target_slug: "ricoh-gr-iiix",
+    aliases: &[
+        "ricoh-gr3x",
+        "gr3x",
+        "gr-iiix",
+        "gr_iiix",
+        "ricoh_gr3x",
+        "kb609",
+    ],
     vendor_slug: "ricoh",
     firmware_version: "1.71",
     controller_exports: &[],

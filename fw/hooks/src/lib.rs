@@ -1302,7 +1302,7 @@ ASSERT(SIZEOF(.relocs) == 0, "dynamic relocations forbidden in position-pinned A
             assert!(!fence.pre_trigger_duty_within_cap(200, 51));
 
             // Canonical + legacy target lookup and `gr4_v121` == `targets::ricoh_gr4` parity.
-            let gr4 = hook_contract_for_target("ricoh-gr4").expect("ricoh-gr4");
+            let gr4 = hook_contract_for_target("ricoh-gr-iv").expect("ricoh-gr-iv");
             assert_eq!(hook_contract_for_target("gr4"), Some(gr4));
             assert_eq!(hook_contract_for_target("KB636"), Some(gr4));
             assert_eq!(gr4.controller_exports, &FRONTIER_CONTROLLER_ABI_EXPORTS);
@@ -1310,10 +1310,10 @@ ASSERT(SIZEOF(.relocs) == 0, "dynamic relocations forbidden in position-pinned A
             assert!(!gr4.cave_regions[0].contains_addr(gr4_v121::GR4_CAVE_A_VA));
             assert_eq!(
                 hook_contract_for_target("gr3").map(|c| c.target_slug),
-                Some("ricoh-gr3")
+                Some("ricoh-gr-iii")
             );
             assert_eq!(
-                hook_contract_for_target("ricoh-gr3x").map(|c| c.firmware_version),
+                hook_contract_for_target("ricoh-gr-iiix").map(|c| c.firmware_version),
                 Some("1.71")
             );
             // Non-hooked read-only & tether-only targets return None (fail-closed).

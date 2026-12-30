@@ -1,0 +1,43 @@
+{
+  "file": "ricoh-gr-iv-v1.21-gr4.1.afpack",
+  "release": "v1.21-gr4.1",
+  "camera_slug": "ricoh-gr-iv",
+  "magic": "GR4AFP1",
+  "format_version": 1,
+  "clean_room_from_source": true,
+  "zero_proprietary_bytes": true,
+  "byte_len": 673677,
+  "sha256": "c2358c949ddde7e6613680dd9b8fb96024cccf15c686dbeae8257d6d55e10b61",
+  "build_recipe": {
+    "script": "scripts/build_gr4_cfw_afpack.py",
+    "af_cave_script": "fw/hooks/ricoh-gr-iv/af/build.sh",
+    "rustc": "rustc 1.93.0 (254b59607 2026-01-19)",
+    "clang": "Debian clang version 19.1.7 (10.1+build1)",
+    "af_camd_target": "armv7-unknown-linux-musleabihf",
+    "af_camd_profile": "opt-level=z, lto=fat, codegen-units=1, panic=abort, strip-all",
+    "af_camd_pl0_cntpct_mrrc_count": 0,
+    "af_ro_ext_tail_crc32": "0x60b20af5"
+  },
+  "entries": [
+    {
+      "name": "cave_b",
+      "raw_len": 4414,
+      "raw_sha256": "072e42b40bb23ae342cdee9514140a427903b298960034fbd231c7834101c564"
+    },
+    {
+      "name": "cave_a",
+      "raw_len": 7088,
+      "raw_sha256": "474409383e919da9d52f94fb5192e5c599030b561be9e5f42f05b1286e6db011"
+    },
+    {
+      "name": "af_ro_ext",
+      "raw_len": 196608,
+      "raw_sha256": "7fa5a323cdc06edd7d5cc1bb803cbfccead0dfd948ba292a2c97e648df6be98d"
+    },
+    {
+      "name": "af-camd",
+      "raw_len": 974068,
+      "raw_sha256": "eac269b28216536f6978116140a3d83d4334ae257cd457cee0a597c7d47da3cb"
+    }
+  ]
+}

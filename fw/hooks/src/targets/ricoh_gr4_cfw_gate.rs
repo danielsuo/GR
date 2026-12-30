@@ -1,11 +1,11 @@
-//! Isolated Ricoh GR IV (`ricoh-gr4`, `KB636`, `v1.21`) shared normal-boot
+//! Isolated Ricoh GR IV (`ricoh-gr-iv`, `KB636`, `v1.21`) shared normal-boot
 //! `C:\GR\ENABLE.CFG` opt-in loader (`boot_gate`, `v1.21-gr4.1`) `#![no_std]`
 //! patch descriptor, canonical cross-pillar kill-switch/IPC ABI constants, and
 //! reproducible `AP=6` RO ARM32 code cave (`0x5440_f000..0x5441_0000`).
 //!
 //! Contains zero proprietary firmware dumps, zero debug tokens, and zero
 //! Unicorn/GPL dependencies: only the clean-room ARM32 loader built from
-//! `fw/hooks/gr4_cfw/boot_gate/gr4_boot_gate.S` (pinned by exact SHA-256 in
+//! `fw/hooks/ricoh-gr-iv/boot_gate/gr4_boot_gate.S` (pinned by exact SHA-256 in
 //! `scripts/check_clean.py` and verified by `scripts/verify_gr4_cfw_batt.sh`)
 //! and a single 4-byte `A7RTOS` hook guard at `0x53aa_3cac`.
 //!
@@ -421,7 +421,7 @@ pub fn parse_enable_cfg_mask(bytes: &[u8]) -> u32 {
 }
 
 /// Clean-room ARM32 `boot_gate` cave binary assembled from
-/// `fw/hooks/gr4_cfw/boot_gate/gr4_boot_gate.S` and linked at `0x5440_f000`.
+/// `fw/hooks/ricoh-gr-iv/boot_gate/gr4_boot_gate.S` and linked at `0x5440_f000`.
 /// Pinned by exact byte length and SHA-256 in `scripts/check_clean.py`.
 #[rustfmt::skip]
 pub const GR4_BOOT_GATE_CAVE_BYTES: [u8; 1924] = [
@@ -685,7 +685,7 @@ mod host {
 
     /// Directory containing `gr4_boot_gate.{S,ld}` and `build.sh`.
     pub fn boot_gate_source_dir() -> PathBuf {
-        hooks_root_dir().join("gr4_cfw").join("boot_gate")
+        hooks_root_dir().join("ricoh-gr-iv").join("boot_gate")
     }
 
     /// Rebuilds `gr4_boot_gate.bin` from source into `out_dir` using the host

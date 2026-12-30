@@ -223,7 +223,7 @@ pub enum SupportTier {
     /// a dedicated, strictly isolated, mandatory-backup reversible patcher and
     /// installer module gated by its own exact stock SHA-256 and `G1`–`G8`
     /// safety contract (currently Fujifilm X half `x.5` via
-    /// `targets::fujifilm_xhalf`, `cli/x5`, and `web/x.5/`).
+    /// `targets::fujifilm_xhalf`, `cli/fujifilm-x-half`, and `web/fujifilm-x-half/`).
     IsolatedGatedPatcher,
 }
 
@@ -588,7 +588,8 @@ pub const FUJIFILM_FLASH_SAFETY_POLICY: FlashSafetyPolicy = FlashSafetyPolicy {
 ///
 /// The shared dispatcher remains strictly zero-flash (`flash_write_allowed =
 /// false`). Persistent `v2.0.0-x.5.1` `DRAM CODE`-only patching/staging is
-/// isolated exclusively inside `targets::fujifilm_xhalf` (`cli/x5`, `web/x.5/`)
+/// isolated exclusively inside `targets::fujifilm_xhalf` (`cli/fujifilm-x-half`,
+/// `web/fujifilm-x-half/`)
 /// behind mandatory `I1`–`I6` invariants, `G1`–`G8` gates, verified backup, and
 /// exact stock SHA-256 matching; Stage-1 `ISP`, `DRAMPAR`, Linux, `RES A/B`,
 /// and all 21 `HDR3` calibration files remain immutable.
@@ -609,25 +610,31 @@ pub const FUJIFILM_XHALF_FLASH_SAFETY_POLICY: FlashSafetyPolicy = FlashSafetyPol
     fenced_partitions: &["ISP", "DRAMPAR", "LINUX", "RES_A", "RES_B", "HDR3_CAL"],
     fence_all_partitions: false,
     power_cycle_invariant:
-        "Shared gr/gr-wasm inspection and x.5 Tier-0 RAM trial write zero bytes to flash (power-cycling restores 100% stock). Persistent v2.0.0-x.5.1 DRAM CODE-only setup runs solely through the isolated x.5 workflow (x5 CLI / web/x.5/) under mandatory G1-G8 gates, verified backup, and R1/R2/R3 stock recovery.",
+        "Shared gr/gr-wasm inspection and x.5 Tier-0 RAM trial write zero bytes to flash (power-cycling restores 100% stock). Persistent v2.0.0-x.5.1 DRAM CODE-only setup runs solely through the isolated x.5 workflow (fujifilm-x-half CLI / web/fujifilm-x-half/) under mandatory G1-G8 gates, verified backup, and R1/R2/R3 stock recovery.",
 };
 
-/// Canonical vendor-prefixed identifier for every target in [`CAMERA_TARGETS`].
+/// Canonical Apotelyt-style `<manufacturer>-<model>` identifier for every target
+/// in [`CAMERA_TARGETS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CameraTargetId {
+    #[serde(rename = "ricoh-gr-iii", alias = "ricoh-gr3")]
     RicohGr3,
+    #[serde(rename = "ricoh-gr-iiix", alias = "ricoh-gr3x")]
     RicohGr3x,
+    #[serde(rename = "ricoh-gr-iv", alias = "ricoh-gr4")]
     RicohGr4,
     PanasonicGm1,
     PanasonicGm5,
     #[serde(rename = "panasonic-h-fs12032")]
     PanasonicHFs12032,
     FujifilmX100vi,
+    #[serde(rename = "fujifilm-x-t30-iii", alias = "fujifilm-xt30iii")]
     FujifilmXt30iii,
     FujifilmXf23f2,
     #[serde(rename = "fujifilm-xc15-45")]
     FujifilmXc1545,
+    #[serde(rename = "fujifilm-x-half", alias = "fujifilm-xhalf")]
     FujifilmXhalf,
 }
 
@@ -648,17 +655,17 @@ impl CameraTargetId {
 
     pub const fn slug(self) -> &'static str {
         match self {
-            Self::RicohGr3 => "ricoh-gr3",
-            Self::RicohGr3x => "ricoh-gr3x",
-            Self::RicohGr4 => "ricoh-gr4",
+            Self::RicohGr3 => "ricoh-gr-iii",
+            Self::RicohGr3x => "ricoh-gr-iiix",
+            Self::RicohGr4 => "ricoh-gr-iv",
             Self::PanasonicGm1 => "panasonic-gm1",
             Self::PanasonicGm5 => "panasonic-gm5",
             Self::PanasonicHFs12032 => "panasonic-h-fs12032",
             Self::FujifilmX100vi => "fujifilm-x100vi",
-            Self::FujifilmXt30iii => "fujifilm-xt30iii",
+            Self::FujifilmXt30iii => "fujifilm-x-t30-iii",
             Self::FujifilmXf23f2 => "fujifilm-xf23f2",
             Self::FujifilmXc1545 => "fujifilm-xc15-45",
-            Self::FujifilmXhalf => "fujifilm-xhalf",
+            Self::FujifilmXhalf => "fujifilm-x-half",
         }
     }
 
@@ -787,8 +794,8 @@ const FUJIFILM_XHALF_CAPS: CapabilitySet = CapabilitySet {
 pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
     CameraTargetDescriptor {
         id: CameraTargetId::RicohGr3,
-        slug: "ricoh-gr3",
-        aliases: &["gr3", "gr-iii", "gr_iii", "ricoh_gr3", "kb588"],
+        slug: "ricoh-gr-iii",
+        aliases: &["ricoh-gr3", "gr3", "gr-iii", "gr_iii", "ricoh_gr3", "kb588"],
         vendor: VendorId::Ricoh,
         display_name: "Ricoh GR III",
         kind: TargetKind::FixedLensBody,
@@ -806,8 +813,15 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
     },
     CameraTargetDescriptor {
         id: CameraTargetId::RicohGr3x,
-        slug: "ricoh-gr3x",
-        aliases: &["gr3x", "gr-iiix", "gr_iiix", "ricoh_gr3x", "kb609"],
+        slug: "ricoh-gr-iiix",
+        aliases: &[
+            "ricoh-gr3x",
+            "gr3x",
+            "gr-iiix",
+            "gr_iiix",
+            "ricoh_gr3x",
+            "kb609",
+        ],
         vendor: VendorId::Ricoh,
         display_name: "Ricoh GR IIIx",
         kind: TargetKind::FixedLensBody,
@@ -825,8 +839,8 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
     },
     CameraTargetDescriptor {
         id: CameraTargetId::RicohGr4,
-        slug: "ricoh-gr4",
-        aliases: &["gr4", "gr-iv", "gr_iv", "ricoh_gr4", "kb636"],
+        slug: "ricoh-gr-iv",
+        aliases: &["ricoh-gr4", "gr4", "gr-iv", "gr_iv", "ricoh_gr4", "kb636"],
         vendor: VendorId::Ricoh,
         display_name: "Ricoh GR IV",
         kind: TargetKind::FixedLensBody,
@@ -926,8 +940,9 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
     },
     CameraTargetDescriptor {
         id: CameraTargetId::FujifilmXt30iii,
-        slug: "fujifilm-xt30iii",
+        slug: "fujifilm-x-t30-iii",
         aliases: &[
+            "fujifilm-xt30iii",
             "xt30iii",
             "x-t30iii",
             "x-t30-iii",
@@ -1003,8 +1018,9 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
     },
     CameraTargetDescriptor {
         id: CameraTargetId::FujifilmXhalf,
-        slug: "fujifilm-xhalf",
+        slug: "fujifilm-x-half",
         aliases: &[
+            "fujifilm-xhalf",
             "xhalf",
             "x-half",
             "x_half",
@@ -1035,8 +1051,9 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
     },
 ];
 
-/// Resolves a canonical target slug (`ricoh-gr4`, `panasonic-gm1`,
-/// `panasonic-h-fs12032`, `fujifilm-x100vi`, ...) or legacy short alias (`gr3`,
+/// Resolves a canonical Apotelyt-style target slug (`ricoh-gr-iv`,
+/// `panasonic-gm1`, `panasonic-h-fs12032`, `fujifilm-x100vi`,
+/// `fujifilm-x-half`, ...) or legacy short alias (`gr3`,
 /// `gr3x`, `gr4`, `kb588`, `gm1`, `x100vi`, ...) case-insensitively.
 pub fn resolve_camera_target(slug_or_alias: &str) -> Option<&'static CameraTargetDescriptor> {
     CAMERA_TARGETS

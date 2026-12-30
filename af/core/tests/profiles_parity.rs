@@ -25,6 +25,18 @@ fn profiles_dir() -> PathBuf {
         .join("profiles")
 }
 
+fn profile_toml_stem(id: &str) -> &str {
+    match id {
+        "ricoh_gr3" => "ricoh-gr-iii",
+        "ricoh_gr3x" => "ricoh-gr-iiix",
+        "ricoh_gr4" => "ricoh-gr-iv",
+        "fuji_x100vi" => "fujifilm-x100vi",
+        "fuji_xt30iii" => "fujifilm-x-t30-iii",
+        "fuji_xt30iii_xc15_45" => "fujifilm-x-t30-iii-xc15-45",
+        other => other,
+    }
+}
+
 fn parse_profile_toml(src: &str) -> Result<CameraProfile, String> {
     let p: CameraProfile = toml::from_str(src).map_err(|e| format!("toml: {e}"))?;
     p.validate().map_err(|e| format!("validate: {e}"))?;
@@ -49,7 +61,8 @@ fn all_const_profiles_validate_and_match_toml_field_for_field() {
             "duplicate camera_id_hash for {id}"
         );
 
-        let path = dir.join(format!("{id}.toml"));
+        let stem = profile_toml_stem(id);
+        let path = dir.join(format!("{stem}.toml"));
         assert!(path.is_file(), "missing TOML preset {}", path.display());
         let raw = std::fs::read_to_string(&path).expect("read toml");
         let parsed: CameraProfile =
@@ -59,9 +72,9 @@ fn all_const_profiles_validate_and_match_toml_field_for_field() {
             .unwrap_or_else(|e| panic!("{} validate: {e}", path.display()));
         assert_eq!(
             &parsed, expected,
-            "af/profiles/{id}.toml drifted from gr_af_core::profiles::{id}"
+            "af/profiles/{stem}.toml drifted from gr_af_core::profiles::{id}"
         );
-        seen_files.insert(format!("{id}.toml"));
+        seen_files.insert(format!("{stem}.toml"));
     }
 
     // Every `.toml` file in `af/profiles/` must correspond to a verified `const` profile.
@@ -142,7 +155,7 @@ fn invalid_profiles_and_unknown_toml_keys_fail_closed_with_typed_errors() {
 
     // Unknown TOML key must be rejected (no silent ignore / unwrap_or_default).
     let mut raw =
-        std::fs::read_to_string(profiles_dir().join("ricoh_gr4.toml")).expect("read ricoh_gr4");
+        std::fs::read_to_string(profiles_dir().join("ricoh-gr-iv.toml")).expect("read ricoh-gr-iv");
     raw.push_str("\nunexpected_extra_key = 42\n");
     assert!(parse_profile_toml(&raw).is_err());
 

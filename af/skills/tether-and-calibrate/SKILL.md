@@ -108,7 +108,7 @@ cargo run -p gr-af-hil --bin af-hil -- --camera ricoh_gr4 --transport serial:/de
 
 ## 6. Worked Camera-Family Recipes
 
-1. **Dual-OS RTOS + Linux AMP cameras (e.g., Ricoh GR IV — see `fw/hil/ricoh_gr4/`)**:
+1. **Dual-OS RTOS + Linux AMP cameras (e.g., Ricoh GR IV — see `fw/hil/ricoh-gr-iv/`)**:
    - *Tier 0*: audit stock `mtpd` PTP opcodes and Wi-Fi HTTP/WS routes for S1/S2, MJPEG live view, and DNG MakerNote readout; confirm whether RTOS drops host focus-step subcommands.
    - *Stage A (Tier 1)*: copy verified static ARMv7 `af-camd` from SD into volatile `/run/af-camd` `tmpfs`, configure ConfigFS `usb_f_acm.ko` (`/dev/ttyGS0`, `stty raw -echo`) or 5 GHz 11ax/UNIX stream, hot-swap quantized models in `< 50 ms`, and time NEON inference with the architectural counter (`0` flash writes).
    - *Stage B (Tier 2)*: place a small soft-float Thumb-2 hook in a verified read-only code cave plus a sequence-locked, CRC32-checked shared-RAM mailbox to enforce pulse/velocity/slew/duty/thermal bounds in RTOS, export raw `u16` phase strips + live-view YCC + canonical AF trace, and gate Stock-vs-Candidate per trial; prove all interlocks under ARMv7 Unicorn and `qemu-arm` before bench use.

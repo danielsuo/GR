@@ -96,7 +96,7 @@ enum Command {
         /// Optional vendor filter (`ricoh`, `panasonic`, `fujifilm`).
         #[arg(long)]
         vendor: Option<String>,
-        /// Optional single target slug or legacy alias (`ricoh-gr4`, `gr4`, `panasonic-gm1`, `panasonic-h-fs12032`, `fujifilm-x100vi`, ...).
+        /// Optional single target slug or legacy alias (`ricoh-gr-iv`, `gr4`, `panasonic-gm1`, `panasonic-h-fs12032`, `fujifilm-x100vi`, ...).
         #[arg(long)]
         target: Option<String>,
         #[arg(long)]
@@ -132,7 +132,7 @@ enum Command {
         firmware: PathBuf,
         #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
-        /// Optional registered target slug (e.g. `ricoh-gr4`, `gr4`); fails closed on read-only/tether-only targets.
+        /// Optional registered target slug (e.g. `ricoh-gr-iv`, `gr4`); fails closed on read-only/tether-only targets.
         #[arg(long, conflicts_with = "model")]
         target: Option<String>,
         #[arg(long)]
@@ -171,7 +171,7 @@ enum Command {
         out_zip: Option<PathBuf>,
         #[arg(long, value_enum, conflicts_with = "target")]
         model: Option<ModelArg>,
-        /// Optional registered target slug (e.g. `ricoh-gr4`, `gr4`); fails closed on read-only/tether-only targets.
+        /// Optional registered target slug (e.g. `ricoh-gr-iv`, `gr4`); fails closed on read-only/tether-only targets.
         #[arg(long, conflicts_with = "model")]
         target: Option<String>,
         #[arg(long)]

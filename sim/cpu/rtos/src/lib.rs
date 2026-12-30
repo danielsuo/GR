@@ -12,8 +12,8 @@
 //! - **Target-specific fixtures ([`targets::ricoh_gr`]):** [`firmware`],
 //!   [`af_functions`], [`gr4_trace`], and [`rgbd_bench`] (plus the Ricoh-specific
 //!   `A7RTOS` memory-map/partition fences and differential suites) apply strictly
-//!   to the Ricoh GR `ContainerVerifyAndRamTrial` family (`ricoh-gr3` `v2.21`,
-//!   `ricoh-gr3x` `v1.71`, `ricoh-gr4` `v1.21`). Read-only and tether-only
+//!   to the Ricoh GR `ContainerVerifyAndRamTrial` family (`ricoh-gr-iii` `v2.21`,
+//!   `ricoh-gr-iiix` `v1.71`, `ricoh-gr-iv` `v1.21`). Read-only and tether-only
 //!   targets (Panasonic Lumix, Fujifilm X) register no RTOS firmware fixtures
 //!   here. Existing top-level module paths and the `gr-sim-cpu-rtos` package
 //!   name remain unchanged for stability.

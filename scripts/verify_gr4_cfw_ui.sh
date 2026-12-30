@@ -47,8 +47,8 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gr4_cfw_ui_verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "=== [1/4] Reproducible ARM32 cave build (twice, isolated dirs) ==="
-"${ROOT_DIR}/fw/hooks/gr4_cfw/ui/build.sh" "${TMP_DIR}/a"
-"${ROOT_DIR}/fw/hooks/gr4_cfw/ui/build.sh" "${TMP_DIR}/b"
+"${ROOT_DIR}/fw/hooks/ricoh-gr-iv/ui/build.sh" "${TMP_DIR}/a"
+"${ROOT_DIR}/fw/hooks/ricoh-gr-iv/ui/build.sh" "${TMP_DIR}/b"
 cmp "${TMP_DIR}/a/gr4_ui_cave.bin" "${TMP_DIR}/b/gr4_ui_cave.bin"
 
 echo "=== [2/4] ELF section, ISA (0 VFP/NEON/BLX/unknown), symbol & SHA-256 audit ==="
@@ -67,7 +67,7 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 tmp = pathlib.Path(sys.argv[2])
-manifest = json.loads((root / "fw/hooks/gr4_cfw/ui/manifest.json").read_text("utf-8"))
+manifest = json.loads((root / "fw/hooks/ricoh-gr-iv/ui/manifest.json").read_text("utf-8"))
 rs_text = (root / "fw/hooks/src/targets/ricoh_gr4_cfw_ui.rs").read_text("utf-8")
 cave_bin = (tmp / "a/gr4_ui_cave.bin").read_bytes()
 cave_sha = hashlib.sha256(cave_bin).hexdigest()

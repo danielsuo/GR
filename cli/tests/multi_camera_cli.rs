@@ -137,17 +137,17 @@ fn targets_subcommand_lists_all_vendors_tiers_capabilities_and_safety_policies()
     assert!(plain.status.success());
     let stdout = String::from_utf8_lossy(&plain.stdout);
     for needle in [
-        "ricoh-gr3",
-        "ricoh-gr3x",
-        "ricoh-gr4",
+        "ricoh-gr-iii",
+        "ricoh-gr-iiix",
+        "ricoh-gr-iv",
         "panasonic-gm1",
         "panasonic-gm5",
         "panasonic-h-fs12032",
         "fujifilm-x100vi",
-        "fujifilm-xt30iii",
+        "fujifilm-x-t30-iii",
         "fujifilm-xf23f2",
         "fujifilm-xc15-45",
-        "fujifilm-xhalf",
+        "fujifilm-x-half",
         "container_verify_and_ram_trial",
         "container_inspect_read_only",
         "tether_and_sim_only",
@@ -175,7 +175,7 @@ fn targets_subcommand_lists_all_vendors_tiers_capabilities_and_safety_policies()
         .unwrap();
     assert!(legacy.status.success());
     let lv: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
-    assert_eq!(lv["targets"][0]["slug"], "ricoh-gr4");
+    assert_eq!(lv["targets"][0]["slug"], "ricoh-gr-iv");
 
     // Unknown vendor & target fail closed with E_TARGET_UNKNOWN.
     let bad = gr_bin()
@@ -300,7 +300,7 @@ fn inspect_subcommand_handles_ricoh_panasonic_body_lens_and_fujifilm_dat() {
     assert!(out_gr4.status.success());
     let gv: serde_json::Value = serde_json::from_slice(&out_gr4.stdout).unwrap();
     assert_eq!(gv["vendor"], "ricoh");
-    assert_eq!(gv["target_slug"], "ricoh-gr4");
+    assert_eq!(gv["target_slug"], "ricoh-gr-iv");
     assert_eq!(
         gv["safety"]["support_tier"],
         "container_verify_and_ram_trial"
@@ -365,7 +365,7 @@ fn stage_and_mutating_commands_fail_closed_on_read_only_and_tether_only_targets(
             &lin_file,
         ),
         ("fujifilm-x100vi", "tether_and_sim_only", &dat_file),
-        ("fujifilm-xt30iii", "tether_and_sim_only", &dat_file),
+        ("fujifilm-x-t30-iii", "tether_and_sim_only", &dat_file),
         ("fujifilm-xf23f2", "tether_and_sim_only", &dat_file),
         ("fujifilm-xc15-45", "tether_and_sim_only", &dat_file),
     ] {
@@ -475,7 +475,7 @@ fn stage_and_mutating_commands_fail_closed_on_read_only_and_tether_only_targets(
             .arg(&dat_file)
             .arg("--sd")
             .arg(&sd)
-            .args(["--target", "fujifilm-xt30iii"])
+            .args(["--target", "fujifilm-x-t30-iii"])
             .output()
             .unwrap()
             .stderr
@@ -511,11 +511,11 @@ fn stage_and_mutating_commands_fail_closed_on_read_only_and_tether_only_targets(
     assert!(!fp_no_target.status.success());
     assert_eq!(fs::read_dir(&sd).unwrap().count(), 0);
 
-    // Ricoh canonical (`ricoh-gr4`) and legacy (`gr4`) slugs pass the SupportTier gate
+    // Ricoh canonical (`ricoh-gr-iv`) and legacy (`ricoh-gr4`, `gr4`) slugs pass the SupportTier gate
     // (failing only on synthetic unpinned version v1.20, never on E_TARGET_UNSUPPORTED).
     let gr4_synth = tmp.path().join("fwdc248b.bin");
     fs::write(&gr4_synth, synthetic_ricoh_gr4_container()).unwrap();
-    for slug in ["ricoh-gr4", "gr4"] {
+    for slug in ["ricoh-gr-iv", "ricoh-gr4", "gr4"] {
         let out = gr_bin()
             .arg("stage-trial")
             .arg(&gr4_synth)

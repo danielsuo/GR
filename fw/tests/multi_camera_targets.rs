@@ -143,19 +143,19 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
 
     let expected = [
         (
-            "ricoh-gr3",
+            "ricoh-gr-iii",
             VendorId::Ricoh,
             TargetKind::FixedLensBody,
             SupportTier::ContainerVerifyAndRamTrial,
         ),
         (
-            "ricoh-gr3x",
+            "ricoh-gr-iiix",
             VendorId::Ricoh,
             TargetKind::FixedLensBody,
             SupportTier::ContainerVerifyAndRamTrial,
         ),
         (
-            "ricoh-gr4",
+            "ricoh-gr-iv",
             VendorId::Ricoh,
             TargetKind::FixedLensBody,
             SupportTier::ContainerVerifyAndRamTrial,
@@ -185,7 +185,7 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
             SupportTier::TetherAndSimOnly,
         ),
         (
-            "fujifilm-xt30iii",
+            "fujifilm-x-t30-iii",
             VendorId::Fujifilm,
             TargetKind::InterchangeableBody,
             SupportTier::TetherAndSimOnly,
@@ -203,7 +203,7 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
             SupportTier::TetherAndSimOnly,
         ),
         (
-            "fujifilm-xhalf",
+            "fujifilm-x-half",
             VendorId::Fujifilm,
             TargetKind::FixedLensBody,
             SupportTier::IsolatedGatedPatcher,
@@ -246,11 +246,17 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
         resolve_camera_target("gr4").map(|t| t.id),
         Some(CameraTargetId::RicohGr4)
     );
+    assert_eq!(parse_model_slug("ricoh-gr-iii"), Some(CameraModel::Kb588));
+    assert_eq!(parse_model_slug("ricoh-gr-iiix"), Some(CameraModel::Kb609));
+    assert_eq!(parse_model_slug("ricoh-gr-iv"), Some(CameraModel::Kb636));
     assert_eq!(parse_model_slug("ricoh-gr3"), Some(CameraModel::Kb588));
     assert_eq!(parse_model_slug("ricoh-gr3x"), Some(CameraModel::Kb609));
     assert_eq!(parse_model_slug("ricoh-gr4"), Some(CameraModel::Kb636));
     assert_eq!(parse_model_slug("panasonic-gm1"), None);
-    assert_eq!(target_for_ricoh_model(CameraModel::Kb636).slug, "ricoh-gr4");
+    assert_eq!(
+        target_for_ricoh_model(CameraModel::Kb636).slug,
+        "ricoh-gr-iv"
+    );
 
     // Convenience aliases across Panasonic & Fujifilm.
     assert_eq!(
@@ -312,7 +318,7 @@ fn target_catalog_covers_all_vendors_bodies_lenses_aliases_and_invariants() {
     assert!(x100vi_t.hardware_summary.contains("unencrypted"));
     assert!(x100vi_t.hardware_summary.contains("ASN.1 DER"));
 
-    let xt30iii_t = resolve_camera_target("fujifilm-xt30iii").expect("fujifilm-xt30iii");
+    let xt30iii_t = resolve_camera_target("fujifilm-x-t30-iii").expect("fujifilm-x-t30-iii");
     assert_eq!(xt30iii_t.cpu_arch, CpuArch::Armv8aCortexA53);
     assert_eq!(xt30iii_t.os_kind, OsKind::HybridRtosLinux);
     assert!(xt30iii_t.hardware_summary.contains("FWUP0037.DAT"));
@@ -513,7 +519,7 @@ fn trial_staging_fails_closed_with_unsupported_for_target_on_non_trial_tiers() {
     };
 
     // Succeeds for matching ContainerVerifyAndRamTrial Ricoh GR IV target.
-    let pack = stage_trial_pack_for_target(CameraTargetId::RicohGr4, &req).expect("ricoh-gr4 ok");
+    let pack = stage_trial_pack_for_target(CameraTargetId::RicohGr4, &req).expect("ricoh-gr-iv ok");
     assert_eq!(pack.model, CameraModel::Kb636);
 
     // Rejects mismatched Ricoh target with ModelMismatch.
@@ -741,12 +747,12 @@ fn inspect_firmware_bytes_handles_panasonic_fujifilm_ricoh_and_zip_read_only() {
     let gr3_auto = inspect_firmware_bytes(None, Some("fwdc239b.bin"), &gr3_synth).unwrap();
     let gr3_legacy = inspect_firmware_bytes(Some("gr3"), Some("fwdc239b.bin"), &gr3_synth).unwrap();
     let gr3_canon =
-        inspect_firmware_bytes(Some("ricoh-gr3"), Some("fwdc239b.bin"), &gr3_synth).unwrap();
+        inspect_firmware_bytes(Some("ricoh-gr-iii"), Some("fwdc239b.bin"), &gr3_synth).unwrap();
     assert_eq!(gr3_auto, gr3_legacy);
     assert_eq!(gr3_legacy, gr3_canon);
     assert_eq!(gr3_canon.vendor, VendorId::Ricoh);
     assert_eq!(gr3_canon.target_id, Some(CameraTargetId::RicohGr3));
-    assert_eq!(gr3_canon.target_slug.as_deref(), Some("ricoh-gr3"));
+    assert_eq!(gr3_canon.target_slug.as_deref(), Some("ricoh-gr-iii"));
     assert_eq!(
         gr3_canon.status,
         InspectionStatus::UnverifiedContainerRecognized
@@ -816,7 +822,7 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
     drop(over_packed);
     let over_ricoh = vec![0u8; MAX_RICOH_UNPACKED_LEN + 1];
     assert_eq!(
-        inspect_firmware_bytes(Some("ricoh-gr4"), Some("gr4_full.bin"), &over_ricoh)
+        inspect_firmware_bytes(Some("ricoh-gr-iv"), Some("gr4_full.bin"), &over_ricoh)
             .unwrap_err()
             .diagnostic_code(),
         DiagnosticErrorCode::EFwSizeMismatch
@@ -852,7 +858,7 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
         DiagnosticErrorCode::EFwSizeMismatch
     );
     assert_eq!(
-        inspect_firmware_bytes(Some("fujifilm-xhalf"), Some("FPUPDATE.DAT"), &over_global)
+        inspect_firmware_bytes(Some("fujifilm-x-half"), Some("FPUPDATE.DAT"), &over_global)
             .unwrap_err()
             .diagnostic_code(),
         DiagnosticErrorCode::EFwSizeMismatch
@@ -932,13 +938,13 @@ fn inspect_rejects_empty_truncated_oversized_traversal_and_mismatched_inputs() {
         DiagnosticErrorCode::ETargetMismatch
     );
     assert_eq!(
-        inspect_firmware_bytes(Some("fujifilm-xt30iii"), Some("FPUPDATE.DAT"), &ricoh)
+        inspect_firmware_bytes(Some("fujifilm-x-t30-iii"), Some("FPUPDATE.DAT"), &ricoh)
             .unwrap_err()
             .diagnostic_code(),
         DiagnosticErrorCode::ETargetMismatch
     );
     assert_eq!(
-        inspect_firmware_bytes(Some("ricoh-gr4"), Some("fwdc239b.bin"), &ricoh)
+        inspect_firmware_bytes(Some("ricoh-gr-iv"), Some("fwdc239b.bin"), &ricoh)
             .unwrap_err()
             .diagnostic_code(),
         DiagnosticErrorCode::EFwModelMismatch
@@ -976,6 +982,7 @@ fn fujifilm_xhalf_autodetect_safety_fence_and_cross_target_rejection() {
 
     // Aliases, updater classification, and shared-dispatcher SD staging blocks.
     for alias in [
+        "fujifilm-x-half",
         "fujifilm-xhalf",
         "xhalf",
         "x-half",
@@ -1005,7 +1012,7 @@ fn fujifilm_xhalf_autodetect_safety_fence_and_cross_target_rejection() {
         );
     }
 
-    // Shared `gr` Stage A trial pack and FlashWrite fail closed on fujifilm-xhalf.
+    // Shared `gr` Stage A trial pack and FlashWrite fail closed on fujifilm-x-half.
     let report = synthetic_pinned_gr4_report();
     let req = StageARequest {
         report: &report,
@@ -1048,7 +1055,7 @@ fn fujifilm_xhalf_autodetect_safety_fence_and_cross_target_rejection() {
     for (hint, name) in [
         (None, Some("FPUPDATE.DAT")),
         (None, None),
-        (Some("fujifilm-xhalf"), Some("FPUPDATE.DAT")),
+        (Some("fujifilm-x-half"), Some("FPUPDATE.DAT")),
         (Some("x-hf1"), Some("FPUPDATE.DAT")),
     ] {
         let rep = inspect_firmware_bytes(hint, name, &xhalf_unpinned).expect("inspect xhalf");
@@ -1076,7 +1083,7 @@ fn fujifilm_xhalf_autodetect_safety_fence_and_cross_target_rejection() {
 
     for other_fuji in [
         "fujifilm-x100vi",
-        "fujifilm-xt30iii",
+        "fujifilm-x-t30-iii",
         "fujifilm-xf23f2",
         "fujifilm-xc15-45",
     ] {
@@ -1126,7 +1133,7 @@ fn fujifilm_xhalf_autodetect_safety_fence_and_cross_target_rejection() {
         ("foreign-brn", "FPUPDATE.DAT", foreign_brn.as_slice()),
     ] {
         assert_eq!(
-            inspect_firmware_bytes(Some("fujifilm-xhalf"), Some(fname), blob)
+            inspect_firmware_bytes(Some("fujifilm-x-half"), Some(fname), blob)
                 .unwrap_err()
                 .diagnostic_code(),
             DiagnosticErrorCode::ETargetMismatch,

@@ -3,8 +3,8 @@
 //!
 //! Only targets with clean-room binary-verified hook sites and zero-flash
 //! volatile cave layouts register here:
-//! - [`ricoh_gr3`] — Ricoh GR III (`ricoh-gr3`, v2.21) & GR IIIx (`ricoh-gr3x`, v1.71)
-//! - [`ricoh_gr4`] — Ricoh GR IV (`ricoh-gr4`, v1.21; re-exported at `gr_fw_hooks::gr4_v121`)
+//! - [`ricoh_gr3`] — Ricoh GR III (`ricoh-gr-iii`, v2.21) & GR IIIx (`ricoh-gr-iiix`, v1.71)
+//! - [`ricoh_gr4`] — Ricoh GR IV (`ricoh-gr-iv`, v1.21; re-exported at `gr_fw_hooks::gr4_v121`)
 //!
 //! Read-only and tether/simulation-only targets (Panasonic Lumix, Fujifilm X)
 //! intentionally register zero code-cave hooks until binary verification and
@@ -28,7 +28,7 @@ pub const HOOK_TARGET_CONTRACTS: [TargetHookContract; 3] = [
 ];
 
 /// Looks up a registered [`TargetHookContract`] by canonical target slug
-/// (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`) or legacy alias (`gr3`, `gr3x`, `gr4`),
+/// (`ricoh-gr-iii`, `ricoh-gr-iiix`, `ricoh-gr-iv`) or legacy alias (`gr3`, `gr3x`, `gr4`),
 /// returning `None` for read-only/tether-only or unknown targets.
 pub fn hook_contract_for_target(slug_or_alias: &str) -> Option<&'static TargetHookContract> {
     let q = slug_or_alias.trim();

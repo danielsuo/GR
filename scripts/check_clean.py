@@ -49,7 +49,8 @@ REQUIRED_DOCS = (
     "changelogs/ricoh-gr-iv.md",
     "changelogs/fujifilm-x-half.md",
     "docs/adding_a_camera.md",
-    "docs/fujifilm_xhalf.md",
+    "docs/fujifilm-x-half.md",
+    "docs/ricoh-gr-iv.md",
     "docs/harnessed_functions.md",
 )
 MAX_FILE_BYTES = 256 * 1024
@@ -63,11 +64,11 @@ SELF_TRAINED_Q7_RE = re.compile(r"^af/[a-z0-9_-]+/weights/[a-z0-9_.-]+\.q7$")
 SELF_TRAINED_Q7_MAGIC = b"GRPHQ7"
 MAX_SELF_TRAINED_Q7_BYTES = 131072
 # Reproducible clean-room compiled AF release bundles (GR4AFP1, zero proprietary
-# firmware bytes) are permitted ONLY under fw/src/targets/ricoh_gr4_cfw/artifacts/
+# firmware bytes) are permitted ONLY under fw/src/targets/ricoh-gr-iv/artifacts/
 # when strictly pinned by SHA-256 and per-entry decompressed SHA-256 in the
 # companion artifacts_meta.json (rebuilt/checked via scripts/build_gr4_cfw_afpack.py).
 CLEAN_ROOM_AFPACK_RE = re.compile(
-    r"^fw/src/targets/ricoh_gr4_cfw/artifacts/ricoh-gr-iv-v[0-9a-z.-]+\.afpack$"
+    r"^fw/src/targets/ricoh-gr-iv/artifacts/ricoh-gr-iv-v[0-9a-z.-]+\.afpack$"
 )
 CLEAN_ROOM_AFPACK_MAGIC = b"GR4AFP1\x00"
 CLEAN_ROOM_AFPACK_ENTRIES = ("cave_b", "cave_a", "af_ro_ext", "af-camd")
@@ -86,7 +87,7 @@ HEX_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){16,}")
 # `v2.0.0-x.5.1` (zero proprietary firmware bytes; every cave patches an
 # all-zero DRAM CODE span). Any extra hex array or 1-byte drift fails closed.
 PINNED_CLEAN_ROOM_HEX_ARRAYS = {
-    "fw/src/targets/fujifilm_xhalf/patch_v1.rs": (
+    "fw/src/targets/fujifilm-x-half/patch_v1.rs": (
         ("CAVE_C1_DNG14_CODE", 712, "5fa425bcea348f43decf2e41d768b54f4c4c0b5dc49e152bea116ba32585a742"),
         ("CAVE_C2_DNG14_TMPL", 1120, "22b440aaa49bd637d8fa4c0d8e410cbb5bbfff01e1c01983181b74a305a465d1"),
         ("CAVE_C3_MENU_HUD_RAW", 1192, "aba78dac40adf9957de904da9ac4a94595b3f3635dd458d4e7611c0278d530dc"),
@@ -172,7 +173,7 @@ def verify_self_trained_q7(rel: str, path: Path) -> None:
 def verify_clean_room_afpack(rel: str, path: Path) -> None:
     if not CLEAN_ROOM_AFPACK_RE.match(rel):
         raise SystemExit(
-            f"FAIL: .afpack bundle is only allowed under fw/src/targets/ricoh_gr4_cfw/artifacts/: {rel}"
+            f"FAIL: .afpack bundle is only allowed under fw/src/targets/ricoh-gr-iv/artifacts/: {rel}"
         )
     if path.is_symlink():
         raise SystemExit(f"FAIL: .afpack bundle must not be a symlink: {rel}")
@@ -362,8 +363,8 @@ def check_af_isolation(root: Path) -> None:
             "gr-wasm",
             "gr-af-lab-wasm",
             "gr-cli",
-            "x5-cli",
-            "x5-wasm",
+            "fujifilm-x-half-cli",
+            "fujifilm-x-half-wasm",
             "ricoh-gr-iv-cli",
             "ricoh-gr-iv-wasm",
             "gr-af-core",
@@ -447,20 +448,24 @@ def check_af_isolation(root: Path) -> None:
 
     # Enforce strict vendor-target isolation inside fw/ and fw/hooks/: Ricoh
     # virtual addresses and partition/RTOS symbols must stay inside
-    # fw/src/targets/ricoh_gr* and fw/hooks/src/targets/ricoh_gr*.
+    # fw/src/targets/ricoh-gr* and fw/hooks/src/targets/ricoh_gr*.
     for rel_isolated in (
         "fw/hooks/src/contract.rs",
-        "fw/src/targets/panasonic_lumix.rs",
-        "fw/src/targets/fujifilm_x.rs",
-        "fw/src/targets/fujifilm_xhalf.rs",
+        "fw/src/targets/panasonic-lumix/mod.rs",
+        "fw/src/targets/fujifilm-x/mod.rs",
+        "fw/src/targets/fujifilm-x-half/mod.rs",
     ):
         iso_path = root / rel_isolated
         if not iso_path.is_file():
             raise SystemExit(f"FAIL: missing expected isolated module: {rel_isolated}")
         assert_no_fw_leak(iso_path, ricoh_only_sym_re, "vendor-isolated")
-    xhalf_dir = root / "fw/src/targets/fujifilm_xhalf"
-    for iso_path in sorted(xhalf_dir.rglob("*.rs")):
-        assert_no_fw_leak(iso_path, ricoh_only_sym_re, "vendor-isolated")
+    for rel_iso_dir in (
+        "fw/src/targets/panasonic-lumix",
+        "fw/src/targets/fujifilm-x",
+        "fw/src/targets/fujifilm-x-half",
+    ):
+        for iso_path in sorted((root / rel_iso_dir).rglob("*.rs")):
+            assert_no_fw_leak(iso_path, ricoh_only_sym_re, "vendor-isolated")
 
 
 def check_required_docs(root: Path) -> None:

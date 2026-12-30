@@ -72,7 +72,7 @@ OUT_DIR="${TMP_DIR}/cli_out"
 "${CLI}" export-patch --out "${TMP_DIR}/exported.patch.json"
 cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.1.patch.json" "${TMP_DIR}/exported.patch.json"
 cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.1.patch.json" \
-  "fw/src/targets/ricoh_gr4_cfw/artifacts/ricoh-gr-iv-v1.21-gr4.1.patch.json"
+  "fw/src/targets/ricoh-gr-iv/artifacts/ricoh-gr-iv-v1.21-gr4.1.patch.json"
 mkdir -p "${TMP_DIR}/sd/DCIM/100RICOH"
 printf 'photo-sentinel' > "${TMP_DIR}/sd/DCIM/100RICOH/R0000001.DNG"
 "${CLI}" stage-sd --sd "${TMP_DIR}/sd" --af true --instant-ui true --battery true --wifi true

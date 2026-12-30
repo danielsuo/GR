@@ -1,11 +1,11 @@
-//! Isolated Ricoh GR IV (`ricoh-gr4`, `KB636`, `v1.21`) Extended Battery Life
+//! Isolated Ricoh GR IV (`ricoh-gr-iv`, `KB636`, `v1.21`) Extended Battery Life
 //! ("Eco-Instant", `v1.21-gr4.1`) `#![no_std]` patch descriptor, reproducible
 //! `AP=6` RO ARM32 code cave (`0x5445_0000..0x5445_0800`), 56-range hardware
 //! safety fence, and `std`-gated Core 3 Linux `INITFS` transforms.
 //!
 //! Contains zero proprietary firmware dumps, zero debug tokens, and zero
 //! Unicorn/GPL dependencies: only the clean-room ARM32 shim pack built from
-//! `fw/hooks/gr4_cfw/batt/gr4_batt_cave.S` (pinned by exact SHA-256 in
+//! `fw/hooks/ricoh-gr-iv/batt/gr4_batt_cave.S` (pinned by exact SHA-256 in
 //! `scripts/check_clean.py` and verified by `scripts/verify_gr4_cfw_batt.sh`),
 //! 13 single-word 4-byte `A7RTOS` patch-hunk guards (`10` Tier 1 + `3` Tier 2,
 //! sorted by VA), and fail-closed `INITFS` transforms (`BT-LX-T1-01/02` and
@@ -673,7 +673,7 @@ pub const SYSMGRD_BLE_ADV_SITES: [ElfPatchSite; 6] = [
 ];
 
 /// Clean-room ARM32 Eco-Instant battery cave binary assembled from
-/// `fw/hooks/gr4_cfw/batt/gr4_batt_cave.S` and linked at `0x5445_0000`
+/// `fw/hooks/ricoh-gr-iv/batt/gr4_batt_cave.S` and linked at `0x5445_0000`
 /// (`ui_state_va = 0x58fe_2000`). Pinned by exact byte length and SHA-256 in
 /// `scripts/check_clean.py`.
 #[rustfmt::skip]
@@ -827,7 +827,7 @@ mod host {
 
     /// Directory containing `gr4_batt_cave.{S,ld}` and `build.sh`.
     pub fn batt_cave_source_dir() -> PathBuf {
-        hooks_root_dir().join("gr4_cfw").join("batt")
+        hooks_root_dir().join("ricoh-gr-iv").join("batt")
     }
 
     /// Rebuilds `gr4_batt_cave.bin` from source into `out_dir` and verifies

@@ -1,5 +1,5 @@
 // Main UI controller for the GR 3-step client-side WebAssembly PWA.
-// Shared lineage with web/x.5/: zero external dependencies, zero uploads,
+// Shared lineage with web/fujifilm-x-half/: zero external dependencies, zero uploads,
 // strict CSP (no inline styles or scripts), and all safety/verification logic
 // delegated to `gr-wasm` (`gr-fw`) inside `worker.js`.
 
@@ -33,10 +33,10 @@ const SHORT_TARGET_LABELS = Object.freeze({
   "panasonic-gm5": "DMC-GM5",
   "panasonic-h-fs12032": "H-FS12032",
   "fujifilm-x100vi": "X100VI",
-  "fujifilm-xt30iii": "X-T30 III",
+  "fujifilm-x-t30-iii": "X-T30 III",
   "fujifilm-xf23f2": "XF 23mm f/2",
   "fujifilm-xc15-45": "XC 15–45mm",
-  "fujifilm-xhalf": "X half (x.5)",
+  "fujifilm-x-half": "X half (x.5)",
 });
 
 const TARGET_KIND_LABELS = Object.freeze({
@@ -484,9 +484,9 @@ function renderTargetsCatalogTable() {
     tdFlash.className = "mono";
     if (t.support_tier === "isolated_gated_patcher") {
       const a = document.createElement("a");
-      a.href = "./x.5/";
+      a.href = "./fujifilm-x-half/";
       a.textContent = "x.5 only";
-      a.title = "Blocked in shared gr app; isolated G1–G8-gated workflow in ./x.5/";
+      a.title = "Blocked in shared gr app; isolated G1–G8-gated workflow in ./fujifilm-x-half/";
       tdFlash.appendChild(a);
     } else {
       tdFlash.textContent =
@@ -597,13 +597,13 @@ function applyVendorCopy() {
 
   $("fw-dropzone-title").textContent = copy.dropTitle;
   $("fw-dropzone-hint").textContent = copy.dropHint;
-  if (pinned && pinned.slug === "fujifilm-xhalf") {
+  if (pinned && pinned.slug === "fujifilm-x-half") {
     $("readonly-gate-tier").textContent = "isolated_gated_patcher · Read-only here";
     const gateEl = $("readonly-gate-copy");
     gateEl.textContent =
       "This shared inspector is strictly read-only for Fujifilm X half (X-HF1). For mandatory-backup G1–G8-gated v2.0.0-x.5.1 DNG 1.4 setup, restore, and offline RAW → DNG conversion, ";
     const x5Link = document.createElement("a");
-    x5Link.href = "./x.5/";
+    x5Link.href = "./fujifilm-x-half/";
     x5Link.textContent = "open the dedicated x.5 web app →";
     gateEl.appendChild(x5Link);
   } else {
@@ -1094,7 +1094,7 @@ function renderReadonlyInspection(report) {
     const bodyEl = $("fw-readonly-body");
     bodyEl.textContent = `${report.analysis_provenance} `;
     const x5Link = document.createElement("a");
-    x5Link.href = "./x.5/";
+    x5Link.href = "./fujifilm-x-half/";
     x5Link.textContent = "Open x.5 installer & RAW → DNG →";
     bodyEl.appendChild(x5Link);
     appendKv(dl, "Container / project", `SUNP BURN FILE · ${detail.project_id || "KC36D10"}`);

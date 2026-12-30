@@ -484,6 +484,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "fujifilm-x-half-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "gr-fw",
+ "rusb",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "fujifilm-x-half-wasm"
+version = "0.1.0"
+dependencies = [
+ "gr-fw",
+ "serde",
+ "serde_json",
+ "sha2",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1790,30 +1814,6 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
-
-[[package]]
-name = "x5-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "gr-fw",
- "rusb",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "x5-wasm"
-version = "0.1.0"
-dependencies = [
- "gr-fw",
- "serde",
- "serde_json",
- "sha2",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "xattr"

@@ -350,7 +350,7 @@ def main() -> None:
                 {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
             )
 
-            # 1. Root landing page links to ./ricoh-gr-iv/.
+            # 1. Root landing page links to ./ricoh-gr-iv/ and ./fujifilm-x-half/.
             cdp.call("Page.navigate", {"url": f"{origin}/camera/"})
             cdp.wait_js("Boolean(document.getElementById('link-card-ricoh-gr-iv'))", label="root link")
             links = cdp.eval_js(
@@ -358,6 +358,11 @@ def main() -> None:
                 ".map(id => document.getElementById(id)?.getAttribute('href'))"
             )
             assert links == ["./ricoh-gr-iv/"] * 3, f"bad root links: {links}"
+            xhalf_links = cdp.eval_js(
+                "['link-x5','link-footer-x5']"
+                ".map(id => document.getElementById(id)?.getAttribute('href'))"
+            )
+            assert xhalf_links == ["./fujifilm-x-half/"] * 2, f"bad root xhalf links: {xhalf_links}"
 
             # 2. Navigate to /camera/ricoh-gr-iv/ and wait for WASM ready.
             cdp.events.clear()

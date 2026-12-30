@@ -35,7 +35,7 @@ pub use plant::{LeadscrewPlant, MoveReceipt, PlantConfig, SafetyBoundsViolation}
 pub use profile_loader::{
     actuator_from_fw_lens, fw_lens_from_profile, fw_optics_from_profile, load_camera_profile,
     load_camera_profile_file, lookup_preset_profile, parse_camera_profile_toml, preset_ids,
-    profile_for_model, workspace_profiles_dir, ProfileLoadError,
+    profile_for_model, profile_toml_stem, workspace_profiles_dir, ProfileLoadError,
 };
 pub use rng::{SimRng, SplitMix64};
 pub use sensor::{

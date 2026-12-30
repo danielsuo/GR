@@ -474,7 +474,7 @@ fn filename_agnostic_plaintext_xc_and_xf_lens_detection_and_checksums() {
     assert!(
         inspect_firmware_bytes(Some("fujifilm-xc15-45"), Some("FWUP0017.DAT"), &xc_bytes).is_ok()
     );
-    for wrong in ["fujifilm-xf23f2", "fujifilm-x100vi", "fujifilm-xt30iii"] {
+    for wrong in ["fujifilm-xf23f2", "fujifilm-x100vi", "fujifilm-x-t30-iii"] {
         assert_eq!(
             inspect_firmware_bytes(Some(wrong), Some("XFUP0029.DAT"), &xc_bytes)
                 .unwrap_err()

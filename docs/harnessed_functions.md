@@ -1,10 +1,10 @@
-# Ricoh GR Target Family (`ricoh-gr3`, `ricoh-gr3x`, `ricoh-gr4`): `A7RTOS` Emulator & Code-Cave Reference
+# Ricoh GR Target Family (`ricoh-gr-iii`, `ricoh-gr-iiix`, `ricoh-gr-iv`): `A7RTOS` Emulator & Code-Cave Reference
 
 > **Target-family scope:** Every virtual address, partition offset, `A7RTOS` prototype, SHA-256
 > hook-site digest, and measured latency below applies **strictly to the Ricoh GR target family**
-> (`ricoh-gr3` / `gr3` / `KB588` v2.21, `ricoh-gr3x` / `gr3x` / `KB609` v1.71, and `ricoh-gr4` /
+> (`ricoh-gr-iii` / `gr3` / `KB588` v2.21, `ricoh-gr-iiix` / `gr3x` / `KB609` v1.71, and `ricoh-gr-iv` /
 > `gr4` / `KB636` v1.21 on the Socionext Milbeaut SC2000A platform). All other registered vendors
-> (Panasonic Lumix `fw/src/targets/panasonic_lumix.rs`, Fujifilm X `fw/src/targets/fujifilm_x.rs`)
+> (Panasonic Lumix `fw/src/targets/panasonic-lumix/mod.rs`, Fujifilm X `fw/src/targets/fujifilm-x/mod.rs`)
 > and the camera-agnostic `#![no_std]` layers (`af/*`, `fw/src/catalog.rs`,
 > `fw/hooks/src/contract.rs`) are strictly isolated from these symbols. See [`../SPEC.md`](../SPEC.md)
 > and [`adding_a_camera.md`](adding_a_camera.md) for the multi-camera architecture.
@@ -18,7 +18,7 @@ bytes**.
 
 ## 1. Ricoh GR Target Isolation & Module Layout
 
-- `fw/src/targets/ricoh_gr.rs` (`fw/src/targets/ricoh_gr/*` in `gr-fw`) — Ricoh Type-2 LZSS
+- `fw/src/targets/ricoh-gr/` (`mod.rs` and submodules in `gr-fw`) — Ricoh Type-2 LZSS
   unpacker/verifier, 16-byte tagged partition parser, 8-partition write-safety fence, stock backup,
   reversible Stage A SD trial pack, and `A7RTOS` AF/lens table extractor.
 - `fw/hooks/src/contract.rs` (`gr-fw-hooks`) — Camera-agnostic `#![no_std]` AF hook, cave-region,
@@ -31,7 +31,7 @@ bytes**.
   builders, symbolic linker scripts (`ld/gr3_v221_syms.ld`, `ld/gr4_v121_syms.ld`,
   `ld/gr4_v121_ro_caves.ld`), and C++17 caves (`cpp/sw_focus_limiter.cpp`,
   `cpp/zaf_conf_neon_mlp.cpp`, `cpp/gr4_v121_hooks.cpp`).
-- `fw/hil/ricoh_gr4/` (`gr-fw-hil-ricoh-gr4`) — Zero-flash Ricoh GR IV `v1.21` stock-tether bridge
+- `fw/hil/ricoh-gr-iv/` (`gr-fw-hil-ricoh-gr4`) — Zero-flash Ricoh GR IV `v1.21` stock-tether bridge
   and volatile Core 3 Linux `af-camd` / Stage B shared-RAM mailbox target.
 - `sim/cpu/core3/` (`gr-core3-qemu`, binaries `gr-core3-parity`, `gr-core3-vision`) —
   Vendor-agnostic, firmware-free ARMv7-A Linux (Cortex-A7 + NEON/VFPv4) QEMU parity and HTTP

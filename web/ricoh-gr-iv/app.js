@@ -214,9 +214,15 @@ function appendInline(parent, text) {
     } else {
       const lm = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(tok);
       if (lm && (lm[2].startsWith("https://") || lm[2].startsWith("./") || lm[2].startsWith("../"))) {
-        const a = el("a", "", lm[1]);
-        a.href = lm[2];
-        if (lm[2].startsWith("https://")) {
+        const a = el("a");
+        appendInline(a, lm[1]);
+        const rawHref = lm[2];
+        const isRelMd =
+          (rawHref.startsWith("./") || rawHref.startsWith("../")) &&
+          /\.md(?:[#?]|$)/i.test(rawHref);
+        const href = isRelMd ? new URL(rawHref, SITE_CONFIG.changelogUrl).href : rawHref;
+        a.href = href;
+        if (href.startsWith("https://")) {
           a.target = "_blank";
           a.rel = "noopener noreferrer";
         }
@@ -844,12 +850,12 @@ function initServiceWorker() {
         state.waitingSw = sw;
         $("btn-sw-update").hidden = false;
       };
-      if (reg.waiting) showUpdate(reg.waiting);
+      if (reg.waiting && reg.active) showUpdate(reg.waiting);
       reg.addEventListener("updatefound", () => {
         const inst = reg.installing;
         if (!inst) return;
         inst.addEventListener("statechange", () => {
-          if (inst.state === "installed" && navigator.serviceWorker.controller) {
+          if (inst.state === "installed" && reg.active) {
             showUpdate(inst);
           }
         });

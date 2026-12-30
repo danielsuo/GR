@@ -3,8 +3,8 @@
 **/target/
 /web/dist/
 /web/pkg/
+/web/fujifilm-x-half/pkg/
 /web/ricoh-gr-iv/pkg/
-/web/x.5/pkg/
 *.wasm
 *.rs.bk
 

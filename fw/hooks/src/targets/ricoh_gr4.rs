@@ -1,4 +1,4 @@
-//! Isolated Ricoh GR IV (`ricoh-gr4`, `KB636`, `v1.21`; re-exported as
+//! Isolated Ricoh GR IV (`ricoh-gr-iv`, `KB636`, `v1.21`; re-exported as
 //! `gr_fw_hooks::gr4_v121`) `#![no_std]` hook, cave, actuator-fence, and
 //! volatile shared-RAM mailbox/telemetry specification, plus `std`-gated host
 //! freestanding soft-float Thumb-2 `AP=6` RO and NEON cave builders and ELF/ISA
@@ -388,10 +388,18 @@ pub const RICOH_GR4_MAILBOX_SPEC: HookMailboxSpec = HookMailboxSpec {
     fallback_tile_mask: GR4_ALL_TILES_MASK,
 };
 
-/// Registered `#![no_std]` hook contract for Ricoh GR IV (`ricoh-gr4`, `v1.21`).
+/// Registered `#![no_std]` hook contract for Ricoh GR IV (`ricoh-gr-iv`, `v1.21`).
 pub const RICOH_GR4_V121_HOOK_CONTRACT: TargetHookContract = TargetHookContract {
-    target_slug: "ricoh-gr4",
-    aliases: &["gr4", "gr-iv", "gr_iv", "ricoh_gr4", "kb636", "gr4_v121"],
+    target_slug: "ricoh-gr-iv",
+    aliases: &[
+        "ricoh-gr4",
+        "gr4",
+        "gr-iv",
+        "gr_iv",
+        "ricoh_gr4",
+        "kb636",
+        "gr4_v121",
+    ],
     vendor_slug: "ricoh",
     firmware_version: "1.21",
     controller_exports: &GR4_CAVE_EXPORTS,

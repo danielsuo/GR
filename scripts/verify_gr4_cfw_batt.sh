@@ -109,14 +109,14 @@ PY
 }
 
 audit_cave "batt" \
-  "${REPO_ROOT}/fw/hooks/gr4_cfw/batt/build.sh" \
+  "${REPO_ROOT}/fw/hooks/ricoh-gr-iv/batt/build.sh" \
   "gr4_batt_cave" \
   "${EXPECTED_BATT_LEN}" \
   "${EXPECTED_BATT_SHA}" \
   "bt_t2_end"
 
 audit_cave "boot_gate" \
-  "${REPO_ROOT}/fw/hooks/gr4_cfw/boot_gate/build.sh" \
+  "${REPO_ROOT}/fw/hooks/ricoh-gr-iv/boot_gate/build.sh" \
   "gr4_boot_gate" \
   "${EXPECTED_GATE_LEN}" \
   "${EXPECTED_GATE_SHA}" \

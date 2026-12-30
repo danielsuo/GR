@@ -80,8 +80,8 @@ TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gr4_cfw_wifi_verify.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 echo "=== [1/6] Reproducible cave + libgr4_wifi_sock.so build (dual isolated dirs) ==="
-"${REPO_ROOT}/fw/hooks/gr4_cfw/wifi/build.sh" "${TMP_DIR}/a"
-"${REPO_ROOT}/fw/hooks/gr4_cfw/wifi/build.sh" "${TMP_DIR}/b"
+"${REPO_ROOT}/fw/hooks/ricoh-gr-iv/wifi/build.sh" "${TMP_DIR}/a"
+"${REPO_ROOT}/fw/hooks/ricoh-gr-iv/wifi/build.sh" "${TMP_DIR}/b"
 cmp "${TMP_DIR}/a/gr4_wifi_cave.bin" "${TMP_DIR}/b/gr4_wifi_cave.bin"
 cmp "${TMP_DIR}/a/libgr4_wifi_sock.so" "${TMP_DIR}/b/libgr4_wifi_sock.so"
 
@@ -106,7 +106,7 @@ import sys
 
 root = pathlib.Path(sys.argv[1])
 tmp = pathlib.Path(sys.argv[2])
-manifest = json.loads((root / "fw/hooks/gr4_cfw/wifi/manifest.json").read_text("utf-8"))
+manifest = json.loads((root / "fw/hooks/ricoh-gr-iv/wifi/manifest.json").read_text("utf-8"))
 rs_text = (root / "fw/hooks/src/targets/ricoh_gr4_cfw_wifi.rs").read_text("utf-8")
 
 def extract_rs_bytes(name: str, exp_len: int) -> bytes:
