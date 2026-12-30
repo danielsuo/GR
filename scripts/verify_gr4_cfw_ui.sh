@@ -162,6 +162,7 @@ for h in hunks:
         exp_repl = struct.pack("<I", shim_va)
     else:
         imm = (shim_va - (va + 8)) >> 2
+        assert -(1 << 23) <= imm < (1 << 23), f"{h['id']} branch out of range: {imm}"
         op = 0xEB000000 if h["kind"] == "bl" else 0xEA000000
         exp_repl = struct.pack("<I", op | (imm & 0xFFFFFF))
     assert h["replacement_hex"] == exp_repl.hex(), f"{h['id']} repl mismatch"

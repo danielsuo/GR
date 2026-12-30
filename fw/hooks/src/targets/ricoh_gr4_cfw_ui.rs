@@ -1330,7 +1330,7 @@ fi"
         let bled_kill_repl = "\
 if [ \"$GR4_UI_T2\" = \"1\" ]; then
     BLED_PID=$(pidof bled 2>/dev/null || true)
-    [ -n \"$BLED_PID\" ] && kill \"$BLED_PID\"
+    [ -n \"$BLED_PID\" ] && kill $BLED_PID
 else
     kill `pidof bled`
 fi";
@@ -1876,7 +1876,7 @@ case \"$1\" in\n\
     echo \"camctld_start log=${{CAMCTLD_LOG:-}}\" >> '{log_s}'\n\
     # Stay alive until bled starts (capped) to prove wait does not block on camctld.\n\
     i=0\n\
-    while [ ! -f '{root_s}/tmp/bled_done' ] && [ \"$i\" -lt 50 ]; do\n\
+    while [ '{mode}' = 'normal' ] && [ ! -f '{root_s}/tmp/bled_done' ] && [ \"$i\" -lt 200 ]; do\n\
       sleep 0.01; i=$((i + 1))\n\
     done\n\
     echo 'camctld_exit' >> '{log_s}' ;;\n\
@@ -1938,7 +1938,11 @@ echo 'lazy_iw612' >> '{log_s}'\n"
         bin
     }
 
-    fn rewrite_paths_for_sandbox(script: &str, root: &Path, log: &Path) -> String {
+    fn rewrite_paths_for_sandbox(script: &str, root: &Path, bin: &Path, log: &Path) -> String {
+        const MOCK_CMDS: &[&str] = &[
+            "devmem2", "stty", "syslogd", "klogd", "mount", "iw", "sysmgrd", "netmgrd", "logger",
+            "insmod", "usleep", "pidof", "umount",
+        ];
         let r = root.display().to_string();
         let mut s = script
             .replace("/tmp/", &format!("{r}/tmp/"))
@@ -1954,12 +1958,21 @@ echo 'lazy_iw612' >> '{log_s}'\n"
                 &format!("{r}/usr/bin/gr4_load_iw612.sh"),
             )
             .replace("/media/storage*", &format!("{r}/media/storage*"));
-        // Shadow shell builtin `kill` so shutdown.sh records signals instead of signaling host PIDs.
-        let nl = s.find('\n').expect("shebang newline");
-        s.insert_str(
-            nl + 1,
-            &format!("kill() {{ echo \"kill $*\" >> '{}'; }}\n", log.display()),
+        // Shadow shell builtin `kill` and every mocked command as POSIX shell
+        // functions (invoking `/bin/sh <abs-path>`) so `busybox ash` compiled
+        // with `CONFIG_FEATURE_SH_STANDALONE=y` cannot bypass `PATH` and run
+        // built-in applets (e.g. `stty`, `insmod`, `logger`, `usleep`, `pidof`,
+        // `mount`, `umount`) against the host.
+        let mut shims = format!(
+            "kill() {{ printf 'kill %s\\nkill_argc=%d %s\\n' \"$*\" \"$#\" \"$*\" >> '{}'; }}\n",
+            log.display()
         );
+        let b = bin.display();
+        for cmd in MOCK_CMDS {
+            shims.push_str(&format!("{cmd}() {{ /bin/sh '{b}/{cmd}' \"$@\"; }}\n"));
+        }
+        let nl = s.find('\n').expect("shebang newline");
+        s.insert_str(nl + 1, &shims);
         s
     }
 
@@ -1976,7 +1989,7 @@ echo 'lazy_iw612' >> '{log_s}'\n"
         let bin = setup_mock_root(dir.path(), magic, flags, mode, bled_pid);
         let root = dir.path().join("root");
         let log = dir.path().join("trace.log");
-        let rewritten = rewrite_paths_for_sandbox(script, &root, &log);
+        let rewritten = rewrite_paths_for_sandbox(script, &root, &bin, &log);
         let sp = dir.path().join("run.sh");
         fs::write(&sp, rewritten).expect("write run.sh");
 
@@ -1985,11 +1998,9 @@ echo 'lazy_iw612' >> '{log_s}'\n"
         if kind == "rc" {
             cmd.arg("-e");
         }
-        let path_env = format!(
-            "{}:{}",
-            bin.display(),
-            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string())
-        );
+        // Intentionally omit `bin` from `PATH` so any mock missing from
+        // `MOCK_CMDS` fails on every shell, not only standalone `busybox ash`.
+        let path_env = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_string());
         let out = cmd
             .arg(&sp)
             .env("PATH", path_env)
@@ -2002,11 +2013,11 @@ echo 'lazy_iw612' >> '{log_s}'\n"
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        // Let short-lived backgrounded `bled` finish logging before reading trace.
+        // Let short-lived backgrounded `bled` and `camctld` finish logging before reading trace.
         if kind == "rc" && mode == "normal" {
-            for _ in 0..40 {
+            for _ in 0..100 {
                 let t = fs::read_to_string(&log).expect("read log");
-                if t.contains("bled_start") {
+                if t.contains("bled_start") && t.contains("camctld_start") {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2026,7 +2037,7 @@ echo 'lazy_iw612' >> '{log_s}'\n"
         assert!(rc.contains("if [ -n \"$MOAL_PID\" ]; then wait \"$MOAL_PID\"; fi"));
         assert!(!rc.contains("wait %1"));
         assert!(rc.contains("until [ -e \"/dev/mtp_usb\" ]; do usleep 100000; done"));
-        assert!(sh.contains("[ -n \"$BLED_PID\" ] && kill \"$BLED_PID\""));
+        assert!(sh.contains("[ -n \"$BLED_PID\" ] && kill $BLED_PID"));
 
         for shell in available_shells() {
             // Enabled (uppercase & lowercase, with extra AF/BATT bits set).
@@ -2116,6 +2127,21 @@ echo 'lazy_iw612' >> '{log_s}'\n"
             assert!(st_on.contains("umount "), "trace: {st_on}");
             assert!(st_on.contains("usleep 10000"), "trace: {st_on}");
             assert!(!st_on.contains("usleep 100000"), "trace: {st_on}");
+
+            // shutdown.sh enabled, multiple bled PIDs -> passed as separate argv tokens.
+            let (st_multi, _) = run_sandboxed(
+                &shell,
+                &sh,
+                "shutdown",
+                "0x584C3447",
+                "0x80300000",
+                "normal",
+                "450 451",
+            );
+            assert!(
+                st_multi.contains("kill_argc=2 450 451"),
+                "trace: {st_multi}"
+            );
 
             // shutdown.sh enabled, bled absent -> no empty kill, no hang/poll, umount still runs.
             let (st_nobled, _) = run_sandboxed(
