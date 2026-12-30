@@ -14,6 +14,7 @@ use crate::contract::TargetHookContract;
 
 pub mod ricoh_gr3;
 pub mod ricoh_gr4;
+pub mod ricoh_gr4_cfw_ui;
 
 /// All binary-verified camera hook contracts registered in `gr-fw-hooks`.
 pub const HOOK_TARGET_CONTRACTS: [TargetHookContract; 3] = [

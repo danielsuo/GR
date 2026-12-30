@@ -71,6 +71,9 @@ PINNED_CLEAN_ROOM_HEX_ARRAYS = {
         ("CAVE_C3_MENU_HUD_RAW", 1192, "aba78dac40adf9957de904da9ac4a94595b3f3635dd458d4e7611c0278d530dc"),
         ("CAVE_C3B_DNG14_ENRICH", 968, "0f0d9ff0b7777b4ef2cce5effdbfb30579e4cecd9a7b4b4ca80d50d2eb4193af"),
     ),
+    "fw/hooks/src/targets/ricoh_gr4_cfw_ui.rs": (
+        ("GR4_UI_CAVE_BYTES", 1120, "da76cf2761a8dbfff747dc65feadcd7d0da87405f632011862912d8a32119bdf"),
+    ),
 }
 INT_DUMP_RE = re.compile(r"(?:-?\d+\s*,\s*){64,}")
 LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{128,}")
