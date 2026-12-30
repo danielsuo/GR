@@ -14,6 +14,7 @@ use crate::contract::TargetHookContract;
 
 pub mod ricoh_gr3;
 pub mod ricoh_gr4;
+pub mod ricoh_gr4_cfw_af;
 pub mod ricoh_gr4_cfw_batt;
 pub mod ricoh_gr4_cfw_gate;
 pub mod ricoh_gr4_cfw_ui;

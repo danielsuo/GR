@@ -25,9 +25,15 @@ pub const REDZONE_BYTES: u32 = 256;
 /// Isolated 252 KiB scratch arena for synthetic `this` objects, waveforms, and outputs.
 pub const SCRATCH_BASE_VA: u32 = 0x5f10_0000;
 pub const SCRATCH_SIZE: u32 = 0x0003_f000;
-/// Dedicated 4 KiB RAM page for freestanding code-cave runtime config & telemetry.
+/// Dedicated 4 KiB RAM page for freestanding code-cave runtime config & telemetry (GR III/IIIx).
 pub const HOOK_RAM_BASE_VA: u32 = 0x5f13_f000;
 pub const HOOK_RAM_SIZE: u32 = 0x0000_1000;
+
+/// Dedicated 8 KiB GR IV `AF_STATE_4K` + `AF_STAGE_4K` window (`0x58fe_0000..0x58fe_2000`)
+/// inside the unallocated `AP=3` cached RW DRAM gap (`0x5883_9080..0x5900_0000`), strictly
+/// outside named pools (`0x5900_0000..0x8000_0000`) and sibling RW (`0x58fe_2000..0x58fe_4000`).
+pub const GR4_AF_RW_BASE_VA: u32 = 0x58fe_0000;
+pub const GR4_AF_RW_SIZE: u32 = 0x0000_2000;
 
 /// Isolated 256 KiB heap arena backing explicit `RtosStub::BumpAlloc` stubs.
 pub const HEAP_BASE_VA: u32 = 0x5f20_0000;
@@ -1203,6 +1209,12 @@ fn map_isolated_arenas<D>(uc: &mut Unicorn<'_, D>) -> Result<(), EmuError> {
             "scratch_and_hook_ram",
             SCRATCH_BASE_VA,
             SCRATCH_SIZE + HOOK_RAM_SIZE,
+            Prot::READ | Prot::WRITE,
+        ),
+        (
+            "gr4_af_rw",
+            GR4_AF_RW_BASE_VA,
+            GR4_AF_RW_SIZE,
             Prot::READ | Prot::WRITE,
         ),
         ("heap", HEAP_BASE_VA, HEAP_SIZE, Prot::READ | Prot::WRITE),

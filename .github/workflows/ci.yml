@@ -22,7 +22,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown, armv7-unknown-linux-musleabihf, armv7-unknown-linux-gnueabihf
+          targets: wasm32-unknown-unknown, armv7-unknown-linux-musleabihf, armv7-unknown-linux-gnueabihf, armv7a-none-eabi
           components: rustfmt, clippy
 
       - name: Format check

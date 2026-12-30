@@ -4,6 +4,7 @@
 //! freestanding C++17 code caves in `gr-fw-hooks`.
 
 use gr_fw_hooks::{
+    gr4_v121::{GR4_ZAF_CONF_CFG_VA, GR4_ZAF_CONF_TEL_VA},
     SwFocusLimiterConfig, SwFocusLimiterTelemetry, ZafConfConfig, ZafConfTelemetry,
     SW_FOCUS_LIMITER_CFG_VA, SW_FOCUS_LIMITER_TEL_VA, ZAF_CONF_CFG_VA, ZAF_CONF_TEL_VA,
 };
@@ -277,7 +278,7 @@ pub fn exec_gr4_zaf_contrast_gate(
 
     let mut allowed = vec![AddrRange::new(self_buf.start + 0x08, self_buf.start + 0x18)];
     if allow_zaf_telemetry_write {
-        allowed.push(zaf_conf_tel_range());
+        allowed.push(gr4_zaf_conf_tel_range());
     }
 
     let spec = CallSpec::new(
@@ -800,6 +801,21 @@ pub const fn zaf_conf_tel_range() -> AddrRange {
     )
 }
 
+pub const fn gr4_zaf_conf_tel_range() -> AddrRange {
+    AddrRange::new(
+        GR4_ZAF_CONF_TEL_VA,
+        GR4_ZAF_CONF_TEL_VA + ZafConfTelemetry::BYTE_LEN as u32,
+    )
+}
+
+fn zaf_conf_vas(harness: &RtosHarness) -> (u32, u32) {
+    if harness.image().model == Some(FirmwareModel::Gr4V121) {
+        (GR4_ZAF_CONF_CFG_VA, GR4_ZAF_CONF_TEL_VA)
+    } else {
+        (ZAF_CONF_CFG_VA, ZAF_CONF_TEL_VA)
+    }
+}
+
 pub fn set_sw_focus_limiter_config(
     harness: &mut RtosHarness,
     cfg: SwFocusLimiterConfig,
@@ -820,16 +836,16 @@ pub fn read_sw_focus_limiter_telemetry(
 }
 
 pub fn set_zaf_conf_config(harness: &mut RtosHarness, cfg: ZafConfConfig) -> Result<(), EmuError> {
-    harness.write_bytes(ZAF_CONF_CFG_VA, &cfg.to_le_bytes())?;
-    harness.write_bytes(ZAF_CONF_TEL_VA, &[0u8; ZafConfTelemetry::BYTE_LEN])
+    let (cfg_va, tel_va) = zaf_conf_vas(harness);
+    harness.write_bytes(cfg_va, &cfg.to_le_bytes())?;
+    harness.write_bytes(tel_va, &[0u8; ZafConfTelemetry::BYTE_LEN])
 }
 
 pub fn read_zaf_conf_telemetry(harness: &RtosHarness) -> Result<ZafConfTelemetry, EmuError> {
-    Ok(ZafConfTelemetry::from_le_bytes(harness.read_array::<{
-        ZafConfTelemetry::BYTE_LEN
-    }>(
-        ZAF_CONF_TEL_VA
-    )?))
+    let (_, tel_va) = zaf_conf_vas(harness);
+    Ok(ZafConfTelemetry::from_le_bytes(
+        harness.read_array::<{ ZafConfTelemetry::BYTE_LEN }>(tel_va)?,
+    ))
 }
 
 fn require_model(harness: &RtosHarness) -> Result<FirmwareModel, EmuError> {

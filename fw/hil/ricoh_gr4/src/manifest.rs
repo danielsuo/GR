@@ -51,10 +51,11 @@ pub const GR4_V121_CAVE_B_END: u32 = GR4_V121_CAVE_B_VA + GR4_V121_CAVE_B_MAX_BY
 /// Verified primary `AP=6` RO (`XN=0`) executable zero cave `CAVE_A` (`0x5300_2200..0x5300_4000`, `7,680 B`).
 pub const GR4_V121_CAVE_A_VA: u32 = 0x5300_2200;
 pub const GR4_V121_CAVE_A_MAX_BYTES: u32 = 0x0000_1E00;
-/// Optional co-hosting `AP=6` RO (`XN=0`) L1 MMU tail window (`0x5441_2000..0x5441_3000`, `4,096 B`),
-/// strictly disjoint from `GR4_HOOKS_RO_EXT_VA` (`0x5441_0000..0x5441_2000`) when co-loaded with
-/// `gr4_v121_frontier_cave.elf` + `H1-H11`.
-pub const GR4_V121_HIL_RO_EXT_VA: u32 = 0x5441_2000;
+/// Optional co-hosting `AP=6` RO (`XN=0`) L1 MMU tail window (`0x5441_6000..0x5441_7000`, `4,096 B`),
+/// strictly disjoint from `GR4_HOOKS_RO_EXT_VA` (`0x5441_0000..0x5441_2000`), `PYRAMID_RO_EXT`
+/// (`0x5441_2000..0x5441_6000`), and `AF_CDAF_RO_EXT` (`0x5441_7000..0x5441_A000`) when co-loaded
+/// with `gr4_v121_frontier_cave.elf` + `H1-H11` + `+F7` raw pyramid.
+pub const GR4_V121_HIL_RO_EXT_VA: u32 = 0x5441_6000;
 pub const GR4_V121_HIL_RO_EXT_MAX_BYTES: u32 = 0x0000_1000;
 
 /// Verified stock `A7RTOS` routine VAs (`v1.21`, ARM32):

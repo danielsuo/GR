@@ -96,8 +96,12 @@ const HS_H9_ABORT_COUNT: u32 = 128;
 const HS_H9_DUP_SUPPRESSED: u32 = 132;
 
 // `LensFocusControl` offsets (matched to `gr4_v121_hooks_abi.hpp`).
+const LFC_HARD_MIN: u32 = 0x80;
+const LFC_BASE_MIN: u32 = 0x88;
 const LFC_SOFT_MIN: u32 = 0x8c;
+const LFC_BASE_MAX: u32 = 0x90;
 const LFC_SOFT_MAX: u32 = 0x94;
+const LFC_HARD_MAX: u32 = 0x98;
 const LFC_CUR_PULSE: u32 = 0xb8;
 const LFC_DRIVE_MODE: u32 = 0xc5;
 const LFC_BUSY: u32 = 0xcc;
@@ -213,6 +217,7 @@ struct StubLog {
     stock_max_pps: u16,
     base_dir_diff: i16,
     stock_is_caf_ret: u32,
+    move_focus_ret: u32,
 }
 
 impl Default for StubLog {
@@ -222,8 +227,20 @@ impl Default for StubLog {
             stock_max_pps: GR4_MAX_WARM_PPS,
             base_dir_diff: 5,
             stock_is_caf_ret: 1,
+            // Literal GR IV v1.21 `AfLensControl_MoveFocus` (0x5360e2e8): 1 = OK, 0 = FAIL.
+            move_focus_ret: 1,
         }
     }
+}
+
+fn write_lfc_stops(h: &mut RtosHarness, lfc_va: u32, stops: [i32; 6]) {
+    let [hmin, bmin, smin, smax, bmax, hmax] = stops;
+    h.write_u32(lfc_va + LFC_HARD_MIN, hmin as u32).unwrap();
+    h.write_u32(lfc_va + LFC_BASE_MIN, bmin as u32).unwrap();
+    h.write_u32(lfc_va + LFC_SOFT_MIN, smin as u32).unwrap();
+    h.write_u32(lfc_va + LFC_BASE_MAX, bmax as u32).unwrap();
+    h.write_u32(lfc_va + LFC_SOFT_MAX, smax as u32).unwrap();
+    h.write_u32(lfc_va + LFC_HARD_MAX, hmax as u32).unwrap();
 }
 
 fn synthetic_gr4_cave_layout() -> A7RtosLayout {
@@ -265,14 +282,15 @@ fn install_stock_stubs(h: &mut RtosHarness, log: &Rc<RefCell<StubLog>>, stub_is_
         GR4_VA_ALC_MOVE_FOCUS,
         "AfLensControl_MoveFocus",
         StubAction::CallbackWithStack(Rc::new(move |r, sp0| {
-            l.borrow_mut().events.push(StockEvent::MoveFocus {
+            let mut st = l.borrow_mut();
+            st.events.push(StockEvent::MoveFocus {
                 alc: r[0],
                 owner: r[1],
                 steps: r[2] as u16,
                 pps: r[3] as u16,
                 dir: sp0,
             });
-            0
+            st.move_focus_ret
         })),
     );
     let l = Rc::clone(log);
@@ -1414,16 +1432,18 @@ fn h1_h2_h3_h6_h7_trampolines_and_pre_s1_duty_lockout() {
     let h7_h8_req = h.alloc_scratch(16, 4).unwrap();
     let h8_va = art.hooks_ext.export_va("gr4_h8_retarget_or_drive").unwrap();
     let dispatch_idle = |h: &mut RtosHarness, cur: i32, tgt: i32, pps: u16, temp: i16| {
-        h.write_u32(
-            h7_lfc.start + LFC_SOFT_MIN,
-            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS as u32,
-        )
-        .unwrap();
-        h.write_u32(
-            h7_lfc.start + LFC_SOFT_MAX,
-            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS as u32,
-        )
-        .unwrap();
+        write_lfc_stops(
+            h,
+            h7_lfc.start,
+            [
+                -176,
+                gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+                416,
+            ],
+        );
         h.write_u32(h7_lfc.start + LFC_CUR_PULSE, cur as u32)
             .unwrap();
         h.write_u8(h7_lfc.start + LFC_BUSY, 0).unwrap();
@@ -1609,16 +1629,18 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
 
     let setup_busy_near = |h: &mut RtosHarness, cur: i32, rem: u32| {
         h.write_bytes(lfc.start, &[0u8; 0x280]).unwrap();
-        h.write_u32(
-            lfc.start + LFC_SOFT_MIN,
-            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS as u32,
-        )
-        .unwrap();
-        h.write_u32(
-            lfc.start + LFC_SOFT_MAX,
-            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS as u32,
-        )
-        .unwrap();
+        write_lfc_stops(
+            h,
+            lfc.start,
+            [
+                -176,
+                gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+                gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+                416,
+            ],
+        );
         h.write_u32(lfc.start + LFC_CUR_PULSE, cur as u32).unwrap();
         h.write_u8(lfc.start + LFC_DRIVE_MODE, 3).unwrap();
         h.write_u8(lfc.start + LFC_BUSY, 1).unwrap();
@@ -1910,6 +1932,53 @@ fn h8_same_dir_retarget_reversal_stop_settle_and_flyby_dma() {
     )
     .unwrap();
 
+    // D7c: corrupt/inverted LFC stops fail closed (kH8ErrInvalid = 8);
+    // per-unit shifted [-168, 400] and rev>1/Mono/HDF [-159, 400] are honored.
+    write_lfc_stops(&mut h, lfc.start, [-176, -160, 100, 100, 400, 416]);
+    assert_eq!(call_h8(&mut h, 80, 5_025, 2_500, 250, 0), 8);
+    write_lfc_stops(&mut h, lfc.start, [-176, -160, 120, 50, 400, 416]);
+    assert_eq!(call_h8(&mut h, 80, 5_026, 2_500, 250, 0), 8);
+    write_lfc_stops(&mut h, lfc.start, [-184, -168, -168, 400, 400, 416]);
+    h.write_u32(lfc.start + LFC_CUR_PULSE, (-100i32) as u32)
+        .unwrap();
+    log.borrow_mut().events.clear();
+    assert_eq!(call_h8(&mut h, -200, 5_030, 2_500, 250, 0), 6);
+    assert!(log.borrow().events.contains(&StockEvent::MoveFocus {
+        alc: FAKE_ALC_VA,
+        owner: 2,
+        steps: 68,
+        pps: 2_500,
+        dir: 1,
+    }));
+    write_lfc_stops(&mut h, lfc.start, [-175, -159, -159, 400, 400, 416]);
+    log.borrow_mut().events.clear();
+    assert_eq!(call_h8(&mut h, -200, 5_035, 2_500, 250, 0), 6);
+    assert!(log.borrow().events.contains(&StockEvent::MoveFocus {
+        alc: FAKE_ALC_VA,
+        owner: 2,
+        steps: 59,
+        pps: 2_500,
+        dir: 1,
+    }));
+
+    // D4: MoveFocus returning 0 (busy/owner mismatch) returns kH8BusyGateRejected (2)
+    // and preserves both `last_approach_dir` and `rev_pending`.
+    assert_eq!(
+        h.read_u8(GR4_HOOK_STATE_VA + HS_LAST_APPROACH_DIR).unwrap(),
+        1
+    );
+    log.borrow_mut().move_focus_ret = 0;
+    assert_eq!(call_h8(&mut h, -50, 5_040, 2_500, 250, 0), 2);
+    assert_eq!(
+        h.read_u8(GR4_HOOK_STATE_VA + HS_LAST_APPROACH_DIR).unwrap(),
+        1
+    );
+    // D6: contended h8_smp_lock (+29) returns kH8BusyGateRejected without spinning.
+    log.borrow_mut().move_focus_ret = 1;
+    h.write_u8(GR4_HOOK_STATE_VA + 29, 1).unwrap();
+    assert_eq!(call_h8(&mut h, -50, 5_045, 2_500, 250, 0), 2);
+    h.write_u8(GR4_HOOK_STATE_VA + 29, 0).unwrap();
+
     // Unmasked fly-by DMA stamping while busy=1.
     setup_busy_near(&mut h, 112, 25);
     let fb_req = h.alloc_scratch(12, 4).unwrap();
@@ -2177,17 +2246,23 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
         )
     };
 
-    // Valid box (without and with optional IEEE CRC-32), matching host decoder.
+    // Valid box requires mandatory IEEE CRC-32 (`kCore3FlagHasCrc32`, D9).
     let base = sample_seqlock_pkt();
     let host_ok = decode_vision_seqlock_q16(&[base], 202, 16_000, false, roi).unwrap();
     assert_ne!(host_ok.tile_mask, GR4_ALL_TILES_MASK);
-    for with_crc in [false, true] {
-        let wire = encode_seqlock_wire(&base, with_crc);
-        let (st, mask, age, tries, _) = read_ipc(&mut h, &wire, 202, 16_000, false);
-        assert_eq!((st, mask, age, tries), (0, host_ok.tile_mask, 2, 1));
-    }
-    // Age boundary: 6 is valid, 7 is stale.
+    let wire_no_crc = encode_seqlock_wire(&base, false);
+    let (st, mask, _, tries, _) = read_ipc(&mut h, &wire_no_crc, 202, 16_000, false);
+    assert_eq!((st, mask, tries), (2, GR4_ALL_TILES_MASK, 1));
     let wire_ok = encode_seqlock_wire(&base, true);
+    let (st, mask, age, tries, _) = read_ipc(&mut h, &wire_ok, 202, 16_000, false);
+    assert_eq!((st, mask, age, tries), (0, host_ok.tile_mask, 2, 1));
+    // Clearing `flags` bit 0 even with a matching CRC still fails closed.
+    let mut wire_flag_cleared = wire_no_crc;
+    let raw_crc = crc32fast::hash(&wire_flag_cleared[4..88]);
+    wire_flag_cleared[88..92].copy_from_slice(&raw_crc.to_le_bytes());
+    let (st, mask, _, _, _) = read_ipc(&mut h, &wire_flag_cleared, 202, 16_000, false);
+    assert_eq!((st, mask), (2, GR4_ALL_TILES_MASK));
+    // Age boundary: 6 is valid, 7 is stale.
     assert_eq!(read_ipc(&mut h, &wire_ok, 206, 16_000, false).0, 0);
 
     // Fallback 1: odd-seq torn write (2 non-blocking attempts, never spins).
@@ -2326,7 +2401,7 @@ fn h11_core3_seqlock_valid_all_fallbacks_and_mid_read_tear() {
         let payload_reads = Rc::new(RefCell::new(0usize));
         let sr = Rc::clone(&seq_reads);
         let pr = Rc::clone(&payload_reads);
-        let payload = encode_seqlock_wire(&base, false);
+        let payload = encode_seqlock_wire(&base, true);
         hm.register_mmio_stub(MmioStub {
             base_va: GR4_CORE3_IPC_PAGE_VA,
             size: PAGE_SIZE,
@@ -2452,16 +2527,18 @@ fn run_closed_loop_episode(ec: &EpisodeConfig) -> EpisodeResult {
         .unwrap();
     let rec_r = h.alloc_scratch(GR4_TRACE_V1_RECORD_LEN as u32, 4).unwrap();
 
-    h.write_u32(
-        lfc_r.start + LFC_SOFT_MIN,
-        gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS as u32,
-    )
-    .unwrap();
-    h.write_u32(
-        lfc_r.start + LFC_SOFT_MAX,
-        gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS as u32,
-    )
-    .unwrap();
+    write_lfc_stops(
+        &mut h,
+        lfc_r.start,
+        [
+            -176,
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+            gr_af_core::profiles::ricoh_gr4::POS_MIN_STEPS,
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+            gr_af_core::profiles::ricoh_gr4::POS_MAX_STEPS,
+            416,
+        ],
+    );
     h.write_u32(lfc_r.start + LFC_CUR_PULSE, i32::from(ec.start_p) as u32)
         .unwrap();
     h.write_u8(lfc_r.start + LFC_DRIVE_MODE, 3).unwrap();

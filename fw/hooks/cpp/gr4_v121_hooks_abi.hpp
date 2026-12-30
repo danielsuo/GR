@@ -31,11 +31,18 @@ namespace gr::gr4 {
 
 inline constexpr int32_t kSoftMinPulse = -160;
 inline constexpr int32_t kSoftMaxPulse = 400;
+// Structural sanity bounds covering per-unit SettingFocusBasePls (0x53955e8c)
+// shifts and GR IV rev>1 / Mono / HDF overrides (soft_min=-159, hard_min=-175).
+inline constexpr int32_t kStructHardMinPulse = -276;
+inline constexpr int32_t kStructHardMaxPulse = 416;
+inline constexpr int32_t kStructBaseMinPulse = -256;
+inline constexpr int32_t kStructBaseMaxPulse = 400;
 inline constexpr uint16_t kMaxSegmentSteps = 692;
 inline constexpr uint16_t kMinDrivePps = 60;
 inline constexpr uint16_t kMaxWarmPps = 2500;
 inline constexpr uint16_t kMaxColdPps = 1500;
-inline constexpr int16_t kColdTempThreshDc = 50;  // 5.0 C in 0.1 C units
+inline constexpr int16_t kColdTempThreshDc = 50;      // 5.0 C in 0.1 C units
+inline constexpr int16_t kThermalCutoutThreshDc = 420; // 42.0 C in 0.1 C units
 inline constexpr uint16_t kMaxBacklashCompPls = 32;
 inline constexpr uint32_t kReversalSettleMs = 5;
 inline constexpr uint32_t kDefaultFocusOwnerId = 2;
@@ -78,8 +85,15 @@ inline constexpr uint32_t kZafContrastRightOff = 0x10;
 inline constexpr uint32_t kCvcsSensorModeOff = 0x974;
 
 // LensFocusControl verified field offsets.
+inline constexpr uint32_t kLfcTempObjOff = 0x5c;       // TempService*
+inline constexpr uint32_t kLfcLensCalcOff = 0x6c;      // LensCalc*
+inline constexpr uint32_t kLfcModelIdxOff = 0x78;      // u32 (0..3)
+inline constexpr uint32_t kLfcHardMinOff = 0x80;       // i32
+inline constexpr uint32_t kLfcBaseMinOff = 0x88;       // i32
 inline constexpr uint32_t kLfcSoftMinOff = 0x8c;       // i32
+inline constexpr uint32_t kLfcBaseMaxOff = 0x90;       // i32
 inline constexpr uint32_t kLfcSoftMaxOff = 0x94;       // i32
+inline constexpr uint32_t kLfcHardMaxOff = 0x98;       // i32
 inline constexpr uint32_t kLfcCurPulseOff = 0xb8;      // i32
 inline constexpr uint32_t kLfcDriveModeOff = 0xc5;     // u8 (3 = normal)
 inline constexpr uint32_t kLfcBusyOff = 0xcc;          // u8
@@ -95,16 +109,25 @@ inline constexpr uint32_t kLfcSkipClampOff = 0x1d6;    // u8
 inline constexpr uint32_t kLfcCurDirOff = 0x1dc;       // u32 (0=near, 1=far)
 inline constexpr uint32_t kLfcOvershootActOff = 0x1ec; // u8
 inline constexpr uint32_t kLfcRemPlsOff = 0x248;       // u32
+inline constexpr uint32_t kLfcExcitedOff = 0x268;      // u8
+inline constexpr uint32_t kLfcNoOvershootOff = 0x269;  // u8
+inline constexpr uint32_t kLfcQuietFlagOff = 0x371;    // u8 (bit 0 => 120 pps)
 
 // Core 3 non-cached shareable dual-seqlock IPC page (0x50ac0000, 4 KiB).
 inline constexpr uint32_t kCore3IpcPageVa = 0x50ac0000u;
-inline constexpr uint32_t kCore3RxOffsetWords = 64u;  // +0x100 (0x50ac0100)
+inline constexpr uint32_t kCore3RxOffsetWords = 64u;     // +0x100 (0x50ac0100)
+inline constexpr uint32_t kCore3RxHbSeqWord = 32u;       // RX slot[32] (+0x80)
+inline constexpr uint32_t kCore3HbSeqOffsetWords = 96u;  // +0x180 (0x50ac0180)
+inline constexpr uint32_t kCore3HbSeqVa = 0x50ac0180u;
 inline constexpr uint32_t kCore3FrameMagic = 0x47523446u;  // "GR4F" (LE word)
 inline constexpr uint32_t kCore3SeqlockMagic = 0x47523456u;
 inline constexpr uint32_t kCore3SeqlockVersion = 1u;
 inline constexpr uint32_t kCore3MaxBoxes = 4u;
 inline constexpr uint32_t kCore3MaxRetries = 2u;
-inline constexpr uint32_t kCore3FlagHasCrc32 = 1u << 0;
+inline constexpr uint32_t kCore3FlagHasCrc32 = 1u << 0;      // mandatory on RX
+inline constexpr uint32_t kCore3TxFlagWakeDemand = 1u << 0;  // TX slot[8] (+0x20)
+inline constexpr uint32_t kCore3TxCntpctLoWord = 11u;        // TX +0x2c (PL1)
+inline constexpr uint32_t kCore3TxCntpctHiWord = 12u;        // TX +0x30 (PL1)
 inline constexpr uint16_t kAllTilesMask = 0x01ffu;
 inline constexpr uint32_t kImage1BasePa = 0x5d8a0000u;
 inline constexpr uint32_t kImage1EndPa = 0x80000000u;
@@ -450,7 +473,7 @@ static_assert(sizeof(Gr4H9Req) == 12, "Gr4H9Req ABI drift");
 enum SeqlockStatus : uint8_t {
   kSeqlockOk = 0,
   kSeqlockTornSequence = 1,
-  kSeqlockBadMagicOrVersion = 2,  // also covers failed optional CRC32
+  kSeqlockBadMagicOrVersion = 2,  // also covers missing/failed mandatory CRC32
   kSeqlockStaleFrameAge = 3,
   kSeqlockInvalidOrLowConfidence = 4,
   kSeqlockFastPanInvalidated = 5,
@@ -495,8 +518,9 @@ struct Gr4DutySlot {
 };
 static_assert(sizeof(Gr4DutySlot) == 8, "Gr4DutySlot ABI drift");
 
-// Caller-owned mutable hook runtime state in RW DRAM (default `g_gr4_hook_state`
-// at 0x5f13f100; NEVER placed inside an AP=6 RO cave).
+// Caller-owned mutable hook runtime state in unallocated AP=3 cached RW DRAM
+// (default `g_gr4_hook_state` at AF_STATE_4K+0x080 = 0x58fe0080; NEVER placed
+// inside an AP=6 RO cave or named DRAM pools 0x59000000..0x80000000).
 struct Gr4HookState {
   // 0..16: mode & control flags
   uint8_t enabled;
@@ -526,7 +550,8 @@ struct Gr4HookState {
   uint16_t rev_pps;
   uint16_t pre_s1_used_ms;
   uint8_t pre_s1_head;
-  uint8_t reserved0[3];
+  uint8_t h8_smp_lock;  // LDREXB/STREXB non-blocking 3-core SMP guard (0=free, 1=held)
+  uint8_t reserved0[2];
 
   // 32..64: limits, IDs, timestamps
   int32_t soft_min;

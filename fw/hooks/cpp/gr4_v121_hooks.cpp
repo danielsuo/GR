@@ -16,9 +16,80 @@ using namespace gr::gr4;
 namespace {
 
 inline void dmb_sy() { asm volatile("dmb sy" : : : "memory"); }
+inline void dmb_ish() { asm volatile("dmb ish" : : : "memory"); }
+inline void dsb_sy() { asm volatile("dsb sy" : : : "memory"); }
 
-// [BENCH-VERIFY] Masks IRQ on the local core only (not FIQ or sibling SMP
-// cores if the LFC ISR runs cross-core; confirm core affinity on hardware).
+// Reads the 40 MHz ARMv7 physical counter (CNTPCT) from A7RTOS PL1 (SVC/SYS).
+// Never executed on Core 3 Linux PL0 (where CNTKCTL.PL0PCTEN == 0).
+inline void read_cntpct_pl1(uint32_t& lo, uint32_t& hi) {
+  asm volatile("isb\n\tmrrc p15, 0, %0, %1, c14"
+               : "=r"(lo), "=r"(hi)
+               :
+               : "memory");
+}
+
+// 3-core SMP-safe primitives for cached Inner-WBWA Shareable DRAM (0x14C26,
+// e.g. AF_STATE_4K/AF_STAGE_4K). NEVER call on 0x50AC0000 NC Shareable IPC.
+inline bool atomic_try_lock_u8(volatile uint8_t* lock) {
+  for (uint32_t tries = 0u; tries < 4u; ++tries) {
+    uint32_t old = 0u;
+    uint32_t failed = 1u;
+    asm volatile(
+        "ldrexb %0, [%2]\n\t"
+        "cmp %0, #0\n\t"
+        "bne 1f\n\t"
+        "strexb %1, %3, [%2]\n\t"
+        "b 2f\n\t"
+        "1: clrex\n\t"
+        "movs %1, #1\n\t"
+        "2:"
+        : "=&r"(old), "=&r"(failed)
+        : "r"(lock), "r"(1u)
+        : "cc", "memory");
+    if (failed == 0u) {
+      dmb_ish();
+      return true;
+    }
+    if (old != 0u) {
+      return false;
+    }
+  }
+  return false;
+}
+
+inline void atomic_unlock_u8(volatile uint8_t* lock) {
+  dmb_ish();
+  *lock = 0u;
+}
+
+inline void atomic_inc_u32(volatile uint32_t* p) {
+  uint32_t val = 0u;
+  uint32_t failed = 1u;
+  do {
+    asm volatile(
+        "ldrex %0, [%2]\n\t"
+        "adds %0, %0, #1\n\t"
+        "strex %1, %0, [%2]"
+        : "=&r"(val), "=&r"(failed)
+        : "r"(p)
+        : "cc", "memory");
+  } while (failed != 0u);
+  dmb_ish();
+}
+
+struct SmpByteGuard {
+  volatile uint8_t* lock;
+  bool held;
+  explicit SmpByteGuard(volatile uint8_t* p)
+      : lock(p), held(atomic_try_lock_u8(p)) {}
+  ~SmpByteGuard() {
+    if (held) atomic_unlock_u8(lock);
+  }
+};
+
+// Local-core IRQ mask (paired with SmpByteGuard + dmb ish because A7RTOS AF
+// and LensFocusControl tasks run with affinity b8 = 0b111 across Cores 0-2).
+// Never held across stock AfLensControl_* calls or T-Kernel syscalls.
 inline uint32_t irq_save() {
   uint32_t cpsr = 0;
   asm volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) : : "memory");
@@ -140,8 +211,8 @@ inline void reset_prior_fallback(Core3PriorQ16* out) {
 inline void fenced_soft_limits(const Gr4HookState* hs,
                                int32_t& lo,
                                int32_t& hi) {
-  lo = clamp_i32(hs->soft_min, kSoftMinPulse, kSoftMaxPulse);
-  hi = clamp_i32(hs->soft_max, kSoftMinPulse, kSoftMaxPulse);
+  lo = clamp_i32(hs->soft_min, kStructBaseMinPulse, kStructBaseMaxPulse);
+  hi = clamp_i32(hs->soft_max, kStructBaseMinPulse, kStructBaseMaxPulse);
   if (lo >= hi) {
     lo = kSoftMinPulse;
     hi = kSoftMaxPulse;
@@ -650,35 +721,61 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
                                                   uint8_t* lfc,
                                                   const Gr4H8Req* req) {
   if (hs == nullptr || alc == nullptr || lfc == nullptr || req == nullptr ||
-      !is_aligned4(lfc)) {
+      !is_aligned4(lfc) || !is_aligned4(hs)) {
     return kH8ErrInvalid;
+  }
+  SmpByteGuard smp_guard(&hs->h8_smp_lock);
+  if (!smp_guard.held) {
+    return kH8BusyGateRejected;
   }
   const uint16_t pps = gr4_h6_clamp_pps(alc, req->req_pps, req->temp_dc);
 
-  int32_t lo = kSoftMinPulse;
-  int32_t hi = kSoftMaxPulse;
-  fenced_soft_limits(hs, lo, hi);
+  int32_t caller_lo = kSoftMinPulse;
+  int32_t caller_hi = kSoftMaxPulse;
+  fenced_soft_limits(hs, caller_lo, caller_hi);
 
   const uint32_t saved_cpsr = irq_save();
-  const int32_t lfc_lo = rd_i32(lfc, kLfcSoftMinOff);
-  const int32_t lfc_hi = rd_i32(lfc, kLfcSoftMaxOff);
-  if (lfc_lo < lfc_hi) {
-    // Intersect live LFC limits with caller-configured fenced `[lo, hi]`;
-    // fail closed if the two windows are disjoint or degenerate.
-    const int32_t ilo = (lfc_lo > lo) ? lfc_lo : lo;
-    const int32_t ihi = (lfc_hi < hi) ? lfc_hi : hi;
-    if (ilo >= ihi) {
-      irq_restore(saved_cpsr);
-      return kH8ErrInvalid;
-    }
-    lo = ilo;
-    hi = ihi;
+  dmb_ish();
+  const int32_t lfc_hmin = rd_i32(lfc, kLfcHardMinOff);
+  const int32_t lfc_bmin = rd_i32(lfc, kLfcBaseMinOff);
+  const int32_t lfc_smin = rd_i32(lfc, kLfcSoftMinOff);
+  const int32_t lfc_bmax = rd_i32(lfc, kLfcBaseMaxOff);
+  const int32_t lfc_smax = rd_i32(lfc, kLfcSoftMaxOff);
+  const int32_t lfc_hmax = rd_i32(lfc, kLfcHardMaxOff);
+  // Fail closed on corrupt/inverted LFC stops or out-of-envelope calibration.
+  // Honors per-unit shifted soft_min (e.g. -168) and rev>1/Mono/HDF (-159/-175).
+  if (lfc_hmin < kStructHardMinPulse || lfc_hmax > kStructHardMaxPulse ||
+      lfc_bmin < kStructBaseMinPulse || lfc_bmax > kStructBaseMaxPulse ||
+      lfc_hmin > lfc_bmin || lfc_bmax > lfc_hmax || lfc_bmin >= lfc_bmax ||
+      (lfc_bmax - lfc_bmin) > static_cast<int32_t>(kMaxSegmentSteps) ||
+      lfc_smin >= lfc_smax || lfc_smin < lfc_bmin || lfc_smax > lfc_bmax) {
+    irq_restore(saved_cpsr);
+    return kH8ErrInvalid;
+  }
+  int32_t lo = (lfc_bmin > lfc_smin) ? lfc_bmin : lfc_smin;
+  int32_t hi = (lfc_bmax < lfc_smax) ? lfc_bmax : lfc_smax;
+  // Apply an explicit caller-tightened software limiter without letting the
+  // default -160 nominal floor clip a per-unit calibrated soft_min < -160.
+  if (hs->soft_min != kSoftMinPulse && caller_lo > lo) {
+    lo = caller_lo;
+  }
+  if (hs->soft_max != kSoftMaxPulse && caller_hi < hi) {
+    hi = caller_hi;
+  }
+  if (lo >= hi) {
+    irq_restore(saved_cpsr);
+    return kH8ErrInvalid;
   }
   const int32_t tgt = clamp_i32(req->target_pulse, lo, hi);
   const int32_t cur_pulse = rd_i32(lfc, kLfcCurPulseOff);
+  if (cur_pulse < lfc_hmin || cur_pulse > lfc_hmax) {
+    irq_restore(saved_cpsr);
+    return kH8ErrInvalid;
+  }
   const uint32_t rem_pls = rd_u32(lfc, kLfcRemPlsOff);
   const uint8_t busy = rd_u8(lfc, kLfcBusyOff);
   const uint8_t cur_dir = (rd_u32(lfc, kLfcCurDirOff) != 0u) ? 1u : 0u;
+  dmb_ish();
 
   if (busy != 0u) {
     if (tgt == cur_pulse) {
@@ -688,6 +785,8 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
     }
     const uint8_t want_dir = (tgt > cur_pulse) ? 0u : 1u;
     if (want_dir == cur_dir) {
+      // [BENCH-VERIFY] Direct same-dir replan stays caller-gated (CFW b19,
+      // default OFF) and follows stock 0x8916 (0x53951fb8) write ordering.
       const bool gate_ok =
           (req->flyby_replan_enabled != 0u) && (hs->rev_pending == 0u) &&
           (rd_u8(lfc, kLfcDriveModeOff) == 3u) &&
@@ -710,10 +809,11 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
           wr_u16(lfc, kLfcReplanPpsOff, pps);
           wr_u16(lfc, kLfcReplanRemOff, new_rem);
           wr_u32(lfc, kLfcReplanSnapOff, rem_pls);
-          dmb_sy();
+          dmb_ish();
           wr_u8(lfc, kLfcReplanReqOff, 1u);
+          dmb_ish();
           irq_restore(saved_cpsr);
-          ++hs->h8_same_dir_replans;
+          atomic_inc_u32(&hs->h8_same_dir_replans);
           return kH8ReplannedSameDir;
         }
       }
@@ -729,11 +829,12 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
     hs->rev_pps = pps;
     hs->rev_dir = want_dir;
     hs->rev_stop_ms = req->now_ms;
+    dmb_ish();
     if (hs->rev_pending == 1u) {
       return kH8ReversalSettling;
     }
     hs->rev_pending = 1u;
-    ++hs->h8_reversal_stops;
+    atomic_inc_u32(&hs->h8_reversal_stops);
     (void)AfLensControl_StopFocus(alc, hs->owner_id);
     return kH8ReversalStopIssued;
   }
@@ -764,14 +865,21 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_retarget_or_drive(Gr4HookState* hs,
     const uint8_t rev_mode = (hs->s1_active != 0u) ? 3u : 0u;
     (void)AfLensControl_SetFocusCtrlMode(alc, rev_mode);
     hs->focus_ctrl_mode = rev_mode;
-    (void)AfLensControl_MoveFocus(alc, hs->owner_id, steps, pps, want_dir);
+    // Literal 0x5360e2e8 returns 1 on OK, 0 on FAIL/BUSY/OWNER-MISMATCH.
+    if (AfLensControl_MoveFocus(alc, hs->owner_id, steps, pps, want_dir) != 1u) {
+      return kH8BusyGateRejected;
+    }
     hs->rev_pending = 0u;
     hs->last_approach_dir = want_dir;
+    dmb_ish();
     return kH8ReversalDispatched;
   }
 
-  (void)AfLensControl_MoveFocus(alc, hs->owner_id, steps, pps, want_dir);
+  if (AfLensControl_MoveFocus(alc, hs->owner_id, steps, pps, want_dir) != 1u) {
+    return kH8BusyGateRejected;
+  }
   hs->last_approach_dir = want_dir;
+  dmb_ish();
   return kH8DriveStarted;
 }
 
@@ -782,12 +890,28 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_stamp_flyby_dma(Gr4HookState* hs,
   if (lfc == nullptr || req == nullptr || out == nullptr || !is_aligned4(lfc)) {
     return 0u;
   }
-  // Unmasked during active slew: always stamps mid-exposure pulse & motion lag.
-  const uint32_t saved_cpsr = irq_save();
-  const int32_t mid_pulse = rd_i32(lfc, kLfcCurPulseOff);
-  const uint8_t busy = rd_u8(lfc, kLfcBusyOff);
-  const uint8_t dir = (rd_u32(lfc, kLfcCurDirOff) != 0u) ? 1u : 0u;
-  irq_restore(saved_cpsr);
+  // Unmasked during active slew: bounded dmb-ish-ordered double-read snapshot
+  // guards against cross-core LFC updates on 3-core SMP (Cores 0-2).
+  int32_t mid_pulse = 0;
+  uint8_t busy = 0u;
+  uint8_t dir = 0u;
+  for (uint32_t attempt = 0u; attempt < 3u; ++attempt) {
+    const uint32_t saved_cpsr = irq_save();
+    dmb_ish();
+    const uint8_t b1 = rd_u8(lfc, kLfcBusyOff);
+    const int32_t p1 = rd_i32(lfc, kLfcCurPulseOff);
+    const uint8_t d1 = (rd_u32(lfc, kLfcCurDirOff) != 0u) ? 1u : 0u;
+    dmb_ish();
+    const int32_t p2 = rd_i32(lfc, kLfcCurPulseOff);
+    const uint8_t b2 = rd_u8(lfc, kLfcBusyOff);
+    irq_restore(saved_cpsr);
+    mid_pulse = p1;
+    busy = b1;
+    dir = d1;
+    if (p1 == p2 && b1 == b2) {
+      break;
+    }
+  }
 
   const uint16_t pps = (busy != 0u) ? req->cur_pps : 0u;
   uint8_t lag = 0u;
@@ -815,7 +939,7 @@ GR4_HOOK_EXPORT uint32_t gr4_h8_stamp_flyby_dma(Gr4HookState* hs,
   out->lag_pls = lag;
   out->pdaf_sharp = (busy == 0u || req->exp_us <= kFlybySharpMaxExpUs) ? 1u : 0u;
   if (hs != nullptr) {
-    ++hs->h8_flyby_stamps;
+    atomic_inc_u32(&hs->h8_flyby_stamps);
   }
   return 1u;
 }
@@ -951,12 +1075,11 @@ GR4_HOOK_EXPORT uint32_t gr4_h11_read_seqlock(Gr4HookState* hs,
     attempts[t].seq_after = seq2;
 
     if (seq1 == seq2) {
-      // [BENCH-VERIFY] Sender-opt-in until Core 3 makes CRC32 mandatory (a bit
-      // flip clearing `flags` bit 0 bypasses the check until then).
-      if ((attempts[t].flags & kCore3FlagHasCrc32) != 0u) {
-        if (crc32_ieee(&attempts[t].magic, 84u) != wire_crc) {
-          crc_failed = true;
-        }
+      // Mandatory IEEE CRC-32 over slot[1..21] (84 B): reject unconditionally
+      // if kCore3FlagHasCrc32 is cleared or the digest mismatches slot[22].
+      if ((attempts[t].flags & kCore3FlagHasCrc32) == 0u ||
+          crc32_ieee(&attempts[t].magic, 84u) != wire_crc) {
+        crc_failed = true;
       }
       break;
     }
@@ -1025,11 +1148,17 @@ GR4_HOOK_EXPORT uint32_t gr4_h11_publish_small_ycc(
             (static_cast<uint32_t>(static_cast<uint16_t>(meta->gyro_xyz[1]))
              << 16u);
   slot[10] = static_cast<uint32_t>(static_cast<uint16_t>(meta->gyro_xyz[2]));
-  for (uint32_t i = 11u; i < 16u; ++i) {
+  uint32_t cnt_lo = 0u;
+  uint32_t cnt_hi = 0u;
+  read_cntpct_pl1(cnt_lo, cnt_hi);
+  slot[kCore3TxCntpctLoWord] = cnt_lo;
+  slot[kCore3TxCntpctHiWord] = cnt_hi;
+  for (uint32_t i = 13u; i < 16u; ++i) {
     slot[i] = 0u;
   }
   dmb_sy();
   slot[0] = old_even + 2u;
+  dsb_sy();
   return 1u;
 }
 

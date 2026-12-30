@@ -20,6 +20,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cdaf_q16;
 pub mod fusion;
 pub mod servo;
 pub mod wake_rest;

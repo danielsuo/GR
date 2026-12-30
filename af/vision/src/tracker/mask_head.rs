@@ -1337,16 +1337,20 @@ fn extract_roi_patch32(frame: &FrameView<'_>, roi: RectQ16) -> RoiPatch32 {
             for v in 0..N {
                 let sy = ((((ry0_64 + rh * (2 * v as u64 + 1)) * fh) >> 22) as usize).min(max_y);
                 let row = v * N;
-                if sy == prev_sy {
-                    p.y.copy_within(row - N..row, row);
-                    p.cb.copy_within(row - N..row, row);
-                    p.cr.copy_within(row - N..row, row);
+                if sy == prev_sy && v > 0 {
+                    let prev_row = row - N;
+                    for u in 0..N {
+                        p.y[row + u] = p.y[prev_row + u];
+                        p.cb[row + u] = p.cb[prev_row + u];
+                        p.cr[row + u] = p.cr[prev_row + u];
+                    }
                     continue;
                 }
                 prev_sy = sy;
-                let src = data[sy * stride..sy * stride + (max_x + 1) * 3]
-                    .as_chunks::<3>()
-                    .0;
+                let Some(row_bytes) = data.get(sy * stride..sy * stride + (max_x + 1) * 3) else {
+                    continue;
+                };
+                let src = row_bytes.as_chunks::<3>().0;
                 let mut prev_sx = usize::MAX;
                 let mut prev_yuv = [0i8; 3];
                 for (u, &sx) in xs.iter().enumerate() {
@@ -1368,7 +1372,9 @@ fn extract_roi_patch32(frame: &FrameView<'_>, roi: RectQ16) -> RoiPatch32 {
         super::types::PixelFormat::LumaU8 => {
             for v in 0..N {
                 let sy = ((((ry0_64 + rh * (2 * v as u64 + 1)) * fh) >> 22) as usize).min(max_y);
-                let src = &data[sy * stride..];
+                let Some(src) = data.get(sy * stride..) else {
+                    continue;
+                };
                 let row = v * N;
                 for (u, &sx) in xs.iter().enumerate() {
                     p.y[row + u] = src[sx].wrapping_sub(128) as i8;
@@ -1378,7 +1384,9 @@ fn extract_roi_patch32(frame: &FrameView<'_>, roi: RectQ16) -> RoiPatch32 {
         super::types::PixelFormat::YCbCrU8 => {
             for v in 0..N {
                 let sy = ((((ry0_64 + rh * (2 * v as u64 + 1)) * fh) >> 22) as usize).min(max_y);
-                let src = &data[sy * stride..];
+                let Some(src) = data.get(sy * stride..) else {
+                    continue;
+                };
                 let row = v * N;
                 for (u, &sx) in xs.iter().enumerate() {
                     let o = sx * 3;
@@ -2684,7 +2692,9 @@ fn detect_eyes_in_face_luma_fast(
     for b in 0..BAND {
         let v = V0 + b;
         let sy = ((((ry0_64 + rh * (2 * v as u64 + 1)) * fh) >> 22) as usize).min(max_y);
-        let src = &data[sy * stride..];
+        let Some(src) = data.get(sy * stride..) else {
+            continue;
+        };
         let row = b * N;
         match frame.format() {
             super::types::PixelFormat::RgbU8 => {
@@ -4336,8 +4346,14 @@ fn detect_skin_portraits_classical(
         for gy in 0..GH {
             let sy0 = (((gy * 4 + 3) * fh) / (4 * GH)).min(fh - 1);
             let sy1 = (((gy * 4 + 1) * fh) / (4 * GH)).min(fh - 1);
-            let row0 = rgb[sy0 * stride..(sy0 + 1) * stride].as_chunks::<3>().0;
-            let row1 = rgb[sy1 * stride..(sy1 + 1) * stride].as_chunks::<3>().0;
+            let (Some(r0), Some(r1)) = (
+                rgb.get(sy0 * stride..(sy0 + 1) * stride),
+                rgb.get(sy1 * stride..(sy1 + 1) * stride),
+            ) else {
+                continue;
+            };
+            let row0 = r0.as_chunks::<3>().0;
+            let row1 = r1.as_chunks::<3>().0;
             let base = gy * GW;
             for gx in 0..GW {
                 let c0 = row0[sx0_lut[gx]];
@@ -4548,7 +4564,7 @@ fn detect_skin_portraits_classical(
         let raw_bh = y1 - y0 + 1;
         if raw_bw >= 6 && raw_bh >= 5 && raw_bw > raw_bh {
             let mut col_cnt = [0u8; GW];
-            for &qi in &queue[..qt] {
+            for &qi in queue.iter().take(qt) {
                 col_cnt[qi as usize % GW] += 1;
             }
             let max_tail_h = (raw_bh / 3) as u8;
@@ -4579,7 +4595,7 @@ fn detect_skin_portraits_classical(
                 sum_cb = 0;
                 sum_cr = 0;
                 area = 0;
-                for &qi in &queue[..qt] {
+                for &qi in queue.iter().take(qt) {
                     let cur = qi as usize;
                     let cx = cur % GW;
                     if cx < x0 || cx > x1 {
@@ -4807,7 +4823,7 @@ fn detect_attached_torso(
     for sy in [sy0, sy_a, sy_b, sy1] {
         for sx in [hx0, sx_mid, hx1] {
             let s = g.at(sx, sy);
-            if seen_seeds[..seen_n].contains(&s) {
+            if seen_seeds.iter().take(seen_n).any(|&v| v == s) {
                 continue;
             }
             seen_seeds[seen_n] = s;

@@ -530,7 +530,7 @@ impl<'a> FrameView<'a> {
     pub fn as_tight_rgb(&self) -> Option<&'a [u8]> {
         if self.format == PixelFormat::RgbU8 && self.stride_bytes == self.width * 3 {
             let n = self.width * self.height * 3;
-            Some(&self.data[..n])
+            self.data.get(..n)
         } else {
             None
         }
@@ -1971,13 +1971,13 @@ pub struct TrackerCost {
     pub energy_uj: f32,
 }
 
-/// Exact pure-integer IEEE-754 binary32 round-to-nearest-even `num / den` for `num < 2^96, den: u64`.
-/// Keeps `SubjectTracker` 100% free of VFP `.f32`/`.f64` opcodes on ARMv7 Cortex-A7 (both static
-/// and dynamic) and strictly bit-exact (0 ULP, no double rounding) across every architecture.
+/// Exact pure-integer IEEE-754 binary32 round-to-nearest-even `num / den` for `num < 2^96, den: u64`,
+/// returned as raw `u32` bits so even hard-float ARMv7 (`eabihf`) at `-Oz` passes the result in `r0`
+/// rather than `s0` (0 VFP/NEON opcodes, 0 ULP, no double rounding across every architecture).
 #[inline]
-const fn ratio_u96_u64_to_f32(num: u128, den: u64) -> f32 {
+const fn ratio_u96_u64_to_f32_bits(num: u128, den: u64) -> u32 {
     if num == 0 || den == 0 {
-        return f32::from_bits(0);
+        return 0;
     }
     let mut n = num;
     let mut d = den as u128;
@@ -2016,7 +2016,7 @@ const fn ratio_u96_u64_to_f32(num: u128, den: u64) -> f32 {
         e += 1;
     }
     let biased = (e + 127) as u32;
-    f32::from_bits((biased << 23) | ((q as u32) & 0x007f_ffff))
+    (biased << 23) | ((q as u32) & 0x007f_ffff)
 }
 
 impl TrackerCost {
@@ -2030,7 +2030,7 @@ impl TrackerCost {
 
     /// Computes exact deterministic latency (`ms`) and active energy (`µJ`) at `(core_mhz, power_mw)`
     /// via exact pure-integer IEEE-754 binary32 rounding (0 VFP opcodes on ARMv7, 0 ULP).
-    #[inline]
+    #[inline(always)]
     pub const fn from_cycles(
         cycles_est: u64,
         active_macs: u64,
@@ -2040,15 +2040,16 @@ impl TrackerCost {
     ) -> Self {
         let mhz = if core_mhz == 0 { 1 } else { core_mhz };
         let cyc_per_ms = (mhz as u64).saturating_mul(1_000);
-        let latency_ms = ratio_u96_u64_to_f32(cycles_est as u128, cyc_per_ms);
+        let latency_bits = ratio_u96_u64_to_f32_bits(cycles_est as u128, cyc_per_ms);
         // `cycles_est * power_mw < 2^96` (1 mW * 1 ms = 1 µJ).
-        let energy_uj = ratio_u96_u64_to_f32((cycles_est as u128) * (power_mw as u128), cyc_per_ms);
+        let energy_bits =
+            ratio_u96_u64_to_f32_bits((cycles_est as u128) * (power_mw as u128), cyc_per_ms);
         Self {
             cycles_est,
             active_macs,
             sram_bytes,
-            latency_ms,
-            energy_uj,
+            latency_ms: f32::from_bits(latency_bits),
+            energy_uj: f32::from_bits(energy_bits),
         }
     }
 }

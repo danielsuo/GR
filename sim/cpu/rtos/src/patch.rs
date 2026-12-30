@@ -69,6 +69,7 @@ pub struct AppliedOverlay {
 pub struct PatchOverlay {
     caves: Vec<CaveInsertion>,
     hooks: Vec<BlHook>,
+    ro_ext_targets: Vec<AddrRange>,
 }
 
 impl PatchOverlay {
@@ -78,6 +79,14 @@ impl PatchOverlay {
 
     pub fn is_empty(&self) -> bool {
         self.caves.is_empty() && self.hooks.is_empty()
+    }
+
+    /// Permits 4-byte `BL`/`BLX` hooks to target a post-image `AP=6` RO+X
+    /// extension window (e.g. `0x5441_0000..0x5444_0000`) mapped separately via
+    /// `RtosHarness::map_rx_region`. Forbidden zones remain strictly blocked.
+    pub fn allow_ro_ext_target(&mut self, range: AddrRange) -> &mut Self {
+        self.ro_ext_targets.push(range);
+        self
     }
 
     /// Registers a compiled freestanding C++ [`CompiledCave`] payload.
@@ -225,7 +234,9 @@ impl PatchOverlay {
             )?;
             validate_allowed_text(layout, hook_range)?;
 
-            // Also ensure branch target itself lands inside allowed A7RTOS `.text`.
+            // Also ensure branch target itself lands inside allowed A7RTOS `.text`
+            // or an explicitly registered post-image `AP=6` RO+X extension window
+            // (still rejecting any overlap with `layout.forbidden_zones`).
             let target_addr = hook.target_entry_va & !1;
             let target_range = AddrRange::from_start_len(target_addr, 2).ok_or(
                 PatchError::OutsideAllowedRegion {
@@ -233,7 +244,23 @@ impl PatchOverlay {
                     end: u32::MAX,
                 },
             )?;
-            validate_allowed_text(layout, target_range)?;
+            let in_ro_ext = self
+                .ro_ext_targets
+                .iter()
+                .any(|w| w.contains_range(target_range));
+            if in_ro_ext {
+                for &(zone, zr) in &layout.forbidden_zones {
+                    if zr.overlaps(target_range) {
+                        return Err(PatchError::ForbiddenZone {
+                            zone,
+                            addr: target_range.start,
+                            end: target_range.end,
+                        });
+                    }
+                }
+            } else {
+                validate_allowed_text(layout, target_range)?;
+            }
             check_no_overlap(&occupied, hook_range)?;
 
             let expected = normalize_sha256_hex(&hook.expected_stock_sha256)?;

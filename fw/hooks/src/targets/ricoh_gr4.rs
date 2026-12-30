@@ -66,17 +66,36 @@ pub const GR4_PYRAMID_RO_EXT_VA: u32 = 0x5441_2000;
 /// Reserved byte capacity for `PYRAMID_RO_EXT` (`12,800 B`).
 pub const GR4_PYRAMID_RO_EXT_MAX: u32 = 0x0000_3200;
 
-/// Caller-owned RW DRAM VA of `g_gr4_hook_state` (matched to `ld/gr4_v121_syms.ld`).
-pub const GR4_HOOK_STATE_VA: u32 = 0x5f13_f100;
+/// Persistent `AF_STATE_4K` page (`0x58fe0000..0x58fe1000`, `4,096 B`) inside the
+/// unallocated `AP=3` cached RW DRAM gap (`0x58839080..0x59000000`).
+pub const GR4_AF_STATE_VA: u32 = 0x58fe_0000;
+/// Transient cross-task seqlock staging page `AF_STAGE_4K` (`0x58fe1000..0x58fe2000`, `4,096 B`).
+pub const GR4_AF_STAGE_VA: u32 = 0x58fe_1000;
+/// Start of named RTOS/ISP DRAM pools (`MAILBOX`..`IMAGE1`); zero GR IV hook RW
+/// symbols may be placed in `[GR4_NAMED_POOLS_START_VA, GR4_NAMED_POOLS_END_VA)`.
+pub const GR4_NAMED_POOLS_START_VA: u32 = 0x5900_0000;
+/// Exclusive end of named RTOS/ISP DRAM pools (`IMAGE1` end).
+pub const GR4_NAMED_POOLS_END_VA: u32 = 0x8000_0000;
+/// Caller-owned RW DRAM VA of `g_gr4_hook_state` (`AF_STATE_4K + 0x080`, matched to
+/// `ld/gr4_v121_syms.ld`; strictly outside live `IMAGE1` `0x5d8a0000..0x80000000`).
+pub const GR4_HOOK_STATE_VA: u32 = 0x58fe_0080;
 /// Exact byte size of C++ `gr::gr4::Gr4HookState`.
 pub const GR4_HOOK_STATE_BYTES: usize = 232;
+/// Reference-only `zaf_conf_neon_mlp` config VA inside `AF_STAGE_4K.PhaseConfTel` (`16 B`).
+pub const GR4_ZAF_CONF_CFG_VA: u32 = 0x58fe_1610;
+/// Reference-only `zaf_conf_neon_mlp` telemetry VA inside `AF_STAGE_4K.PhaseConfTel` (`24 B`).
+pub const GR4_ZAF_CONF_TEL_VA: u32 = 0x58fe_1620;
 
 /// Non-cached shareable Core 3 <-> `A7RTOS` dual-seqlock IPC page (`4 KiB`).
 pub const GR4_CORE3_IPC_PAGE_VA: u32 = 0x50ac_0000;
 /// Core 3 -> `A7RTOS` subject-detection seqlock slot (`+0x100`, `128 B`).
 pub const GR4_CORE3_RX_SLOT_VA: u32 = 0x50ac_0100;
-/// Optional IEEE CRC-32 flag in `Core3SeqlockWire.flags` (checks `[+4..+88)` vs `[+88]`).
+/// Core 3 -> `A7RTOS` monotonic liveness counter `hb_seq` (`RX slot[32]`, own 64-B line).
+pub const GR4_CORE3_HB_SEQ_VA: u32 = 0x50ac_0180;
+/// Mandatory IEEE CRC-32 flag in `Core3SeqlockWire.flags` (checks `[+4..+88)` vs `[+88]`).
 pub const GR4_CORE3_FLAG_HAS_CRC32: u32 = 1 << 0;
+/// `A7RTOS` -> Core 3 `IPC_H11_TX` `slot[8]` (`+0x20`) wake-demand flag.
+pub const GR4_CORE3_TX_FLAG_WAKE_DEMAND: u32 = 1 << 0;
 /// `A7RTOS` -> Core 3 `Small YCC` frame-descriptor magic word.
 pub const GR4_CORE3_FRAME_MAGIC: u32 = 0x4752_3446;
 /// Full `3x3` ROI fallback tile mask (`0x01ff`).
@@ -398,19 +417,23 @@ mod host_build {
         hooks_root_dir().join("ld/gr4_v121_syms.ld")
     }
 
-    /// Compiles `cpp/zaf_conf_neon_mlp.cpp` (ARMv7 NEON INT8 `8 -> 16 -> 1` MLP)
-    /// for GR IV `v1.21` against `ld/gr4_v121_syms.ld`.
+    /// Compiles `cpp/zaf_conf_neon_mlp.cpp` (ARMv7 NEON INT8 `8 -> 16 -> 1` MLP,
+    /// reference-only) for GR IV `v1.21` against `ld/gr4_v121_syms.ld`, placing
+    /// `g_zaf_conf_{cfg,tel}` inside `AF_STAGE_4K.PhaseConfTel` (outside `IMAGE1`).
     pub fn build_gr4_zaf_conf_neon_cave(
         toolchain: &CaveToolchain,
     ) -> Result<CompiledCave, CaveBuildError> {
         let root = hooks_root_dir();
+        let mut extra_symbols = BTreeMap::new();
+        extra_symbols.insert("g_zaf_conf_cfg".into(), GR4_ZAF_CONF_CFG_VA);
+        extra_symbols.insert("g_zaf_conf_tel".into(), GR4_ZAF_CONF_TEL_VA);
         CompiledCave::build(
             toolchain,
             &CaveBuildSpec {
                 sources: vec![root.join("cpp/zaf_conf_neon_mlp.cpp")],
                 include_dirs: vec![root.join("cpp")],
                 symbol_scripts: vec![gr4_v121_syms_path()],
-                extra_symbols: BTreeMap::new(),
+                extra_symbols,
                 defines: vec![("GR_TARGET_GR4".into(), "1".into())],
                 entry_symbol: "gr_cave_zaf_conf_neon".into(),
                 cave_va: super::super::ricoh_gr3::ZAF_CONF_NEON_CAVE_VA,
@@ -561,7 +584,10 @@ memcpy:
     }
 
     /// Parses ELF32 section headers and returns `(rw_bytes, reloc_sections)`.
-    fn inspect_elf32_sections(elf: &[u8], artifact: &str) -> Result<(u64, usize), CaveBuildError> {
+    pub(crate) fn inspect_elf32_sections(
+        elf: &[u8],
+        artifact: &str,
+    ) -> Result<(u64, usize), CaveBuildError> {
         const ELF_MAGIC: &[u8; 4] = b"\x7fELF";
         const SHT_RELA: u32 = 4;
         const SHT_REL: u32 = 9;
@@ -633,6 +659,25 @@ memcpy:
         let mut nm_u = Command::new(&toolchain.nm);
         nm_u.arg("-u").arg(elf_path);
         let undef_out = run_checked(&mut nm_u, "llvm-nm")?;
+
+        let mut nm_def = Command::new(&toolchain.nm);
+        nm_def.args(["--defined-only", "-n"]).arg(elf_path);
+        let def_out = run_checked(&mut nm_def, "llvm-nm")?;
+        let mut forbidden_pool_syms = Vec::new();
+        for (name, addr) in parse_cave_nm_symbols(&def_out) {
+            if (GR4_NAMED_POOLS_START_VA..GR4_NAMED_POOLS_END_VA).contains(&addr) {
+                forbidden_pool_syms.push(format!("{name}={addr:#010x}"));
+            }
+        }
+        if !forbidden_pool_syms.is_empty() {
+            return Err(CaveBuildError::AuditFailed {
+                artifact: artifact.to_owned(),
+                reason: format!(
+                    "symbols inside forbidden named DRAM pools 0x59000000..0x80000000: \
+                     {forbidden_pool_syms:?}"
+                ),
+            });
+        }
 
         let objdump = find_tool(
             "llvm-objdump",
@@ -1096,10 +1141,10 @@ memcpy:
 }
 
 #[cfg(feature = "std")]
-pub(crate) use host_build::check_object_no_aeabi;
-#[cfg(feature = "std")]
 pub use host_build::{
     audit_soft_float_elf, build_gr4_frontier_cave_elf, build_gr4_v121_hooks_cave,
     build_gr4_zaf_conf_neon_cave, gr4_v121_hooks_cpp_path, gr4_v121_ro_caves_ld_path,
     gr4_v121_syms_path, CompiledGr4FrontierCave, CompiledGr4HooksCave, SoftFloatElfAudit,
 };
+#[cfg(feature = "std")]
+pub(crate) use host_build::{check_object_no_aeabi, inspect_elf32_sections};

@@ -31,6 +31,7 @@ pub mod mailbox;
 pub mod manifest;
 pub mod stage_b_cave;
 pub mod tier0;
+pub mod tier_b;
 
 pub use daemon::{
     build_reference_split_pupil_gr4n, extract_uyvy_center_luma_patch, AfCamdService,
@@ -57,7 +58,7 @@ pub use manifest::{
 };
 pub use stage_b_cave::{
     build_stage_b_cave, build_synthetic_rtos_stubs, StageBCaveArtifact, StageBCaveConfig,
-    GR4_ALC_BUSY_WORD_OFF, GR4_DEFAULT_ALC_OWNER_ID,
+    GR4_ALC_LFC_PTR_OFF, GR4_ALC_OWNER_ID_OFF, GR4_DEFAULT_ALC_OWNER_ID, GR4_LFC_BUSY_BYTE_OFF,
 };
 pub use tier0::{
     compute_luma_obs, encode_minimal_mjpeg_y8, encode_minimal_ricoh_dng, extract_first_mjpeg_frame,

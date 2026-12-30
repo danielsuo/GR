@@ -14,10 +14,11 @@ use gr_af_hil::{
 use gr_fw_hil_ricoh_gr4::{
     build_reference_split_pupil_gr4n, build_stage_b_cave, build_synthetic_rtos_stubs,
     extract_uyvy_center_luma_patch, mailbox, AfCamdService, CaveStatus, Gr4Mailbox,
-    StageBCaveConfig, StageBMailboxDriver, GR4_ALC_BUSY_WORD_OFF, GR4_ARCH_TIMER_HZ,
-    GR4_CORE3_IPC_PAGE_VA, GR4_DEFAULT_ALC_OWNER_ID, GR4_HIL_MBOX_BYTES, GR4_HIL_MBOX_VA,
-    GR4_SMALL_YCC_MAGIC, GR4_TRACE_VER_LEN, GR4_V121_A7RTOS_LOAD_VA, GR4_V121_CAVE_B_END,
-    GR4_V121_CAVE_B_MAX_BYTES, GR4_V121_CAVE_B_VA, GR4_V121_HIL_RO_EXT_VA, TRACE_REC_BYTES,
+    StageBCaveConfig, StageBMailboxDriver, GR4_ALC_LFC_PTR_OFF, GR4_ALC_OWNER_ID_OFF,
+    GR4_ARCH_TIMER_HZ, GR4_CORE3_IPC_PAGE_VA, GR4_DEFAULT_ALC_OWNER_ID, GR4_HIL_MBOX_BYTES,
+    GR4_HIL_MBOX_VA, GR4_LFC_BUSY_BYTE_OFF, GR4_SMALL_YCC_MAGIC, GR4_TRACE_VER_LEN,
+    GR4_V121_A7RTOS_LOAD_VA, GR4_V121_CAVE_B_END, GR4_V121_CAVE_B_MAX_BYTES, GR4_V121_CAVE_B_VA,
+    GR4_V121_HIL_RO_EXT_VA, TRACE_REC_BYTES,
 };
 
 #[test]
@@ -40,6 +41,7 @@ fn s04_stage_b_unicorn_cortex_a7_thumb2_cave_interlocks_pdaf_ab_and_watchdog() {
     const YCC_DMA_PA: u32 = 0x2000_1400;
     const STUB_LOG_PA: u32 = 0x2000_1800;
     const ALC_CTX_PA: u32 = 0x2000_1C00;
+    const LFC_CTX_PA: u32 = 0x2000_2000;
 
     let cave = build_stage_b_cave(StageBCaveConfig::v121(
         STOCK_AF_VA | 1,
@@ -68,6 +70,13 @@ fn s04_stage_b_unicorn_cortex_a7_thumb2_cave_interlocks_pdaf_ab_and_watchdog() {
         GR4_DEFAULT_ALC_OWNER_ID,
     ));
     assert_eq!(cohosted.cave_va, GR4_V121_HIL_RO_EXT_VA);
+    assert_eq!(GR4_V121_HIL_RO_EXT_VA, 0x5441_6000);
+    // Cross-crate D3 non-overlap check against HOOKS_RO_EXT and PYRAMID_RO_EXT.
+    let hil_end = GR4_V121_HIL_RO_EXT_VA + gr_fw_hil_ricoh_gr4::GR4_V121_HIL_RO_EXT_MAX_BYTES;
+    let pyr_end = gr_fw_hooks::gr4_v121::GR4_PYRAMID_RO_EXT_VA
+        + gr_fw_hooks::gr4_v121::GR4_PYRAMID_RO_EXT_MAX;
+    assert!(GR4_V121_HIL_RO_EXT_VA >= pyr_end && GR4_V121_HIL_RO_EXT_VA >= 0x5441_6000);
+    assert!(hil_end <= 0x5441_7000);
     assert!(cohosted.within_v121_ro_cave);
     assert!(cohosted.disjoint_from_cave_a);
     assert!(cohosted.disjoint_from_af_hooks);
@@ -118,6 +127,23 @@ fn s04_stage_b_unicorn_cortex_a7_thumb2_cave_interlocks_pdaf_ab_and_watchdog() {
     emu.mem_write(u64::from(RETURN_SENTINEL_VA), &[0x00, 0xBF]) // NOP landing pad
         .unwrap();
     emu.mem_write(u64::from(cave.cave_va), &cave.code).unwrap();
+    // Wire AfLensControl -> LensFocusControl (`[alc+0x0C] = lfc`, `[alc+0x14] = owner_id`)
+    // and poison `[alc+0xCC] = 1` to prove the stub reads `[[alc+0x0C]+0xCC]`, NOT `[alc+0xCC]`.
+    emu.mem_write(
+        u64::from(ALC_CTX_PA) + (GR4_ALC_LFC_PTR_OFF as u64),
+        &LFC_CTX_PA.to_le_bytes(),
+    )
+    .unwrap();
+    emu.mem_write(
+        u64::from(ALC_CTX_PA) + (GR4_ALC_OWNER_ID_OFF as u64),
+        &GR4_DEFAULT_ALC_OWNER_ID.to_le_bytes(),
+    )
+    .unwrap();
+    emu.mem_write(
+        u64::from(ALC_CTX_PA) + (GR4_LFC_BUSY_BYTE_OFF as u64),
+        &1u32.to_le_bytes(),
+    )
+    .unwrap();
 
     let mb = Gr4Mailbox::new(1_000, 100);
     emu.mem_write(u64::from(GR4_HIL_MBOX_VA), mb.as_bytes())
@@ -318,12 +344,16 @@ fn s04_stage_b_unicorn_cortex_a7_thumb2_cave_interlocks_pdaf_ab_and_watchdog() {
     assert_eq!(ok1.last_lens_dir, 0); // 0 = forward (+24)
     assert_eq!(read_mb(&emu).header().cmd_last_drive_ms, 30);
 
-    // Real `AfLensControl` busy-reject (`[alc + 0xCC] != 0` => returns `1`): cave MUST return
-    // `LensBusy` and commit NEITHER `position_steps` NOR `window_coil_ms`!
+    // Real `AfLensControl` busy-reject (`[[alc + 0x0C] + 0xCC] != 0` => returns `0`): cave MUST
+    // return `LensBusy` and commit NEITHER `position_steps` NOR `window_coil_ms`!
     let coil_before_busy = read_mb(&emu).header().window_coil_ms;
+    assert!(
+        coil_before_busy > 0,
+        "successful MoveFocus (r0 == 1) must commit window_coil_ms (D1)"
+    );
     emu.mem_write(
-        u64::from(ALC_CTX_PA) + (GR4_ALC_BUSY_WORD_OFF as u64),
-        &1u32.to_le_bytes(),
+        u64::from(LFC_CTX_PA) + (GR4_LFC_BUSY_BYTE_OFF as u64),
+        &[1u8],
     )
     .unwrap();
     let busy = submit_crc(&mut emu, 1_206, 132, 800, 0);
@@ -337,8 +367,8 @@ fn s04_stage_b_unicorn_cortex_a7_thumb2_cave_interlocks_pdaf_ab_and_watchdog() {
         "zero window_coil_ms commit on AfLensControl busy!"
     );
     emu.mem_write(
-        u64::from(ALC_CTX_PA) + (GR4_ALC_BUSY_WORD_OFF as u64),
-        &0u32.to_le_bytes(),
+        u64::from(LFC_CTX_PA) + (GR4_LFC_BUSY_BYTE_OFF as u64),
+        &[0u8],
     )
     .unwrap();
 
@@ -723,6 +753,17 @@ fn s06_e2e_host_rpc_af_camd_mailbox_unicorn_a7rtos_cave() {
         emu.mem_write(0x0004_0200, &lens_stub).unwrap();
         emu.mem_write(0x0004_0F00, &[0x00, 0xBF]).unwrap();
         emu.mem_write(u64::from(cave.cave_va), &cave.code).unwrap();
+        const LFC_PA: u32 = 0x2000_2000;
+        emu.mem_write(
+            u64::from(ALC_PA) + (GR4_ALC_LFC_PTR_OFF as u64),
+            &LFC_PA.to_le_bytes(),
+        )
+        .unwrap();
+        emu.mem_write(
+            u64::from(ALC_PA) + (GR4_ALC_OWNER_ID_OFF as u64),
+            &GR4_DEFAULT_ALC_OWNER_ID.to_le_bytes(),
+        )
+        .unwrap();
         let mut ycc = [0u8; 32];
         ycc[0..4].copy_from_slice(&GR4_SMALL_YCC_MAGIC.to_le_bytes());
         ycc[4..8].copy_from_slice(&IMAGE1_PA.to_le_bytes());

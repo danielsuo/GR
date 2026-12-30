@@ -33,7 +33,7 @@
 //! `4,784 B`, `disjoint_from_cave_a = true`); when co-hosted with
 //! `gr4_v121_frontier_cave.elf` + `HOOKS_RO_EXT` (`0x5441_0000..0x5441_2000`), use
 //! [`StageBCaveConfig::v121_cohosted`] at `GR4_V121_HIL_RO_EXT_VA`
-//! (`0x5441_2000..0x5441_3000`, `disjoint_from_af_hooks = true`, `[BENCH-VERIFY]` loader).
+//! (`0x5441_6000..0x5441_7000`, `disjoint_from_af_hooks = true`, `[BENCH-VERIFY]` loader).
 //!
 //! Every safety invariant runs directly in Cortex-A7 Thumb-2 machine code inside `A7RTOS`:
 //! 1. Mailbox magic (`"GR4H"`) + version (`== 1`) + zero-flash (`flash_writes == 0`) gate.
@@ -63,8 +63,8 @@
 //!      cooldown (`>= 2 ms`), reversal settle (`>= 5 ms`), and leaky-bucket rolling coil
 //!      duty cap (`<= 2,000 ms` per `10 s`, `200 ms/s` replenishment — zero boundary burst),
 //!      invoking 5-arg `AfLensControl_MoveFocus` and committing position/duty ONLY when it
-//!      returns `0` (`CaveStatus::LensBusy` on non-zero busy return), and forcing immediate
-//!      `Stock` revert on thermal, battery, or flash-write faults.
+//!      returns `1` (`1 = OK`, `0 = FAIL/BUSY/OWNER-MISMATCH`; `CaveStatus::LensBusy` on `r0 != 1`),
+//!      and forcing immediate `Stock` revert on thermal, battery, or flash-write faults.
 
 use crate::mailbox::{
     CaveStatus, GR4_COLD_TEMP_DECI_C, GR4_DEFAULT_HB_TIMEOUT_MS, GR4_DUTY_DECAY_DIV,
@@ -100,7 +100,8 @@ pub struct StageBCaveConfig {
     /// Stock 5-arg `AfLensControl_MoveFocus` (`0x5360_E2E8`, ARM32 or Thumb-2 interworking `BLX`):
     /// `uint32_t(void* alc, uint32_t owner_id, uint16_t steps, uint16_t pps, uint32_t dir)`.
     pub lens_drive_addr: u32,
-    /// `AfLensControl` instance pointer (`void* alc`, passed in `r0`; `[alc + 0xCC]` is busy word).
+    /// `AfLensControl` instance pointer (`void* alc`, passed in `r0`; `[alc + 0x0C]` is
+    /// `LensFocusControl*`, `[alc + 0x14]` is `owner_id`, and `[[alc + 0x0C] + 0xCC]` is the busy byte).
     pub alc_ctx_va: u32,
     /// `AfLensControl` owner ID (`uint32_t owner_id`, passed in `r1`).
     pub alc_owner_id: u32,
@@ -108,8 +109,13 @@ pub struct StageBCaveConfig {
 
 /// Default `AfLensControl` owner token used by Stage B HIL pulse commands (`1`).
 pub const GR4_DEFAULT_ALC_OWNER_ID: u32 = 1;
-/// Byte offset of the busy-state flag word inside `AfLensControl` (`[r0 + 0xCC] != 0` => busy `1`).
-pub const GR4_ALC_BUSY_WORD_OFF: usize = 0xCC;
+/// Byte offset of the `LensFocusControl*` pointer inside `AfLensControl` (`[alc + 0x0C]`).
+pub const GR4_ALC_LFC_PTR_OFF: usize = 0x0C;
+/// Byte offset of the `owner_id` word inside `AfLensControl` (`[alc + 0x14]`).
+pub const GR4_ALC_OWNER_ID_OFF: usize = 0x14;
+/// Byte offset of the busy-state flag byte inside `LensFocusControl`
+/// (`[[alc + 0x0C] + 0xCC] != 0` => `LFC_SubmitCmd` returns `1`, `AfLensControl_MoveFocus` returns `0`).
+pub const GR4_LFC_BUSY_BYTE_OFF: usize = 0xCC;
 
 impl StageBCaveConfig {
     /// Standalone Ricoh GR IV `v1.21` `CAVE_B` (`0x5300_0D50`, `4,784 B`) + `af_hil_mbox_v1`
@@ -131,7 +137,7 @@ impl StageBCaveConfig {
         }
     }
 
-    /// Co-hosted Ricoh GR IV `v1.21` `HIL_RO_EXT` (`0x5441_2000..0x5441_3000`, `4,096 B`) —
+    /// Co-hosted Ricoh GR IV `v1.21` `HIL_RO_EXT` (`0x5441_6000..0x5441_7000`, `4,096 B`) —
     /// strictly disjoint from both `CAVE_A`/`CAVE_B` (`gr4_v121_frontier_cave.elf`) and
     /// `HOOKS_RO_EXT` (`0x5441_0000..0x5441_2000`). On-camera tail loader is `[BENCH-VERIFY]`.
     pub const fn v121_cohosted(
@@ -162,8 +168,9 @@ pub struct StageBCaveArtifact {
     pub within_v121_ro_cave: bool,
     /// `true` when outside `CAVE_A` (`0x5300_2200..0x5300_4000`), i.e. in `CAVE_B` or `HIL_RO_EXT`.
     pub disjoint_from_cave_a: bool,
-    /// `true` when strictly disjoint from `CAVE_A`, `CAVE_B` (`gr4_v121_frontier_cave.elf`), AND
-    /// `HOOKS_RO_EXT` (`0x5441_0000..0x5441_2000`), i.e. inside `HIL_RO_EXT` (`0x5441_2000..0x5441_3000`).
+    /// `true` when strictly disjoint from `CAVE_A`, `CAVE_B` (`gr4_v121_frontier_cave.elf`),
+    /// `HOOKS_RO_EXT` (`0x5441_0000..0x5441_2000`), AND `PYRAMID_RO_EXT` (`0x5441_2000..0x5441_6000`),
+    /// i.e. inside `HIL_RO_EXT` (`0x5441_6000..0x5441_7000`).
     pub disjoint_from_af_hooks: bool,
     pub sha256: String,
 }
@@ -174,8 +181,8 @@ pub struct StageBCaveArtifact {
 //   [sp + 8]  = staged `cmd_seq`      \
 //   [sp + 12] = staged `cmd_target`    | TOCTOU-free 12 B CRC-verified command copy
 //   [sp + 16] = staged `cmd_velocity` /
-//   [sp + 20] = staged `new_win_coil_ms` (committed ONLY after MoveFocus returns 0)
-//   [sp + 24] = staged `drive_ms`        (committed ONLY after MoveFocus returns 0)
+//   [sp + 20] = staged `new_win_coil_ms` (committed ONLY after MoveFocus returns 1)
+//   [sp + 24] = staged `drive_ms`        (committed ONLY after MoveFocus returns 1)
 const SP_ARG_DIR: usize = 0;
 const SP_DIR_I32: usize = 4;
 const SP_CMD_SEQ: usize = 8;
@@ -535,7 +542,9 @@ pub fn build_stage_b_cave(cfg: StageBCaveConfig) -> StageBCaveArtifact {
     a.str_imm(3, 13, SP_DRIVE_MS);
 
     // 6f. Invoke stock 5-arg AAPCS `AfLensControl_MoveFocus(alc, owner_id, steps, pps, dir)`
-    //     with 8-byte-aligned SP and commit state ONLY when return `r0 == 0` (non-zero => busy!).
+    //     with 8-byte-aligned SP and commit state ONLY when return `r0 == 1`
+    //     (literal `0x5360_E2E8` returns `1 = OK`, `0 = FAIL/BUSY/OWNER-MISMATCH`;
+    //     only inner `LFC_SubmitCmd` `0x5395_26D4` returns `0 = OK, 1 = BUSY`).
     a.mov32(0, cfg.alc_ctx_va);
     a.cmp_imm8(0, 0);
     a.b_cond(Cond::Eq, "rej_lens_busy");
@@ -544,7 +553,7 @@ pub fn build_stage_b_cave(cfg: StageBCaveConfig) -> StageBCaveArtifact {
     a.mov_reg(3, 11);
     a.mov32(12, cfg.lens_drive_addr);
     a.blx_reg(12);
-    a.cmp_imm8(0, 0);
+    a.cmp_imm8(0, 1);
     a.b_cond(Cond::Ne, "rej_lens_busy");
 
     // Commit updated leaky-bucket duty window, position, direction, and callback counter.
@@ -740,10 +749,12 @@ fn emit_inline_crc32(
 /// used in hermetic Unicorn ARM32 Cortex-A7 verification (zero firmware bytes):
 ///
 /// - `stock_af_stub` (`log_pa + 0x00`): records `(call_count++, last_r0, last_r3)` and returns `r0 ^ 0x5A00`.
-/// - `move_focus_stub` (`log_pa + 0x20`): checks `[r0 + 0xCC]` busy word (returns `1` and bumps
-///   `busy_rejects` @ `log_pa + 0x38` when non-zero), verifies 8-byte AAPCS SP alignment (`sp & 7 == 0`,
-///   returns `2` on misalignment), and records `(+0x20 call_count++, +0x24 alc, +0x28 owner_id,
-///   +0x2C steps_u16, +0x30 pps_u16, +0x34 dir_from_sp0)` returning `0`.
+/// - `move_focus_stub` (`log_pa + 0x20`): matches literal `0x5360_E2E8` — checks `r0 != 0`,
+///   `[r0 + 0x14] == r1` (`owner_id`), `lfc = [r0 + 0x0C] != 0`, and busy byte `[lfc + 0xCC] == 0`
+///   (returns `0` and bumps `busy_rejects` @ `log_pa + 0x38` on failure/busy/owner mismatch),
+///   verifies 8-byte AAPCS SP alignment (`sp & 7 == 0`, returns `2` on misalignment), and records
+///   `(+0x20 call_count++, +0x24 alc, +0x28 owner_id, +0x2C steps_u16, +0x30 pps_u16,
+///   +0x34 dir_from_sp0)` returning `1` (`1 = OK, 0 = FAIL`).
 pub fn build_synthetic_rtos_stubs(log_pa: u32) -> (Vec<u8>, Vec<u8>) {
     let mut stock = Thumb2Asm::new();
     stock.mov32(12, log_pa);
@@ -757,7 +768,16 @@ pub fn build_synthetic_rtos_stubs(log_pa: u32) -> (Vec<u8>, Vec<u8>) {
     stock.bx_lr();
 
     let mut lens = Thumb2Asm::new();
-    lens.ldr_imm(12, 0, GR4_ALC_BUSY_WORD_OFF);
+    lens.cmp_imm8(0, 0);
+    lens.b_cond(Cond::Eq, "alc_busy");
+    lens.ldr_imm(12, 0, GR4_ALC_OWNER_ID_OFF);
+    lens.cmp_reg(12, 1);
+    lens.b_cond(Cond::Ne, "alc_busy");
+    lens.ldr_imm(12, 0, GR4_ALC_LFC_PTR_OFF);
+    lens.cmp_imm8(12, 0);
+    lens.b_cond(Cond::Eq, "alc_busy");
+    lens.ldr_imm(12, 12, GR4_LFC_BUSY_BYTE_OFF);
+    lens.and_imm(12, 12, 0xFF);
     lens.cmp_imm8(12, 0);
     lens.b_cond(Cond::Ne, "alc_busy");
     lens.mov_reg(12, 13);
@@ -774,14 +794,14 @@ pub fn build_synthetic_rtos_stubs(log_pa: u32) -> (Vec<u8>, Vec<u8>) {
     lens.ldr_imm(2, 12, 0x00);
     lens.add_imm12(2, 2, 1);
     lens.str_imm(2, 12, 0x00); // call_count++
-    lens.mov32(0, 0);
+    lens.mov32(0, 1);
     lens.bx_lr();
     lens.label("alc_busy");
     lens.mov32(12, log_pa + 0x20);
     lens.ldr_imm(1, 12, 0x18);
     lens.add_imm12(1, 1, 1);
     lens.str_imm(1, 12, 0x18); // busy_rejects++
-    lens.mov32(0, 1);
+    lens.mov32(0, 0);
     lens.bx_lr();
     lens.label("sp_misaligned");
     lens.mov32(0, 2);

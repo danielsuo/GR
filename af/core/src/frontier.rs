@@ -4572,6 +4572,58 @@ mod embedded_abi {
     ) {
         let _ = upgrade_phase49_into(raw, base, subj_mask, mode_flags, out);
     }
+
+    /// Resets pure-integer `Q16` CDAF/wobble scan state while preserving the 2.0 s thermal bucket.
+    #[no_mangle]
+    pub extern "C" fn af_cdaf_q16_reset(
+        st: &mut crate::whole_system::cdaf_q16::CdafQ16State,
+        seated_dir: u8,
+        max_shoulder_steps: u16,
+    ) {
+        st.reset_scan(seated_dir, max_shoulder_steps);
+    }
+
+    /// Feeds one contrast-AF scan sample through the pure-integer `Q16` spike/flank/fall kernel.
+    #[no_mangle]
+    pub extern "C" fn af_cdaf_q16_observe(
+        st: &mut crate::whole_system::cdaf_q16::CdafQ16State,
+        sample: &crate::whole_system::cdaf_q16::CdafQ16Sample,
+    ) -> u32 {
+        st.observe_scan(sample)
+    }
+
+    /// Evaluates pure-integer `Q16` AF-C/wobble stationary & seated-flank backlash hysteresis.
+    #[no_mangle]
+    pub extern "C" fn af_cdaf_q16_should_retrigger(
+        st: &mut crate::whole_system::cdaf_q16::CdafQ16State,
+        error_q16: i32,
+        params: &crate::whole_system::cdaf_q16::DeadbandQ16Params,
+    ) -> u32 {
+        u32::from(st.should_retrigger(error_q16, params))
+    }
+
+    /// Computes active or stationary pure-integer `Q16` deadband.
+    #[no_mangle]
+    pub extern "C" fn af_cdaf_q16_deadband(
+        params: &crate::whole_system::cdaf_q16::DeadbandQ16Params,
+    ) -> u32 {
+        if params.tracking_motion != 0 {
+            crate::whole_system::cdaf_q16::tracking_deadband_q16(params)
+        } else {
+            crate::whole_system::cdaf_q16::stationary_deadband_q16(params)
+        }
+    }
+
+    /// Checks (and optionally commits) a slew against the 2.0 s `75%` thermal-pacing bucket.
+    #[no_mangle]
+    pub extern "C" fn af_cdaf_q16_thermal_check(
+        st: &mut crate::whole_system::cdaf_q16::CdafQ16State,
+        now_ms: u32,
+        drive_ms: u32,
+        commit: u32,
+    ) -> u32 {
+        u32::from(st.thermal_check(now_ms, drive_ms, commit != 0))
+    }
 }
 
 /// Camera-agnostic [`crate::readout::FrameAfController`] adapter driving the zero-FP/zero-heap

@@ -364,13 +364,14 @@ impl SubjectTracker {
         let (n_raw, det_work) =
             backend.detect_candidates_for_tap(frame, Some(init_box), &mut cands)?;
         let n = n_raw.min(MAX_CANDIDATES);
-        link_candidate_hierarchy(&mut cands[..n]);
+        let active = cands.get_mut(..n).unwrap_or(&mut []);
+        link_candidate_hierarchy(active);
         self.init_tap_track(
             frame,
             TapInitCtx {
                 tap,
                 init_box,
-                candidates: &cands[..n],
+                candidates: active,
                 work: det_work,
             },
             optics,
@@ -402,13 +403,14 @@ impl SubjectTracker {
                 n += 1;
             }
         }
-        link_candidate_hierarchy(&mut buf[..n]);
+        let active = buf.get_mut(..n).unwrap_or(&mut []);
+        link_candidate_hierarchy(active);
         self.init_tap_track(
             frame,
             TapInitCtx {
                 tap,
                 init_box,
-                candidates: &buf[..n],
+                candidates: active,
                 work: BackendWork::default(),
             },
             optics,
@@ -434,7 +436,8 @@ impl SubjectTracker {
         // Regime 1 (`SemanticTap`): tap hits or tightly overlaps a verified human subject part.
         let mut expanded = [ExpandedTarget::EMPTY; MAX_EXPANDED];
         let n_exp = expand_candidates_for_tap(candidates, &mut expanded);
-        if let Some(sem_hit) = select_semantic_tap_target(frame, tap, &expanded[..n_exp]) {
+        let exp_slice = expanded.get(..n_exp).unwrap_or(&[]);
+        if let Some(sem_hit) = select_semantic_tap_target(frame, tap, exp_slice) {
             let mut mask_out = MaskEmbedOutput::EMPTY;
             let mw = backend.extract_mask_and_embed(
                 frame,
@@ -660,7 +663,8 @@ impl SubjectTracker {
             0
         };
 
-        self.run_full_update(frame, &cands[..n_cands], optics, gyro, backend, work)
+        let active = cands.get(..n_cands).unwrap_or(&[]);
+        self.run_full_update(frame, active, optics, gyro, backend, work)
     }
 
     /// Advances the tracker using caller-supplied detections (e.g. async `PersonHead-Nano` or
@@ -709,15 +713,9 @@ impl SubjectTracker {
                 n += 1;
             }
         }
-        link_candidate_hierarchy(&mut buf[..n]);
-        self.run_full_update(
-            frame,
-            &buf[..n],
-            optics,
-            gyro,
-            backend,
-            BackendWork::default(),
-        )
+        let active = buf.get_mut(..n).unwrap_or(&mut []);
+        link_candidate_hierarchy(active);
+        self.run_full_update(frame, active, optics, gyro, backend, BackendWork::default())
     }
 
     /// Pure `< 0.05 ms` (`~2.4k` cycle) IMU/VD inter-frame propagation without touching pixels.
@@ -1003,7 +1001,8 @@ impl SubjectTracker {
                 // explicit `clear_tap()`, `reset()`, or a new `select_tap*()`.
                 return Ok(self.build_output(optics, false, true, work, backend.sram_bytes()));
             }
-            if let Some(best) = select_initial_target(&expanded[..n_exp]) {
+            let exp_slice = expanded.get(..n_exp).unwrap_or(&[]);
+            if let Some(best) = select_initial_target(exp_slice) {
                 let mut mask_out = MaskEmbedOutput::EMPTY;
                 let mw = backend.extract_mask_and_embed(
                     frame,
@@ -1074,8 +1073,9 @@ impl SubjectTracker {
                 pred_person,
                 was_coasting,
             };
+            let exp_slice = expanded.get(..n_exp).unwrap_or(&[]);
             let match_res =
-                self.match_active_candidate(frame, &expanded[..n_exp], &mctx, backend, &mut work)?;
+                self.match_active_candidate(frame, exp_slice, &mctx, backend, &mut work)?;
 
             if let Some(m) = match_res {
                 self.last_uniqueness_q8 = 255;
@@ -2349,7 +2349,9 @@ fn expand_candidates_for_tap(
         }
         if matches!(c.kind, TargetKind::Face | TargetKind::Head) {
             if let Some(pb) = c.person_box.filter(|r| r.is_valid()) {
-                let already = out[..n]
+                let already = out
+                    .get(..n)
+                    .unwrap_or(&[])
                     .iter()
                     .any(|e| e.kind == TargetKind::Person && e.bbox.iou_q16(pb) >= 39_321);
                 if !already {
@@ -2587,7 +2589,7 @@ fn sample_torso_signature(
     if n_filt < 2 {
         return Some(avg);
     }
-    let src = &filt[..n_filt];
+    let src = filt.get(..n_filt).unwrap_or(&filt);
     let median_ch = |ch: usize| -> i8 {
         let mut buf = [0i8; 9];
         let n = src.len();

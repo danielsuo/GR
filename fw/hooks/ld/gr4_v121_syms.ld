@@ -43,7 +43,25 @@ PROVIDE(Cvcs_ConvertDefectReadoutMode        = 0x538852c4); /* @func */
 PROVIDE(LensFocusControl_SubmitCmd           = 0x539526d4); /* @func */
 PROVIDE(LensFocusControl_Replan              = 0x53954ffc); /* @func */
 
-/* Isolated runtime config & telemetry block in emulator/hook RW DRAM arena. */
-PROVIDE(g_zaf_conf_cfg   = 0x5f13f040);
-PROVIDE(g_zaf_conf_tel   = 0x5f13f060);
-PROVIDE(g_gr4_hook_state = 0x5f13f100);
+/* Caller-owned mutable hook runtime state in the unallocated AP=3 cached RW
+ * DRAM gap (0x58839080..0x59000000), at AF_STATE_4K + 0x080 (232 B).
+ * Strictly outside all named RTOS/ISP DRAM pools (0x59000000..0x80000000,
+ * including live IMAGE1 0x5d8a0000..0x80000000).
+ *
+ * Legacy reference-only `g_zaf_conf_{cfg,tel}` are intentionally omitted here;
+ * reference builds pass them explicitly inside AF_STAGE_4K.PhaseConfTel
+ * (0x58fe1610 / 0x58fe1620), never inside 0x59000000..0x80000000.
+ */
+PROVIDE(g_gr4_hook_state = 0x58fe0080);
+
+ASSERT(!DEFINED(g_gr4_hook_state) || g_gr4_hook_state == 0x58fe0080,
+       "g_gr4_hook_state must stay pinned at AF_STATE_4K+0x080 (0x58fe0080)");
+ASSERT(!DEFINED(g_gr4_hook_state) ||
+       (g_gr4_hook_state < 0x59000000 || g_gr4_hook_state >= 0x80000000),
+       "g_gr4_hook_state must not alias named DRAM pools 0x59000000..0x80000000");
+ASSERT(!DEFINED(g_zaf_conf_cfg) ||
+       (g_zaf_conf_cfg < 0x59000000 || g_zaf_conf_cfg >= 0x80000000),
+       "g_zaf_conf_cfg must not alias named DRAM pools 0x59000000..0x80000000");
+ASSERT(!DEFINED(g_zaf_conf_tel) ||
+       (g_zaf_conf_tel < 0x59000000 || g_zaf_conf_tel >= 0x80000000),
+       "g_zaf_conf_tel must not alias named DRAM pools 0x59000000..0x80000000");
