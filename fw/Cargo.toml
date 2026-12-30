@@ -11,6 +11,7 @@ default = ["std"]
 std = [
     "dep:crc32fast",
     "dep:flate2",
+    "dep:gr-fw-hooks",
     "dep:hex",
     "dep:serde_json",
     "dep:sha2",
@@ -21,6 +22,7 @@ std = [
 [dependencies]
 crc32fast = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
+gr-fw-hooks = { path = "hooks", optional = true }
 hex = { workspace = true, optional = true }
 serde.workspace = true
 serde_json = { workspace = true, optional = true }

@@ -17,6 +17,7 @@ pub mod constants;
 pub mod error;
 pub mod killswitch;
 pub mod patchset;
+pub mod release_v1;
 pub mod repack;
 pub mod safety;
 pub mod squashfs;
@@ -64,11 +65,11 @@ pub use repack::{
 pub use safety::{
     audit_repacked_against_verified, audit_repacked_v121, evaluate_preflight_gates, parse_partpara,
     require_cfw_flash_stage_enabled, simulate_dsp_fw_update_walk, sum_u32_be, verify_cpu_partition,
-    verify_drive_format_table, verify_partpara_fit, verify_rtos_l1_mmu_ro_exec,
-    verify_sric_partition, verify_stock_v121, verify_version_unbumped, DspFwUpdateWalkReport,
-    GateCheck, GateId, InvariantCheck, InvariantId, PartParaEntry, PartParaTable,
-    PartitionAuditEntry, PostResStep, PreflightInput, PreflightReport, SafetyAuditReport,
-    VerifiedStockV121,
+    verify_drive_format_table, verify_fenced_firmware_tree, verify_partpara_fit,
+    verify_rtos_l1_mmu_ro_exec, verify_sric_partition, verify_stock_v121, verify_version_unbumped,
+    DspFwUpdateWalkReport, GateCheck, GateId, InvariantCheck, InvariantId, PartParaEntry,
+    PartParaTable, PartitionAuditEntry, PostResStep, PreflightInput, PreflightReport,
+    SafetyAuditReport, VerifiedStockV121,
 };
 pub use squashfs::{
     apply_initfs_overlays, lz4_compress_block, lz4_decompress_block, parse_squashfs_lz4,

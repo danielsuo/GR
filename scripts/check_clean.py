@@ -5,8 +5,10 @@ import hashlib
 import json
 import os
 import re
+import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 # Blocks proprietary firmware containers (Ricoh .bin, Panasonic body .bin & lens
@@ -43,6 +45,9 @@ FORBIDDEN_FW_NAME_RES = [
 REQUIRED_DOCS = (
     "README.md",
     "SPEC.md",
+    "CHANGELOG.md",
+    "changelogs/ricoh-gr-iv.md",
+    "changelogs/fujifilm-x-half.md",
     "docs/adding_a_camera.md",
     "docs/fujifilm_xhalf.md",
     "docs/harnessed_functions.md",
@@ -57,6 +62,22 @@ MAX_FILE_BYTES_OVERRIDES = {
 SELF_TRAINED_Q7_RE = re.compile(r"^af/[a-z0-9_-]+/weights/[a-z0-9_.-]+\.q7$")
 SELF_TRAINED_Q7_MAGIC = b"GRPHQ7"
 MAX_SELF_TRAINED_Q7_BYTES = 131072
+# Reproducible clean-room compiled AF release bundles (GR4AFP1, zero proprietary
+# firmware bytes) are permitted ONLY under fw/src/targets/ricoh_gr4_cfw/artifacts/
+# when strictly pinned by SHA-256 and per-entry decompressed SHA-256 in the
+# companion artifacts_meta.json (rebuilt/checked via scripts/build_gr4_cfw_afpack.py).
+CLEAN_ROOM_AFPACK_RE = re.compile(
+    r"^fw/src/targets/ricoh_gr4_cfw/artifacts/ricoh-gr-iv-v[0-9a-z.-]+\.afpack$"
+)
+CLEAN_ROOM_AFPACK_MAGIC = b"GR4AFP1\x00"
+CLEAN_ROOM_AFPACK_ENTRIES = ("cave_b", "cave_a", "af_ro_ext", "af-camd")
+MAX_CLEAN_ROOM_AFPACK_BYTES = 1024 * 1024
+MAX_CLEAN_ROOM_AFPACK_ENTRY_BYTES = {
+    "cave_b": 0x12B0,
+    "cave_a": 0x1E00,
+    "af_ro_ext": 0x30000,
+    "af-camd": 4 * 1024 * 1024,
+}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 HEX_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){16,}")
@@ -148,6 +169,84 @@ def verify_self_trained_q7(rel: str, path: Path) -> None:
         )
 
 
+def verify_clean_room_afpack(rel: str, path: Path) -> None:
+    if not CLEAN_ROOM_AFPACK_RE.match(rel):
+        raise SystemExit(
+            f"FAIL: .afpack bundle is only allowed under fw/src/targets/ricoh_gr4_cfw/artifacts/: {rel}"
+        )
+    if path.is_symlink():
+        raise SystemExit(f"FAIL: .afpack bundle must not be a symlink: {rel}")
+    meta_path = path.parent / "artifacts_meta.json"
+    if not meta_path.is_file():
+        raise SystemExit(f"FAIL: missing companion artifacts_meta.json for {rel}")
+    meta = json.loads(meta_path.read_text("utf-8"))
+    if not isinstance(meta, dict) or meta.get("file") != path.name:
+        raise SystemExit(f"FAIL: {meta_path} must pin file={path.name!r}")
+    if meta.get("clean_room_from_source") is not True:
+        raise SystemExit(f"FAIL: {rel} must declare clean_room_from_source: true")
+    if meta.get("zero_proprietary_bytes") is not True:
+        raise SystemExit(f"FAIL: {rel} must declare zero_proprietary_bytes: true")
+    raw = path.read_bytes()
+    if len(raw) > MAX_CLEAN_ROOM_AFPACK_BYTES:
+        raise SystemExit(f"FAIL: {rel} exceeds {MAX_CLEAN_ROOM_AFPACK_BYTES} B ({len(raw)} B)")
+    if len(raw) < 16 or not raw.startswith(CLEAN_ROOM_AFPACK_MAGIC):
+        raise SystemExit(f"FAIL: {rel} must start with GR4AFP1 magic")
+    if type(meta.get("byte_len")) is not int or meta["byte_len"] != len(raw):
+        raise SystemExit(f"FAIL: {rel} byte_len mismatch (meta={meta.get('byte_len')!r}, actual={len(raw)})")
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    exp_sha = meta.get("sha256")
+    if not isinstance(exp_sha, str) or not SHA256_RE.match(exp_sha) or actual_sha != exp_sha:
+        raise SystemExit(f"FAIL: {rel} SHA-256 mismatch (meta={exp_sha!r}, actual={actual_sha})")
+    ver, count = struct.unpack_from("<II", raw, 8)
+    if ver != 1 or count != len(CLEAN_ROOM_AFPACK_ENTRIES):
+        raise SystemExit(f"FAIL: {rel} invalid header version={ver} count={count}")
+    meta_entries = meta.get("entries")
+    if not isinstance(meta_entries, list) or len(meta_entries) != len(CLEAN_ROOM_AFPACK_ENTRIES):
+        raise SystemExit(f"FAIL: {meta_path} must list exact {len(CLEAN_ROOM_AFPACK_ENTRIES)} entries")
+    pos = 16
+    for exp_name, me in zip(CLEAN_ROOM_AFPACK_ENTRIES, meta_entries):
+        nlen = raw[pos]
+        pos += 1
+        name = raw[pos : pos + nlen].decode("utf-8")
+        pos += nlen
+        raw_len, comp_len = struct.unpack_from("<II", raw, pos)
+        pos += 8
+        hdr_sha = raw[pos : pos + 32].hex()
+        pos += 32
+        if name != exp_name or not isinstance(me, dict) or me.get("name") != exp_name:
+            raise SystemExit(f"FAIL: {rel} entry mismatch (got {name!r}, expected {exp_name!r})")
+        max_len = MAX_CLEAN_ROOM_AFPACK_ENTRY_BYTES[exp_name]
+        if raw_len == 0 or raw_len > max_len or pos + comp_len > len(raw):
+            raise SystemExit(f"FAIL: {rel} entry {name} length out of bounds")
+        dec = zlib.decompressobj().decompress(raw[pos : pos + comp_len], raw_len + 1)
+        pos += comp_len
+        if len(dec) != raw_len or me.get("raw_len") != raw_len:
+            raise SystemExit(f"FAIL: {rel} entry {name} decompressed size mismatch")
+        dec_sha = hashlib.sha256(dec).hexdigest()
+        if dec_sha != hdr_sha or me.get("raw_sha256") != dec_sha:
+            raise SystemExit(f"FAIL: {rel} entry {name} SHA-256 mismatch")
+        if name == "af_ro_ext":
+            if len(dec) != 0x30000:
+                raise SystemExit(f"FAIL: {rel} af_ro_ext must be 196608 B")
+            tmagic, tcrc = struct.unpack_from("<II", dec, len(dec) - 8)
+            if tmagic != 0x46413447 or (zlib.crc32(dec[:-4]) & 0xFFFFFFFF) != tcrc:
+                raise SystemExit(f"FAIL: {rel} af_ro_ext tail magic/CRC-32 mismatch")
+        if name == "af-camd":
+            if len(dec) < 52 or dec[:6] != b"\x7fELF\x01\x01" or struct.unpack_from("<H", dec, 18)[0] != 40:
+                raise SystemExit(f"FAIL: {rel} af-camd must be ELF32 LE EM_ARM")
+        for needle in (b"/home/", b"/Users/", b"RICOH\x00\x00\x00"):
+            if needle in dec:
+                raise SystemExit(f"FAIL: {rel} entry {name} contains forbidden string {needle!r}")
+        for env_key in ("HOME", "CARGO_HOME"):
+            val = os.environ.get(env_key, "")
+            if len(val) > 4 and (
+                val.encode("utf-8") in dec or os.path.realpath(val).encode("utf-8") in dec
+            ):
+                raise SystemExit(f"FAIL: {rel} entry {name} leaks host {env_key} path")
+    if pos != len(raw):
+        raise SystemExit(f"FAIL: {rel} has {len(raw) - pos} trailing bytes")
+
+
 def check_files(root: Path) -> tuple[int, int]:
     out = subprocess.check_output(
         ["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
@@ -173,6 +272,9 @@ def check_files(root: Path) -> tuple[int, int]:
         if ext == ".q7":
             verify_self_trained_q7(rel, path)
             verified_q7 += 1
+            continue
+        if ext == ".afpack":
+            verify_clean_room_afpack(rel, path)
             continue
         if ext in FORBIDDEN_EXT:
             raise SystemExit(f"FAIL: forbidden binary/image/depth/archive/shard extension: {rel}")
@@ -262,6 +364,8 @@ def check_af_isolation(root: Path) -> None:
             "gr-cli",
             "x5-cli",
             "x5-wasm",
+            "ricoh-gr-iv-cli",
+            "ricoh-gr-iv-wasm",
             "gr-af-core",
             "gr-fw-hooks",
             "gr-fw-hil-ricoh-gr4",

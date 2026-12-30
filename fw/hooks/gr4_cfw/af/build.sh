@@ -58,7 +58,11 @@ WORK_DIR="${OUT_DIR}/_work"
 mkdir -p "${WORK_DIR}"
 TARGET_DIR="${GR4_CFW_AF_TARGET_DIR:-${WORK_DIR}/cargo_target}"
 ARM_TARGET="armv7a-none-eabi"
-ARM_RUSTFLAGS="-C opt-level=z -C panic=abort -C force-unwind-tables=no -C codegen-units=1 -C debuginfo=0 -C strip=none -C target-cpu=cortex-a7 -C target-feature=+thumb-mode,-neon,-vfp2,-vfp3,-vfp4 -C relocation-model=static"
+REPO_ROOT_REAL="$(cd "${REPO_ROOT}" && pwd -P)"
+CARGO_HOME_REAL="$(cd "${CARGO_HOME:-${HOME}/.cargo}" 2>/dev/null && pwd -P || printf '%s' "${CARGO_HOME:-${HOME}/.cargo}")"
+HOME_REAL="$(cd "${HOME}" 2>/dev/null && pwd -P || printf '%s' "${HOME}")"
+ARM_REMAP_FLAGS="--remap-path-prefix=${CARGO_HOME_REAL}=/cargo --remap-path-prefix=${REPO_ROOT_REAL}=/src --remap-path-prefix=${REPO_ROOT}=/src --remap-path-prefix=${HOME_REAL}=/build --remap-path-prefix=${HOME}=/build"
+ARM_RUSTFLAGS="-C opt-level=z -C panic=abort -C force-unwind-tables=no -C codegen-units=1 -C debuginfo=0 -C strip=none -C target-cpu=cortex-a7 -C target-feature=+thumb-mode,-neon,-vfp2,-vfp3,-vfp4 -C relocation-model=static ${ARM_REMAP_FLAGS}"
 
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
@@ -316,6 +320,8 @@ CXX_FLAGS=(
   -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables
   -fno-stack-protector -fno-pic -fno-pie
   -ffunction-sections -fdata-sections
+  "-ffile-prefix-map=${REPO_ROOT_REAL}=/src"
+  "-ffile-prefix-map=${REPO_ROOT}=/src"
   -Wall -Wextra -Werror -nostdinc++ -nostdlib
 )
 "${CLANG}" "${CXX_FLAGS[@]}" -c "${HOOKS_DIR}/cpp/gr4_v121_hooks.cpp" \

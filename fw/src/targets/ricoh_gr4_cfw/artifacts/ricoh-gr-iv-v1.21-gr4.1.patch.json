@@ -1,0 +1,1837 @@
+{
+  "schema": "libimg.camera.patch-bundle/v1",
+  "camera_slug": "ricoh-gr-iv",
+  "camera_name": "Ricoh GR IV",
+  "release_version": "v1.21-gr4.1",
+  "release_date": "2026-12-29",
+  "zero_proprietary_bytes": true,
+  "initfs_composition_order": [
+    "ui",
+    "batt",
+    "af",
+    "wifi"
+  ],
+  "stock_filename": "fwdc248b.bin",
+  "stock_version": "1.21.10.12",
+  "stock_packed_len": 38917288,
+  "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
+  "stock_unpacked_len": 69638884,
+  "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
+  "patched_packed_len": 41270288,
+  "patched_packed_sha256": "deae208c64cf25d3b436cc4dcb6ff893359c64422b83667f9eac47c4dc77b649",
+  "patched_unpacked_len": 70791396,
+  "patched_unpacked_sha256": "7f4d776ec42f866269eb052f69311b7190c71cc0499b2ced96a1702624d60407",
+  "hunk_counts": {
+    "core_boot_gate": 1,
+    "autofocus": 23,
+    "instant_ui": 22,
+    "battery": 13,
+    "wifi": 4,
+    "total": 63
+  },
+  "rtos_hunks": [
+    {
+      "id": "UI-T1-05",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1394170528,
+      "rtos_offset": 1661600,
+      "len": 4,
+      "expected_stock_sha256": "b831c06d8438b8e8f87763879ecb8017bbb85566dfe2db8b9bb0099df2fa9420",
+      "replacement_hex": "caa94aeb",
+      "replacement_sha256": "c14e0cf19e6f2795ee16109545325960a358855830ffdc7cb19172f660404515",
+      "target_symbol": "ui_get_setup_anim",
+      "target_va": 1413743056,
+      "boot_mode6_reachable": false,
+      "summary": "PlaybackSingleController override SetupAnimation to Off (no NVRAM write)"
+    },
+    {
+      "id": "UI-T1-03",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1394324008,
+      "rtos_offset": 1815080,
+      "len": 4,
+      "expected_stock_sha256": "87ac4d96795e01007091eeb0094ceceb3645eeeab89dda23cc41a1135447a820",
+      "replacement_hex": "db134aea",
+      "replacement_sha256": "2c0cf93c4984c2b0b53cf62514af956088cabcc2decdd8234c1ec4c989980823",
+      "target_symbol": "ui_goodbye_entry",
+      "target_va": 1413743004,
+      "boot_mode6_reachable": true,
+      "summary": "GoodByeController::OnStart normal cases 0/1/10 skip 1000 ms logo hold"
+    },
+    {
+      "id": "UI-T1-02b",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1394325052,
+      "rtos_offset": 1816124,
+      "len": 4,
+      "expected_stock_sha256": "18bead4d5091857acc83edf97b2f55839b06cafa703d487876412f3cbb8df6b1",
+      "replacement_hex": "c7124aeb",
+      "replacement_sha256": "6a7bc1ff6a67698cf4f7da27e90a78419b1d0aba0b3e8a624d4b2094026f1dae",
+      "target_symbol": "ui_lpm_wake",
+      "target_va": 1413742944,
+      "boot_mode6_reachable": false,
+      "summary": "LowPowerModeController::OnEvent 0x17f latched DISPON wake"
+    },
+    {
+      "id": "UI-T1-02a",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1394325252,
+      "rtos_offset": 1816324,
+      "len": 4,
+      "expected_stock_sha256": "77c1e29b15790555687e10454df1f3bf30e4e6b78926d9e343d707ca10547c1e",
+      "replacement_hex": "7f124aeb",
+      "replacement_sha256": "dca36416433678f388a690f19427b43eb87f4fad92f9303f41b0a3053c155f66",
+      "target_symbol": "ui_lpm_enter",
+      "target_va": 1413742856,
+      "boot_mode6_reachable": false,
+      "summary": "LowPowerModeController::OnStart warm-panel DISPOFF instead of SLPIN"
+    },
+    {
+      "id": "UI-T2-06",
+      "pillar": "instant_ui",
+      "tier": "tier2",
+      "va": 1394522056,
+      "rtos_offset": 2013128,
+      "len": 4,
+      "expected_stock_sha256": "43278083ddd4f7449dbdd62651b8fbb57c11c3732959a11a0d8f2b9f2bfde39c",
+      "replacement_hex": "185349eb",
+      "replacement_sha256": "9e97f5def8ff553935b3a2317077ae0c58705f99ecfc16b3fc89d86fa9d8233a",
+      "target_symbol": "ui_qv_timer",
+      "target_va": 1413743664,
+      "boot_mode6_reachable": false,
+      "summary": "QuickViewController clamp hold timer > 250 ms to 250 ms"
+    },
+    {
+      "id": "UI-T1-04",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1394831396,
+      "rtos_offset": 2322468,
+      "len": 4,
+      "expected_stock_sha256": "69e8d258f5ce414a415d28623e608b5f9937b5f6228346160ca1189720ee13bc",
+      "replacement_hex": "632448eb",
+      "replacement_sha256": "217a158fa618507dc8085e8d971dbfbc32de8f74d727d9b08f18983bed4a044c",
+      "target_symbol": "ui_welcome_timer",
+      "target_va": 1413743032,
+      "boot_mode6_reachable": false,
+      "summary": "WelcomeController::StartTimer clamp OOBE stage timer to 1 ms"
+    },
+    {
+      "id": "WF-RT-T1-01",
+      "pillar": "wifi",
+      "tier": "tier1",
+      "va": 1395003856,
+      "rtos_offset": 2494928,
+      "len": 4,
+      "expected_stock_sha256": "fa998ed3ed1607c198b79d1f0e542825bafb33929b7de29c30efb3de2dd50dd0",
+      "replacement_hex": "e6fb47eb",
+      "replacement_sha256": "28ee6a7a2431bf4f80c4b37c0a0588801d68517a0fa5c2893d15a24f9f80d4fd",
+      "target_symbol": "wf_can_enter_sleep",
+      "target_va": 1413874032,
+      "boot_mode6_reachable": true,
+      "summary": "Bounded Sleep inhibit during SoftAP handoff (60 s) and reconnect (30 s)"
+    },
+    {
+      "id": "BT-T1-02a",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395003928,
+      "rtos_offset": 2495000,
+      "len": 4,
+      "expected_stock_sha256": "b18a421c09ce2e10b9a04845b6c3c80657675261bf99a5a14e6c87265e2dbbe6",
+      "replacement_hex": "9fbb47eb",
+      "replacement_sha256": "589698194f5558caf3a435f0cd8766d750bd6dac0da17dc5fd2bdb7ecf0fd969",
+      "target_symbol": "bt_imu_moved",
+      "target_va": 1413808284,
+      "boot_mode6_reachable": true,
+      "summary": "Defect B1: integer IMU deadband (default 15.0 deg, 0xffff button-only)"
+    },
+    {
+      "id": "BT-T1-01",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395003976,
+      "rtos_offset": 2495048,
+      "len": 4,
+      "expected_stock_sha256": "3d7bb64ae7d2919188aa5cecff4b0873fa53f38f50fe745abfb73ce0a97ab043",
+      "replacement_hex": "8abb47eb",
+      "replacement_sha256": "3452a212867a4634ccf732c4f1ef8d65013cd8e205ec41034ece5c228bbbe607",
+      "target_symbol": "bt_exit_monps_guard",
+      "target_va": 1413808248,
+      "boot_mode6_reachable": true,
+      "summary": "Defect B2: skip IMU-triggered ExitMonPS while in_sleep != 0"
+    },
+    {
+      "id": "BT-T1-08",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395003988,
+      "rtos_offset": 2495060,
+      "len": 4,
+      "expected_stock_sha256": "ff68111567adeb82f21e05549af124c0af4d8834f4e85c3b15263725b92cfb2a",
+      "replacement_hex": "10bc47eb",
+      "replacement_sha256": "d421e7b0ed0f6ab1ae56ad1d35081809fb9e112509519183e1605935140ef9ff",
+      "target_symbol": "bt_lpm_tick_and_demote",
+      "target_va": 1413808796,
+      "boot_mode6_reachable": true,
+      "summary": "One-shot DISPOFF -> SLPIN demotion clearing 0x58fe2008 with dmb ish"
+    },
+    {
+      "id": "WF-RT-T1-02",
+      "pillar": "wifi",
+      "tier": "tier1",
+      "va": 1395004012,
+      "rtos_offset": 2495084,
+      "len": 4,
+      "expected_stock_sha256": "a2928c6748c92dba03037ca92b2bd55b84835b03960008389f22508f54211e9b",
+      "replacement_hex": "ccfb47eb",
+      "replacement_sha256": "b596e26b7833f0362530dfb3b168f335f8e0b92b52565ad5386d518e06141a5a",
+      "target_symbol": "wf_is_apo_allowed",
+      "target_va": 1413874084,
+      "boot_mode6_reachable": true,
+      "summary": "Latch prev_raw=2, refresh stale idle_ts, and guard unique APO while STA connected"
+    },
+    {
+      "id": "WF-RT-T1-03",
+      "pillar": "wifi",
+      "tier": "tier1",
+      "va": 1395004028,
+      "rtos_offset": 2495100,
+      "len": 4,
+      "expected_stock_sha256": "b5bc56d531f6ada5c6cd2c975ff96eba627dab1e1b0cd2c61f7f1817d35fab69",
+      "replacement_hex": "f2fb47eb",
+      "replacement_sha256": "46eb78481129ff22b8530780177f9dc62ba83d3dad015306852dce0bbce1fd7f",
+      "target_symbol": "wf_can_enter_apo",
+      "target_va": 1413874252,
+      "boot_mode6_reachable": true,
+      "summary": "Bounded APO inhibit during SoftAP handoff (60 s) and reconnect (30 s)"
+    },
+    {
+      "id": "BT-T1-03",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395004168,
+      "rtos_offset": 2495240,
+      "len": 4,
+      "expected_stock_sha256": "fd9cb8da488f6ac9a4126be3c9a8557710491d75d5987fa0d2980ea2a64af4ce",
+      "replacement_hex": "96bb47eb",
+      "replacement_sha256": "1a2311fd491697de0d981bc65d8254d249f7f9244065230c23d086a0241f52cf",
+      "target_symbol": "bt_get_monps_ms",
+      "target_va": 1413808488,
+      "boot_mode6_reachable": true,
+      "summary": "MonPS timeout 5000 -> 3000 ms (clamped [1000, 30000], preserves 0 & u64)"
+    },
+    {
+      "id": "BT-T1-04",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395004244,
+      "rtos_offset": 2495316,
+      "len": 4,
+      "expected_stock_sha256": "249b919d43dc21acc0ed47762cd246c10273aea56f6d3d277e47e3de4945e20c",
+      "replacement_hex": "94bb47eb",
+      "replacement_sha256": "86cdfcd47680f694e76a9f1281fd03be3d62cb060772f4ba14106c82102241f4",
+      "target_symbol": "bt_get_sleep_sec",
+      "target_va": 1413808556,
+      "boot_mode6_reachable": false,
+      "summary": "Cap Sleep timeout to 10 s (clamped [3, 1800], preserves -1/0 Off & <= cap)"
+    },
+    {
+      "id": "BT-T1-02b",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395005000,
+      "rtos_offset": 2496072,
+      "len": 4,
+      "expected_stock_sha256": "1172492509a0b1ef4009b6cf5c969e6e079160a8e3213226b1d90e610d28c4c0",
+      "replacement_hex": "95ba47eb",
+      "replacement_sha256": "dc37f10b9880c26a1a3628bb51373059e5d4c9dd41f6b7b567a606c13bf541cc",
+      "target_symbol": "bt_imu_anchor",
+      "target_va": 1413808292,
+      "boot_mode6_reachable": true,
+      "summary": "Re-anchor IMU roll/pitch baseline on user-input event"
+    },
+    {
+      "id": "BT-T1-06",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395045476,
+      "rtos_offset": 2536548,
+      "len": 4,
+      "expected_stock_sha256": "bd61d267cbb45e1eac212a1ec3e2a65e1402eeb182e1df84d11adf6aa3f9ea19",
+      "replacement_hex": "749347eb",
+      "replacement_sha256": "a6bcec29d2857cd2f202e60693093a321c1fb4802c8566dd9925067f1eae974a",
+      "target_symbol": "bt_autobright_scale",
+      "target_va": 1413808700,
+      "boot_mode6_reachable": true,
+      "summary": "Scale Auto-Brightness luminance by 0.80x (floor 53 nt)"
+    },
+    {
+      "id": "BT-T1-05a",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395045908,
+      "rtos_offset": 2536980,
+      "len": 4,
+      "expected_stock_sha256": "c681ecb2f42bc2301dda208655d71082bbf58e425b9f28231450a8d2e292877a",
+      "replacement_hex": "f69247eb",
+      "replacement_sha256": "a718b1fbeee4e9ca2ad8e54ddac22e431690ce957a64f06913ba7d5c88e391d6",
+      "target_symbol": "bt_set_lcd_brightness",
+      "target_va": 1413808628,
+      "boot_mode6_reachable": true,
+      "summary": "MonPS dim 41 -> 13 nt (manual path; 0 B in fenced ScreenLcd)"
+    },
+    {
+      "id": "BT-T1-05b",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395046004,
+      "rtos_offset": 2537076,
+      "len": 4,
+      "expected_stock_sha256": "d5289203074a42cebea580b9434090bd5bfa81a8db10ae93076b8b3ba6c33d63",
+      "replacement_hex": "de9247eb",
+      "replacement_sha256": "2d0ee86e3c2f7ba4c10ace668cd19f36b66ded6045838f3662dec0c67ce059b1",
+      "target_symbol": "bt_set_lcd_brightness",
+      "target_va": 1413808628,
+      "boot_mode6_reachable": true,
+      "summary": "MonPS dim 41 -> 13 nt (auto path; 0 B in fenced ScreenLcd)"
+    },
+    {
+      "id": "BT-T1-07",
+      "pillar": "battery",
+      "tier": "tier1",
+      "va": 1395046048,
+      "rtos_offset": 2537120,
+      "len": 4,
+      "expected_stock_sha256": "7dbc303c711fe0dc0075f372b5906e41fe5c404649bbe5ebff1487f19383cd10",
+      "replacement_hex": "f29247eb",
+      "replacement_sha256": "a9923c1c62c6ac110256059af585c84d39bbf48c09d7dea15bcd8c06477f37a2",
+      "target_symbol": "bt_autobright_timer",
+      "target_va": 1413808752,
+      "boot_mode6_reachable": true,
+      "summary": "Pause 25 Hz (40 ms) Auto-Brightness timer during MonPS"
+    },
+    {
+      "id": "UI-T2-01",
+      "pillar": "instant_ui",
+      "tier": "tier2",
+      "va": 1395077716,
+      "rtos_offset": 2568788,
+      "len": 4,
+      "expected_stock_sha256": "32841d8cb0bb24120da60fcf6433bdf9dd7e8a55eabe6c7a8722b971b231680f",
+      "replacement_hex": "2e3447eb",
+      "replacement_sha256": "94f95dc109499d6693a8a5b824eed4590bafdf6922d058d8c15b2501855b7cce",
+      "target_symbol": "ui_dpad_timer",
+      "target_va": 1413743380,
+      "boot_mode6_reachable": true,
+      "summary": "SwitchModel diagonal-chord hold 50 ms -> 20 ms"
+    },
+    {
+      "id": "UI-T2-02",
+      "pillar": "instant_ui",
+      "tier": "tier2",
+      "va": 1395080712,
+      "rtos_offset": 2571784,
+      "len": 4,
+      "expected_stock_sha256": "19d4dbc6ed1b7755a78613b15ca7514f40ccdb4366b541ce5825a79242ae87d7",
+      "replacement_hex": "473147ea",
+      "replacement_sha256": "a3bd4f68633779c8d7f2567411e17b02bc0b2794be35701996e7d81cd51276e4",
+      "target_symbol": "ui_repeat_init",
+      "target_va": 1413743404,
+      "boot_mode6_reachable": true,
+      "summary": "SwitchModel default key repeat 280/100 ms -> 180/50 ms"
+    },
+    {
+      "id": "UI-T2-03a",
+      "pillar": "instant_ui",
+      "tier": "tier2",
+      "va": 1395093672,
+      "rtos_offset": 2584744,
+      "len": 4,
+      "expected_stock_sha256": "8b0d2ca994e0b8b5f6acefd74a14411de5bcc24fe050a62e814a4c764ae94ebd",
+      "replacement_hex": "a82447ea",
+      "replacement_sha256": "1703ae7ed59a3be14a07a46948b662e0d796a814c5de41995fdbb2bb6d5429e0",
+      "target_symbol": "ui_touch_cmp",
+      "target_va": 1413743440,
+      "boot_mode6_reachable": true,
+      "summary": "TouchModel double-tap compare threshold 299 -> 179 ms"
+    },
+    {
+      "id": "UI-T2-03b",
+      "pillar": "instant_ui",
+      "tier": "tier2",
+      "va": 1395093736,
+      "rtos_offset": 2584808,
+      "len": 4,
+      "expected_stock_sha256": "53c9546a6c770bbf713ddecbc385e8af7c81e2a74bd2658e8447a3580521c0ff",
+      "replacement_hex": "9f2447eb",
+      "replacement_sha256": "9e9370105bf463af7e6ac43f317814419ae0c7b875a2a29514bf996b3be73ad2",
+      "target_symbol": "ui_touch_timer",
+      "target_va": 1413743468,
+      "boot_mode6_reachable": true,
+      "summary": "TouchModel double-tap timer 300 -> 180 ms"
+    },
+    {
+      "id": "UI-T1-07",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1398362464,
+      "rtos_offset": 5853536,
+      "len": 4,
+      "expected_stock_sha256": "3f21d051b2b86f4ec19874e0d1379667944d600b8ed8ce37b1d62304db62c6a4",
+      "replacement_hex": "28ac3aeb",
+      "replacement_sha256": "32d6c10721a6f5f1d53d84eabfaffbb37aa65a6846f95ffb5af0cb4e10b40456",
+      "target_symbol": "ui_slv_start",
+      "target_va": 1413743112,
+      "boot_mode6_reachable": true,
+      "summary": "ScrollListView::ScrollTo 1 ms step with slv_dirty-gated 24/48 restore"
+    },
+    {
+      "id": "UI-T1-06",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1398459788,
+      "rtos_offset": 5950860,
+      "len": 4,
+      "expected_stock_sha256": "69906a1dd91c7484de734ea8709459efac96ad8e8e90ab4877eaa45c56c17b07",
+      "replacement_hex": "164d3aea",
+      "replacement_sha256": "68ad93c52a502411f40c6fff3d2e544aabea24b56410754795e9ad57e9ca7200",
+      "target_symbol": "ui_view_anim_dur",
+      "target_va": 1413743084,
+      "boot_mode6_reachable": true,
+      "summary": "View::MoveWithAnimation zero duration for instant SetFrame"
+    },
+    {
+      "id": "BT-T2-03",
+      "pillar": "battery",
+      "tier": "tier2",
+      "va": 1398476056,
+      "rtos_offset": 5967128,
+      "len": 4,
+      "expected_stock_sha256": "c78acb3c71d2df600b0a6ca5937e3d103d71ce51ca56ceabff718f2a7012fba1",
+      "replacement_hex": "9e7d3aeb",
+      "replacement_sha256": "3f5924cd82bdaadcc7a5ca9125531d653da018e895374dfc1f89b98cdb8d3e7a",
+      "target_symbol": "bt_wl_init_lazy",
+      "target_va": 1413809048,
+      "boot_mode6_reachable": false,
+      "summary": "Lazy IW612 boot: SetBlePower(0) + WirelessController::Init(0)"
+    },
+    {
+      "id": "UI-T1-11a",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1398482712,
+      "rtos_offset": 5973784,
+      "len": 4,
+      "expected_stock_sha256": "cc019f3108ae390b83d763450d4b45857bb76d2e43932d43f5dc80b850629fa5",
+      "replacement_hex": "f7363aeb",
+      "replacement_sha256": "1717ebf9e774133a6ba581ea023e67f22bc7431420c10412ed43ea06820c7f40",
+      "target_symbol": "ui_delay_10ms",
+      "target_va": 1413743356,
+      "boot_mode6_reachable": false,
+      "summary": "HTShutdownControl Linux-wait poll A 100 ms -> 10 ms"
+    },
+    {
+      "id": "UI-T1-11b",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1398483584,
+      "rtos_offset": 5974656,
+      "len": 4,
+      "expected_stock_sha256": "0dd23bd1ec19365a2aad3a7fa66783af1876fda2f7cac20b820d6cf46eb45c64",
+      "replacement_hex": "1d363aeb",
+      "replacement_sha256": "1c992e1480565fed548a80bb9029fe6294499050f0ef71cc92d1ed287a6d12c4",
+      "target_symbol": "ui_delay_10ms",
+      "target_va": 1413743356,
+      "boot_mode6_reachable": false,
+      "summary": "HTShutdownControl Linux-wait poll B 100 ms -> 10 ms"
+    },
+    {
+      "id": "WF-RT-T2-01",
+      "pillar": "wifi",
+      "tier": "tier2",
+      "va": 1398749500,
+      "rtos_offset": 6240572,
+      "len": 4,
+      "expected_stock_sha256": "4fbee4dbfe40753a9636c484ab07dd021b5341f27818e582e60ebbacd70240a3",
+      "replacement_hex": "4fb239eb",
+      "replacement_sha256": "61c9f17480cbd5a0598f9fa1d233d904d6af0a20f669ef646f18aa1f7fe3cebf",
+      "target_symbol": "wf_ipc_wait_resp",
+      "target_va": 1413874304,
+      "boot_mode6_reachable": false,
+      "summary": "Extend WirelessIpc::WaitResponse 10,000 ms -> 15,000 ms (matching stock cmd 14)"
+    },
+    {
+      "id": "P12",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398858544,
+      "rtos_offset": 6349616,
+      "len": 4,
+      "expected_stock_sha256": "61082c18e4e96366320d1f848c437b1894a88200c2885131e06fd445d87e3173",
+      "replacement_hex": "8a0738eb",
+      "replacement_sha256": "8c57b19f146846aca89052fa13091c89d0726e504a8cc5778b27e9ac0621a7e1",
+      "target_symbol": "gr4_af_tramp_p12",
+      "target_va": 1413546336,
+      "boot_mode6_reachable": false,
+      "summary": "AlcMoveFocus_Submit_BL (slot 11, bit b11, default on)"
+    },
+    {
+      "id": "P13",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398858640,
+      "rtos_offset": 6349712,
+      "len": 4,
+      "expected_stock_sha256": "8bdaeae7ada9d5c7ccfda431d840e01fd2e2fe6b5b3b165318f61d8a281cfda9",
+      "replacement_hex": "7a0738eb",
+      "replacement_sha256": "49add20d65a5834014277d872eee1bded002993cecb9050da7beae6e9fcc1412",
+      "target_symbol": "gr4_af_tramp_p13",
+      "target_va": 1413546368,
+      "boot_mode6_reachable": false,
+      "summary": "AlcMoveFocus2_Submit_BL (slot 12, bit b11, default on)"
+    },
+    {
+      "id": "P14",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398858748,
+      "rtos_offset": 6349820,
+      "len": 4,
+      "expected_stock_sha256": "9630e7ee7a305f8f86e7100e105a8a7c0553f707c1401801e13058d8b65932f9",
+      "replacement_hex": "670738eb",
+      "replacement_sha256": "9bad11d50047c3d08fa03ff1961edd5a26db39ed06449e9098f4b1764bf7d852",
+      "target_symbol": "gr4_af_tramp_p14",
+      "target_va": 1413546400,
+      "boot_mode6_reachable": false,
+      "summary": "AlcMoveFocus3_Submit_BL (slot 13, bit b11, default on)"
+    },
+    {
+      "id": "P15",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398858916,
+      "rtos_offset": 6349988,
+      "len": 4,
+      "expected_stock_sha256": "d9e29841a748d3a786ee12130c4cd675fa353a3c88d60383d7e8783c9dcc19c1",
+      "replacement_hex": "450738eb",
+      "replacement_sha256": "bcc4ccf11f3c0008fc9574f23b49b569cef956810ef11e4bc9adf59ce87048e1",
+      "target_symbol": "gr4_af_tramp_p15",
+      "target_va": 1413546432,
+      "boot_mode6_reachable": false,
+      "summary": "AlcStopFocus_Ctrl_BL (slot 14, bit b11, default on)"
+    },
+    {
+      "id": "P17",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398858968,
+      "rtos_offset": 6350040,
+      "len": 4,
+      "expected_stock_sha256": "07c2d818d27744c4ea0db400837aab075f26d46ba5277779f9ea2f0738996ed9",
+      "replacement_hex": "480738eb",
+      "replacement_sha256": "5df1280ae8d3a258e6525150f5255ba8ba8a146cac28bde7a8855cea8002e17c",
+      "target_symbol": "gr4_af_tramp_p17",
+      "target_va": 1413546496,
+      "boot_mode6_reachable": false,
+      "summary": "AlcChangeSpeed_Ctrl_BL (slot 16, bit b11, default on)"
+    },
+    {
+      "id": "P16",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398859496,
+      "rtos_offset": 6350568,
+      "len": 4,
+      "expected_stock_sha256": "47aac1ea15975ed1fe55509cfeb1b9773db180a020e694fe506fd3f7ddba4a3c",
+      "replacement_hex": "bc0638eb",
+      "replacement_sha256": "6fff59147424674509080744f9775a36a177254907830ea41db63bf664729793",
+      "target_symbol": "gr4_af_tramp_p16",
+      "target_va": 1413546464,
+      "boot_mode6_reachable": false,
+      "summary": "AlcSetCtrlMode_Ctrl_BL (slot 15, bit b11, default on)"
+    },
+    {
+      "id": "P10",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398942220,
+      "rtos_offset": 6433292,
+      "len": 4,
+      "expected_stock_sha256": "c602792d634658a95a160ddada367a995a9da2b9da66531610c3f1c44a7dec97",
+      "replacement_hex": "c3b537eb",
+      "replacement_sha256": "8b2f865a259172577abd20b4f7a5daa16ee97f1e682824b1f8a654c704866a23",
+      "target_symbol": "gr4_af_tramp_p10",
+      "target_va": 1413546272,
+      "boot_mode6_reachable": false,
+      "summary": "AfcRetrigger_BL (slot 9, bit b9, default on)"
+    },
+    {
+      "id": "P04",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398944568,
+      "rtos_offset": 6435640,
+      "len": 4,
+      "expected_stock_sha256": "043d7c746fbd764db129a0ddeb62e8d5b6162f43e975e373ebd9bc614cfdd9b4",
+      "replacement_hex": "48b337eb",
+      "replacement_sha256": "7b2a0e5b897daf3160245262b985e9cb5252d7216b728a120ef9b1beff90bfcd",
+      "target_symbol": "gr4_af_tramp_p04",
+      "target_va": 1413546080,
+      "boot_mode6_reachable": false,
+      "summary": "ZafPreSlew_BL (slot 3, bit b3, default on)"
+    },
+    {
+      "id": "P07",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398958312,
+      "rtos_offset": 6449384,
+      "len": 4,
+      "expected_stock_sha256": "7524de33d9376415124e5a511f78b011697f846f4fe48802d6a1a9ce8c258c87",
+      "replacement_hex": "f4a537eb",
+      "replacement_sha256": "6a706b5652e077c391d33341001662925a637fb0e339ec187ec2ab2647de1de5",
+      "target_symbol": "gr4_af_tramp_p07",
+      "target_va": 1413546176,
+      "boot_mode6_reachable": false,
+      "summary": "CafPeakReturn_BL (slot 6, bit b6, default on)"
+    },
+    {
+      "id": "P05",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398958324,
+      "rtos_offset": 6449396,
+      "len": 4,
+      "expected_stock_sha256": "c64a164d3724244d71de62b054b02631805460cfe9e6693f852e9b20a316bf99",
+      "replacement_hex": "e1a537eb",
+      "replacement_sha256": "b235313d1dafb64fcae19470c6b5636050043f93469fab2dc99d2abf573baef2",
+      "target_symbol": "gr4_af_tramp_p05",
+      "target_va": 1413546112,
+      "boot_mode6_reachable": false,
+      "summary": "CafInit_BL (slot 4, bit b4, default on)"
+    },
+    {
+      "id": "P06",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398958452,
+      "rtos_offset": 6449524,
+      "len": 4,
+      "expected_stock_sha256": "98ef6090b5d053cbe27ea460c8a3139f79f526e7fcf03138c2b17993f76c6298",
+      "replacement_hex": "c9a537eb",
+      "replacement_sha256": "3baa409c606ef945fef508cae115559ce28a6866ad69d49b6993ff68fbdd0052",
+      "target_symbol": "gr4_af_tramp_p06",
+      "target_va": 1413546144,
+      "boot_mode6_reachable": false,
+      "summary": "CafScanning_BL (slot 5, bit b5, default on)"
+    },
+    {
+      "id": "P09",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398958660,
+      "rtos_offset": 6449732,
+      "len": 4,
+      "expected_stock_sha256": "b3e813c72c10540aa4f8be680513eec11d5ccfc833103f386885df6fa9c6696b",
+      "replacement_hex": "ada537eb",
+      "replacement_sha256": "9704200985f7f3e702294077f2fb5e9494294030a109f43432ee258bc250cd09",
+      "target_symbol": "gr4_af_tramp_p09",
+      "target_va": 1413546240,
+      "boot_mode6_reachable": false,
+      "summary": "CafWobbleStep_BL (slot 8, bit b8, default on)"
+    },
+    {
+      "id": "P08",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1398959320,
+      "rtos_offset": 6450392,
+      "len": 4,
+      "expected_stock_sha256": "39b90823bccfd36377811b6e8b9d6e0b3ed437b3d2841e9423c203325eecbea9",
+      "replacement_hex": "00a537eb",
+      "replacement_sha256": "ab02cb5b1af0827c7ede146c113d940c2e0867125fe42e13f264d172738c0abf",
+      "target_symbol": "gr4_af_tramp_p08",
+      "target_va": 1413546208,
+      "boot_mode6_reachable": false,
+      "summary": "CafWobbleTick_BL (slot 7, bit b7, default on)"
+    },
+    {
+      "id": "P11",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1399013316,
+      "rtos_offset": 6504388,
+      "len": 4,
+      "expected_stock_sha256": "660ae307b7bbf0fd594eb6468254734e0c9a955773b9c4d7fcb1d3b5cd796716",
+      "replacement_hex": "5d7037eb",
+      "replacement_sha256": "0330e6381c87e542f108e22b56694ac98f3862815f11e92218d139f63077fc91",
+      "target_symbol": "gr4_af_tramp_p11",
+      "target_va": 1413546304,
+      "boot_mode6_reachable": false,
+      "summary": "OtherafSnap_BL (slot 10, bit b10, default on)"
+    },
+    {
+      "id": "P02",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1399054832,
+      "rtos_offset": 6545904,
+      "len": 4,
+      "expected_stock_sha256": "09cc8265903e24a5551ed563988ce6e188454e923773e29f40c1cba621bb5673",
+      "replacement_hex": "8a4737eb",
+      "replacement_sha256": "9c11607622b9c7434db64b98a6f200e50d699d054eb854fb4686aadbc1d8e53e",
+      "target_symbol": "gr4_af_tramp_p02",
+      "target_va": 1413546016,
+      "boot_mode6_reachable": false,
+      "summary": "ZafEvalContrast_BL (slot 1, bit b1, default on)"
+    },
+    {
+      "id": "P03",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1399056176,
+      "rtos_offset": 6547248,
+      "len": 4,
+      "expected_stock_sha256": "66adc6104c277899658f26519a2f3e092753d2ebc34d803e6d89070a9a88ef18",
+      "replacement_hex": "424637eb",
+      "replacement_sha256": "f06cf9cbf637e25c19bc1157371bbdb63f4e43937336300f542ff2a8d7fe2c47",
+      "target_symbol": "gr4_af_tramp_p03",
+      "target_va": 1413546048,
+      "boot_mode6_reachable": false,
+      "summary": "ZafCorrRun_BL (slot 2, bit b2, default on)"
+    },
+    {
+      "id": "P01",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1399060204,
+      "rtos_offset": 6551276,
+      "len": 4,
+      "expected_stock_sha256": "751abc89a517f73b3fc5fe83eb643594388f8852917bbfcd2119a4c21c19ba79",
+      "replacement_hex": "434237eb",
+      "replacement_sha256": "690e07b3eafd47c2a7cf02824edde042628401cf067d8707d05cfd4e45cd4406",
+      "target_symbol": "gr4_af_tramp_p01",
+      "target_va": 1413545984,
+      "boot_mode6_reachable": false,
+      "summary": "ZafSelectStack_BL (slot 0, bit b0, default on)"
+    },
+    {
+      "id": "UI-T1-08a",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1399141088,
+      "rtos_offset": 6632160,
+      "len": 4,
+      "expected_stock_sha256": "50f5b0b29c8c0f314e4e71b67ffedc70c8677e19888b966b3c5c9b865cee998d",
+      "replacement_hex": "e0b337eb",
+      "replacement_sha256": "eb3e8c7498841847f7ad9468c957004bab899399cc0952c05e9f1c282decb487",
+      "target_symbol": "ui_lvc_poll_delay",
+      "target_va": 1413743208,
+      "boot_mode6_reachable": false,
+      "summary": "LiveViewControl poll A 20x5 ms sub-poll (2100 ms cap preserved)"
+    },
+    {
+      "id": "P23",
+      "pillar": "autofocus",
+      "tier": "optional",
+      "va": 1399144104,
+      "rtos_offset": 6635176,
+      "len": 4,
+      "expected_stock_sha256": "ff68111567adeb82f21e05549af124c0af4d8834f4e85c3b15263725b92cfb2a",
+      "replacement_hex": "04f136eb",
+      "replacement_sha256": "7c4a2b0cc54e72a334a62d11f2b2d9da9b64ae523649f5c313015371f8c5addd",
+      "target_symbol": "gr4_af_tramp_p23",
+      "target_va": 1413546688,
+      "boot_mode6_reachable": false,
+      "summary": "H9_LvcRevert_BL (slot 22, bit b16, default off)"
+    },
+    {
+      "id": "UI-T1-08b",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1399144260,
+      "rtos_offset": 6635332,
+      "len": 4,
+      "expected_stock_sha256": "1c7db9c22a3456828ff3aca605c21f8c963bd53ee1f417089c4bc35127c38229",
+      "replacement_hex": "c7b037eb",
+      "replacement_sha256": "2a6a5d9e08f6a510357cf25e9d78a00ea471ac372c99e3b8872d518d4a17847b",
+      "target_symbol": "ui_lvc_poll_delay",
+      "target_va": 1413743208,
+      "boot_mode6_reachable": false,
+      "summary": "LiveViewControl poll B 20x5 ms sub-poll (2100 ms cap preserved)"
+    },
+    {
+      "id": "P22",
+      "pillar": "autofocus",
+      "tier": "optional",
+      "va": 1399177032,
+      "rtos_offset": 6668104,
+      "len": 4,
+      "expected_stock_sha256": "227ddb7d83feb12f84d46f2accae05693eb90c89d5d1d08e8ff7baec6a8d36b1",
+      "replacement_hex": "d4d036eb",
+      "replacement_sha256": "0fb57206fa0e90d4edbd3fdf83328c45573b399beb0e51d94ef4ec3ff676bb43",
+      "target_symbol": "gr4_af_tramp_p22",
+      "target_va": 1413546656,
+      "boot_mode6_reachable": false,
+      "summary": "H2_ZafGate2_BL (slot 21, bit b15, default off)"
+    },
+    {
+      "id": "UI-T1-09",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1399212216,
+      "rtos_offset": 6703288,
+      "len": 4,
+      "expected_stock_sha256": "b8c05cc0d407b9c2d0326f460786c510e4d19d9169ed03730f4bc8ad65d09f01",
+      "replacement_hex": "796e37eb",
+      "replacement_sha256": "a460abecad3e24bdd765d7bf59cf4e748a25683a9a8cae0ea73143f36af57e77",
+      "target_symbol": "ui_delay_5ms",
+      "target_va": 1413743268,
+      "boot_mode6_reachable": false,
+      "summary": "LiveViewProcess buffer retry delay 100 ms -> 5 ms"
+    },
+    {
+      "id": "P18",
+      "pillar": "autofocus",
+      "tier": "tier_b",
+      "va": 1399216068,
+      "rtos_offset": 6707140,
+      "len": 4,
+      "expected_stock_sha256": "8ca56da24989f204ce454182db72e4454674113d2357834b909c3a0baf8b7a56",
+      "replacement_hex": "95aa36eb",
+      "replacement_sha256": "15c83f6e935806634dcd918ee444c8764e4feadc33d47461d0dffda956bf4444",
+      "target_symbol": "gr4_af_tramp_p18",
+      "target_va": 1413546528,
+      "boot_mode6_reachable": false,
+      "summary": "SmallYcc_BL (slot 17, bit b12, default on)"
+    },
+    {
+      "id": "P21",
+      "pillar": "autofocus",
+      "tier": "optional",
+      "va": 1399279608,
+      "rtos_offset": 6770680,
+      "len": 4,
+      "expected_stock_sha256": "e2365c16a025dc484e8e691de571d5077031f1f5aa96448712f10ec4e88f2b9a",
+      "replacement_hex": "a06c36eb",
+      "replacement_sha256": "514f2f0ccbd805363f2a01b5d1dc57f7d3c53f867cbecac3e660daf22af831e5",
+      "target_symbol": "gr4_af_tramp_p21",
+      "target_va": 1413546624,
+      "boot_mode6_reachable": false,
+      "summary": "H2_ZafGate1_BL (slot 20, bit b15, default off)"
+    },
+    {
+      "id": "UI-T2-04",
+      "pillar": "instant_ui",
+      "tier": "tier2",
+      "va": 1399599692,
+      "rtos_offset": 7090764,
+      "len": 4,
+      "expected_stock_sha256": "db8d17f66df338afc8283e8a4ca42daada977704083556d0aec7af168df5806b",
+      "replacement_hex": "4cf435eb",
+      "replacement_sha256": "956d57e8e18452c3f1395073dea942f723cb427f60d51675f1edb29610dbcfa7",
+      "target_symbol": "ui_psm_poll_delay",
+      "target_va": 1413743492,
+      "boot_mode6_reachable": false,
+      "summary": "PlaybackScreenManager 4x4 ms sub-poll (512 ms cap, no double call)"
+    },
+    {
+      "id": "UI-T2-05",
+      "pillar": "instant_ui",
+      "tier": "tier2",
+      "va": 1400129700,
+      "rtos_offset": 7620772,
+      "len": 4,
+      "expected_stock_sha256": "df9e292ec80fb9f5392ca115aaf25e80e2c015e644817b6f0a293bc749e25d2b",
+      "replacement_hex": "ccee33eb",
+      "replacement_sha256": "87e61016dfe7cb282a38257b8e223d640c65955d89e19c90aa248b0ca589980a",
+      "target_symbol": "ui_bestill_poll_delay",
+      "target_va": 1413743580,
+      "boot_mode6_reachable": false,
+      "summary": "BEStillImageProcess 50x20 ms sub-poll (10000 ms cap, no double alloc)"
+    },
+    {
+      "id": "P20",
+      "pillar": "autofocus",
+      "tier": "tier_ab",
+      "va": 1401515924,
+      "rtos_offset": 9006996,
+      "len": 4,
+      "expected_stock_sha256": "557b8027540bcbb50cbe0cd5ba3ec4f78269096d98b145d4be39e904f49d4f8f",
+      "replacement_hex": "b1e42deb",
+      "replacement_sha256": "31914f4be7cec131431295cf20748b52a8347eceabad115fc433868894b2617e",
+      "target_symbol": "gr4_af_tramp_p20",
+      "target_va": 1413546592,
+      "boot_mode6_reachable": false,
+      "summary": "GetSerchMainFace_BL (slot 19, bit b14, default on)"
+    },
+    {
+      "id": "P19",
+      "pillar": "autofocus",
+      "tier": "tier_a",
+      "va": 1401852408,
+      "rtos_offset": 9343480,
+      "len": 4,
+      "expected_stock_sha256": "3df3ba46321dd81f6d831f22ecae7bd57ecc2f0d805daa9a27e2eadda3bbfa02",
+      "replacement_hex": "109c2ceb",
+      "replacement_sha256": "2eee31c39887ded814397527757f0d3da38f5f9137328931c326ed29bc377337",
+      "target_symbol": "gr4_af_tramp_p19",
+      "target_va": 1413546560,
+      "boot_mode6_reachable": false,
+      "summary": "TrackObj_Track_BL (slot 18, bit b13, default on)"
+    },
+    {
+      "id": "UI-T1-10",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1401889820,
+      "rtos_offset": 9380892,
+      "len": 4,
+      "expected_stock_sha256": "6fcdd9744bf08491f66b44a99497f6d983b2a953c11308bdd17c49548c465af9",
+      "replacement_hex": "a6372deb",
+      "replacement_sha256": "61560388e1375505b60a2d3bc3d0caf4bd07eef498e9a105e1c191394cd087a0",
+      "target_symbol": "ui_dpc_poll_delay",
+      "target_va": 1413743292,
+      "boot_mode6_reachable": false,
+      "summary": "DefectPixelCorrectHardwareKb636 20x5 ms sub-poll (100 ms/log preserved)"
+    },
+    {
+      "id": "BT-T2-02",
+      "pillar": "battery",
+      "tier": "tier2",
+      "va": 1402032164,
+      "rtos_offset": 9523236,
+      "len": 4,
+      "expected_stock_sha256": "91503c38f0433c468867e15c4eb738a0b038d8ef06de24c287147888eaa5d62a",
+      "replacement_hex": "d3ec2cea",
+      "replacement_sha256": "e87c0bda79736e32fbc44204ab577366ec58e688832a9a39aea00ec05f61920c",
+      "target_symbol": "bt_printf_gate",
+      "target_va": 1413809016,
+      "boot_mode6_reachable": true,
+      "summary": "Skip printf mutex+format when uart_en == 0 (preserves crash flush & canary)"
+    },
+    {
+      "id": "BG-01",
+      "pillar": "core",
+      "tier": "core",
+      "va": 1403665580,
+      "rtos_offset": 11156652,
+      "len": 4,
+      "expected_stock_sha256": "1113e21301d2283cbb294a220e5b95bd1c1d20963cfd186715ae2df01645bda6",
+      "replacement_hex": "d3ac25ea",
+      "replacement_sha256": "6d32ea6d15d0ee7b4d26551b4fd600373f17022f89c995807f0eb3c7f1dcb32c",
+      "target_symbol": "gr4_boot_gate_entry",
+      "target_va": 1413541888,
+      "boot_mode6_reachable": false,
+      "summary": "Normal-boot post-SD-mount C:\\GR\\ENABLE.CFG opt-in loader (sole caller 0x53aa2290)"
+    },
+    {
+      "id": "BT-T2-01",
+      "pillar": "battery",
+      "tier": "tier2",
+      "va": 1403862132,
+      "rtos_offset": 11353204,
+      "len": 4,
+      "expected_stock_sha256": "6a70f8618be0a5c14005ebda848207e54c970c72ac8ee1dc77a02aebda74b0e9",
+      "replacement_hex": "b7f125ea",
+      "replacement_sha256": "cccaf66c7872fe1fe205028b9b5b5aa0943f7ca7a05cee68ae4ee545b1f10401",
+      "target_symbol": "bt_idle_wfi",
+      "target_va": 1413808984,
+      "boot_mode6_reachable": true,
+      "summary": "IDLE0/1/2 WFE -> dsb sy; wfi when armed (fail-closed to WFE)"
+    },
+    {
+      "id": "UI-T1-01a",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1406934988,
+      "rtos_offset": 14426060,
+      "len": 4,
+      "expected_stock_sha256": "68e225af05c2dc4e9c31555f66bb17c3b5b6d95f14d1d42fe6d92df9f2e39526",
+      "replacement_hex": "74004454",
+      "replacement_sha256": "f52a8f1839089f6d0ea380972ab52d3189cfa9f265092ac77557fb11c338c303",
+      "target_symbol": "ui_ul_onstart",
+      "target_va": 1413742708,
+      "boot_mode6_reachable": false,
+      "summary": "UltraLeggeraLiveViewController vtable[+0x1c] OnStart early HUD transition"
+    },
+    {
+      "id": "UI-T1-01b",
+      "pillar": "instant_ui",
+      "tier": "tier1",
+      "va": 1406935000,
+      "rtos_offset": 14426072,
+      "len": 4,
+      "expected_stock_sha256": "55272cc40479cd5021dfa1c5aa0615c90a37871d483a583c8111850fa21d83cb",
+      "replacement_hex": "d8004454",
+      "replacement_sha256": "6c65e647644af0bb2d5cb992611c6a26604219c8329c9f66aa02ca893d846fd4",
+      "target_symbol": "ui_ul_onevent",
+      "target_va": 1413742808,
+      "boot_mode6_reachable": false,
+      "summary": "UltraLeggeraLiveViewController vtable[+0x28] OnEvent suppress racing 0x12b"
+    }
+  ],
+  "rtos_caves": [
+    {
+      "name": "af_cave_b",
+      "pillar": "autofocus",
+      "region": "CAVE_B",
+      "va": 1392512336,
+      "len": 4414,
+      "sha256": "072e42b40bb23ae342cdee9514140a427903b298960034fbd231c7834101c564"
+    },
+    {
+      "name": "af_cave_a",
+      "pillar": "autofocus",
+      "region": "CAVE_A",
+      "va": 1392517632,
+      "len": 7088,
+      "sha256": "474409383e919da9d52f94fb5192e5c599030b561be9e5f42f05b1286e6db011"
+    },
+    {
+      "name": "boot_gate",
+      "pillar": "core",
+      "region": "RO_EXT",
+      "va": 1413541888,
+      "len": 1924,
+      "sha256": "16316c335d53f4a7cf4731d09e09dcf371976d2bc2c16f9c498a362595ee8a91"
+    },
+    {
+      "name": "af_ro_ext",
+      "pillar": "autofocus",
+      "region": "RO_EXT",
+      "va": 1413545984,
+      "len": 196608,
+      "sha256": "7fa5a323cdc06edd7d5cc1bb803cbfccead0dfd948ba292a2c97e648df6be98d"
+    },
+    {
+      "name": "instant_ui",
+      "pillar": "instant_ui",
+      "region": "RO_EXT",
+      "va": 1413742592,
+      "len": 1120,
+      "sha256": "da76cf2761a8dbfff747dc65feadcd7d0da87405f632011862912d8a32119bdf"
+    },
+    {
+      "name": "battery",
+      "pillar": "battery",
+      "region": "RO_EXT",
+      "va": 1413808128,
+      "len": 980,
+      "sha256": "0118e716b55e18e1d38bffbe8fefe6c891b3b32a736a8c9b7dda01ba9da3dbdc"
+    },
+    {
+      "name": "wifi",
+      "pillar": "wifi",
+      "region": "RO_EXT",
+      "va": 1413873664,
+      "len": 676,
+      "sha256": "9c68dd1b8c47231aea5a00d14e2a486eddff2f0d48ef944fae2394e3209e8b11"
+    }
+  ],
+  "initfs_overlays": [
+    {
+      "path": "etc/rc.local",
+      "op": "replace_file",
+      "origin": "stock_script_transform",
+      "pillars": [
+        "ui",
+        "batt",
+        "af",
+        "wifi"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "etc/rc.local",
+      "stock_len": 7341,
+      "stock_sha256": "a5aac2ecb626d2acebbf5189f0752ba2eddd30381560e31a506ee41d93900da2",
+      "output_len": 7648,
+      "output_sha256": "6284b7951393bd24dae15a864c7fce38a009fe9f8ceb240f29715aea31ab640a",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/af-camd",
+      "op": "add_file",
+      "origin": "clean_room",
+      "pillars": [
+        "af"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": null,
+      "stock_len": null,
+      "stock_sha256": null,
+      "output_len": 974068,
+      "output_sha256": "eac269b28216536f6978116140a3d83d4334ae257cd457cee0a597c7d47da3cb",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/ble_enable.sh",
+      "op": "replace_file",
+      "origin": "stock_script_transform",
+      "pillars": [
+        "batt",
+        "wifi"
+      ],
+      "mode_octal": "0775",
+      "stock_source_path": "usr/bin/ble_enable.sh",
+      "stock_len": 933,
+      "stock_sha256": "c043b2103f2cdc0ff539f7829ce6366a7dacf20a732751ac64f65314ef331819",
+      "output_len": 1500,
+      "output_sha256": "dc027652473bc7ab542c22be8e8e577e237fc8200a80ae78ac436bdae524e607",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/gr4-af-camd-start.sh",
+      "op": "add_file",
+      "origin": "clean_room",
+      "pillars": [
+        "af"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": null,
+      "stock_len": null,
+      "stock_sha256": null,
+      "output_len": 1438,
+      "output_sha256": "4118ee8e78ee79df9fb3dc1ad925251faff259bce9a166d2ed162215b9feaf8c",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/gr4_load_iw612.sh",
+      "op": "add_file",
+      "origin": "stock_script_transform",
+      "pillars": [
+        "batt",
+        "wifi"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "etc/rc.local",
+      "stock_len": 7341,
+      "stock_sha256": "a5aac2ecb626d2acebbf5189f0752ba2eddd30381560e31a506ee41d93900da2",
+      "output_len": 8919,
+      "output_sha256": "27ba429115442d780918451d307c512084b40b2e05da8539707c0bf72b254c02",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/gr4_wifi_lib.sh",
+      "op": "add_file",
+      "origin": "clean_room",
+      "pillars": [
+        "wifi"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": null,
+      "stock_len": null,
+      "stock_sha256": null,
+      "output_len": 19860,
+      "output_sha256": "1b4d8e966b0218bbcd051afccf28fa2c8ea01a2acb0b05fdf98dd0332dbd52cb",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/shutdown.sh",
+      "op": "replace_file",
+      "origin": "stock_script_transform",
+      "pillars": [
+        "ui",
+        "batt"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/shutdown.sh",
+      "stock_len": 472,
+      "stock_sha256": "7a5f7263965d48175a3b2c4432cc1492b3bd48e8e847ff6c8a896a4cd82f6e2d",
+      "output_len": 1506,
+      "output_sha256": "989bbdaf7aa80b2c5b969985ac145581d8fe284ced501ce880f5ae00e4dc46a7",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/start_wlan.sh",
+      "op": "replace_file",
+      "origin": "stock_script_transform",
+      "pillars": [
+        "batt",
+        "wifi"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/start_wlan.sh",
+      "stock_len": 1675,
+      "stock_sha256": "a96a37ef8918a3ee7aec9d61b41e2c5535ffbeac9e62ec9bcce13ada81c234e4",
+      "output_len": 2668,
+      "output_sha256": "89ac11d01e7aaf4040bd79fddbeeed2eea344cb0a677d8f3a52d135fa4649309",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/bin/stop_wlan.sh",
+      "op": "replace_file",
+      "origin": "stock_script_transform",
+      "pillars": [
+        "batt",
+        "wifi"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/stop_wlan.sh",
+      "stock_len": 608,
+      "stock_sha256": "97ac5ff44936842028b460d3e82fa96f3becfc4d1c698dcd506ad59a7ca9e3f4",
+      "output_len": 954,
+      "output_sha256": "779bb64ef0bcead6b52032c4f344270dc5f9363a83f0355698fa21bbfbfc0131",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/lib/gr4-eco/ble/sysmgrd",
+      "op": "add_file",
+      "origin": "stock_elf_side_by_side",
+      "pillars": [
+        "batt"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/sysmgrd",
+      "stock_len": 149416,
+      "stock_sha256": "be95797377ff2aeb0616ae24ac95e26b216982d16c6ea8887ccf5f692867ea7c",
+      "output_len": 149416,
+      "output_sha256": "d4479d8579533e7338658e3179cf8931936bffce2f9668a4d8019374d8b7c848",
+      "elf_patch_sites": [
+        {
+          "offset": 120218,
+          "len": 4,
+          "expected_stock_sha256": "ac7e5072cd2c1ea4a123a27d0a50aaaef5978dbb88ba3b3ddc88fa3c2995a61e",
+          "replacement_hex": "40f26463",
+          "summary": "movw r3, #0x0664 (max 1022.5 ms)"
+        },
+        {
+          "offset": 120224,
+          "len": 4,
+          "expected_stock_sha256": "7fda52649bac7bfdf064aee8e366cb38e3c95586c0399583109a4f388c418b9f",
+          "replacement_hex": "4ff09861",
+          "summary": "mov.w r1, #0x04c00000 (min 760.0 ms)"
+        },
+        {
+          "offset": 120234,
+          "len": 8,
+          "expected_stock_sha256": "b7bf6542b5fe196ad3be30e7a9d2891c6da78fa19fa39bfa39cb6b58e40875b2",
+          "replacement_hex": "40f2c043c0f26463",
+          "summary": "movw r3, #0x04c0; movt r3, #0x0664"
+        },
+        {
+          "offset": 123182,
+          "len": 4,
+          "expected_stock_sha256": "b8c1d4152f81c324b2f86e3a72d0248e8799a73a1315ecb651c87811604263f0",
+          "replacement_hex": "4ff09862",
+          "summary": "mov.w r2, #0x04c00000 (min 760.0 ms)"
+        },
+        {
+          "offset": 123190,
+          "len": 4,
+          "expected_stock_sha256": "20a02b5eb8baf2b12faaf7fc09668e84ef0c5a4da6917cf1439639b5bec64b21",
+          "replacement_hex": "40f26462",
+          "summary": "movw r2, #0x0664 (max 1022.5 ms)"
+        },
+        {
+          "offset": 123196,
+          "len": 8,
+          "expected_stock_sha256": "b7bf6542b5fe196ad3be30e7a9d2891c6da78fa19fa39bfa39cb6b58e40875b2",
+          "replacement_hex": "40f2c043c0f26463",
+          "summary": "movw r3, #0x04c0; movt r3, #0x0664"
+        }
+      ]
+    },
+    {
+      "path": "usr/lib/gr4-eco/bled",
+      "op": "add_file",
+      "origin": "stock_elf_side_by_side",
+      "pillars": [
+        "batt"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/bled",
+      "stock_len": 684436,
+      "stock_sha256": "cace4337af0dd4b9dcf2a8078a4efedb585da9318bbfb1a30fe296c956ec35df",
+      "output_len": 684436,
+      "output_sha256": "3ba31d44f2fd410ac5d4671ae70f99b53ac719e08f4dfe8b9344d3e9d97c03e3",
+      "elf_patch_sites": [
+        {
+          "offset": 162828,
+          "len": 8,
+          "expected_stock_sha256": "438fe1fc4ca2e3390fbbc84eaa03e457c6a580bc6ceb255a0cbd4fd84c262843",
+          "replacement_hex": "46f20057c1f6cd57",
+          "summary": "r7 nanosleep 100 ms -> 500 ms"
+        },
+        {
+          "offset": 170454,
+          "len": 8,
+          "expected_stock_sha256": "213d8e5e8a13b2be0da02534d2c6f4fac4fea9c5838ebf21c62e83c90af6bd64",
+          "replacement_hex": "46f2005ac1f6cd5a",
+          "summary": "r10 nanosleep 100 ms -> 500 ms"
+        },
+        {
+          "offset": 196184,
+          "len": 8,
+          "expected_stock_sha256": "6685d93f28d25ae4b4e3f17bb197c5d811216a5e8e05503ce28fd777cc06c7a2",
+          "replacement_hex": "46f20053c1f6cd53",
+          "summary": "r3 nanosleep 100 ms -> 500 ms"
+        }
+      ]
+    },
+    {
+      "path": "usr/lib/gr4-eco/netmgrd",
+      "op": "add_file",
+      "origin": "stock_elf_side_by_side",
+      "pillars": [
+        "batt"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/netmgrd",
+      "stock_len": 165800,
+      "stock_sha256": "33dc04843893256e4d7137bd2661b1e9702253c53eb09ff8700a0ae4581bcd40",
+      "output_len": 165800,
+      "output_sha256": "2ffd9698d970a7df76891e50e8a6c696fcea65c82ee045fe67e9c185e59bea40",
+      "elf_patch_sites": [
+        {
+          "offset": 47660,
+          "len": 8,
+          "expected_stock_sha256": "c1cc824c40e3643152fed530ca853bda5a89a013b4bf6107b5754b787c0d0286",
+          "replacement_hex": "46f20056c1f6cd56",
+          "summary": "r6 nanosleep 100 ms -> 500 ms"
+        }
+      ]
+    },
+    {
+      "path": "usr/lib/gr4-eco/poll/sysmgrd",
+      "op": "add_file",
+      "origin": "stock_elf_side_by_side",
+      "pillars": [
+        "batt"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/sysmgrd",
+      "stock_len": 149416,
+      "stock_sha256": "be95797377ff2aeb0616ae24ac95e26b216982d16c6ea8887ccf5f692867ea7c",
+      "output_len": 149416,
+      "output_sha256": "97abf4da481edb320fc88da376d21f6a2904ec6b84dbbfb4e3dc85aaf74d7be3",
+      "elf_patch_sites": [
+        {
+          "offset": 52724,
+          "len": 8,
+          "expected_stock_sha256": "f82d3f8e8845b698480039c12401993420ed75ed367832da4fb5f96d1d3a4cac",
+          "replacement_hex": "46f20055c1f6cd55",
+          "summary": "r5 nanosleep 100 ms -> 500 ms"
+        }
+      ]
+    },
+    {
+      "path": "usr/lib/gr4-eco/sysmgrd",
+      "op": "add_file",
+      "origin": "stock_elf_side_by_side",
+      "pillars": [
+        "batt"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/sysmgrd",
+      "stock_len": 149416,
+      "stock_sha256": "be95797377ff2aeb0616ae24ac95e26b216982d16c6ea8887ccf5f692867ea7c",
+      "output_len": 149416,
+      "output_sha256": "cc33a8c4c63abee847b7f03a0be13cb1d9d734190f459d9745b576b010312f75",
+      "elf_patch_sites": [
+        {
+          "offset": 52724,
+          "len": 8,
+          "expected_stock_sha256": "f82d3f8e8845b698480039c12401993420ed75ed367832da4fb5f96d1d3a4cac",
+          "replacement_hex": "46f20055c1f6cd55",
+          "summary": "r5 nanosleep 100 ms -> 500 ms"
+        },
+        {
+          "offset": 120218,
+          "len": 4,
+          "expected_stock_sha256": "ac7e5072cd2c1ea4a123a27d0a50aaaef5978dbb88ba3b3ddc88fa3c2995a61e",
+          "replacement_hex": "40f26463",
+          "summary": "movw r3, #0x0664 (max 1022.5 ms)"
+        },
+        {
+          "offset": 120224,
+          "len": 4,
+          "expected_stock_sha256": "7fda52649bac7bfdf064aee8e366cb38e3c95586c0399583109a4f388c418b9f",
+          "replacement_hex": "4ff09861",
+          "summary": "mov.w r1, #0x04c00000 (min 760.0 ms)"
+        },
+        {
+          "offset": 120234,
+          "len": 8,
+          "expected_stock_sha256": "b7bf6542b5fe196ad3be30e7a9d2891c6da78fa19fa39bfa39cb6b58e40875b2",
+          "replacement_hex": "40f2c043c0f26463",
+          "summary": "movw r3, #0x04c0; movt r3, #0x0664"
+        },
+        {
+          "offset": 123182,
+          "len": 4,
+          "expected_stock_sha256": "b8c1d4152f81c324b2f86e3a72d0248e8799a73a1315ecb651c87811604263f0",
+          "replacement_hex": "4ff09862",
+          "summary": "mov.w r2, #0x04c00000 (min 760.0 ms)"
+        },
+        {
+          "offset": 123190,
+          "len": 4,
+          "expected_stock_sha256": "20a02b5eb8baf2b12faaf7fc09668e84ef0c5a4da6917cf1439639b5bec64b21",
+          "replacement_hex": "40f26462",
+          "summary": "movw r2, #0x0664 (max 1022.5 ms)"
+        },
+        {
+          "offset": 123196,
+          "len": 8,
+          "expected_stock_sha256": "b7bf6542b5fe196ad3be30e7a9d2891c6da78fa19fa39bfa39cb6b58e40875b2",
+          "replacement_hex": "40f2c043c0f26463",
+          "summary": "movw r3, #0x04c0; movt r3, #0x0664"
+        }
+      ]
+    },
+    {
+      "path": "usr/lib/gr4-eco/webapid",
+      "op": "add_file",
+      "origin": "stock_elf_side_by_side",
+      "pillars": [
+        "batt"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/webapid",
+      "stock_len": 833940,
+      "stock_sha256": "27d3d36fbb8d6d5681f6901beb901600ab0a6bae34b51f3103d5e553717f8dd2",
+      "output_len": 833940,
+      "output_sha256": "e5c55b53a194b199c951951d9d2526d53e883849fbfeada34e93e43bc68cf680",
+      "elf_patch_sites": [
+        {
+          "offset": 323624,
+          "len": 8,
+          "expected_stock_sha256": "1275132cdaef9e1a3682f3211be8ca6fd3d040da3a1b3098872d69a57114f877",
+          "replacement_hex": "46f2005bc1f6cd5b",
+          "summary": "r11 nanosleep 100 ms -> 500 ms"
+        }
+      ]
+    },
+    {
+      "path": "usr/lib/gr4-wifi/libgr4_wifi_sock.so",
+      "op": "add_file",
+      "origin": "clean_room",
+      "pillars": [
+        "wifi"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": null,
+      "stock_len": null,
+      "stock_sha256": null,
+      "output_len": 2280,
+      "output_sha256": "3166de1419b0d90778d96149314c8e11e8629c0db8d962de2c88c8be0922e517",
+      "elf_patch_sites": []
+    },
+    {
+      "path": "usr/lib/gr4-wifi/webapid",
+      "op": "add_file",
+      "origin": "stock_elf_side_by_side",
+      "pillars": [
+        "wifi"
+      ],
+      "mode_octal": "0755",
+      "stock_source_path": "usr/bin/webapid",
+      "stock_len": 833940,
+      "stock_sha256": "27d3d36fbb8d6d5681f6901beb901600ab0a6bae34b51f3103d5e553717f8dd2",
+      "output_len": 833940,
+      "output_sha256": "d29872e9d59e3c370780d944ac19e0927fd91be10448f8a1d403469146a6a840",
+      "elf_patch_sites": [
+        {
+          "offset": 320972,
+          "len": 2,
+          "expected_stock_sha256": "56f36329382058030645deecf32e812e464e74986a56aa423eee905b285aefec",
+          "replacement_hex": "0f23",
+          "summary": "dumb_timer_queue::step_ movs r3, #5 -> movs r3, #15 (5 s -> 15 s)"
+        }
+      ]
+    },
+    {
+      "path": "usr/share/gr4-cfw/person_head_nano_v1.q7",
+      "op": "add_file",
+      "origin": "clean_room",
+      "pillars": [
+        "af"
+      ],
+      "mode_octal": "0644",
+      "stock_source_path": null,
+      "stock_len": null,
+      "stock_sha256": null,
+      "output_len": 108456,
+      "output_sha256": "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754",
+      "elf_patch_sites": []
+    }
+  ],
+  "af_artifacts": {
+    "afpack_filename": "ricoh-gr-iv-v1.21-gr4.1.afpack",
+    "afpack_len": 673677,
+    "afpack_sha256": "c2358c949ddde7e6613680dd9b8fb96024cccf15c686dbeae8257d6d55e10b61",
+    "weights_filename": "person_head_nano_v1.q7",
+    "weights_len": 108456,
+    "weights_sha256": "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754",
+    "entries": [
+      {
+        "name": "cave_b",
+        "raw_len": 4414,
+        "raw_sha256": "072e42b40bb23ae342cdee9514140a427903b298960034fbd231c7834101c564"
+      },
+      {
+        "name": "cave_a",
+        "raw_len": 7088,
+        "raw_sha256": "474409383e919da9d52f94fb5192e5c599030b561be9e5f42f05b1286e6db011"
+      },
+      {
+        "name": "af_ro_ext",
+        "raw_len": 196608,
+        "raw_sha256": "7fa5a323cdc06edd7d5cc1bb803cbfccead0dfd948ba292a2c97e648df6be98d"
+      },
+      {
+        "name": "af-camd",
+        "raw_len": 974068,
+        "raw_sha256": "eac269b28216536f6978116140a3d83d4334ae257cd457cee0a597c7d47da3cb"
+      }
+    ]
+  },
+  "fenced_partitions_count": 11,
+  "fenced_partitions_touched": 0,
+  "fenced_firmware_count": 25,
+  "fenced_firmware_touched": 0,
+  "fenced_firmware_files": [
+    {
+      "path": "lib/firmware/db.txt",
+      "sha256": "9b2b5f3db76014ba9fd8b3ba3a3b53cdbbbdf1bfee6cd4f59c90c7f03948ac3e"
+    },
+    {
+      "path": "lib/firmware/regulatory.db",
+      "sha256": "710d416278c42f366c57b40edfe7c3b9b8f5007e139b2008536d9f76c9edd383"
+    },
+    {
+      "path": "lib/firmware/regulatory.db.p7s",
+      "sha256": "729cdd34049c484b297b9c2b42f909dd8e79fe43534eea6bf9944603a02eeff9"
+    },
+    {
+      "path": "lib/firmware/nxp/WlanCalData_ext_NXP_dANT.conf",
+      "sha256": "023fc9bf5ff4a29a2661eef3f867b456e52d0e69cc5647a68d42c07b34c60c24"
+    },
+    {
+      "path": "lib/firmware/nxp/bt_power_config_ALL.sh",
+      "sha256": "303d4fb44e4bed7e255913b78bd5cfe607100f907f18ab29c28f07cf4346b9d2"
+    },
+    {
+      "path": "lib/firmware/nxp/umc_bt_power_config_ALL.sh",
+      "sha256": "303d4fb44e4bed7e255913b78bd5cfe607100f907f18ab29c28f07cf4346b9d2"
+    },
+    {
+      "path": "lib/firmware/nxp/sduart_nw61x_v1.bin.se",
+      "sha256": "dde3c2cabae339896e9fc3064ba9cf1e6016ca5d7fa737053d10ce137d7171df"
+    },
+    {
+      "path": "lib/firmware/nxp/uartuart_n61x_v1.bin.se",
+      "sha256": "b26179c0246260b78b2e514abb698cc71e8c36b88737ddbfb42ce5b5e2193e40"
+    },
+    {
+      "path": "lib/firmware/nxp/txpower_CA.bin",
+      "sha256": "298d7534adb6bc3f42b837391d60044eca05122b06227f02e020d5548e9be638"
+    },
+    {
+      "path": "lib/firmware/nxp/txpower_EU.bin",
+      "sha256": "232330dac37a39b1265e1f4d9739aaa6138d3d2648c6f09af7c3faf7a230f219"
+    },
+    {
+      "path": "lib/firmware/nxp/txpower_JP.bin",
+      "sha256": "1f6ea8a185a8b6d8cee349f247417b963f137ee6b058090902a74b3f888091e5"
+    },
+    {
+      "path": "lib/firmware/nxp/txpower_US.bin",
+      "sha256": "16007a49422c59f7b31b26a4983621629bfbc7803e714bb9303091e4dd107b46"
+    },
+    {
+      "path": "lib/firmware/nxp/umc_txpower_CA.bin",
+      "sha256": "298d7534adb6bc3f42b837391d60044eca05122b06227f02e020d5548e9be638"
+    },
+    {
+      "path": "lib/firmware/nxp/umc_txpower_EU.bin",
+      "sha256": "9ea8c528f5548b173995397da6005433b7ff56dda9e1ef0a4bbab3036c1473c5"
+    },
+    {
+      "path": "lib/firmware/nxp/umc_txpower_JP.bin",
+      "sha256": "1f6ea8a185a8b6d8cee349f247417b963f137ee6b058090902a74b3f888091e5"
+    },
+    {
+      "path": "lib/firmware/nxp/umc_txpower_US.bin",
+      "sha256": "9211d8930d893ab714717fc82a34431c37f864d3a83f6e2e66345b3a7b440af9"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_CA.bin",
+      "sha256": "0a6fea0eb31fbab4e363b0f801c9c3f547aa6f8bb5abaca47d66de420a64ac02"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_CA-ed_mac.bin",
+      "sha256": "b1e828dbc331a9281918690d81df0c71f6575355616469f049767a046b6fad39"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_EU.bin",
+      "sha256": "8fa86fa3051000d5e5b4bdc16e9506cd28ec0cac71245b0e392cc5e3d7b02449"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_EU-ed_mac.bin",
+      "sha256": "8ae77114a064476e3f705020d263e64d0d57de6c39c93c9c334498fb8581e518"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_JP.bin",
+      "sha256": "d5b2fc9bbdc1763ba8c0fbb518da6ca87ab934a399b6c7b2a4a570611fe91ba8"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_JP-ed_mac.bin",
+      "sha256": "c61491b08a8117b787f1b536db094c659415cb81e933d6716345c4b80891ac7b"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_US.bin",
+      "sha256": "26f007e98abb044186693c68bbfe165f32c821484cab218ffef9071d6e5cef5d"
+    },
+    {
+      "path": "lib/firmware/nxp/rutxpower_US-ed_mac.bin",
+      "sha256": "d1090d0ddd2332eec226118ae06f4cc4265e77fa2df64ae772ce9bf0de5c03df"
+    },
+    {
+      "path": "lib/firmware/nxp/wifi_mod_para.conf",
+      "sha256": "88eb28e6d6f759793049fa75e23c5f9731c3cd41b53e86b87c01e03e9129f26b"
+    }
+  ],
+  "audit": {
+    "patchset_label": "ricoh-gr-iv-v1.21-gr4.1",
+    "all_passed": true,
+    "flash_stage_enabled": false,
+    "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
+    "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
+    "repacked_sha256": "deae208c64cf25d3b436cc4dcb6ff893359c64422b83667f9eac47c4dc77b649",
+    "repacked_unpacked_sha256": "7f4d776ec42f866269eb052f69311b7190c71cc0499b2ced96a1702624d60407",
+    "version_word": 18156044,
+    "fw_type": 2,
+    "packed_len": 41270288,
+    "comp_len": 41269752,
+    "uncomp_len": 70791396,
+    "pad_len": 0,
+    "outer_file_checksum": 1555803850,
+    "inner_tail_checksum": 3365150032,
+    "cpu_checksum_be": 3143240080,
+    "sric_checksum_le": 1836149261,
+    "image1_peak_bytes": 127921396,
+    "image1_free_bytes": 450237196,
+    "rtos_len": 21365760,
+    "rtos_growth_bytes": 341504,
+    "rtos_sectors": 41730,
+    "rtos_changed_bytes": 152795,
+    "rtos_l1_mmu_sections_verified": 21,
+    "initfs_len": 22786048,
+    "initfs_sectors": 44504,
+    "initfs_bytes_used": 22783864,
+    "initfs_bytes_used_sha256": "2a63de26d0e239248d2571fc25e8d9f4df382995ef55db5c9d87a04fecf1d593",
+    "initfs_slram0_free_bytes": 9719808,
+    "initfs_inode_count": 916,
+    "fenced_firmware_files_verified": 25,
+    "relc_stats": {
+      "comp_len": 41269752,
+      "uncomp_len": 70791396,
+      "total_blocks": 2881,
+      "comp_blocks": 1965,
+      "raw_blocks": 916,
+      "raw_0x8000_count": 0,
+      "max_raw_len": 24576,
+      "max_comp_in_len": 24544,
+      "max_comp_out_len": 24576,
+      "max_dist": 8191,
+      "max_match_len": 24576,
+      "ext_zero_count": 0,
+      "ext_ff_count": 46288,
+      "missing_eob_count": 0,
+      "nonzero_trailing_flag_bits": 0,
+      "cross_block_matches": 214000,
+      "overlapping_matches": 83908
+    },
+    "dsp_walk": {
+      "real_headers_visited": 13,
+      "res_header_offset": 66150248,
+      "post_res_steps": [
+        {
+          "offset": 66150295,
+          "typ": 82,
+          "hdr_len": 3535872,
+          "remaining_after_header": 4641085,
+          "exited": false
+        },
+        {
+          "offset": 69686183,
+          "typ": 49395,
+          "hdr_len": 1837993278,
+          "remaining_after_header": 1105197,
+          "exited": true
+        }
+      ],
+      "clean_exit": true
+    },
+    "partitions": [
+      {
+        "kind": "BOOT_PARA",
+        "fenced": true,
+        "header_offset": 0,
+        "payload_len": 72,
+        "stock_payload_len": 72,
+        "diff_bytes": 0,
+        "sum32_le": 2147290627,
+        "sha256": "e6ab13ff2147fa912214de58f9e8f60001aeeaf08865921399cc842ed88e742c"
+      },
+      {
+        "kind": "DRAM_PARA",
+        "fenced": true,
+        "header_offset": 88,
+        "payload_len": 556,
+        "stock_payload_len": 556,
+        "diff_bytes": 0,
+        "sum32_le": 2566026093,
+        "sha256": "a8cb59de25e213235d1ad695d569aef3ccf459f650be00fcf019886b837d5a2c"
+      },
+      {
+        "kind": "PART_PARA",
+        "fenced": true,
+        "header_offset": 660,
+        "payload_len": 516,
+        "stock_payload_len": 516,
+        "diff_bytes": 0,
+        "sum32_le": 3390606336,
+        "sha256": "8b313e57c4a7599978e518b09b77e57f2331092bf4637b5134c194989d8ec4a8"
+      },
+      {
+        "kind": "M0",
+        "fenced": true,
+        "header_offset": 1192,
+        "payload_len": 74072,
+        "stock_payload_len": 74072,
+        "diff_bytes": 0,
+        "sum32_le": 1831570367,
+        "sha256": "291f66e6ee0fb68dd4093af9c332139d9f67ebba9520b770deae86313dde80ad"
+      },
+      {
+        "kind": "BOOT",
+        "fenced": true,
+        "header_offset": 75280,
+        "payload_len": 22264,
+        "stock_payload_len": 22264,
+        "diff_bytes": 0,
+        "sum32_le": 1884580169,
+        "sha256": "406f8efa8cfb1ab55486efb5df3bbee0d8ad1b0a0c57e4475fc4145c5b211d55"
+      },
+      {
+        "kind": "RTOS",
+        "fenced": false,
+        "header_offset": 97560,
+        "payload_len": 21365760,
+        "stock_payload_len": 21024256,
+        "diff_bytes": 352627,
+        "sum32_le": 2712681290,
+        "sha256": "177b20245e1369020e021187808feea914e8010dfefccfce7d75170d99c414e1"
+      },
+      {
+        "kind": "LINUX",
+        "fenced": true,
+        "header_offset": 21463336,
+        "payload_len": 5781504,
+        "stock_payload_len": 5781504,
+        "diff_bytes": 0,
+        "sum32_le": 2718016621,
+        "sha256": "748caf5c3202effdbc6f593956f8b11c6aa6975960fc0de4832455ab0e71a0f9"
+      },
+      {
+        "kind": "INIT_FS",
+        "fenced": false,
+        "header_offset": 27244856,
+        "payload_len": 22786048,
+        "stock_payload_len": 21975040,
+        "diff_bytes": 22443910,
+        "sum32_le": 565865351,
+        "sha256": "7b3471f5945ac84af2f9e3d8ee60c27cd667518c08a9cba6fa14a6e4b0edec99"
+      },
+      {
+        "kind": "SRIC",
+        "fenced": true,
+        "header_offset": 50030920,
+        "payload_len": 155648,
+        "stock_payload_len": 155648,
+        "diff_bytes": 0,
+        "sum32_le": 0,
+        "sha256": "788d985db7e728faf50a6b394df5b3a1ac5999a6f1a4881acbc7ffa4395bba4e"
+      },
+      {
+        "kind": "CPU",
+        "fenced": true,
+        "header_offset": 50186584,
+        "payload_len": 131072,
+        "stock_payload_len": 131072,
+        "diff_bytes": 0,
+        "sum32_le": 110678294,
+        "sha256": "b24cf604ad0f72fad8706470ca11393d6d8fe5113ab5f0270e18a206b875d1a3"
+      },
+      {
+        "kind": "SHELL_CMD",
+        "fenced": true,
+        "header_offset": 50317672,
+        "payload_len": 42240,
+        "stock_payload_len": 42240,
+        "diff_bytes": 0,
+        "sum32_le": 1466475989,
+        "sha256": "5d91513d7fefd9be86919113f137c94f9df53efab9794a71253ab446867c0e83"
+      },
+      {
+        "kind": "ICON_BIN",
+        "fenced": true,
+        "header_offset": 50359928,
+        "payload_len": 15790304,
+        "stock_payload_len": 15790304,
+        "diff_bytes": 0,
+        "sum32_le": 2237067483,
+        "sha256": "3c4d2fed24859a96dc2fde5b2a51c27926867d3119db6367722719a202f73d04"
+      },
+      {
+        "kind": "RES",
+        "fenced": true,
+        "header_offset": 66150248,
+        "payload_len": 4641128,
+        "stock_payload_len": 4641128,
+        "diff_bytes": 0,
+        "sum32_le": 4226574408,
+        "sha256": "59a77df14ec3aad9b88c76c92e69c482cf821659b5698008ba4817a94b5d2178"
+      }
+    ],
+    "invariants": [
+      {
+        "id": "I1",
+        "passed": true,
+        "summary": "11/11 fenced partitions byte-identical (0 diff bytes), RES last, no FDRVPARA, fw_type=2"
+      },
+      {
+        "id": "I2",
+        "passed": true,
+        "summary": "fw_type=2 drive-format table (0x53fe31e8) intact: B:/E:/F:/I:/M: preserved (0), PARTPARA unchanged"
+      },
+      {
+        "id": "I3",
+        "passed": true,
+        "summary": "0 bytes touched in 68 forbidden VA ranges (boot_mode 5/6/10 cone + 0x53183a70); version 0x01150a0c un-bumped"
+      },
+      {
+        "id": "I4",
+        "passed": true,
+        "summary": "exact diff closure, 4/4 sum32==0 (no skip sentinels), comp_len < uncomp_len, ext0=0, packed<=64MiB, INITFS<=31MiB, post-RES=2 steps"
+      },
+      {
+        "id": "I5",
+        "passed": true,
+        "summary": "kill-switch LMA (0x5440cdf4..0x5440ce00) all-zero; CPU/SRIC/PMIC/thermal/lens/IBIS/FS fences intact; 0/25 lib/firmware/* touched; overlays flash-tool-free"
+      },
+      {
+        "id": "I6",
+        "passed": true,
+        "summary": "bounded inputs, forbid(unsafe_code), ricoh_gr::FLASH_INSTALL_ENABLED=false, CFW_FLASH_STAGE_ENABLED=false"
+      }
+    ]
+  }
+}

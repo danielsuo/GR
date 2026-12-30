@@ -47,8 +47,8 @@ jobs:
           cargo clippy -p gr-af-vision --no-default-features -- -D warnings
           cargo clippy -p gr-af-vision --no-default-features --features neon --target armv7-unknown-linux-musleabihf -- -D warnings
           cargo clippy -p gr-af-vision --no-default-features --features alloc,neon --target armv7-unknown-linux-musleabihf -- -D warnings
-          cargo clippy -p gr-wasm -p x5-wasm -p gr-af-lab-wasm --target wasm32-unknown-unknown -- -D warnings
-          for pkg in gr-fw gr-wasm x5-wasm gr-af-lab-wasm gr-cli x5-cli gr-af-core gr-fw-hooks gr-af-vision; do
+          cargo clippy -p gr-wasm -p x5-wasm -p ricoh-gr-iv-wasm -p gr-af-lab-wasm --target wasm32-unknown-unknown -- -D warnings
+          for pkg in gr-fw gr-wasm x5-wasm ricoh-gr-iv-wasm gr-af-lab-wasm gr-cli x5-cli ricoh-gr-iv-cli gr-af-core gr-fw-hooks gr-af-vision; do
             if cargo tree -p "$pkg" | grep -qi unicorn; then
               echo "FAIL: $pkg transitively depends on unicorn" >&2
               exit 1
@@ -82,6 +82,10 @@ jobs:
         run: |
           cargo run -p gr-cli -- profiles
           cargo run -p x5-cli -- identify-fw --list-supported
+          cargo run -p ricoh-gr-iv-cli -- inspect --list-supported
+          cargo run -p ricoh-gr-iv-cli -- changelog --summary
+          cargo run -p ricoh-gr-iv-cli -- export-patch --out /tmp/gr4_ci.patch.json
+          cargo run -p ricoh-gr-iv-cli -- verify --patch-bundle /tmp/gr4_ci.patch.json
           cargo run --bin gr-sim -- profile --camera all --trials 90
           cargo run --bin gr-sim -- rgbd --fixture-only
           cargo run --bin gr-sim -- vision-af --fixture-only

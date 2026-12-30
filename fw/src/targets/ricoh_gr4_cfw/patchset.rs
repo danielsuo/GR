@@ -6,8 +6,10 @@ use super::constants::{
     INITFS_MAX_OVERLAY_FILE_LEN, RTOS_MAX_LEN, RTOS_STOCK_END_VA, RTOS_STOCK_LEN,
 };
 use super::error::{Gr4CfwError, Result};
+use super::release_v1::{AF_CAMD_INITFS_PATH, PINNED_AF_CAMD_SHA256};
 use crate::catalog::{COMMON_BLOCKED_FLASH_DEVICES, COMMON_BLOCKED_FLASH_TOOLS};
-use crate::targets::ricoh_gr::RTOS_LOAD_VA;
+use crate::targets::ricoh_gr::{sha256_hex, RTOS_LOAD_VA};
+use gr_fw_hooks::targets::ricoh_gr4_cfw_wifi::is_fenced_firmware_path;
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of `RTOS` hook hunks in a single [`PatchSet`].
@@ -37,6 +39,7 @@ pub enum PatchPillar {
     Autofocus,
     InstantUi,
     Battery,
+    Wifi,
 }
 
 /// In-place `RTOS` patch hunk with exact stock pre-image verification.
@@ -222,9 +225,9 @@ pub fn validate_initfs_overlay(overlay: &InitfsOverlay) -> Result<()> {
             "overlay path `{path}` targets protected virtual/device tree"
         )));
     }
-    if PROTECTED_INITFS_PATHS.contains(&path) {
+    if PROTECTED_INITFS_PATHS.contains(&path) || is_fenced_firmware_path(path) {
         return Err(Gr4CfwError::OverlayRejected(format!(
-            "overlay path `{path}` is a protected regulatory file"
+            "overlay path `{path}` is a protected lib/firmware regulatory or radio firmware file"
         )));
     }
 
@@ -260,11 +263,21 @@ pub fn validate_initfs_overlay(overlay: &InitfsOverlay) -> Result<()> {
             limit: INITFS_MAX_OVERLAY_FILE_LEN,
         });
     }
-    for dev in COMMON_BLOCKED_FLASH_DEVICES {
-        if contains_bytes(content, dev.as_bytes()) {
-            return Err(Gr4CfwError::OverlayRejected(format!(
-                "overlay `{path}` content references blocked flash device `{dev}`"
-            )));
+    // The exact SHA-256-pinned clean-room `af-camd` binary embeds its own
+    // `fw/hil/ricoh_gr4/src/manifest.rs` zero-flash path-refusal denylist
+    // (strings such as `/dev/mtd` and `/dev/mmcblk0` used strictly to reject
+    // flash paths). Exempt ONLY that exact `(path, sha256)` from the device
+    // substring check; flash-tool tokens, path, mode, and size stay enforced.
+    let is_pinned_af_camd = path == AF_CAMD_INITFS_PATH
+        && PINNED_AF_CAMD_SHA256.len() == 64
+        && sha256_hex(content) == PINNED_AF_CAMD_SHA256;
+    if !is_pinned_af_camd {
+        for dev in COMMON_BLOCKED_FLASH_DEVICES {
+            if contains_bytes(content, dev.as_bytes()) {
+                return Err(Gr4CfwError::OverlayRejected(format!(
+                    "overlay `{path}` content references blocked flash device `{dev}`"
+                )));
+            }
         }
     }
     for tool in COMMON_BLOCKED_FLASH_TOOLS {

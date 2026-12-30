@@ -73,10 +73,15 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (!url.href.startsWith(self.registration.scope)) return;
 
-  // Let the standalone x.5 PWA and its own scoped Service Worker (`./x.5/sw.js`)
-  // handle every request under `x.5/` without root-shell interception.
+  // Let standalone camera PWAs and their own scoped Service Workers handle
+  // every request under their subpaths without root-shell interception.
   const scopePath = new URL(self.registration.scope).pathname;
-  if (url.pathname === `${scopePath}x.5` || url.pathname.startsWith(`${scopePath}x.5/`)) {
+  if (
+    url.pathname === `${scopePath}x.5` ||
+    url.pathname.startsWith(`${scopePath}x.5/`) ||
+    url.pathname === `${scopePath}ricoh-gr-iv` ||
+    url.pathname.startsWith(`${scopePath}ricoh-gr-iv/`)
+  ) {
     return;
   }
 

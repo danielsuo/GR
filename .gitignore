@@ -3,6 +3,7 @@
 **/target/
 /web/dist/
 /web/pkg/
+/web/ricoh-gr-iv/pkg/
 /web/x.5/pkg/
 *.wasm
 *.rs.bk

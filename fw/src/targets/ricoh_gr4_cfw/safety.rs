@@ -28,7 +28,10 @@ use super::error::{Gr4CfwError, Result};
 use super::killswitch::check_initial_flash_sd_clean;
 use super::patchset::{apply_rtos_patches, PatchSet};
 use super::repack::{verify_relc_stream_envelope, RelcStreamStats};
-use super::squashfs::{apply_initfs_overlays, parse_squashfs_lz4, parse_squashfs_superblock};
+use super::squashfs::{
+    apply_initfs_overlays, parse_squashfs_lz4, parse_squashfs_superblock, SquashfsNode,
+    SquashfsNodeKind, SquashfsTree,
+};
 use crate::targets::ricoh_gr::{
     parse_container_footer, parse_container_header, parse_partitions, sha256_hex, sum_u32_le,
     unpack_container, verify_unpacked_checksum, PartitionKind, SdRootEntry, CONTAINER_FOOTER_LEN,
@@ -37,6 +40,7 @@ use crate::targets::ricoh_gr::{
     MODEL_ID_GR4_HDF, MODEL_ID_GR4_MONOCHROME, PARTITION_HEADER_LEN, RTOS_LOAD_VA,
     VARIANT_ENTRY_LEN,
 };
+use gr_fw_hooks::targets::ricoh_gr4_cfw_wifi::GR4_WIFI_FENCED_FIRMWARE_FILES;
 use serde::{Deserialize, Serialize};
 
 fn rd_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -872,10 +876,61 @@ pub struct SafetyAuditReport {
     pub initfs_bytes_used_sha256: String,
     pub initfs_slram0_free_bytes: usize,
     pub initfs_inode_count: u32,
+    pub fenced_firmware_files_verified: usize,
     pub relc_stats: RelcStreamStats,
     pub dsp_walk: DspFwUpdateWalkReport,
     pub partitions: Vec<PartitionAuditEntry>,
     pub invariants: Vec<InvariantCheck>,
+}
+
+fn count_non_dir_nodes(node: &SquashfsNode) -> usize {
+    match &node.kind {
+        SquashfsNodeKind::Directory(children) => children.values().map(count_non_dir_nodes).sum(),
+        _ => 1,
+    }
+}
+
+/// Verifies that every one of the 25 pinned `lib/firmware/*` regulatory and
+/// NXP IW612 radio-firmware files in `tree` is an unmodified regular file
+/// matching its exact stock `v1.21` SHA-256, with zero extra or missing
+/// non-directory entries under `lib/firmware`.
+pub fn verify_fenced_firmware_tree(tree: &SquashfsTree) -> Result<usize> {
+    let fw_dir = tree.get("lib/firmware").ok_or_else(|| {
+        Gr4CfwError::SquashfsInvalid("missing protected `lib/firmware` directory".to_owned())
+    })?;
+    if !matches!(fw_dir.kind, SquashfsNodeKind::Directory(_)) {
+        return Err(Gr4CfwError::SquashfsInvalid(
+            "`lib/firmware` is not a directory".to_owned(),
+        ));
+    }
+    let total_entries = count_non_dir_nodes(fw_dir);
+    if total_entries != GR4_WIFI_FENCED_FIRMWARE_FILES.len() {
+        return Err(Gr4CfwError::OverlayRejected(format!(
+            "`lib/firmware` contains {total_entries} non-directory entries, expected exact {}",
+            GR4_WIFI_FENCED_FIRMWARE_FILES.len()
+        )));
+    }
+    for &(rel_path, expected_sha) in &GR4_WIFI_FENCED_FIRMWARE_FILES {
+        let node = tree.get(rel_path).ok_or_else(|| {
+            Gr4CfwError::OverlayRejected(format!(
+                "missing fenced regulatory/radio firmware file `{rel_path}`"
+            ))
+        })?;
+        let SquashfsNodeKind::RegularFile(data) = &node.kind else {
+            return Err(Gr4CfwError::OverlayRejected(format!(
+                "fenced regulatory/radio firmware path `{rel_path}` is not a regular file"
+            )));
+        };
+        let actual_sha = sha256_hex(data);
+        if actual_sha != expected_sha {
+            return Err(Gr4CfwError::Sha256Mismatch {
+                component: format!("INITFS:{rel_path}"),
+                expected: expected_sha.to_owned(),
+                actual: actual_sha,
+            });
+        }
+    }
+    Ok(GR4_WIFI_FENCED_FIRMWARE_FILES.len())
 }
 
 pub(crate) fn audit_repacked_with_decoded(
@@ -1235,12 +1290,14 @@ pub(crate) fn audit_repacked_with_decoded(
         )));
     }
     let stock_initfs = stock.require_partition(PartitionKind::InitFs)?;
-    if patchset.initfs_overlays.is_empty() {
+    let fenced_firmware_files_verified = if patchset.initfs_overlays.is_empty() {
         if new_initfs_slice != stock_initfs {
             return Err(Gr4CfwError::SquashfsInvalid(
                 "INITFS differs from stock v1.21 with empty initfs_overlays".to_owned(),
             ));
         }
+        // `stock_initfs` is already pinned by `STOCK_V121_INITFS_SHA256`.
+        GR4_WIFI_FENCED_FIRMWARE_FILES.len()
     } else {
         let mut expected_tree = parse_squashfs_lz4(stock_initfs)?;
         apply_initfs_overlays(&mut expected_tree, &patchset.initfs_overlays)?;
@@ -1250,7 +1307,8 @@ pub(crate) fn audit_repacked_with_decoded(
                 "repacked INITFS tree does not match stock + declared overlays".to_owned(),
             ));
         }
-    }
+        verify_fenced_firmware_tree(&actual_tree)?
+    };
     let initfs_bytes_used = initfs_sb.bytes_used as usize;
     let initfs_bytes_used_sha256 = sha256_hex(&new_initfs_slice[..initfs_bytes_used]);
 
@@ -1291,7 +1349,9 @@ pub(crate) fn audit_repacked_with_decoded(
         InvariantCheck {
             id: InvariantId::I5,
             passed: true,
-            summary: "kill-switch LMA (0x5440cdf4..0x5440ce00) all-zero; CPU/SRIC/PMIC/thermal/lens/IBIS/FS fences intact; overlays flash-tool-free".to_owned(),
+            summary: format!(
+                "kill-switch LMA (0x5440cdf4..0x5440ce00) all-zero; CPU/SRIC/PMIC/thermal/lens/IBIS/FS fences intact; 0/{fenced_firmware_files_verified} lib/firmware/* touched; overlays flash-tool-free"
+            ),
         },
         InvariantCheck {
             id: InvariantId::I6,
@@ -1334,6 +1394,7 @@ pub(crate) fn audit_repacked_with_decoded(
         initfs_bytes_used_sha256,
         initfs_slram0_free_bytes: INITFS_SLRAM0_MAX_LEN - new_initfs_slice.len(),
         initfs_inode_count: initfs_sb.inode_count,
+        fenced_firmware_files_verified,
         relc_stats,
         dsp_walk,
         partitions: part_audits,
@@ -1467,6 +1528,7 @@ pub fn evaluate_preflight_gates(input: &PreflightInput) -> PreflightReport {
             && a.version_word == GR4_VERSION_WORD
             && a.initfs_len <= INITFS_SLRAM0_MAX_LEN
             && a.rtos_len <= RTOS_MAX_LEN
+            && a.fenced_firmware_files_verified == GR4_WIFI_FENCED_FIRMWARE_FILES.len()
             && a.dsp_walk.clean_exit
             && a.dsp_walk.post_res_steps.len() == POST_RES_EXPECTED_STEPS
             && a.partitions.iter().filter(|p| p.fenced).count() == 11

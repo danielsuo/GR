@@ -1,0 +1,60 @@
+{
+  "name": "Ricoh GR IV — v1.21-gr4.1 Local Firmware Patcher",
+  "short_name": "GR IV",
+  "description": "Clean-room, 100% local WebAssembly patcher for Ricoh GR IV v1.21: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Reversible anytime.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#faf9f7",
+  "theme_color": "#faf9f7",
+  "categories": ["photo", "utilities"],
+  "icons": [
+    {
+      "src": "./icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Update ENABLE.CFG Toggles",
+      "short_name": "Toggles",
+      "description": "Generate a new CRC-32-protected GR/ENABLE.CFG without re-flashing",
+      "url": "./#toggles",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "Restore Stock v1.21",
+      "short_name": "Restore",
+      "description": "Verify and extract official stock Ricoh GR IV v1.21 firmware",
+      "url": "./#restore",
+      "icons": [{ "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

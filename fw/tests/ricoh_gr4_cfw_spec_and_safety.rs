@@ -1379,6 +1379,7 @@ fn preflight_gates_g1_to_g8_fail_closed_and_respect_compile_gate() {
         initfs_bytes_used_sha256: STOCK_V121_INITFS_BYTES_USED_SHA256.to_owned(),
         initfs_slram0_free_bytes: INITFS_SLRAM0_MAX_LEN - 21_975_040,
         initfs_inode_count: STOCK_V121_INITFS_INODE_COUNT,
+        fenced_firmware_files_verified: 25,
         relc_stats: RelcStreamStats::default(),
         dsp_walk: DspFwUpdateWalkReport {
             real_headers_visited: 13,

@@ -38,7 +38,7 @@ TARGET_DIR="$(
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])'
 )"
 
-echo "==> Building gr-wasm & x5-wasm (wasm32-unknown-unknown, release)…"
+echo "==> Building gr-wasm, x5-wasm & ricoh-gr-iv-wasm (wasm32-unknown-unknown, release)…"
 CARGO_HOME_DIR="$(cd "${CARGO_HOME:-${HOME}/.cargo}" 2>/dev/null && pwd -P || printf '%s' "${CARGO_HOME:-${HOME}/.cargo}")"
 REPO_ROOT_REAL="$(cd "${REPO_ROOT}" && pwd -P)"
 HOME_REAL="$(cd "${HOME}" 2>/dev/null && pwd -P || printf '%s' "${HOME}")"
@@ -50,10 +50,12 @@ RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS}" \
   --release \
   -p gr-wasm \
   -p x5-wasm \
+  -p ricoh-gr-iv-wasm \
   --target wasm32-unknown-unknown
 
 WASM_INPUT="${TARGET_DIR}/wasm32-unknown-unknown/release/gr_wasm.wasm"
 X5_WASM_INPUT="${TARGET_DIR}/wasm32-unknown-unknown/release/x5_wasm.wasm"
+GR4_WASM_INPUT="${TARGET_DIR}/wasm32-unknown-unknown/release/ricoh_gr_iv_wasm.wasm"
 
 echo "==> Building gr-af-lab-wasm (wasm32-unknown-unknown, size-optimized release)…"
 AF_LAB_TARGET_DIR="${TARGET_DIR}/af-lab-wasm"
@@ -74,7 +76,7 @@ RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }${REMAP_FLAGS} -C target-feature=+bulk-mem
 AF_LAB_WASM_INPUT="${AF_LAB_TARGET_DIR}/wasm32-unknown-unknown/release/gr_af_lab_wasm.wasm"
 
 rm -rf "${OUT_DIR}"
-mkdir -p "${OUT_DIR}/pkg" "${OUT_DIR}/icons" "${OUT_DIR}/af-lab" "${OUT_DIR}/x.5/pkg" "${OUT_DIR}/x.5/icons"
+mkdir -p "${OUT_DIR}/pkg" "${OUT_DIR}/icons" "${OUT_DIR}/af-lab" "${OUT_DIR}/x.5/pkg" "${OUT_DIR}/x.5/icons" "${OUT_DIR}/ricoh-gr-iv/pkg" "${OUT_DIR}/ricoh-gr-iv/icons"
 
 echo "==> Running wasm-bindgen (${INSTALLED_WB_VER})…"
 wasm-bindgen \
@@ -87,17 +89,25 @@ wasm-bindgen \
   --no-typescript \
   --out-dir "${OUT_DIR}/x.5/pkg" \
   "${X5_WASM_INPUT}"
+wasm-bindgen \
+  --target web \
+  --no-typescript \
+  --out-dir "${OUT_DIR}/ricoh-gr-iv/pkg" \
+  "${GR4_WASM_INPUT}"
 
 cp "${AF_LAB_WASM_INPUT}" "${OUT_DIR}/af-lab/gr_af_lab_wasm.wasm"
 
 if command -v wasm-opt >/dev/null 2>&1; then
-  echo "==> Running wasm-opt -Oz…"
+  echo "==> Running wasm-opt…"
   wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
     "${OUT_DIR}/pkg/gr_wasm_bg.wasm" \
     -o "${OUT_DIR}/pkg/gr_wasm_bg.wasm"
   wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
     "${OUT_DIR}/x.5/pkg/x5_wasm_bg.wasm" \
     -o "${OUT_DIR}/x.5/pkg/x5_wasm_bg.wasm"
+  wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext \
+    "${OUT_DIR}/ricoh-gr-iv/pkg/ricoh_gr_iv_wasm_bg.wasm" \
+    -o "${OUT_DIR}/ricoh-gr-iv/pkg/ricoh_gr_iv_wasm_bg.wasm"
   wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
     "${OUT_DIR}/af-lab/gr_af_lab_wasm.wasm" \
     -o "${OUT_DIR}/af-lab/gr_af_lab_wasm.wasm"
@@ -142,6 +152,25 @@ for f in "${X5_STATIC_FILES[@]}"; do
 done
 cp "${SCRIPT_DIR}/x.5/icons/icon.svg" "${OUT_DIR}/x.5/icons/icon.svg"
 cp "${SCRIPT_DIR}/x.5/icons/icon-maskable.svg" "${OUT_DIR}/x.5/icons/icon-maskable.svg"
+
+GR4_STATIC_FILES=(
+  index.html
+  styles.css
+  config.js
+  app.js
+  worker.js
+  sw.js
+  manifest.webmanifest
+)
+for f in "${GR4_STATIC_FILES[@]}"; do
+  cp "${SCRIPT_DIR}/ricoh-gr-iv/${f}" "${OUT_DIR}/ricoh-gr-iv/${f}"
+done
+cp "${SCRIPT_DIR}/ricoh-gr-iv/icons/icon.svg" "${OUT_DIR}/ricoh-gr-iv/icons/icon.svg"
+cp "${SCRIPT_DIR}/ricoh-gr-iv/icons/icon-maskable.svg" "${OUT_DIR}/ricoh-gr-iv/icons/icon-maskable.svg"
+cp "${REPO_ROOT}/fw/src/targets/ricoh_gr4_cfw/artifacts/ricoh-gr-iv-v1.21-gr4.1.afpack" \
+  "${OUT_DIR}/ricoh-gr-iv/ricoh-gr-iv-v1.21-gr4.1.afpack"
+cp "${REPO_ROOT}/af/vision/weights/person_head_nano_v1.q7" \
+  "${OUT_DIR}/ricoh-gr-iv/person_head_nano_v1.q7"
 
 # Disable Jekyll processing on GitHub Pages so every asset is served verbatim.
 : > "${OUT_DIR}/.nojekyll"
@@ -342,6 +371,7 @@ for fname, sz, is_mask in (
     ("icon-maskable-512.png", 512, True),
 ):
     write_png(out / "icons" / fname, sz, is_mask, sample_icon)
+    (out / "ricoh-gr-iv" / "icons" / fname).write_bytes((out / "icons" / fname).read_bytes())
     write_png(out / "x.5" / "icons" / fname, sz, is_mask, sample_x5_icon)
 
 
@@ -389,9 +419,14 @@ x5_cache = stamp_pwa(
     r'const CACHE_NAME = "x\.5-pwa-[^"]+";',
     "x.5-pwa-v2.0.0-x.5.1-{git_sha}-{digest12}",
 )
+gr4_cache = stamp_pwa(
+    out / "ricoh-gr-iv",
+    r'const CACHE_NAME = "ricoh-gr-iv-pwa-[^"]+";',
+    "ricoh-gr-iv-pwa-v1.21-gr4.1-{git_sha}-{digest12}",
+)
 
 # --- Audit: strict CSP, zero external subresources, zero root-relative URLs ---
-for rel_html in ("index.html", "af-lab/index.html", "x.5/index.html"):
+for rel_html in ("index.html", "af-lab/index.html", "x.5/index.html", "ricoh-gr-iv/index.html"):
     html = (out / rel_html).read_text(encoding="utf-8")
     assert 'http-equiv="Content-Security-Policy"' in html, f"missing CSP meta tag in {rel_html}"
     assert "default-src 'self'" in html, f"CSP must lock default-src to 'self' in {rel_html}"
@@ -403,7 +438,7 @@ for rel_html in ("index.html", "af-lab/index.html", "x.5/index.html"):
         raise SystemExit(f"forbidden root-relative URL in {rel_html} (breaks /camera/ subpath): {bad}")
     assert 'style="' not in html, f"inline style attribute violates style-src 'self' in {rel_html}"
 
-for rel_css in ("styles.css", "af-lab/lab.css", "x.5/styles.css"):
+for rel_css in ("styles.css", "af-lab/lab.css", "x.5/styles.css", "ricoh-gr-iv/styles.css"):
     css = (out / rel_css).read_text(encoding="utf-8")
     assert "http://" not in css and "https://" not in css, f"forbidden external URL in {rel_css}"
 
@@ -411,11 +446,16 @@ wasm_size = (out / "pkg" / "gr_wasm_bg.wasm").stat().st_size
 x5_wasm_path = out / "x.5" / "pkg" / "x5_wasm_bg.wasm"
 assert x5_wasm_path.is_file() and x5_wasm_path.stat().st_size > 1024, "missing x5_wasm_bg.wasm"
 x5_wasm_size = x5_wasm_path.stat().st_size
+gr4_wasm_path = out / "ricoh-gr-iv" / "pkg" / "ricoh_gr_iv_wasm_bg.wasm"
+assert gr4_wasm_path.is_file() and gr4_wasm_path.stat().st_size > 1024, "missing ricoh_gr_iv_wasm_bg.wasm"
+gr4_wasm_size = gr4_wasm_path.stat().st_size
+gr4_afpack_size = (out / "ricoh-gr-iv" / "ricoh-gr-iv-v1.21-gr4.1.afpack").stat().st_size
 lab_wasm_path = out / "af-lab" / "gr_af_lab_wasm.wasm"
 assert lab_wasm_path.is_file() and lab_wasm_path.stat().st_size > 1024, "missing gr_af_lab_wasm.wasm"
 lab_wasm_size = lab_wasm_path.stat().st_size
 print(
     f"==> Bundle ready at {out} (commit={git_sha}, cache={gr_cache}, x5_cache={x5_cache}, "
-    f"wasm={wasm_size:,} B, x5_wasm={x5_wasm_size:,} B, af_lab_wasm={lab_wasm_size:,} B)"
+    f"gr4_cache={gr4_cache}, wasm={wasm_size:,} B, x5_wasm={x5_wasm_size:,} B, "
+    f"gr4_wasm={gr4_wasm_size:,} B, gr4_afpack={gr4_afpack_size:,} B, af_lab_wasm={lab_wasm_size:,} B)"
 )
 PY

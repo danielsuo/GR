@@ -655,27 +655,50 @@ pub struct EnableSdStagePlan {
 fn render_readme(cfg: &EnableConfig) -> String {
     let eff = cfg.effective();
     format!(
-        "Ricoh GR IV v1.21 Opt-In Configuration (C:\\GR\\ENABLE.CFG)\n\
-         ==========================================================\n\
+        "Ricoh GR IV {ver} Opt-In Configuration (C:\\GR\\ENABLE.CFG)\n\
+         ================================================================\n\
          \n\
+         Release: {ver} ({date})\n\
          Schema: {ENABLE_CFG_SCHEMA}\n\
          Target: {ENABLE_CFG_TARGET}\n\
+         Pinned stock v1.21 SHA-256:   {stock_sha}\n\
+         Pinned patched {ver} SHA-256: {patched_sha}\n\
          Effective state: enable={} af={} instant_ui={} battery={} wifi={}\n\
          \n\
-         Safety & instant stock recovery (R1):\n\
+         First-boot recommendation:\n\
+         - Flash patched fwdc248b.bin with NO GR/ENABLE.CFG on the card (or\n\
+           enable=0 Stage-0 dry-run) to confirm 100% stock v1.21 boot first.\n\
+         - Delete fwdc248b.bin from the card root, then copy GR/ENABLE.CFG\n\
+           and GR/README.txt into C:\\GR\\ to enable your chosen pillars.\n\
+         - Change toggles anytime by replacing GR/ENABLE.CFG — no re-flash.\n\
+         \n\
+         Safety & 3-layer stock recovery:\n\
          - This file belongs ONLY on the removable microSD card (C:\\GR\\).\n\
          - Never copy it to internal camera memory (I:\\) or OTA storage (H:\\).\n\
          - Your DCIM/ photos and all other card directories are never modified.\n\
-         - To return to 100% stock v1.21 immediately: power off, eject the\n\
-           microSD card (or delete GR/ENABLE.CFG), or hold MENU at power-on\n\
-           with no FWDC248B.BIN present.\n\
+         - Layer 1 (instant): power off, eject the microSD card, or delete\n\
+           GR/ENABLE.CFG (or set enable=0 via the patcher/CLI).\n\
+         - Layer 2 (button bypass): boot into playback mode (PLAY+Power) or\n\
+           hold MENU at power-on with no fwdc248b.bin present.\n\
+         - Layer 3 (1-step stock restore): copy your verified stock v1.21\n\
+           fwdc248b.bin (SHA-256 above) to the microSD root, remove\n\
+           GR/ENABLE.CFG, and power on holding MENU+Power (version stays\n\
+           un-bumped at 1.21.10.12 so stock v1.21 is accepted directly).\n\
          - ENABLE.CFG is CRC-32 protected. Any missing, truncated, or edited\n\
-           file with a mismatched crc32 fails closed to 100% stock v1.21.\n",
+           file with a mismatched crc32 fails closed to 100% stock v1.21.\n\
+         \n\
+         {summary}\n\
+         Full changelog: https://github.com/libimg/camera/blob/main/changelogs/ricoh-gr-iv.md\n",
         bit_char(eff.enable),
         bit_char(eff.af),
         bit_char(eff.instant_ui),
         bit_char(eff.battery),
         bit_char(eff.wifi),
+        ver = super::release_v1::RELEASE_VERSION,
+        date = super::release_v1::RELEASE_DATE,
+        stock_sha = super::constants::STOCK_V121_PACKED_SHA256,
+        patched_sha = super::release_v1::PINNED_RELEASE_V1_PATCHED_SHA256,
+        summary = super::release_v1::RELEASE_CHANGELOG_SUMMARY,
     )
 }
 
