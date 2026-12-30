@@ -151,8 +151,8 @@ pub const RTOS_CAVE_A_END_VA: u32 = 0x5300_4000;
 pub const RTOS_RO_EXT_GUARD_START_VA: u32 = RTOS_STOCK_END_VA;
 /// Start VA of appendable `RO_EXT` region inside `AP=6` RO+X L1 MMU space.
 pub const RTOS_RO_EXT_START_VA: u32 = 0x5440_f000;
-/// Planned multi-pillar `RO_EXT` budget end VA (`0x5446_0000`, `0x0146_0000` total `RTOS`).
-pub const RTOS_RO_EXT_BUDGET_END_VA: u32 = 0x5446_0000;
+/// Planned multi-pillar `RO_EXT` budget end VA (`0x5446_2000`, `0x0146_2000` total `RTOS`).
+pub const RTOS_RO_EXT_BUDGET_END_VA: u32 = 0x5446_2000;
 /// Hard `RO_EXT` ceiling (equals [`RTOS_L1_MMU_RO_END_VA`], `0x5500_0000`).
 pub const RTOS_RO_EXT_MAX_END_VA: u32 = RTOS_L1_MMU_RO_END_VA;
 

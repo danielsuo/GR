@@ -403,7 +403,7 @@ fn real_gr4_v121_lossless_repack_ro_ext_initfs_and_negative_audits() {
         sq_report.padded_sha256,
     );
 
-    // 5. Combined CAVE_A + CAVE_B + RO_EXT (up to 0x5446_0000) + RTOS hunk + INITFS overlay
+    // 5. Combined CAVE_A + CAVE_B + RO_EXT (up to 0x5446_2000) + RTOS hunk + INITFS overlay
     //    (replace etc/rc.local + add new regular file under created dir + ~2 MiB payload).
     let stock_rtos = stock
         .partition_payload(PartitionKind::Rtos)
@@ -525,12 +525,12 @@ fn real_gr4_v121_lossless_repack_ro_ext_initfs_and_negative_audits() {
     let combined =
         repack_and_verify_from_verified(&stock, &combined_ps).expect("combined RO_EXT + INITFS");
     assert!(combined.audit.all_passed);
-    assert_eq!(combined.audit.rtos_len, 0x0146_0000);
+    assert_eq!(combined.audit.rtos_len, 0x0146_2000);
     assert_eq!(
         combined.audit.rtos_growth_bytes,
-        0x0146_0000 - RTOS_STOCK_LEN
+        0x0146_2000 - RTOS_STOCK_LEN
     );
-    assert_eq!(combined.audit.rtos_sectors, 0x0146_0000 / 512);
+    assert_eq!(combined.audit.rtos_sectors, 0x0146_2000 / 512);
     assert_eq!(combined.audit.rtos_l1_mmu_sections_verified, 21);
     assert_eq!(combined.audit.initfs_inode_count, 902);
     assert_eq!(combined.audit.dsp_walk.post_res_steps.len(), 2);

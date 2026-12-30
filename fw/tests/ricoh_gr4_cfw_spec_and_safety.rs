@@ -593,6 +593,21 @@ fn patchset_validates_sorting_overlap_fences_caves_and_ro_ext() {
     .unwrap();
     assert_eq!(layout.target_rtos_len, 0x0146_0000);
     assert_eq!(layout.rtos_growth_bytes, 0x0146_0000 - RTOS_STOCK_LEN);
+
+    // Multi-pillar RO_EXT budget includes Pillar-4 Wi-Fi (0x5446_0000..0x5446_2000).
+    assert_eq!(RTOS_RO_EXT_BUDGET_END_VA, 0x5446_2000);
+    let wifi_layout = PatchSet {
+        rtos_caves: vec![RtosCaveBlob {
+            name: "wifi_ro_tail".to_owned(),
+            va: RTOS_RO_EXT_BUDGET_END_VA - 4,
+            bytes: vec![4; 4],
+        }],
+        ..PatchSet::default()
+    }
+    .validate()
+    .unwrap();
+    assert_eq!(wifi_layout.target_rtos_len, 0x0146_2000);
+    assert_eq!(wifi_layout.rtos_growth_bytes, 0x0146_2000 - RTOS_STOCK_LEN);
 }
 
 #[test]
@@ -1013,8 +1028,10 @@ fn killswitch_cfg_ipc_and_dcim_safe_sd_staging() {
         af: true,
         instant_ui: true,
         battery: false,
+        wifi: false,
     };
     let encoded = encode_enable_cfg(&cfg);
+    assert!(encoded.contains("wifi=0\n"));
     assert!(encoded.len() <= ENABLE_CFG_MAX_BYTES);
     assert_eq!(parse_enable_cfg_strict(encoded.as_bytes()).unwrap(), cfg);
     assert_eq!(parse_enable_cfg_fail_closed(encoded.as_bytes()), cfg);
@@ -1055,6 +1072,7 @@ fn killswitch_cfg_ipc_and_dcim_safe_sd_staging() {
         af: true,
         instant_ui: true,
         battery: true,
+        wifi: true,
     };
     assert_eq!(
         all_on.to_rtos_slot().enable_flags,
@@ -1062,8 +1080,93 @@ fn killswitch_cfg_ipc_and_dcim_safe_sd_staging() {
             | CFW_FLAG_AF_DEFAULT
             | CFW_FLAG_INSTANT_UI_DEFAULT
             | CFW_FLAG_BATTERY_DEFAULT
+            | CFW_FLAG_WIFI_DEFAULT
     );
+    assert_eq!(CFW_FLAG_BATT_MASK, 0x0300_0000);
     assert_eq!(CFW_FLAG_BATTERY_DEFAULT, (1 << 24) | (1 << 25));
+    assert_eq!(CFW_FLAG_WIFI_T1, 1 << 26);
+    assert_eq!(CFW_FLAG_WIFI_T2, 1 << 27);
+    assert_eq!(CFW_FLAG_WIFI_DEFAULT, 0x0c00_0000);
+    assert_eq!(CFW_FLAG_WIFI_MASK, 0x0c00_0000);
+    assert_eq!(CFW_FLAG_BATT_MASK & CFW_FLAG_WIFI_MASK, 0);
+    assert_eq!(
+        CFW_FLAG_AF_MASK
+            | CFW_FLAG_UI_MASK
+            | CFW_FLAG_BATT_MASK
+            | CFW_FLAG_WIFI_MASK
+            | CFW_FLAG_FW_MASK
+            | CFW_FLAG_MASTER_ARMED,
+        u32::MAX
+    );
+
+    // Wi-Fi-only must never alias battery=true (regression for 0x0f00_0000 overlap),
+    // and faulting b26 disables Wi-Fi while faulting b27 alone leaves Tier 1 active.
+    let wifi_only = EnableConfig {
+        enable: true,
+        af: false,
+        instant_ui: false,
+        battery: false,
+        wifi: true,
+    };
+    assert!(wifi_only.is_any_active());
+    let wifi_enc = encode_enable_cfg(&wifi_only);
+    assert!(wifi_enc.contains("battery=0\nwifi=1\ncrc32="));
+    assert_eq!(
+        parse_enable_cfg_strict(wifi_enc.as_bytes()).unwrap(),
+        wifi_only
+    );
+    let wifi_slot = wifi_only.to_rtos_slot();
+    assert_eq!(wifi_slot.enable_flags, 0x8c00_0000);
+    assert_eq!(wifi_slot.decode_effective(), wifi_only);
+    let wifi_ipc = wifi_only.to_linux_ipc_slot();
+    assert_eq!(
+        LinuxIpcSlot::from_le_bytes(wifi_ipc.to_le_bytes()).decode_effective(false),
+        wifi_only
+    );
+    assert_eq!(wifi_ipc.decode_effective(true), EnableConfig::ALL_STOCK);
+    let mut wifi_t2_fault = wifi_slot;
+    wifi_t2_fault.fault_latch = CFW_FLAG_WIFI_T2;
+    assert!(wifi_t2_fault.decode_effective().wifi);
+    assert!(!wifi_t2_fault.decode_effective().battery);
+    let mut wifi_t1_fault = wifi_slot;
+    wifi_t1_fault.fault_latch = CFW_FLAG_WIFI_T1;
+    assert!(!wifi_t1_fault.decode_effective().wifi);
+    assert!(!wifi_t1_fault.decode_effective().battery);
+    let b27_only = decode_linux_ipc(
+        LINUX_IPC_MAGIC,
+        CFW_FLAG_MASTER_ARMED | CFW_FLAG_WIFI_T2,
+        false,
+    );
+    assert!(b27_only.enable && !b27_only.wifi && !b27_only.battery);
+    let b26_only = decode_linux_ipc(
+        LINUX_IPC_MAGIC,
+        CFW_FLAG_MASTER_ARMED | CFW_FLAG_WIFI_T1,
+        false,
+    );
+    assert!(b26_only.enable && b26_only.wifi && !b26_only.battery);
+    let wifi_stage = build_enable_sd_stage(&wifi_only, CameraDrive::MicroSdC, &[]).unwrap();
+    assert!(wifi_stage.files[1]
+        .content
+        .contains("Effective state: enable=1 af=0 instant_ui=0 battery=0 wifi=1\n"));
+
+    // Legacy 6-key ENABLE.CFG (omitting optional wifi=) defaults to wifi=false.
+    let six_key =
+        "schema=gr4-cfw-enable/v1\ntarget=gr4-v1.21\nenable=1\naf=1\ninstant_ui=1\nbattery=0\n";
+    let six_key = format!(
+        "{six_key}crc32={:08x}\n",
+        crc32fast::hash(six_key.as_bytes())
+    );
+    assert_eq!(parse_enable_cfg_strict(six_key.as_bytes()).unwrap(), cfg);
+    // CRLF with wifi=1 and reordered optional key before crc32= also parses cleanly.
+    let crlf_wifi = "schema=gr4-cfw-enable/v1\r\ntarget=gr4-v1.21\r\nwifi=1\r\nenable=1\r\naf=0\r\ninstant_ui=0\r\nbattery=0\r\n";
+    let crlf_wifi = format!(
+        "{crlf_wifi}crc32={:08x}\r\n",
+        crc32fast::hash(crlf_wifi.as_bytes())
+    );
+    assert_eq!(
+        parse_enable_cfg_strict(crlf_wifi.as_bytes()).unwrap(),
+        wifi_only
+    );
     assert_eq!(LINUX_IPC_MAGIC_VA, 0x50ac_1000);
     assert_eq!(LINUX_IPC_FLAGS_VA, 0x50ac_1004);
     assert_eq!(
@@ -1097,6 +1200,7 @@ fn killswitch_cfg_ipc_and_dcim_safe_sd_staging() {
         af: true,
         instant_ui: true,
         battery: true,
+        wifi: true,
     };
     let dis_enc = encode_enable_cfg(&disabled);
     assert_eq!(
@@ -1141,6 +1245,24 @@ fn killswitch_cfg_ipc_and_dcim_safe_sd_staging() {
         parse_enable_cfg_fail_closed(with_dup.as_bytes()),
         EnableConfig::ALL_STOCK
     );
+    for bad_wifi_body in [
+        "schema=gr4-cfw-enable/v1\ntarget=gr4-v1.21\nenable=1\naf=0\ninstant_ui=0\nbattery=0\nwifi=0\nwifi=1\n",
+        "schema=gr4-cfw-enable/v1\ntarget=gr4-v1.21\nenable=1\naf=0\ninstant_ui=0\nbattery=0\nwifi=2\n",
+        "schema=gr4-cfw-enable/v1\ntarget=gr4-v1.21\nenable=1\naf=0\ninstant_ui=0\nbattery=0\nwifi=true\n",
+        "schema=gr4-cfw-enable/v1\ntarget=gr4-v1.21\nenable=1\naf=0\ninstant_ui=0\nbattery=0\nwifi=\n",
+    ] {
+        let signed = format!(
+            "{bad_wifi_body}crc32={:08x}\n",
+            crc32fast::hash(bad_wifi_body.as_bytes())
+        );
+        assert!(parse_enable_cfg_strict(signed.as_bytes()).is_err());
+        assert_eq!(
+            parse_enable_cfg_fail_closed(signed.as_bytes()),
+            EnableConfig::ALL_STOCK
+        );
+    }
+    let wifi_after_crc = format!("{six_key}wifi=1\n");
+    assert!(parse_enable_cfg_strict(wifi_after_crc.as_bytes()).is_err());
     let mut with_nul = encoded.as_bytes().to_vec();
     with_nul.push(0);
     assert_eq!(

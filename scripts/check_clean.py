@@ -80,6 +80,10 @@ PINNED_CLEAN_ROOM_HEX_ARRAYS = {
     "fw/hooks/src/targets/ricoh_gr4_cfw_ui.rs": (
         ("GR4_UI_CAVE_BYTES", 1120, "da76cf2761a8dbfff747dc65feadcd7d0da87405f632011862912d8a32119bdf"),
     ),
+    "fw/hooks/src/targets/ricoh_gr4_cfw_wifi.rs": (
+        ("GR4_WIFI_CAVE_BYTES", 676, "9c68dd1b8c47231aea5a00d14e2a486eddff2f0d48ef944fae2394e3209e8b11"),
+        ("LIBGR4_WIFI_SOCK_BYTES", 2280, "3166de1419b0d90778d96149314c8e11e8629c0db8d962de2c88c8be0922e517"),
+    ),
 }
 INT_DUMP_RE = re.compile(r"(?:-?\d+\s*,\s*){64,}")
 LONG_HEX_RE = re.compile(r"[0-9a-fA-F]{128,}")

@@ -17,6 +17,7 @@ pub mod ricoh_gr4;
 pub mod ricoh_gr4_cfw_batt;
 pub mod ricoh_gr4_cfw_gate;
 pub mod ricoh_gr4_cfw_ui;
+pub mod ricoh_gr4_cfw_wifi;
 
 /// All binary-verified camera hook contracts registered in `gr-fw-hooks`.
 pub const HOOK_TARGET_CONTRACTS: [TargetHookContract; 3] = [

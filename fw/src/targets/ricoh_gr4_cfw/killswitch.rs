@@ -46,7 +46,8 @@ pub const CFW_BOOT_MAGIC: u32 = 0x4752_3431;
 /// `cfw_enable_flags` (`0x5505_84f8`) bit assignments:
 /// - `b00..=b19`: autofocus (`b11` = mandatory actuator fence)
 /// - `b20..=b23`: instant UI
-/// - `b24..=b27`: battery life
+/// - `b24..=b25`: battery life
+/// - `b26..=b27`: Wi-Fi & GR World connectivity
 /// - `b28..=b30`: core/firmware reserved
 /// - `b31`: master armed (single atomic store of `0` disables all pillars)
 pub const CFW_FLAG_AF_MASK: u32 = 0x000f_ffff;
@@ -59,11 +60,16 @@ pub const CFW_FLAG_INSTANT_UI_T1: u32 = 1 << 20;
 pub const CFW_FLAG_INSTANT_UI_T2: u32 = 1 << 21;
 /// Default instant-UI mask (`b20 | b21`, Tier 1 + Tier 2).
 pub const CFW_FLAG_INSTANT_UI_DEFAULT: u32 = CFW_FLAG_INSTANT_UI_T1 | CFW_FLAG_INSTANT_UI_T2;
-pub const CFW_FLAG_BATT_MASK: u32 = 0x0f00_0000;
+pub const CFW_FLAG_BATT_MASK: u32 = 0x0300_0000;
 pub const CFW_FLAG_BATTERY_T1: u32 = 1 << 24;
 pub const CFW_FLAG_BATTERY_T2: u32 = 1 << 25;
 /// Default battery-life mask (`b24 | b25`, Tier 1 + Tier 2).
 pub const CFW_FLAG_BATTERY_DEFAULT: u32 = CFW_FLAG_BATTERY_T1 | CFW_FLAG_BATTERY_T2;
+pub const CFW_FLAG_WIFI_MASK: u32 = 0x0c00_0000;
+pub const CFW_FLAG_WIFI_T1: u32 = 1 << 26;
+pub const CFW_FLAG_WIFI_T2: u32 = 1 << 27;
+/// Default Wi-Fi & GR World connectivity mask (`b26 | b27`, Tier 1 + Tier 2).
+pub const CFW_FLAG_WIFI_DEFAULT: u32 = CFW_FLAG_WIFI_T1 | CFW_FLAG_WIFI_T2;
 pub const CFW_FLAG_FW_MASK: u32 = 0x7000_0000;
 pub const CFW_FLAG_MASTER_ARMED: u32 = 1 << 31;
 
@@ -84,6 +90,8 @@ pub struct EnableConfig {
     pub af: bool,
     pub instant_ui: bool,
     pub battery: bool,
+    #[serde(default)]
+    pub wifi: bool,
 }
 
 impl EnableConfig {
@@ -93,6 +101,7 @@ impl EnableConfig {
         af: false,
         instant_ui: false,
         battery: false,
+        wifi: false,
     };
 
     /// Returns the effective configuration: if `!self.enable`, every pillar is
@@ -107,7 +116,7 @@ impl EnableConfig {
 
     /// Returns `true` iff `enable` is set and at least one pillar is active.
     pub const fn is_any_active(self) -> bool {
-        self.enable && (self.af || self.instant_ui || self.battery)
+        self.enable && (self.af || self.instant_ui || self.battery || self.wifi)
     }
 
     /// Encodes the effective configuration into the 12-byte `A7RTOS`
@@ -126,6 +135,9 @@ impl EnableConfig {
         }
         if eff.battery {
             flags |= CFW_FLAG_BATTERY_DEFAULT;
+        }
+        if eff.wifi {
+            flags |= CFW_FLAG_WIFI_DEFAULT;
         }
         RtosKillSwitchSlot {
             boot_magic: CFW_BOOT_MAGIC,
@@ -189,7 +201,9 @@ impl RtosKillSwitchSlot {
     /// Returns [`EnableConfig::ALL_STOCK`] unless `boot_magic == CFW_BOOT_MAGIC`
     /// and `CFW_FLAG_MASTER_ARMED` is set and un-faulted. Autofocus is reported
     /// active only when the mandatory actuator fence (`b11`) is armed and
-    /// un-faulted.
+    /// un-faulted. Wi-Fi is reported active only when Tier 1 (`b26`) is armed
+    /// and un-faulted (`b27` alone remains disabled, matching `gr4_wifi_cave.S`
+    /// and Core 3 `G4LX` tier decoding).
     pub const fn decode_effective(self) -> EnableConfig {
         if self.boot_magic != CFW_BOOT_MAGIC {
             return EnableConfig::ALL_STOCK;
@@ -202,11 +216,13 @@ impl RtosKillSwitchSlot {
         let af = af_fence_ok && (active & CFW_FLAG_AF_MASK) != 0;
         let instant_ui = (active & CFW_FLAG_UI_MASK) != 0;
         let battery = (active & CFW_FLAG_BATT_MASK) != 0;
+        let wifi = (active & CFW_FLAG_WIFI_T1) != 0;
         EnableConfig {
             enable: true,
             af,
             instant_ui,
             battery,
+            wifi,
         }
     }
 }
@@ -248,7 +264,8 @@ impl LinuxIpcSlot {
     /// Returns [`EnableConfig::ALL_STOCK`] when `restricted_startup == true`
     /// (Core 3 `startup_mode == "restrict"`), `magic != LINUX_IPC_MAGIC`, or
     /// `CFW_FLAG_MASTER_ARMED` is unset. Autofocus also requires `b11`
-    /// (`CFW_FLAG_AF_ACTUATOR_FENCE`).
+    /// (`CFW_FLAG_AF_ACTUATOR_FENCE`), and Wi-Fi requires `b26`
+    /// (`CFW_FLAG_WIFI_T1`).
     pub const fn decode_effective(self, restricted_startup: bool) -> EnableConfig {
         if restricted_startup || self.magic != LINUX_IPC_MAGIC {
             return EnableConfig::ALL_STOCK;
@@ -294,11 +311,13 @@ pub fn encode_enable_cfg(cfg: &EnableConfig) -> String {
          enable={}\n\
          af={}\n\
          instant_ui={}\n\
-         battery={}\n",
+         battery={}\n\
+         wifi={}\n",
         bit_char(cfg.enable),
         bit_char(cfg.af),
         bit_char(cfg.instant_ui),
         bit_char(cfg.battery),
+        bit_char(cfg.wifi),
     );
     let crc = crc32fast::hash(body.as_bytes());
     format!("{body}crc32={crc:08x}\n")
@@ -342,8 +361,9 @@ fn set_once<T>(slot: &mut Option<T>, key: &str, value: T) -> Result<()> {
 ///
 /// Accepts `<= 1024` bytes of printable ASCII with LF or CRLF line endings,
 /// optional blank lines and `#` comment lines before `crc32=`, and requires
-/// `schema`, `target`, `enable`, `af`, `instant_ui`, `battery`, and a final
-/// matching `crc32=` line with zero unknown or duplicate keys.
+/// `schema`, `target`, `enable`, `af`, `instant_ui`, `battery`, an optional
+/// unique 7th key `wifi` (`0` or `1`, defaulting to `false` when omitted), and
+/// a final matching `crc32=` line with zero unknown or duplicate keys.
 pub fn parse_enable_cfg_strict(bytes: &[u8]) -> Result<EnableConfig> {
     if bytes.is_empty() {
         return Err(Gr4CfwError::EnableCfgInvalid("empty config".to_owned()));
@@ -374,6 +394,7 @@ pub fn parse_enable_cfg_strict(bytes: &[u8]) -> Result<EnableConfig> {
     let mut af: Option<bool> = None;
     let mut instant_ui: Option<bool> = None;
     let mut battery: Option<bool> = None;
+    let mut wifi: Option<bool> = None;
     let mut crc_seen: Option<(usize, u32)> = None;
 
     let mut pos = 0usize;
@@ -416,6 +437,7 @@ pub fn parse_enable_cfg_strict(bytes: &[u8]) -> Result<EnableConfig> {
             "af" => set_once(&mut af, key, parse_bool_bit(key, val)?)?,
             "instant_ui" => set_once(&mut instant_ui, key, parse_bool_bit(key, val)?)?,
             "battery" => set_once(&mut battery, key, parse_bool_bit(key, val)?)?,
+            "wifi" => set_once(&mut wifi, key, parse_bool_bit(key, val)?)?,
             "crc32" => {
                 let parsed = parse_lower_hex_u32(val)?;
                 crc_seen = Some((line_start, parsed));
@@ -478,6 +500,7 @@ pub fn parse_enable_cfg_strict(bytes: &[u8]) -> Result<EnableConfig> {
         af,
         instant_ui,
         battery,
+        wifi: wifi.unwrap_or(false),
     })
 }
 
@@ -637,7 +660,7 @@ fn render_readme(cfg: &EnableConfig) -> String {
          \n\
          Schema: {ENABLE_CFG_SCHEMA}\n\
          Target: {ENABLE_CFG_TARGET}\n\
-         Effective state: enable={} af={} instant_ui={} battery={}\n\
+         Effective state: enable={} af={} instant_ui={} battery={} wifi={}\n\
          \n\
          Safety & instant stock recovery (R1):\n\
          - This file belongs ONLY on the removable microSD card (C:\\GR\\).\n\
@@ -652,6 +675,7 @@ fn render_readme(cfg: &EnableConfig) -> String {
         bit_char(eff.af),
         bit_char(eff.instant_ui),
         bit_char(eff.battery),
+        bit_char(eff.wifi),
     )
 }
 
