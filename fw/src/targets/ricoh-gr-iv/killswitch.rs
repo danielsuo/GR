@@ -104,10 +104,10 @@ impl EnableConfig {
         wifi: false,
     };
 
-    /// Returns the effective configuration: if `!self.enable`, every pillar is
-    /// forced off (100% stock).
+    /// Returns the effective configuration: if `!self.enable` or no pillar is
+    /// selected, every pillar is forced off (100% stock, matching `gr4_boot_gate.S`).
     pub const fn effective(self) -> Self {
-        if self.enable {
+        if self.is_any_active() {
             self
         } else {
             Self::ALL_STOCK

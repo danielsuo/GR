@@ -73,7 +73,7 @@ pub const GR4_BATT_FALLBACK_CAVE_B_VA: u32 = 0x5300_1c00;
 pub const GR4_BATT_FALLBACK_CAVE_B_MAX: u32 = 0x0400;
 /// Pinned SHA-256 of [`GR4_BATT_CAVE_BYTES`].
 pub const GR4_BATT_CAVE_SHA256: &str =
-    "0118e716b55e18e1d38bffbe8fefe6c891b3b32a736a8c9b7dda01ba9da3dbdc";
+    "4244fd38ac73e6f22b048b70e54b1ba702c117d0856437e1655c8bb2c6bc3bf0";
 
 /// Non-cached shareable `GR4_BATT_STATE` base VA (`32 B`, L1 `0x50a1_4c22`).
 pub const GR4_BATT_STATE_VA: u32 = 0x50ac_1020;
@@ -99,17 +99,18 @@ pub const BT_F_LX_QUIET_LOG: u32 = 0x0200;
 /// Tier 1 default mask (`0x03ff`).
 pub const BT_F_T1_MASK: u32 = 0x03ff;
 
-pub const BT_F_IDLE_WFI: u32 = 0x0400;
-pub const BT_F_QUIET_RTOS_LOG: u32 = 0x0800;
+/// Retired bits `0x0400` (`BT-T2-01` SMP idle WFE->WFI) and `0x0800` (`BT-T2-02`
+/// printf gate) were removed in `v1.21-gr4.2` (`F9` / `R1`) so stock 3-core SMP
+/// `IDLE` and `printf` remain 100% unmodified.
 pub const BT_F_WL_LAZY_BOOT: u32 = 0x1000;
 pub const BT_F_LX_POLL_COALESCE: u32 = 0x2000;
 pub const BT_F_LX_BLE_ADV_SLOW: u32 = 0x4000;
 /// Deferred pending Tier-0 `SYS_exspdclkt` silicon probe (never armed by default).
 pub const BT_F_EXS_GATE: u32 = 0x8000;
-/// Active Tier 2 mask excluding deferred `BT_F_EXS_GATE` (`0x7c00`).
-pub const BT_F_T2_MASK: u32 = 0x7c00;
+/// Active Tier 2 mask excluding retired `0x0400`/`0x0800` and deferred `BT_F_EXS_GATE` (`0x7000`).
+pub const BT_F_T2_MASK: u32 = 0x7000;
 /// Default `GR4_BATT_STATE.flags` populated by `boot_gate` when `battery=1`
-/// (`T1 | T2`, excluding `BT_F_EXS_GATE`).
+/// (`T1 | T2`, `0x73ff`, excluding retired `0x0c00` and deferred `BT_F_EXS_GATE`).
 pub const BT_F_DEFAULT_MASK: u32 = BT_F_T1_MASK | BT_F_T2_MASK;
 
 // --- Default & clamp constants for `GR4_BATT_STATE` tunables ---
@@ -134,13 +135,11 @@ pub const SYM_BT_AUTOBRIGHT_SCALE: u32 = 0x5445_023c;
 pub const SYM_BT_AUTOBRIGHT_TIMER: u32 = 0x5445_0270;
 pub const SYM_BT_LPM_TICK_AND_DEMOTE: u32 = 0x5445_029c;
 pub const SYM_BT_T1_END: u32 = 0x5445_0358;
-pub const SYM_BT_IDLE_WFI: u32 = 0x5445_0358;
-pub const SYM_BT_PRINTF_GATE: u32 = 0x5445_0378;
-pub const SYM_BT_WL_INIT_LAZY: u32 = 0x5445_0398;
-pub const SYM_BT_T2_END: u32 = 0x5445_03d4;
+pub const SYM_BT_WL_INIT_LAZY: u32 = 0x5445_0358;
+pub const SYM_BT_T2_END: u32 = 0x5445_0394;
 
 /// All exported `(name, va)` symbols expected in a rebuilt `gr4_batt_cave.elf`.
-pub const GR4_BATT_SYMBOLS: [(&str, u32); 16] = [
+pub const GR4_BATT_SYMBOLS: [(&str, u32); 14] = [
     ("bt_read_flags", SYM_BT_READ_FLAGS),
     ("bt_read_t2_flags", SYM_BT_READ_T2_FLAGS),
     ("bt_exit_monps_guard", SYM_BT_EXIT_MONPS_GUARD),
@@ -153,8 +152,6 @@ pub const GR4_BATT_SYMBOLS: [(&str, u32); 16] = [
     ("bt_autobright_timer", SYM_BT_AUTOBRIGHT_TIMER),
     ("bt_lpm_tick_and_demote", SYM_BT_LPM_TICK_AND_DEMOTE),
     ("bt_t1_end", SYM_BT_T1_END),
-    ("bt_idle_wfi", SYM_BT_IDLE_WFI),
-    ("bt_printf_gate", SYM_BT_PRINTF_GATE),
     ("bt_wl_init_lazy", SYM_BT_WL_INIT_LAZY),
     ("bt_t2_end", SYM_BT_T2_END),
 ];
@@ -256,12 +253,25 @@ pub struct BattRtosHunk {
     pub replacement: [u8; 4],
     pub shim_symbol: &'static str,
     pub shim_va: u32,
+    /// Optional in-stock-span Mode-6 recovery veneer VA (`0x5300_3db0..0x5300_3ff0`,
+    /// `R1`). When `Some`, `replacement` branches to this veneer instead of directly
+    /// into the appended tail (`>= 0x5440_ce00`).
+    pub veneer_va: Option<u32>,
     pub is_branch_link: bool,
     pub boot_mode6_reachable: bool,
     pub summary: &'static str,
 }
 
 impl BattRtosHunk {
+    /// Direct branch/BL target encoded in `replacement` (recovery veneer when
+    /// present, otherwise `shim_va`).
+    pub const fn branch_target_va(&self) -> u32 {
+        match self.veneer_va {
+            Some(v) => v,
+            None => self.shim_va,
+        }
+    }
+
     /// Byte offset inside the `A7RTOS` partition payload.
     pub const fn rtos_offset(&self) -> usize {
         (self.va - GR4_V121_RTOS_BASE_VA) as usize
@@ -273,9 +283,9 @@ impl BattRtosHunk {
     }
 }
 
-/// All 13 `A7RTOS` battery patch hunks (`10` Tier 1 + `3` Tier 2), strictly
-/// sorted by ascending VA.
-pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
+/// All 11 `A7RTOS` battery patch hunks (`10` Tier 1 + `1` Tier 2), strictly
+/// sorted by ascending VA (`BT-T2-01` and `BT-T2-02` removed in `v1.21-gr4.2`).
+pub const GR4_BATT_HUNKS: [BattRtosHunk; 11] = [
     BattRtosHunk {
         id: "BT-T1-02a",
         tier: BattTier::Tier1,
@@ -283,9 +293,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_1218,
         expected_stock: [0xab, 0xfe, 0xff, 0xeb],
         expected_stock_sha256: "b18a421c09ce2e10b9a04845b6c3c80657675261bf99a5a14e6c87265e2dbbe6",
-        replacement: [0x9f, 0xbb, 0x47, 0xeb],
+        replacement: [0x20, 0x8b, 0xf6, 0xeb],
         shim_symbol: "bt_imu_moved",
         shim_va: SYM_BT_IMU_MOVED,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_IMU_MOVED),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "Defect B1: integer IMU deadband (default 15.0 deg, 0xffff button-only)",
@@ -297,9 +308,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_1248,
         expected_stock: [0x5d, 0xfe, 0xff, 0xeb],
         expected_stock_sha256: "3d7bb64ae7d2919188aa5cecff4b0873fa53f38f50fe745abfb73ce0a97ab043",
-        replacement: [0x8a, 0xbb, 0x47, 0xeb],
+        replacement: [0x1b, 0x8b, 0xf6, 0xeb],
         shim_symbol: "bt_exit_monps_guard",
         shim_va: SYM_BT_EXIT_MONPS_GUARD,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_EXIT_MONPS_GUARD),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "Defect B2: skip IMU-triggered ExitMonPS while in_sleep != 0",
@@ -311,9 +323,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_1254,
         expected_stock: [0xc8, 0xfe, 0xff, 0xeb],
         expected_stock_sha256: "ff68111567adeb82f21e05549af124c0af4d8834f4e85c3b15263725b92cfb2a",
-        replacement: [0x10, 0xbc, 0x47, 0xeb],
+        replacement: [0x1f, 0x8b, 0xf6, 0xeb],
         shim_symbol: "bt_lpm_tick_and_demote",
         shim_va: SYM_BT_LPM_TICK_AND_DEMOTE,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_LPM_TICK_AND_DEMOTE),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "One-shot DISPOFF -> SLPIN demotion clearing 0x58fe2008 with dmb ish",
@@ -325,9 +338,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_1308,
         expected_stock: [0xf6, 0xfd, 0xff, 0xeb],
         expected_stock_sha256: "fd9cb8da488f6ac9a4126be3c9a8557710491d75d5987fa0d2980ea2a64af4ce",
-        replacement: [0x96, 0xbb, 0x47, 0xeb],
+        replacement: [0xf9, 0x8a, 0xf6, 0xeb],
         shim_symbol: "bt_get_monps_ms",
         shim_va: SYM_BT_GET_MONPS_MS,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_GET_MONPS_MS),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "MonPS timeout 5000 -> 3000 ms (clamped [1000, 30000], preserves 0 & u64)",
@@ -339,11 +353,12 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_1354,
         expected_stock: [0x0b, 0xf9, 0x00, 0xeb],
         expected_stock_sha256: "249b919d43dc21acc0ed47762cd246c10273aea56f6d3d277e47e3de4945e20c",
-        replacement: [0x94, 0xbb, 0x47, 0xeb],
+        replacement: [0xed, 0x8a, 0xf6, 0xeb],
         shim_symbol: "bt_get_sleep_sec",
         shim_va: SYM_BT_GET_SLEEP_SEC,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_GET_SLEEP_SEC),
         is_branch_link: true,
-        boot_mode6_reachable: false,
+        boot_mode6_reachable: true,
         summary: "Cap Sleep timeout to 10 s (clamped [3, 1800], preserves -1/0 Off & <= cap)",
     },
     BattRtosHunk {
@@ -353,9 +368,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_1648,
         expected_stock: [0x9f, 0xfd, 0xff, 0xeb],
         expected_stock_sha256: "1172492509a0b1ef4009b6cf5c969e6e079160a8e3213226b1d90e610d28c4c0",
-        replacement: [0x95, 0xba, 0x47, 0xeb],
+        replacement: [0x37, 0x8a, 0xf6, 0xeb],
         shim_symbol: "bt_imu_anchor",
         shim_va: SYM_BT_IMU_ANCHOR,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_IMU_ANCHOR),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "Re-anchor IMU roll/pitch baseline on user-input event",
@@ -367,9 +383,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_b464,
         expected_stock: [0xd6, 0xfc, 0xff, 0xeb],
         expected_stock_sha256: "bd61d267cbb45e1eac212a1ec3e2a65e1402eeb182e1df84d11adf6aa3f9ea19",
-        replacement: [0x74, 0x93, 0x47, 0xeb],
+        replacement: [0xb7, 0x62, 0xf6, 0xeb],
         shim_symbol: "bt_autobright_scale",
         shim_va: SYM_BT_AUTOBRIGHT_SCALE,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_AUTOBRIGHT_SCALE),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "Scale Auto-Brightness luminance by 0.80x (floor 53 nt)",
@@ -381,9 +398,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_b614,
         expected_stock: [0x40, 0xe0, 0x1a, 0xeb],
         expected_stock_sha256: "c681ecb2f42bc2301dda208655d71082bbf58e425b9f28231450a8d2e292877a",
-        replacement: [0xf6, 0x92, 0x47, 0xeb],
+        replacement: [0x52, 0x62, 0xf6, 0xeb],
         shim_symbol: "bt_set_lcd_brightness",
         shim_va: SYM_BT_SET_LCD_BRIGHTNESS,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_SET_LCD_BRIGHTNESS),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "MonPS dim 41 -> 13 nt (manual path; 0 B in fenced ScreenLcd)",
@@ -395,9 +413,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_b674,
         expected_stock: [0x28, 0xe0, 0x1a, 0xeb],
         expected_stock_sha256: "d5289203074a42cebea580b9434090bd5bfa81a8db10ae93076b8b3ba6c33d63",
-        replacement: [0xde, 0x92, 0x47, 0xeb],
+        replacement: [0x3a, 0x62, 0xf6, 0xeb],
         shim_symbol: "bt_set_lcd_brightness",
         shim_va: SYM_BT_SET_LCD_BRIGHTNESS,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_SET_LCD_BRIGHTNESS),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "MonPS dim 41 -> 13 nt (auto path; 0 B in fenced ScreenLcd)",
@@ -409,9 +428,10 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x5326_b6a0,
         expected_stock: [0xe9, 0xd8, 0xff, 0xeb],
         expected_stock_sha256: "7dbc303c711fe0dc0075f372b5906e41fe5c404649bbe5ebff1487f19383cd10",
-        replacement: [0xf2, 0x92, 0x47, 0xeb],
+        replacement: [0x36, 0x62, 0xf6, 0xeb],
         shim_symbol: "bt_autobright_timer",
         shim_va: SYM_BT_AUTOBRIGHT_TIMER,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_BT_AUTOBRIGHT_TIMER),
         is_branch_link: true,
         boot_mode6_reachable: true,
         summary: "Pause 25 Hz (40 ms) Auto-Brightness timer during MonPS",
@@ -423,40 +443,13 @@ pub const GR4_BATT_HUNKS: [BattRtosHunk; 13] = [
         va: 0x535b_0d18,
         expected_stock: [0x64, 0x22, 0x01, 0xeb],
         expected_stock_sha256: "c78acb3c71d2df600b0a6ca5937e3d103d71ce51ca56ceabff718f2a7012fba1",
-        replacement: [0x9e, 0x7d, 0x3a, 0xeb],
+        replacement: [0x8e, 0x7d, 0x3a, 0xeb],
         shim_symbol: "bt_wl_init_lazy",
         shim_va: SYM_BT_WL_INIT_LAZY,
+        veneer_va: None,
         is_branch_link: true,
         boot_mode6_reachable: false,
         summary: "Lazy IW612 boot: SetBlePower(0) + WirelessController::Init(0)",
-    },
-    BattRtosHunk {
-        id: "BT-T2-02",
-        tier: BattTier::Tier2,
-        flag_bit: BT_F_QUIET_RTOS_LOG,
-        va: 0x5391_5024,
-        expected_stock: [0x3f, 0x80, 0xd5, 0xe5],
-        expected_stock_sha256: "91503c38f0433c468867e15c4eb738a0b038d8ef06de24c287147888eaa5d62a",
-        replacement: [0xd3, 0xec, 0x2c, 0xea],
-        shim_symbol: "bt_printf_gate",
-        shim_va: SYM_BT_PRINTF_GATE,
-        is_branch_link: false,
-        boot_mode6_reachable: true,
-        summary: "Skip printf mutex+format when uart_en == 0 (preserves crash flush & canary)",
-    },
-    BattRtosHunk {
-        id: "BT-T2-01",
-        tier: BattTier::Tier2,
-        flag_bit: BT_F_IDLE_WFI,
-        va: 0x53ad_3c74,
-        expected_stock: [0x02, 0xf0, 0x20, 0xe3],
-        expected_stock_sha256: "6a70f8618be0a5c14005ebda848207e54c970c72ac8ee1dc77a02aebda74b0e9",
-        replacement: [0xb7, 0xf1, 0x25, 0xea],
-        shim_symbol: "bt_idle_wfi",
-        shim_va: SYM_BT_IDLE_WFI,
-        is_branch_link: false,
-        boot_mode6_reachable: true,
-        summary: "IDLE0/1/2 WFE -> dsb sy; wfi when armed (fail-closed to WFE)",
     },
 ];
 
@@ -677,7 +670,7 @@ pub const SYSMGRD_BLE_ADV_SITES: [ElfPatchSite; 6] = [
 /// (`ui_state_va = 0x58fe_2000`). Pinned by exact byte length and SHA-256 in
 /// `scripts/check_clean.py`.
 #[rustfmt::skip]
-pub const GR4_BATT_CAVE_BYTES: [u8; 980] = [
+pub const GR4_BATT_CAVE_BYTES: [u8; 916] = [
     0x81, 0x24, 0xa0, 0xe3, 0x00, 0x00, 0x00, 0xea, 0x83, 0x24, 0xa0, 0xe3, 0xf4, 0x34, 0x08, 0xe3,
     0x05, 0x35, 0x45, 0xe3, 0x04, 0xc0, 0x93, 0xe5, 0x02, 0xc0, 0x0c, 0xe0, 0x02, 0x00, 0x5c, 0xe1,
     0x12, 0x00, 0x00, 0x1a, 0x08, 0xc0, 0x93, 0xe5, 0x02, 0x00, 0x1c, 0xe1, 0x0f, 0x00, 0x00, 0x1a,
@@ -731,15 +724,11 @@ pub const GR4_BATT_CAVE_BYTES: [u8; 980] = [
     0x08, 0x00, 0x00, 0x3a, 0x00, 0x10, 0xa0, 0xe3, 0x08, 0x10, 0xc0, 0xe5, 0x5b, 0xf0, 0x7f, 0xf5,
     0x5d, 0xc2, 0xb7, 0xeb, 0x49, 0xc3, 0xb7, 0xeb, 0x25, 0x6d, 0xb8, 0xeb, 0x01, 0x00, 0x00, 0xea,
     0x00, 0x20, 0xa0, 0xe3, 0xb4, 0x21, 0xc6, 0xe1, 0x04, 0x00, 0xa0, 0xe1, 0x05, 0x10, 0xa0, 0xe1,
-    0x70, 0x40, 0xbd, 0xe8, 0x88, 0x42, 0xb8, 0xea, 0x2a, 0xff, 0xff, 0xeb, 0x01, 0x0b, 0x1c, 0xe3,
-    0x02, 0x00, 0x00, 0x0a, 0x4f, 0xf0, 0x7f, 0xf5, 0x03, 0xf0, 0x20, 0xe3, 0x40, 0x0e, 0xda, 0xea,
-    0x02, 0xf0, 0x20, 0xe3, 0x3e, 0x0e, 0xda, 0xea, 0x22, 0xff, 0xff, 0xeb, 0x02, 0x0b, 0x1c, 0xe3,
-    0x02, 0x00, 0x00, 0x0a, 0x3b, 0x20, 0xd5, 0xe5, 0x00, 0x00, 0x52, 0xe3, 0x1a, 0x13, 0xd3, 0x0a,
-    0x3f, 0x80, 0xd5, 0xe5, 0x23, 0x13, 0xd3, 0xea, 0x10, 0x40, 0x2d, 0xe9, 0x00, 0x40, 0xa0, 0xe1,
-    0x18, 0xff, 0xff, 0xeb, 0x01, 0x0a, 0x1c, 0xe3, 0x06, 0x00, 0x00, 0x0a, 0x04, 0x00, 0xa0, 0xe1,
-    0x00, 0x10, 0xa0, 0xe3, 0x11, 0xa5, 0xc6, 0xeb, 0x04, 0x00, 0xa0, 0xe1, 0x00, 0x10, 0xa0, 0xe3,
-    0x10, 0x40, 0xbd, 0xe8, 0xb9, 0xa4, 0xc6, 0xea, 0x04, 0x00, 0xa0, 0xe1, 0x10, 0x40, 0xbd, 0xe8,
-    0xb6, 0xa4, 0xc6, 0xea,
+    0x70, 0x40, 0xbd, 0xe8, 0x88, 0x42, 0xb8, 0xea, 0x10, 0x40, 0x2d, 0xe9, 0x00, 0x40, 0xa0, 0xe1,
+    0x28, 0xff, 0xff, 0xeb, 0x01, 0x0a, 0x1c, 0xe3, 0x06, 0x00, 0x00, 0x0a, 0x04, 0x00, 0xa0, 0xe1,
+    0x00, 0x10, 0xa0, 0xe3, 0x21, 0xa5, 0xc6, 0xeb, 0x04, 0x00, 0xa0, 0xe1, 0x00, 0x10, 0xa0, 0xe3,
+    0x10, 0x40, 0xbd, 0xe8, 0xc9, 0xa4, 0xc6, 0xea, 0x04, 0x00, 0xa0, 0xe1, 0x10, 0x40, 0xbd, 0xe8,
+    0xc6, 0xa4, 0xc6, 0xea,
 ];
 
 #[cfg(feature = "std")]
@@ -894,23 +883,34 @@ gr4_bt_flags() {
         echo 0x0
         return 0
     fi
-    _lm=$(devmem2 0x50ac1000 w 2>/dev/null | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{8\\}\\)$/\\1/p' || true)
+    _lm=$(/usr/bin/devmem2 0x50ac1000 w 2>/dev/null | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{8\\}\\)$/\\1/p' || true)
     case \"$_lm\" in
         0x584[Cc]3447) ;;
         *) echo 0x0; return 0 ;;
     esac
-    _lf=$(devmem2 0x50ac1004 w 2>/dev/null | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{8\\}\\)$/\\1/p' || true)
+    _lf=$(/usr/bin/devmem2 0x50ac1004 w 2>/dev/null | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{8\\}\\)$/\\1/p' || true)
     case \"$_lf\" in
-        0x[89AaBbCcDdEeFf][37BbFf]??????) _mask=0x7fff ;;
+        0x[89AaBbCcDdEeFf][37BbFf]??????) _mask=0x73ff ;;
         0x[89AaBbCcDdEeFf][159Dd]??????) _mask=0x03ff ;;
         *) echo 0x0; return 0 ;;
     esac
-    _bm=$(devmem2 0x50ac1020 w 2>/dev/null | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{8\\}\\)$/\\1/p' || true)
+    _lg=$(/usr/bin/devmem2 0x50ac1008 w 2>/dev/null | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{8\\}\\)$/\\1/p' || true)
+    case \"$_lg\" in
+        0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])
+            _fh=\"0x${_lf#0x}\"; _fh=\"${_fh%????}\"; _fl=\"0x${_lf#0x????}\"
+            _gh=\"0x${_lg#0x}\"; _gh=\"${_gh%????}\"; _gl=\"0x${_lg#0x????}\"
+            if [ $((_fh ^ _gh)) -ne 65535 ] || [ $((_fl ^ _gl)) -ne 65535 ]; then
+                echo 0x0; return 0
+            fi
+            ;;
+        *) echo 0x0; return 0 ;;
+    esac
+    _bm=$(/usr/bin/devmem2 0x50ac1020 w 2>/dev/null | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{8\\}\\)$/\\1/p' || true)
     case \"$_bm\" in
         0x54423447) ;;
         *) echo 0x0; return 0 ;;
     esac
-    _bf=$(devmem2 0x50ac1024 w 2>/dev/null | sed -n 's/.*: 0x[0-9A-Fa-f]\\{4\\}\\([0-9A-Fa-f]\\{4\\}\\)$/0x\\1/p' || true)
+    _bf=$(/usr/bin/devmem2 0x50ac1024 w 2>/dev/null | sed -n 's/.*: 0x[0-9A-Fa-f]\\{4\\}\\([0-9A-Fa-f]\\{4\\}\\)$/0x\\1/p' || true)
     case \"$_bf\" in
         0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])
             printf '0x%x\\n' $((_bf & _mask))
@@ -1086,8 +1086,20 @@ fi";
                 out_lines.push("    /usr/bin/gr4_load_iw612.sh --markers-only".to_owned());
                 out_lines.push("    : > /tmp/gr4_iw612_lazy".to_owned());
                 out_lines.push("else".to_owned());
-                out_lines.push("    /usr/bin/gr4_load_iw612.sh &".to_owned());
-                out_lines.push("    MOAL_PID=$!".to_owned());
+                // F3: On the disabled/stock path (`BT_FLAGS == 0` or lazy IW612 off),
+                // keep the exact stock synchronous region detection, marker touches,
+                // `iw reg set`, and `insmod mlan.ko` inline before `camctld`,
+                // backgrounding ONLY `moal.ko` with `MOAL_PID=$!`.
+                for (j, &sline) in lines[start..=end].iter().enumerate() {
+                    let st = sline.trim();
+                    let next_is_cap = lines
+                        .get(start + j + 1)
+                        .is_some_and(|n| n.trim() == "MOAL_PID=$!");
+                    out_lines.push(format!("    {sline}"));
+                    if st.starts_with(MOAL_INSMOD_PREFIX) && st.ends_with(" &") && !next_is_cap {
+                        out_lines.push(format!("    {}MOAL_PID=$!", leading_ws(sline)));
+                    }
+                }
                 out_lines.push("fi".to_owned());
                 i = end + 1;
                 continue;
@@ -1694,7 +1706,7 @@ mod tests {
         );
         assert!(GR4_BATT_CAVE_BYTES.len() <= GR4_BATT_FALLBACK_CAVE_B_MAX as usize);
         assert_eq!(batt_hunks_for_tier(false).count(), 10);
-        assert_eq!(batt_hunks_for_tier(true).count(), 13);
+        assert_eq!(batt_hunks_for_tier(true).count(), 11);
         assert_eq!(GR4_BATT_FENCED_VA_RANGES.len(), 56);
         assert_eq!(GR4_BATT_FENCED_PARTITIONS.len(), 11);
 
@@ -1709,11 +1721,19 @@ mod tests {
                 h.id
             );
             assert_eq!(
-                encode_arm_branch(h.va, h.shim_va, h.is_branch_link),
+                encode_arm_branch(h.va, h.branch_target_va(), h.is_branch_link),
                 Some(h.replacement),
                 "{}",
                 h.id
             );
+            if h.boot_mode6_reachable {
+                assert!(
+                    h.veneer_va
+                        .is_some_and(|v| (0x5300_3db0..0x5300_4000).contains(&v)),
+                    "mode-6-reachable {} must use in-stock-span recovery veneer",
+                    h.id
+                );
+            }
             assert_eq!(find_batt_fence_overlap(h.va, h.va + 4), None, "{}", h.id);
         }
 
@@ -1848,6 +1868,10 @@ mod tests {
         assert!(!t2.rc_local.contains("wait %1"));
         assert!(t2.rc_local.contains("wait \"$MOAL_PID\""));
         assert!(t2.rc_local.contains("/usr/lib/gr4-eco/sysmgrd"));
+        // F3: disabled else-branch preserves synchronous stock mlan.ko + iw reg set
+        // before camctld (never backgrounds gr4_load_iw612.sh).
+        assert!(!t2.rc_local.contains("/usr/bin/gr4_load_iw612.sh &"));
+        assert!(t2.rc_local.contains("insmod /lib/modules/$KERNEL_VERSION/extra/mlan.ko"));
 
         let mut fake_sysmgrd = vec![0u8; 0x20000];
         for s in SYSMGRD_POLL_SITES.iter().chain(&SYSMGRD_BLE_ADV_SITES) {

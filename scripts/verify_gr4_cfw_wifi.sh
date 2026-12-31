@@ -192,7 +192,8 @@ for h in hunks:
     assert int(h["shim_va"], 16) == shim_va
     stock = bytes.fromhex(h["expected_stock_hex"])
     assert len(stock) == 4 and hashlib.sha256(stock).hexdigest() == h["expected_stock_sha256"]
-    diff = shim_va - (va + 8)
+    target_va = int(h["veneer_va"], 16) if "veneer_va" in h else shim_va
+    diff = target_va - (va + 8)
     assert diff % 4 == 0
     imm = diff >> 2
     assert -(1 << 23) <= imm < (1 << 23), f"{h['id']} branch out of range: {imm}"
@@ -211,7 +212,7 @@ pinned_so_path.chmod(0o755)
 
 rebuilt_so = (tmp / "a/libgr4_wifi_sock.so").read_bytes()
 rebuilt_sha = hashlib.sha256(rebuilt_so).hexdigest()
-assert len(rebuilt_so) == exp_so_len == 2280, f"rebuilt so len={len(rebuilt_so)}"
+assert len(rebuilt_so) == exp_so_len == 3372, f"rebuilt so len={len(rebuilt_so)}"
 assert struct.unpack_from("<I", rebuilt_so, 36)[0] == 0x05000200
 lp_len = shim["load_prefix_len"]
 assert hashlib.sha256(pinned_so[:lp_len]).hexdigest() == shim["load_prefix_sha256"]
@@ -585,6 +586,10 @@ C
 case "$1" in
   0x50ac1000) echo "Read at address  0x50AC1000 (0xb6f00000): ${DM_LM}" ;;
   0x50ac1004) echo "Read at address  0x50AC1004 (0xb6f00004): ${DM_LF}" ;;
+  0x50ac1008)
+    _fh="0x${DM_LF#0x}"; _fh="${_fh%????}"; _fl="0x${DM_LF#0x????}"
+    printf 'Read at address  0x50AC1008 (0xb6f00008): 0x%04X%04X\n' $((_fh ^ 65535)) $((_fl ^ 65535))
+    ;;
 esac
 SH
   chmod +x "${TMP_DIR}/qmock/devmem2"
@@ -686,4 +691,4 @@ GR4_REQUIRE_FW="${REQUIRE_FW}" \
 echo "=== [6/6] Clean-room hygiene check ==="
 python3 -B scripts/check_clean.py
 
-echo "VERIFY_GR4_CFW_WIFI OK (cave=676B 9c68dd1b8c47, sock_so=2280B 3166de1419b0, require_fw=${REQUIRE_FW})"
+echo "VERIFY_GR4_CFW_WIFI OK (cave=676B 9c68dd1b8c47, sock_so=3372B 4ee8fba31ecf, require_fw=${REQUIRE_FW})"

@@ -23,13 +23,13 @@ fn inspect_list_supported_and_rejects_non_stock() {
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(v["camera_slug"], "ricoh-gr-iv");
-    assert_eq!(v["release_version"], "v1.21-gr4.1");
+    assert_eq!(v["release_version"], "v1.21-gr4.2");
     assert_eq!(
         v["stock_packed_sha256"],
         "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"
     );
-    assert_eq!(v["expected_hunk_count"], 63);
-    assert_eq!(v["expected_cave_count"], 7);
+    assert_eq!(v["expected_hunk_count"], 61);
+    assert_eq!(v["expected_cave_count"], 8);
     assert_eq!(v["cfw_flash_stage_enabled"], false);
     let patched_sha = v["patched_packed_sha256"].as_str().expect("patched sha");
     assert_eq!(patched_sha.len(), 64, "must be stamped 64-hex SHA-256");
@@ -61,7 +61,7 @@ fn changelog_and_export_verify_patch_bundle_offline() {
     assert!(cl.status.success());
     let v: serde_json::Value = serde_json::from_slice(&cl.stdout).expect("json");
     let md = v["markdown"].as_str().expect("markdown");
-    assert!(md.contains("v1.21-gr4.1"));
+    assert!(md.contains("v1.21-gr4.2"));
     assert!(md.contains("bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"));
     assert!(!md.contains("PENDING_AF_STAMP"));
     assert!(md.contains("11/13"));
@@ -73,10 +73,10 @@ fn changelog_and_export_verify_patch_bundle_offline() {
         .expect("changelog --summary");
     assert!(sum.status.success());
     let sum_s = String::from_utf8(sum.stdout).expect("utf8");
-    assert!(sum_s.contains("v1.21-gr4.1"));
+    assert!(sum_s.contains("v1.21-gr4.2"));
 
     let td = tempfile::tempdir().expect("tempdir");
-    let patch_path = td.path().join("ricoh-gr-iv-v1.21-gr4.1.patch.json");
+    let patch_path = td.path().join("ricoh-gr-iv-v1.21-gr4.2.patch.json");
     let exp = bin()
         .args(["export-patch", "--out"])
         .arg(&patch_path)
@@ -92,8 +92,8 @@ fn changelog_and_export_verify_patch_bundle_offline() {
     assert!(!raw.contains("expected_stock_hex"));
     let pv: serde_json::Value = serde_json::from_str(&raw).expect("patch json");
     assert_eq!(pv["zero_proprietary_bytes"], true);
-    assert_eq!(pv["rtos_hunks"].as_array().expect("hunks").len(), 63);
-    assert_eq!(pv["rtos_caves"].as_array().expect("caves").len(), 7);
+    assert_eq!(pv["rtos_hunks"].as_array().expect("hunks").len(), 61);
+    assert_eq!(pv["rtos_caves"].as_array().expect("caves").len(), 8);
     assert_eq!(
         pv["fenced_firmware_files"].as_array().expect("fw").len(),
         25
@@ -135,6 +135,8 @@ fn enable_cfg_all_16_subsets_stage_sd_and_restore_rejects_bad_stock() {
         let out = bin()
             .args([
                 "enable-cfg",
+                "--enable",
+                "true",
                 "--af",
                 if af { "true" } else { "false" },
                 "--instant-ui",
@@ -155,7 +157,7 @@ fn enable_cfg_all_16_subsets_stage_sd_and_restore_rejects_bad_stock() {
         );
         let cfg_path = dir.join("ENABLE.CFG");
         let readme = fs::read_to_string(dir.join("README.txt")).expect("readme");
-        assert!(readme.contains("v1.21-gr4.1"));
+        assert!(readme.contains("v1.21-gr4.2"));
         assert!(readme.contains("bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"));
 
         let ver = bin()
@@ -229,4 +231,70 @@ fn enable_cfg_all_16_subsets_stage_sd_and_restore_rejects_bad_stock() {
     assert!(!sd.join("fwdc248b.bin").exists());
     assert!(sd.join("GR/ENABLE.CFG").is_file());
     assert_eq!(fs::read(&photo).expect("photo"), b"precious-photo-bytes");
+}
+
+#[test]
+fn f6_stage0_default_and_r6_same_dir_overlap_rejection() {
+    let td = tempfile::tempdir().expect("tempdir");
+
+    // F6: `enable-cfg` with NO `--enable` flag MUST default to Stage-0 (`enable=0`).
+    let def_dir = td.path().join("default_cfg");
+    let def_out = bin()
+        .args(["enable-cfg", "--out-dir"])
+        .arg(&def_dir)
+        .output()
+        .expect("default enable-cfg");
+    assert!(
+        def_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&def_out.stderr)
+    );
+    let def_text = fs::read_to_string(def_dir.join("ENABLE.CFG")).expect("read default ENABLE.CFG");
+    assert!(
+        def_text.contains("enable=0\n"),
+        "F6: default ENABLE.CFG must emit enable=0, got:\n{def_text}"
+    );
+    let def_ver = bin()
+        .args(["verify", "--enable-cfg"])
+        .arg(def_dir.join("ENABLE.CFG"))
+        .output()
+        .expect("verify default cfg");
+    assert!(def_ver.status.success());
+
+    // R6: `build --input /d/fwdc248b.bin --out-dir /d` MUST fail closed before
+    // touching the input file (even on non-stock input, path-safety check fires).
+    let shared_dir = td.path().join("shared");
+    fs::create_dir_all(&shared_dir).expect("mkdir shared");
+    let inp = shared_dir.join("fwdc248b.bin");
+    fs::write(&inp, b"sentinel-stock-bytes").expect("write inp");
+    let ov = bin()
+        .args(["build", "--input"])
+        .arg(&inp)
+        .arg("--out-dir")
+        .arg(&shared_dir)
+        .output()
+        .expect("build overlap");
+    assert!(
+        !ov.status.success(),
+        "R6: build must reject same-file input/output overlap"
+    );
+    assert_eq!(
+        fs::read(&inp).expect("read inp"),
+        b"sentinel-stock-bytes",
+        "R6: input file must remain untouched"
+    );
+
+    // R6: `restore-stock --stock /sd/fwdc248b.bin --sd /sd` MUST reject same-file overlap.
+    let rs = bin()
+        .args(["restore-stock", "--stock"])
+        .arg(&inp)
+        .arg("--sd")
+        .arg(&shared_dir)
+        .output()
+        .expect("restore overlap");
+    assert!(
+        !rs.status.success(),
+        "R6: restore-stock must reject same-file overlap"
+    );
+    assert_eq!(fs::read(&inp).expect("read inp"), b"sentinel-stock-bytes");
 }

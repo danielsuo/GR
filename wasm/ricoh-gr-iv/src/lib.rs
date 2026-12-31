@@ -262,7 +262,7 @@ mod tests {
         let meta_json = release_metadata_json().expect("metadata json");
         let meta: serde_json::Value = serde_json::from_str(&meta_json).expect("parse meta");
         assert_eq!(meta["camera_slug"], "ricoh-gr-iv");
-        assert_eq!(meta["release_version"], "v1.21-gr4.1");
+        assert_eq!(meta["release_version"], "v1.21-gr4.2");
         assert_eq!(meta["shared_flash_install_enabled"], false);
         assert_eq!(meta["fenced_partitions_count"], 11);
         assert_eq!(meta["fenced_firmware_count"], 25);
@@ -286,6 +286,6 @@ mod tests {
         let dry_json = generate_enable_cfg_json(false, true, true, true, true).expect("dry");
         let dry: serde_json::Value = serde_json::from_str(&dry_json).expect("parse dry");
         assert_eq!(dry["rtos_enable_flags"], 0);
-        assert!(changelog_markdown().contains("v1.21-gr4.1"));
+        assert!(changelog_markdown().contains("v1.21-gr4.2"));
     }
 }

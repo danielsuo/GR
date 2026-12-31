@@ -13,46 +13,38 @@
  * after stock storage mount waits, and before APP (0x53183a70), FE (0x536084f4),
  * and BE (0x536b73a8) spawn.
  *
- * Execution sequence (fail-closed at every step):
- *   1. Unconditionally zero stale warm-reboot RAM:
- *        - CFW_KILLSW 0x550584f4..0x55058500 (flags first, then magic, fault)
- *        - 0x58fe0000..0x58fe3000 (AF_STATE_4K, AF_STAGE_4K, GR4_UI_STATE, scratch)
- *        - 0x50ac0000..0x50ac1060 (AF H11/HIL IPC, G4LX, GR4_BATT_STATE,
- *          GR4_WIFI_STATE)
- *      followed by `dsb sy`.
+ * Execution sequence (fail-closed at every step; zero Stage-0 RAM wipes):
+ *   1. If CFW_KILLSW (0x550584f4..0x55058500) or stale warm-reboot G4LX
+ *      (0x50ac1000..0x50ac1010) holds any non-zero word, clear it immediately
+ *      (magic/flags first + dsb sy). NEVER touches 0x58fe0000..0x58fe3000,
+ *      0x50ac0000..0x50ac1000, or 0x50ac1010..0x50ac1060 on the disarmed path.
  *   2. Require boot_util != NULL, boot_mode ([boot_util+0x78]) == 0 (refuses
  *      recovery modes 5/6/7/8/10 and playback/special modes 1/2/3/4/9),
  *      MENU+Power flag 0x53911478() == 0 (*(u32*)0x5080000c != 0x5aa5a55a),
  *      boot reason 0x53911450() not in {8, 9} (Remote FW Update / BLE Recovery),
+ *      hardware body model ID *(u32*)(*(u32*)0x553a2558 + 4) in {0x027c (GR IV),
+ *      0x028a (GR IV HDF)} (blocks 0x0289 GR IV Monochrome, NULL, and unknown),
  *      and microSD physically inserted via 0x53ab6088([boot_util+0x18]) == 1.
- *      If cached-SD async-mount flag [boot_util+0x7a] != 0, call
- *      0x53aa3a14(boot_util) (WaitToMountExternalDrive, non-clearing TWF_ORW)
+ *      If cached-SD async-mount flag [boot_util+0x7a] != 0, poll non-blocking
+ *      0x53ab39e4([boot_util+0x1c], drive=1, timeout_ms=0) (zero 5,000 ms stall)
  *      and require return != 0.
- *   3. Read ONLY "C:\\GR\\ENABLE.CFG" (never I:\, H:\, or DCIM/) via stock
- *      FileSystem ([[boot_util+0x3c]+0x38], vtable 0x53fd39f0, per-drive
- *      mutex-protected, zero heap allocation, zero assert, zero VFP/NEON):
- *        - GetFileInfo (vtable+0x54 = 0x537ce84c) into 8-B-aligned 0x58fe2c00
- *          (single-stat absent-file fast path; reject attr & 0x18 dir/vol,
+ *   3. Allocate a bounded 1,120-B stack frame on MainTask's 8 KiB stack (zeroed
+ *      before use and wiped back to zero before returning; zero writes to
+ *      0x58fe2800!) and read ONLY "C:\\GR\\ENABLE.CFG" (never I:\, H:\, or DCIM/)
+ *      via stock FileSystem ([[boot_util+0x3c]+0x38], vtable 0x53fd39f0):
+ *        - GetFileInfo (vtable+0x54 = 0x537ce84c) (reject attr & 0x18 dir/vol,
  *          size_hi != 0, size_lo == 0, or size_lo > 1024).
- *        - Open (vtable+0x20 = 0x537cf70c) with mode = 1 (read-only:
- *          FAT 0x53fd3578[1] = 0x0000, exFAT 0x53fd0774[1] = 0x00000001).
- *        - Read (vtable+0x28 = 0x537cdf98) into pre-zeroed 64-B-aligned
- *          0x58fe2800..0x58fe2c00 (any short read leaves 0x00 NUL bytes, which
- *          strict ASCII validation rejects).
- *        - Close (vtable+0x24 = 0x537cf568) UNCONDITIONALLY before inspecting
- *          read_ok or parsing.
- *   4. Strictly parse <= 1024 B printable ASCII (LF or CRLF, no bare CR,
- *      optional blank lines and '#' comments before crc32=, required unique
- *      keys schema=gr4-cfw-enable/v1, target=gr4-v1.21, enable=0|1, af=0|1,
- *      instant_ui=0|1, battery=0|1, optional unique wifi=0|1 (default 0), and
- *      final non-empty crc32=<8 lower hex>
- *      matching IEEE CRC-32 over all bytes strictly preceding the crc32= line).
- *      Wipe scratch 0x58fe2800..0x58fe2c80 back to zero immediately.
- *   5. When enable == 1, populate pillar states (AF left zero-initialized for
- *      first-entry self-init, G4IU @ 0x58fe2000, G4BT @ 0x50ac1020, G4LX @
- *      0x50ac1000 mirroring cfw_enable_flags), issue `dsb sy`, then publish
- *      cfw_boot_magic = 0x47523431 -> `dsb sy` -> cfw_enable_flags -> `dsb sy`
- *      (so no peer core can observe flags != 0 before magic).
+ *        - Open (vtable+0x20 = 0x537cf70c) with mode = 1 (read-only).
+ *        - Read (vtable+0x28 = 0x537cdf98) into the pre-zeroed stack buffer.
+ *        - Close (vtable+0x24 = 0x537cf568) UNCONDITIONALLY before parsing.
+ *   4. Strictly parse <= 1024 B printable ASCII + IEEE CRC-32, immediately wipe
+ *      and pop the stack frame, and exit with zero DRAM writes unless
+ *      enable == 1 AND at least one pillar bit is enabled.
+ *   5. ONLY when arming (enable == 1 + valid CRC + >=1 pillar), zero
+ *      0x58fe0000..0x58fe3000 & 0x50ac0000..0x50ac1060, populate pillar states
+ *      (G4IU @ 0x58fe2000, G4BT @ 0x50ac1020, G4LX @ 0x50ac1000 with +0x04=flags,
+ *      +0x08=~flags guard, +0x0c="GR41", +0x00="G4LX" last), then publish
+ *      cfw_boot_magic = 0x47523431 -> dsb sy -> cfw_enable_flags -> dsb sy.
  *
  * Zero proprietary firmware bytes. Zero .data/.bss/.rodata/.got/.plt.
  * Zero VFP/NEON instructions.
@@ -83,17 +75,22 @@
 
     .equ BT_STATE_VA,            0x50ac1020
     .equ BT_STATE_MAGIC,         0x54423447   /* "G4BT" LE */
-    .equ BT_FLAGS_DEFAULT,       0x00007fff   /* T1 0x03ff | T2 0x7c00 (no EXS) */
+    .equ BT_FLAGS_DEFAULT,       0x000073ff   /* T1 0x03ff | T2 0x7000 (no WFI/printf/EXS) */
     .equ BT_DEF_IMU_MONPS,       ((3000 << 16) | 30)  /* +0x08=30, +0x0a=3000 */
     .equ BT_DEF_SLEEP_DEMOTE,    ((20 << 16) | 10)    /* +0x0c=10, +0x0e=20 */
     .equ BT_DEF_DIM_NT,          13
 
-    /* 64-B-aligned transient scratch inside 0x58fe2000..0x58fe3000 (wiped after use). */
-    .equ BG_SCRATCH_VA,          0x58fe2800
-    .equ BG_SCRATCH_END_VA,      0x58fe2c80
-    .equ BG_INFO_OFF,            0x400        /* 64 B, 8-B aligned FileInfo POD */
-    .equ BG_HANDLE_OFF,          0x440        /* u32 file handle */
-    .equ BG_ERR_OFF,             0x444        /* u32 fs error out */
+    /* Stock SystemConfig* pointer (verified in 0x53910958 SystemConfig_GetProjectNumber). */
+    .equ STOCK_SYSCONFIG_PTR_VA, 0x553a2558
+    .equ MODEL_ID_GR4,           0x027c       /* KB636 Ricoh GR IV */
+    .equ MODEL_ID_GR4_HDF,       0x028a       /* KB650 Ricoh GR IV HDF (0x0289 Mono blocked) */
+
+    /* Bounded stack frame (1,120 B, 16-B aligned, wiped on exit; zero 0x58fe2800 touch). */
+    .equ BG_STACK_FRAME_SIZE,    0x460
+    .equ BG_BUF_OFF,             0x10         /* [sp+0x00..0x0f] = 5th-arg slot */
+    .equ BG_INFO_OFF,            0x400        /* 64 B, 8-B aligned FileInfo POD (r7+0x400) */
+    .equ BG_HANDLE_OFF,          0x440        /* u32 file handle (r7+0x440) */
+    .equ BG_ERR_OFF,             0x444        /* u32 fs error out (r7+0x444) */
     .equ ENABLE_CFG_MAX_BYTES,   1024
 
     .equ FS_OPEN_MODE_RDONLY,    1
@@ -118,6 +115,7 @@
     .equ VAL_UI,                 (1 << 2)
     .equ VAL_BATT,               (1 << 3)
     .equ VAL_WIFI,               (1 << 4)
+    .equ VAL_ANY_PILLAR,         (VAL_AF | VAL_UI | VAL_BATT | VAL_WIFI)
 
     .section .text.gr4_boot_gate, "ax", %progbits
     .p2align 2
@@ -129,32 +127,47 @@
     .type gr4_boot_gate_entry, %function
 gr4_boot_gate_entry:
     push    {r4, r5, r6, r7, r8, r9, r10, lr}   /* 32 B, 8-B aligned */
-    sub     sp, sp, #8                          /* 5th-arg slot, 8-B aligned */
     mov     r4, r0                              /* r4 = BootUtility* */
 
-    /* 1. Unconditionally zero CFW_KILLSW (flags first), RW state, and IPC. */
+    /* 1. Clear CFW_KILLSW and stale warm-reboot G4LX header ONLY if non-zero.
+     *    Zero writes to 0x58fe0000..0x58fe3000, 0x50ac0000..0x50ac1000, or
+     *    0x50ac1010..0x50ac1060 on any Stage-0 / disarmed boot!
+     */
     movw    r0, #:lower16:CFW_KILLSW_VA
     movt    r0, #:upper16:CFW_KILLSW_VA
+    ldr     r1, [r0, #0x00]
+    ldr     r2, [r0, #0x04]
+    ldr     r3, [r0, #0x08]
+    orr     r1, r1, r2
+    orrs    r1, r1, r3
+    beq     .Lgate_killsw_clean
     mov     r1, #0
-    str     r1, [r0, #0x04]                     /* cfw_enable_flags = 0 */
+    str     r1, [r0, #0x04]                     /* cfw_enable_flags = 0 first */
     str     r1, [r0, #0x00]                     /* cfw_boot_magic = 0 */
     str     r1, [r0, #0x08]                     /* cfw_fault_flags = 0 */
     dsb     sy
+.Lgate_killsw_clean:
 
-    movw    r0, #:lower16:RW_WIPE_START_VA
-    movt    r0, #:upper16:RW_WIPE_START_VA
-    movw    r1, #:lower16:RW_WIPE_END_VA
-    movt    r1, #:upper16:RW_WIPE_END_VA
-    bl      bg_zero_range
-
-    movw    r0, #:lower16:IPC_WIPE_START_VA
-    movt    r0, #:upper16:IPC_WIPE_START_VA
-    movw    r1, #:lower16:IPC_WIPE_END_VA
-    movt    r1, #:upper16:IPC_WIPE_END_VA
-    bl      bg_zero_range
+    movw    r0, #:lower16:LX_IPC_VA
+    movt    r0, #:upper16:LX_IPC_VA
+    ldr     r1, [r0, #0x00]
+    ldr     r2, [r0, #0x04]
+    ldr     r3, [r0, #0x08]
+    ldr     r12, [r0, #0x0c]
+    orr     r1, r1, r2
+    orr     r1, r1, r3
+    orrs    r1, r1, r12
+    beq     .Lgate_g4lx_clean
+    mov     r1, #0
+    str     r1, [r0, #0x00]                     /* clear G4LX magic first */
     dsb     sy
+    str     r1, [r0, #0x04]
+    str     r1, [r0, #0x08]
+    str     r1, [r0, #0x0c]
+    dsb     sy
+.Lgate_g4lx_clean:
 
-    /* 2. Recovery-cone, physical bypass-key, and microSD-present gates. */
+    /* 2. Recovery-cone, physical bypass-key, hardware model-ID, and SD gates. */
     cmp     r4, #0
     beq     .Lgate_exit
     ldrb    r0, [r4, #0x78]                     /* boot_mode */
@@ -171,6 +184,23 @@ gr4_boot_gate_entry:
     cmp     r0, #9                              /* BLE Recovery */
     beq     .Lgate_exit
 
+    /* Hardware body model-ID gate (GR4-02 / F5): fail-closed on NULL pointer,
+     * 0x0289 (GR IV Monochrome), and any unknown ID; allow ONLY 0x027c / 0x028a.
+     */
+    movw    r0, #:lower16:STOCK_SYSCONFIG_PTR_VA
+    movt    r0, #:upper16:STOCK_SYSCONFIG_PTR_VA
+    ldr     r0, [r0]
+    cmp     r0, #0
+    beq     .Lgate_exit
+    ldr     r0, [r0, #0x04]                     /* SystemConfig.project_number */
+    movw    r1, #MODEL_ID_GR4                   /* 0x027c */
+    cmp     r0, r1
+    beq     .Lgate_model_ok
+    movw    r1, #MODEL_ID_GR4_HDF               /* 0x028a */
+    cmp     r0, r1
+    bne     .Lgate_exit
+.Lgate_model_ok:
+
     ldr     r0, [r4, #0x18]                     /* SystemControl* */
     cmp     r0, #0
     beq     .Lgate_exit
@@ -181,19 +211,23 @@ gr4_boot_gate_entry:
     cmp     r0, #1
     bne     .Lgate_exit
 
+    /* Stock fast-path (F1): when [bu+0x7a] != 0, poll non-blocking (timeout=0)
+     * instead of blocking up to 5,000 ms on WaitToMountExternalDrive.
+     */
     ldrb    r0, [r4, #0x7a]                     /* cached-SD async mount flag */
     cmp     r0, #0
     beq     .Lgate_sd_ready
     ldr     r0, [r4, #0x1c]                     /* StorageMgr* */
     cmp     r0, #0
     beq     .Lgate_exit
-    mov     r0, r4
-    bl      stock_wait_sd_mount                 /* 0x53aa3a14 */
+    mov     r1, #1                              /* external microSD drive */
+    mov     r2, #0                              /* TMO_POL = 0 ms (no 5 s stall) */
+    bl      stock_storage_wait_mount            /* 0x53ab39e4 */
     cmp     r0, #0
     beq     .Lgate_exit
 
 .Lgate_sd_ready:
-    /* 3. Resolve FileSystem* = [[boot_util + 0x3c] + 0x38] and stat/read. */
+    /* 3. Resolve FileSystem* = [[boot_util + 0x3c] + 0x38] and stat/read on stack. */
     ldr     r0, [r4, #0x3c]                     /* Resource* */
     cmp     r0, #0
     beq     .Lgate_exit
@@ -204,8 +238,11 @@ gr4_boot_gate_entry:
     cmp     r6, #0
     beq     .Lgate_exit
 
-    movw    r7, #:lower16:BG_SCRATCH_VA
-    movt    r7, #:upper16:BG_SCRATCH_VA
+    sub     sp, sp, #BG_STACK_FRAME_SIZE        /* 1,120 B bounded stack buffer */
+    mov     r0, sp
+    add     r1, sp, #BG_STACK_FRAME_SIZE
+    bl      bg_zero_range
+    add     r7, sp, #BG_BUF_OFF                 /* r7 = 1,024 B cfg buffer on stack */
 
     /* Populate FileInfo vptr (POD is already zeroed; avoids VFP ctor). */
     movw    r0, #:lower16:stock_file_info_vtbl
@@ -214,39 +251,39 @@ gr4_boot_gate_entry:
 
     ldr     r12, [r6, #FS_VTBL_GET_FILE_INFO]
     cmp     r12, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
     mov     r0, r5
     movw    r1, #:lower16:.Lstr_cfg_path
     movt    r1, #:upper16:.Lstr_cfg_path
     add     r2, r7, #BG_INFO_OFF
-    add     r3, r2, #0x44                       /* &err (0x58fe2c44) */
+    add     r3, r2, #0x44                       /* &err */
     blx     r12
     cmp     r0, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
 
     /* Reject directory/volume label, >= 4 GiB exFAT, empty, or > 1024 B. */
     ldrb    r0, [r7, #(BG_INFO_OFF + 0x11)]     /* FileInfo.attr */
     tst     r0, #FS_ATTR_DIR_OR_VOL
-    bne     .Lgate_wipe_exit
+    bne     .Lgate_wipe_stack_exit
     ldr     r0, [r7, #(BG_INFO_OFF + 0x1c)]     /* FileInfo.size_hi */
     cmp     r0, #0
-    bne     .Lgate_wipe_exit
+    bne     .Lgate_wipe_stack_exit
     ldr     r8, [r7, #(BG_INFO_OFF + 0x18)]     /* FileInfo.size_lo */
     cmp     r8, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
     cmp     r8, #ENABLE_CFG_MAX_BYTES
-    bhi     .Lgate_wipe_exit
+    bhi     .Lgate_wipe_stack_exit
 
     /* Verify Open, Close, and Read slots are all non-NULL before opening. */
     ldr     r12, [r6, #FS_VTBL_OPEN]
     cmp     r12, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
     ldr     r0, [r6, #FS_VTBL_CLOSE]
     cmp     r0, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
     ldr     r0, [r6, #FS_VTBL_READ]
     cmp     r0, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
 
     /* Open(fs, "C:\\GR\\ENABLE.CFG", mode=1 (RDONLY), &handle, &err). */
     add     r3, r7, #BG_INFO_OFF
@@ -259,10 +296,10 @@ gr4_boot_gate_entry:
     mov     r2, #FS_OPEN_MODE_RDONLY
     blx     r12
     cmp     r0, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
     ldr     r9, [r7, #BG_HANDLE_OFF]
     cmp     r9, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
 
     /* Read(fs, handle, buf, size_lo, &err). */
     add     r0, r7, #BG_INFO_OFF
@@ -285,23 +322,39 @@ gr4_boot_gate_entry:
     blx     r12
 
     cmp     r10, #0
-    beq     .Lgate_wipe_exit
+    beq     .Lgate_wipe_stack_exit
 
-    /* 4. Strictly parse C:\GR\ENABLE.CFG and wipe scratch immediately. */
+    /* 4. Strictly parse C:\GR\ENABLE.CFG and wipe stack frame immediately. */
     mov     r0, r7
     mov     r1, r8
     bl      bg_parse_enable_cfg
     mov     r5, r0                              /* r5 = parsed VAL_* bitmask */
 
-    mov     r0, r7
-    movw    r1, #:lower16:BG_SCRATCH_END_VA
-    movt    r1, #:upper16:BG_SCRATCH_END_VA
+    mov     r0, sp
+    add     r1, sp, #BG_STACK_FRAME_SIZE
     bl      bg_zero_range
+    add     sp, sp, #BG_STACK_FRAME_SIZE
 
+    /* Require enable == 1 AND at least one pillar enabled before any RAM wipe. */
     tst     r5, #VAL_ENABLE
     beq     .Lgate_exit
+    tst     r5, #VAL_ANY_PILLAR
+    beq     .Lgate_exit
 
-    /* 5. Populate pillar states + G4LX IPC, then publish CFW_KILLSW last. */
+    /* 5. ONLY when arming: wipe RW state + IPC, populate pillars + G4LX, publish KILLSW. */
+    movw    r0, #:lower16:RW_WIPE_START_VA
+    movt    r0, #:upper16:RW_WIPE_START_VA
+    movw    r1, #:lower16:RW_WIPE_END_VA
+    movt    r1, #:upper16:RW_WIPE_END_VA
+    bl      bg_zero_range
+
+    movw    r0, #:lower16:IPC_WIPE_START_VA
+    movt    r0, #:upper16:IPC_WIPE_START_VA
+    movw    r1, #:lower16:IPC_WIPE_END_VA
+    movt    r1, #:upper16:IPC_WIPE_END_VA
+    bl      bg_zero_range
+    dsb     sy
+
     mov     r6, #CFW_FLAG_MASTER
 
     tst     r5, #VAL_AF
@@ -347,10 +400,20 @@ gr4_boot_gate_entry:
     tst     r5, #VAL_WIFI
     orrne   r6, r6, #CFW_FLAG_WIFI_DEFAULT
 
-    /* Core 3 Linux non-cached IPC mirror (0x50ac1000). */
+    /* Core 3 Linux non-cached IPC mirror (0x50ac1000..0x50ac1010):
+     *   +0x00 magic = 0x584c3447 ("G4LX" LE, written LAST)
+     *   +0x04 flags = cfw_enable_flags
+     *   +0x08 guard = ~cfw_enable_flags (F4 complement check)
+     *   +0x0c boot_magic = 0x47523431 ("GR41" mirror)
+     */
     movw    r0, #:lower16:LX_IPC_VA
     movt    r0, #:upper16:LX_IPC_VA
     str     r6, [r0, #0x04]
+    mvn     r1, r6
+    str     r1, [r0, #0x08]
+    movw    r1, #:lower16:CFW_BOOT_MAGIC
+    movt    r1, #:upper16:CFW_BOOT_MAGIC
+    str     r1, [r0, #0x0c]
     dsb     sy
     movw    r1, #:lower16:LX_IPC_MAGIC
     movt    r1, #:upper16:LX_IPC_MAGIC
@@ -370,15 +433,14 @@ gr4_boot_gate_entry:
     dsb     sy
     b       .Lgate_exit
 
-.Lgate_wipe_exit:
-    mov     r0, r7
-    movw    r1, #:lower16:BG_SCRATCH_END_VA
-    movt    r1, #:upper16:BG_SCRATCH_END_VA
+.Lgate_wipe_stack_exit:
+    mov     r0, sp
+    add     r1, sp, #BG_STACK_FRAME_SIZE
     bl      bg_zero_range
+    add     sp, sp, #BG_STACK_FRAME_SIZE
 
 .Lgate_exit:
     mov     r0, r4
-    add     sp, sp, #8
     pop     {r4, r5, r6, r7, r8, r9, r10, lr}
     mov     r12, sp                             /* replay stolen 0x53aa3cac */
     b       stock_boot_gate_cont                /* 0x53aa3cb0 */

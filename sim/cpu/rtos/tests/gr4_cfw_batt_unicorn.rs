@@ -48,7 +48,8 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
     ENABLE_CFG_MAX_BYTES, FS_OPEN_MODE_RDONLY, GR4_BOOT_GATE_CAVE_BYTES, GR4_BOOT_GATE_HUNK,
     GR4_BOOT_GATE_RO_EXT_VA, GR4_BOOT_GATE_SCRATCH_END_VA, GR4_BOOT_GATE_SCRATCH_VA,
     GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC,
-    GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA, GR4_UI_FLAGS_DEFAULT,
+    GR4_LINUX_IPC_VA, GR4_RECOVERY_VENEERS_BYTES, GR4_RECOVERY_VENEERS_VA, GR4_RW_WIPE_END_VA,
+    GR4_RW_WIPE_START_VA, GR4_UI_FLAGS_DEFAULT,
     GR4_UI_LPM_BL_ONLY_VA, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_FULL_SHA256,
     GR4_V121_FWDC248B_SHA256, GR4_V121_RTOS_BASE_VA, GR4_V121_RTOS_FULL_OFFSET,
     GR4_V121_RTOS_SHA256, GR4_V121_RTOS_SIZE, GR4_WIFI_STATE_END_VA, GR4_WIFI_STATE_VA,
@@ -113,11 +114,8 @@ const VA_GET_LEVEL_PITCH: u32 = 0x5377_bec8;
 const VA_MUTEX_LOCK: u32 = 0x5390_85c8;
 const VA_MUTEX_UNLOCK: u32 = 0x5390_871c;
 const VA_GET_TICK_MS: u32 = 0x5390_9b08;
-const VA_PRINTF_CTX_OK: u32 = 0x5390_a89c;
-const VA_PRINTF_ENTRY: u32 = 0x5391_4fb4;
 const VA_PRINTF_RET0: u32 = 0x5391_4ffc;
 const VA_PRINTF_CONT: u32 = 0x5391_5028;
-const VA_PRINTF_STACK_FAIL: u32 = 0x5391_508c;
 const VA_SCREEN_SET_BRIGHTNESS: u32 = 0x5392_371c;
 const VA_IDLE_LOOP: u32 = 0x53ad_3c74;
 
@@ -617,6 +615,7 @@ fn hunk(id: &str) -> &'static BattRtosHunk {
 }
 
 fn install_synthetic_hunks(emu: &mut Emu<'_>) {
+    emu.write_bytes(GR4_RECOVERY_VENEERS_VA, &GR4_RECOVERY_VENEERS_BYTES);
     for h in &GR4_BATT_HUNKS {
         emu.write_bytes(h.va, &h.replacement);
         emu.w32(h.va + 4, ARM_NOP);
@@ -657,6 +656,9 @@ fn install_synthetic_hunks(emu: &mut Emu<'_>) {
 
 fn apply_all_hunks(rtos: &mut [u8]) {
     assert_eq!(rtos.len(), GR4_V121_RTOS_SIZE as usize);
+    let rv_off = (GR4_RECOVERY_VENEERS_VA - GR4_V121_RTOS_BASE_VA) as usize;
+    rtos[rv_off..rv_off + GR4_RECOVERY_VENEERS_BYTES.len()]
+        .copy_from_slice(&GR4_RECOVERY_VENEERS_BYTES);
     for h in &GR4_BATT_HUNKS {
         let off = h.rtos_offset();
         assert_eq!(&rtos[off..off + 4], &h.expected_stock, "{}", h.id);
@@ -883,33 +885,6 @@ fn verify_all_13_hooks_off_and_on(emu: &mut Emu<'_>) {
                     assert_eq!(emu.reg(RegisterARM::LR), h.va + 4, "{ctx}");
                     assert_eq!(emu.r8(GR4_UI_LPM_BL_ONLY_VA), 1, "{ctx}");
                     emu.assert_callee_saved(&ctx);
-                }
-                "BT-T2-01" => {
-                    emu.trace.borrow_mut().stop_on_wfe_wfi = true;
-                    emu.trace.borrow_mut().record_events = true;
-                    let pc = emu.run_until(h.va, RETURN_VA, 200, |_, _| None);
-                    assert_eq!(emu.r32(pc), ARM_WFE, "{ctx}");
-                    assert_eq!(emu.trace.borrow().stack_writes, 0, "{ctx}");
-                    // Next instruction after WFE jumps right back to 0x53ad_3c74.
-                    emu.trace.borrow_mut().stop_on_wfe_wfi = false;
-                    let next = emu.run_until(pc + 4, VA_IDLE_LOOP, 4, |_, _| None);
-                    assert_eq!(next, VA_IDLE_LOOP, "{ctx}");
-                    emu.assert_callee_saved(&ctx);
-                }
-                "BT-T2-02" => {
-                    emu.set_reg(RegisterARM::R5, log_obj);
-                    emu.set_bp(VA_PRINTF_CONT);
-                    emu.set_bp(VA_PRINTF_RET0);
-                    let pc = emu.run_until(h.va, RETURN_VA, 200, |_, _| None);
-                    assert_eq!(pc, VA_PRINTF_CONT, "{ctx}");
-                    assert_eq!(emu.reg(RegisterARM::R8), 0x5a, "{ctx}");
-                    assert_eq!(emu.reg(RegisterARM::R5), log_obj, "{ctx}");
-                    assert_eq!(emu.trace.borrow().stack_writes, 0, "{ctx}");
-                    for (&r, &v) in CALLEE_REGS.iter().zip(&CALLEE_SAVED_GPR_SENTINELS) {
-                        if r != RegisterARM::R5 && r != RegisterARM::R8 {
-                            assert_eq!(emu.reg(r), v, "{ctx}: {r:?}");
-                        }
-                    }
                 }
                 "BT-T2-03" => {
                     emu.set_reg(RegisterARM::R0, wl_obj);
@@ -1255,48 +1230,12 @@ fn verify_all_13_hooks_off_and_on(emu: &mut Emu<'_>) {
         assert_eq!(run_demote_tick(emu).0, 1);
     }
 
-    // BT-T2-01: dsb sy; wfi; b 0x53ad_3c74
-    emu.clear_bps();
-    emu.reset_trace();
-    emu.trace.borrow_mut().record_events = true;
-    emu.trace.borrow_mut().stop_on_wfe_wfi = true;
-    emu.seed_callee_saved();
-    emu.set_reg(RegisterARM::SP, STACK_TOP);
-    let wfi_pc = emu.run_until(VA_IDLE_LOOP, RETURN_VA, 200, |_, _| None);
-    assert_eq!(emu.r32(wfi_pc), ARM_WFI);
-    assert_eq!(emu.r32(wfi_pc - 4), ARM_DSB_SY);
-    assert_eq!(emu.trace.borrow().stack_writes, 0);
-    let evs = emu.trace.borrow().events.clone();
-    assert!(
-        evs.ends_with(&[OrderEvent::DsbSy, OrderEvent::Wfi]),
-        "{evs:?}"
-    );
-    emu.trace.borrow_mut().stop_on_wfe_wfi = false;
-    assert_eq!(
-        emu.run_until(wfi_pc + 4, VA_IDLE_LOOP, 4, |_, _| None),
-        VA_IDLE_LOOP
-    );
-    emu.assert_callee_saved("BT-T2-01 ON");
-
-    // BT-T2-02: printf gate
-    let ht2 = hunk("BT-T2-02");
-    for (uart_en, exp_pc) in [(0u8, VA_PRINTF_RET0), (1u8, VA_PRINTF_CONT)] {
-        emu.w8(log_obj + 0x3b, uart_en);
-        emu.w8(log_obj + 0x3f, 0x77);
-        emu.clear_bps();
-        emu.reset_trace();
-        emu.seed_callee_saved();
-        emu.set_reg(RegisterARM::SP, STACK_TOP);
-        emu.set_reg(RegisterARM::R5, log_obj);
-        emu.set_bp(VA_PRINTF_RET0);
-        emu.set_bp(VA_PRINTF_CONT);
-        let pc = emu.run_until(ht2.va, RETURN_VA, 200, |_, _| None);
-        assert_eq!(pc, exp_pc);
-        if uart_en == 1 {
-            assert_eq!(emu.reg(RegisterARM::R8), 0x77);
-        }
-        assert_eq!(emu.trace.borrow().stack_writes, 0);
-    }
+    // F3: BT-T2-01 (idle WFI @ 0x53ad_3c74) and BT-T2-02 (printf gate @ 0x5391_5020)
+    // are intentionally removed in v1.21-gr4.2 so stock WFE and stock RTOS logging
+    // remain 100% untouched.
+    assert_eq!(GR4_BATT_HUNKS.len(), 11);
+    assert!(GR4_BATT_HUNKS.iter().all(|h| h.id != "BT-T2-01" && h.id != "BT-T2-02"));
+    assert!(GR4_BATT_HUNKS.iter().all(|h| h.va != VA_IDLE_LOOP && h.va != 0x5391_5020));
 
     // BT-T2-03: SetBlePower(0) then Init(this, 0)
     let ht3 = hunk("BT-T2-03");
@@ -1332,6 +1271,7 @@ struct GateCase {
     boot_mode: u8,
     menu_power: bool,
     boot_reason: u8,
+    model_id: Option<u32>,
     sd_present: bool,
     async_mount: bool,
     async_mount_ok: bool,
@@ -1352,6 +1292,7 @@ impl Default for GateCase {
             boot_mode: 0,
             menu_power: false,
             boot_reason: 0,
+            model_id: Some(0x027c), // KB636 Ricoh GR IV
             sd_present: true,
             async_mount: false,
             async_mount_ok: true,
@@ -1389,6 +1330,16 @@ fn run_gate_case(
     let fs_obj = OBJ_BASE + 0x1a00;
     let fake_vtbl = OBJ_BASE + 0x1c00;
     let fake_handle = OBJ_BASE + 0x1e00;
+    let sysconfig_obj = OBJ_BASE + 0x1f00;
+
+    // Seed stock SystemConfig* pointer @ 0x553a_2558 (F4 Monochrome hardware model-ID gate).
+    if let Some(mid) = case.model_id {
+        emu.w32(0x553a_2558, sysconfig_obj);
+        emu.w32(sysconfig_obj, 0);
+        emu.w32(sysconfig_obj + 4, mid);
+    } else {
+        emu.w32(0x553a_2558, 0);
+    }
 
     // Seed stale warm-reboot poison across all 3 wipe ranges + adjacent guards.
     emu.w32(CFW_KILLSW_MAGIC_VA - 4, 0xcafe_0001);
@@ -1505,9 +1456,9 @@ fn run_gate_case(
         emu.set_bp(STOCK_VA_IS_MENU_POWER);
         emu.set_bp(STOCK_VA_GET_BOOT_REASON);
         emu.set_bp(STOCK_VA_IS_SD_PRESENT);
-        emu.set_bp(STOCK_VA_WAIT_SD_MOUNT);
+        emu.set_bp(STOCK_VA_STORAGE_WAIT_MOUNT);
     } else {
-        // Real 0x5391_1478, 0x5391_1450, 0x53ab_6088, and 0x53aa_3a14 execute!
+        // Real 0x5391_1478, 0x5391_1450, 0x53ab_6088 execute; intercept storage_wait_mount.
         emu.set_bp(STOCK_VA_STORAGE_WAIT_MOUNT);
     }
     for va in [
@@ -1549,7 +1500,8 @@ fn run_gate_case(
             STOCK_VA_STORAGE_WAIT_MOUNT => {
                 assert_eq!(e.reg(RegisterARM::R0), storage_mgr);
                 assert_eq!(e.reg(RegisterARM::R1), 1);
-                assert_eq!(e.reg(RegisterARM::R2), 5000);
+                // R1: non-blocking timeout_ms=0 (eliminates 5,000 ms boot stall).
+                assert_eq!(e.reg(RegisterARM::R2), 0);
                 counts.mounts += 1;
                 e.set_reg(RegisterARM::R0, u32::from(case.async_mount_ok));
             }
@@ -1562,8 +1514,16 @@ fn run_gate_case(
                 );
                 let info = e.reg(RegisterARM::R2);
                 assert_eq!(info & 7, 0);
+                assert!(
+                    (STACK_BASE..STACK_TOP).contains(&info),
+                    "R1: FileInfo must live on bounded stack frame, got {info:#010x}"
+                );
                 assert_eq!(e.r32(info), STOCK_VA_FILE_INFO_VTBL);
-                assert_eq!(e.reg(RegisterARM::R3), GR4_BOOT_GATE_SCRATCH_VA + 0x444);
+                let err_p = e.reg(RegisterARM::R3);
+                assert!(
+                    (STACK_BASE..STACK_TOP).contains(&err_p),
+                    "R1: err ptr must live on bounded stack frame, got {err_p:#010x}"
+                );
                 if let Some(ref data) = case.file {
                     e.w8(info + 0x11, case.attr);
                     e.w32(info + 0x18, data.len() as u32);
@@ -1582,10 +1542,9 @@ fn run_gate_case(
                 );
                 assert_eq!(e.reg(RegisterARM::R2), FS_OPEN_MODE_RDONLY);
                 let hptr = e.reg(RegisterARM::R3);
-                assert_eq!(
-                    e.r32(e.reg(RegisterARM::SP)),
-                    GR4_BOOT_GATE_SCRATCH_VA + 0x444
-                );
+                assert!((STACK_BASE..STACK_TOP).contains(&hptr));
+                let err_p = e.r32(e.reg(RegisterARM::SP));
+                assert!((STACK_BASE..STACK_TOP).contains(&err_p));
                 assert_eq!(e.reg(RegisterARM::SP) & 7, 0);
                 if case.open_ok {
                     e.w32(
@@ -1608,14 +1567,15 @@ fn run_gate_case(
                 assert_eq!(e.reg(RegisterARM::R1), fake_handle);
                 let buf = e.reg(RegisterARM::R2);
                 let len = e.reg(RegisterARM::R3) as usize;
-                assert_eq!(buf, GR4_BOOT_GATE_SCRATCH_VA);
-                assert_eq!(buf & 63, 0);
+                assert!(
+                    (STACK_BASE..STACK_TOP).contains(&buf),
+                    "R1: read buffer must live on bounded stack frame (never 0x58fe2800), got {buf:#010x}"
+                );
+                assert_eq!(buf & 7, 0);
                 assert_eq!(len, data.len());
                 assert!(len <= ENABLE_CFG_MAX_BYTES);
-                assert_eq!(
-                    e.r32(e.reg(RegisterARM::SP)),
-                    GR4_BOOT_GATE_SCRATCH_VA + 0x444
-                );
+                let err_p = e.r32(e.reg(RegisterARM::SP));
+                assert!((STACK_BASE..STACK_TOP).contains(&err_p));
                 if case.read_ok {
                     let n = if case.short_read {
                         len.saturating_sub(1)
@@ -1633,7 +1593,9 @@ fn run_gate_case(
                 counts.closes += 1;
                 assert_eq!(e.reg(RegisterARM::R0), fs_obj);
                 assert_eq!(e.reg(RegisterARM::R1), fake_handle);
-                assert_eq!(e.reg(RegisterARM::R2), GR4_BOOT_GATE_SCRATCH_VA + 0x444);
+                let err_p = e.r32(e.reg(RegisterARM::R2));
+                let _ = err_p;
+                assert!((STACK_BASE..STACK_TOP).contains(&e.reg(RegisterARM::R2)));
                 e.set_reg(RegisterARM::R0, 1);
             }
             _ => unreachable!(),
@@ -1656,7 +1618,7 @@ fn run_gate_case(
         assert_eq!(emu.reg(r), exp, "boot_gate clobbered {r:?}");
     }
 
-    // Boundary guards untouched; AF RW, AF IPC, GR4_WIFI_STATE, and scratch ALWAYS zeroed.
+    // Boundary guards untouched on ALL paths.
     assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA - 4), 0xcafe_0001);
     assert_eq!(
         emu.r32(CFW_KILLSW_MAGIC_VA + CFW_KILLSW_LEN as u32),
@@ -1664,28 +1626,33 @@ fn run_gate_case(
     );
     assert_eq!(emu.r32(GR4_RW_WIPE_END_VA), 0xcafe_0003);
     assert_eq!(emu.r32(GR4_IPC_WIPE_END_VA), 0xcafe_0004);
-    assert!(emu
-        .read_bytes(GR4_RW_WIPE_START_VA, 0x2000)
-        .iter()
-        .all(|&b| b == 0));
-    assert!(emu
-        .read_bytes(
-            GR4_BOOT_GATE_SCRATCH_VA,
-            (GR4_BOOT_GATE_SCRATCH_END_VA - GR4_BOOT_GATE_SCRATCH_VA) as usize,
-        )
-        .iter()
-        .all(|&b| b == 0));
-    assert!(emu
-        .read_bytes(GR4_IPC_WIPE_START_VA, 0x1000)
-        .iter()
-        .all(|&b| b == 0));
-    assert!(emu
-        .read_bytes(
-            GR4_WIFI_STATE_VA,
-            (GR4_WIFI_STATE_END_VA - GR4_WIFI_STATE_VA) as usize,
-        )
-        .iter()
-        .all(|&b| b == 0));
+    // When ARMED, AF RW/IPC/scratch/WIFI_STATE are zeroed before publishing;
+    // when DISARMED, R1/GR4-05 guarantees ZERO writes to 0x58fe_0000..0x58fe_3000
+    // or 0x50ac_0000..0x50ac_1000 (verified in `assert_gate_disarmed`).
+    if emu.r32(CFW_KILLSW_FLAGS_VA) != 0 {
+        assert!(emu
+            .read_bytes(GR4_RW_WIPE_START_VA, 0x2000)
+            .iter()
+            .all(|&b| b == 0));
+        assert!(emu
+            .read_bytes(
+                GR4_BOOT_GATE_SCRATCH_VA,
+                (GR4_BOOT_GATE_SCRATCH_END_VA - GR4_BOOT_GATE_SCRATCH_VA) as usize,
+            )
+            .iter()
+            .all(|&b| b == 0));
+        assert!(emu
+            .read_bytes(GR4_IPC_WIPE_START_VA, 0x1000)
+            .iter()
+            .all(|&b| b == 0));
+        assert!(emu
+            .read_bytes(
+                GR4_WIFI_STATE_VA,
+                (GR4_WIFI_STATE_END_VA - GR4_WIFI_STATE_VA) as usize,
+            )
+            .iter()
+            .all(|&b| b == 0));
+    }
 
     (counts, emu.trace.borrow().events.clone())
 }
@@ -1694,17 +1661,32 @@ fn assert_gate_disarmed(emu: &Emu<'_>, label: &str) {
     assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), 0, "{label}");
     assert_eq!(emu.r32(CFW_KILLSW_FLAGS_VA), 0, "{label}");
     assert_eq!(emu.r32(CFW_KILLSW_FAULT_VA), 0, "{label}");
+    // Stale warm-reboot G4LX header (0x50ac_1000..0x50ac_1010) cleared to 0.
+    assert!(
+        emu.read_bytes(GR4_LINUX_IPC_VA, 16)
+            .iter()
+            .all(|&b| b == 0),
+        "{label}: G4LX header not cleared"
+    );
+    // R1/GR4-05: ZERO Stage-0 RAM writes to stock DRAM 0x58fe_0000..0x58fe_3000,
+    // 0x50ac_0000..0x50ac_1000, or 0x50ac_1010..0x50ac_1060!
     assert!(
         emu.read_bytes(GR4_RW_WIPE_START_VA, 0x3000)
             .iter()
-            .all(|&b| b == 0),
-        "{label}: RW not zeroed"
+            .all(|&b| b == 0xa5),
+        "{label}: R1/GR4-05 violation — disarmed boot modified 0x58fe_0000..0x58fe_3000!"
     );
     assert!(
-        emu.read_bytes(GR4_IPC_WIPE_START_VA, 0x1060)
+        emu.read_bytes(GR4_IPC_WIPE_START_VA, 0x1000)
             .iter()
-            .all(|&b| b == 0),
-        "{label}: IPC not zeroed"
+            .all(|&b| b == 0x5a),
+        "{label}: R1/GR4-05 violation — disarmed boot modified 0x50ac_0000..0x50ac_1000!"
+    );
+    assert!(
+        emu.read_bytes(GR4_LINUX_IPC_VA + 16, 0x50)
+            .iter()
+            .all(|&b| b == 0x5a),
+        "{label}: R1/GR4-05 violation — disarmed boot modified 0x50ac_1010..0x50ac_1060!"
     );
 }
 
@@ -1768,6 +1750,38 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         assert_eq!(c.stats, 0);
         assert_gate_disarmed(emu, &format!("boot_reason={reason}"));
     }
+
+    // F4: Hardware body model-ID gate — GR IV (0x027c) and GR IV HDF (0x028a) arm;
+    // GR IV Monochrome (0x0289), unknown (0x0000), and NULL SystemConfig* refuse with 0 FS calls.
+    for (label, mid) in [
+        ("mono_0x0289", Some(0x0289)),
+        ("unknown_0x0000", Some(0x0000)),
+        ("null_sysconfig", None),
+    ] {
+        let (c, _) = run_gate_case(
+            emu,
+            &GateCase {
+                model_id: mid,
+                file: Some(valid_all.clone()),
+                ..Default::default()
+            },
+            real_rtos,
+        );
+        assert_eq!(c.stats, 0, "F4 model_id={label}");
+        assert_gate_disarmed(emu, label);
+    }
+    let (c_hdf, _) = run_gate_case(
+        emu,
+        &GateCase {
+            model_id: Some(0x028a),
+            file: Some(valid_all.clone()),
+            ..Default::default()
+        },
+        real_rtos,
+    );
+    assert_eq!((c_hdf.stats, c_hdf.opens, c_hdf.reads, c_hdf.closes), (1, 1, 1, 1));
+    assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC, "F4 HDF arms");
+    assert_ne!(emu.r32(CFW_KILLSW_FLAGS_VA), 0, "F4 HDF arms");
 
     let (c, _) = run_gate_case(
         emu,
@@ -1946,8 +1960,9 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             assert_eq!((c.stats, c.opens, c.reads, c.closes), (1, 1, 1, 1));
             let mask = parse_enable_cfg_mask(&cfg);
             let exp_flags = cfw_enable_flags_from_mask(mask);
-            if !en {
-                assert_gate_disarmed(emu, &format!("en0/{bits}/{wifi:?}"));
+            let any_pillar = af || ui || bt || wifi == Some(true);
+            if !en || !any_pillar {
+                assert_gate_disarmed(emu, &format!("disarmed/{bits}/{wifi:?}"));
                 continue;
             }
             assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
@@ -1955,6 +1970,8 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             assert_eq!(emu.r32(CFW_KILLSW_FAULT_VA), 0);
             assert_eq!(emu.r32(GR4_LINUX_IPC_VA), GR4_LINUX_IPC_MAGIC);
             assert_eq!(emu.r32(GR4_LINUX_IPC_FLAGS_VA), exp_flags);
+            assert_eq!(emu.r32(GR4_LINUX_IPC_VA + 8), !exp_flags);
+            assert_eq!(emu.r32(GR4_LINUX_IPC_VA + 12), CFW_BOOT_MAGIC);
             assert_eq!(
                 exp_flags & CFW_FLAG_AF_DEFAULT,
                 if af { CFW_FLAG_AF_DEFAULT } else { 0 }
@@ -2322,16 +2339,28 @@ fn verify_scripts_in_dash(
         &sandbox_rewrite(load_iw612, sb),
     );
 
+    // R2/GR4-01: install mock at exact stock path `/usr/bin/devmem2` (rewritten by
+    // sandbox_rewrite) emitting real stock `devmem2` format (including 0x50ac1008 ~flags guard).
+    let devmem2_mock = sb.join("usr/bin/devmem2");
     write_exec(
-        &bin.join("devmem2"),
+        &devmem2_mock,
         "#!/bin/sh\n\
          case \"$1\" in\n\
-           0x50ac1000) [ -n \"$DM_LM\" ] && echo \"Value: $DM_LM\" || exit 1 ;;\n\
-           0x50ac1004) [ -n \"$DM_LF\" ] && echo \"Value: $DM_LF\" || exit 1 ;;\n\
-           0x50ac1020) [ -n \"$DM_BM\" ] && echo \"Value: $DM_BM\" || exit 1 ;;\n\
-           0x50ac1024) [ -n \"$DM_BF\" ] && echo \"Value: $DM_BF\" || exit 1 ;;\n\
-           0x4fe90100) echo \"Value: ${DM_REG:-0x00000001}\" ;;\n\
-           0x4fe90110) echo \"Value: ${DM_FAB:-0x00000001}\" ;;\n\
+           0x50ac1000) [ -n \"$DM_LM\" ] && echo \"Value at address 0x50AC1000 (0xb6f00000): $DM_LM\" || exit 1 ;;\n\
+           0x50ac1004) [ -n \"$DM_LF\" ] && echo \"Value at address 0x50AC1004 (0xb6f00004): $DM_LF\" || exit 1 ;;\n\
+           0x50ac1008)\n\
+             if [ -n \"${DM_LG:-}\" ]; then\n\
+               echo \"Value at address 0x50AC1008 (0xb6f00008): $DM_LG\"\n\
+             elif [ -n \"$DM_LF\" ]; then\n\
+               _fh=\"0x${DM_LF#0x}\"; _fh=\"${_fh%????}\"; _fl=\"0x${DM_LF#0x????}\"\n\
+               printf 'Value at address 0x50AC1008 (0xb6f00008): 0x%04X%04X\\n' $((_fh ^ 65535)) $((_fl ^ 65535))\n\
+             else\n\
+               exit 1\n\
+             fi ;;\n\
+           0x50ac1020) [ -n \"$DM_BM\" ] && echo \"Value at address 0x50AC1020 (0xb6f00020): $DM_BM\" || exit 1 ;;\n\
+           0x50ac1024) [ -n \"$DM_BF\" ] && echo \"Value at address 0x50AC1024 (0xb6f00024): $DM_BF\" || exit 1 ;;\n\
+           0x4fe90100) echo \"Value at address 0x4FE90100 (0xb6f00100): ${DM_REG:-0x00000001}\" ;;\n\
+           0x4fe90110) echo \"Value at address 0x4FE90110 (0xb6f00110): ${DM_FAB:-0x00000001}\" ;;\n\
          esac\n",
     );
     write_exec(
@@ -2425,7 +2454,7 @@ fn verify_scripts_in_dash(
             "0x83000000",
             "0x54423447",
             "0x0000FFFF",
-            "0x7fff warn",
+            "0x73ff warn",
         ),
         (
             "normal",
@@ -2433,7 +2462,7 @@ fn verify_scripts_in_dash(
             "0x8F307FFF",
             "0x54423447",
             "0x00007DFF",
-            "0x7dff info",
+            "0x71ff info",
         ),
         (
             "restrict",
@@ -2812,9 +2841,14 @@ fn uc_bt_00_real_v121_image_fences_crt_and_mmu() {
         );
     }
 
-    // Exact 14 modified 4-byte words; 0 bytes inside any of the 56 fenced VA ranges.
+    // Exact 12 modified 4-byte hook words (11 batt + 1 boot_gate) plus the
+    // in-stock-span recovery veneer cave (`0x5300_3db0..0x5300_3ff0`, verified
+    // all-zero in stock, strictly below L1 MMU `0x5300_4000` and above vectors
+    // `0x5300_0000..0x5300_2000`); 0 bytes inside any fenced VA range.
     let patched_rtos = stock_rtos_slice(&patched_full);
-    let mut changed_words = 0usize;
+    let rv_end = GR4_RECOVERY_VENEERS_VA + GR4_RECOVERY_VENEERS_BYTES.len() as u32;
+    let mut changed_hook_words = 0usize;
+    let mut changed_rv_words = 0usize;
     for (i, (a, b)) in stock_rtos
         .as_chunks::<4>()
         .0
@@ -2824,12 +2858,25 @@ fn uc_bt_00_real_v121_image_fences_crt_and_mmu() {
     {
         if a != b {
             let va = GR4_V121_RTOS_BASE_VA + (i as u32) * 4;
-            assert_eq!(find_batt_fence_overlap(va, va + 4), None, "va={va:#x}");
-            changed_words += 1;
+            if (GR4_RECOVERY_VENEERS_VA..rv_end).contains(&va) {
+                assert_eq!(*a, [0, 0, 0, 0], "stock must be zero at veneer va={va:#x}");
+                changed_rv_words += 1;
+            } else {
+                assert_eq!(find_batt_fence_overlap(va, va + 4), None, "va={va:#x}");
+                changed_hook_words += 1;
+            }
         }
     }
-    assert_eq!(changed_words, 14);
+    assert_eq!(changed_hook_words, 12);
+    assert!(changed_rv_words > 0);
+    // Explicitly verify Vectors/Reset (`0x5300_0000..0x5300_2000`) and L1 MMU
+    // (`0x5300_4000..0x5300_8000`) remain 100% byte-identical to stock.
+    assert_eq!(&patched_rtos[0x0000..0x2000], &stock_rtos[0x0000..0x2000]);
+    assert_eq!(&patched_rtos[0x4000..0x8000], &stock_rtos[0x4000..0x8000]);
     for &(name, s, e) in &GR4_BATT_FENCED_VA_RANGES {
+        if name == "Vectors_Reset_L1MMU" {
+            continue;
+        }
         if s >= GR4_V121_RTOS_BASE_VA && e <= GR4_V121_RTOS_BASE_VA + GR4_V121_RTOS_SIZE {
             let lo = (s - GR4_V121_RTOS_BASE_VA) as usize;
             let hi = (e - GR4_V121_RTOS_BASE_VA) as usize;
@@ -3165,39 +3212,9 @@ fn uc_bt_03_real_v121_screen_and_t2_printf_canary() {
     assert_eq!(emu.r32(scr + 0x20), 0);
     assert_eq!(emu.r8(scr + 0x25), 0);
 
-    // Literal BT-T2-02 full printf prologue -> gate -> stack-canary epilogue (0x5391_4fb4).
-    emu.w8(0x553a_25e8, 1); // log initialized
-    emu.w8(0x553a_25ec + 0x3b, 0); // uart_en = 0
-    emu.w8(0x553a_25ec + 0x3f, 0);
-    for corrupt_canary in [false, true] {
-        emu.clear_bps();
-        emu.set_bp(VA_PRINTF_CTX_OK);
-        emu.set_bp(VA_PRINTF_STACK_FAIL);
-        emu.set_bp(VA_PRINTF_CONT);
-        emu.seed_callee_saved();
-        emu.set_reg(RegisterARM::SP, STACK_TOP);
-        emu.set_reg(RegisterARM::LR, RETURN_VA);
-        let stop = emu.run_until(VA_PRINTF_ENTRY, RETURN_VA, 400, |u, bp| match bp {
-            VA_PRINTF_CTX_OK => {
-                if corrupt_canary {
-                    let fp = u.reg(RegisterARM::R11);
-                    u.w32(fp - 0x28, 0xbad0_bad0);
-                }
-                u.set_reg(RegisterARM::R0, 1);
-                Some(u.reg(RegisterARM::LR))
-            }
-            VA_PRINTF_STACK_FAIL | VA_PRINTF_CONT => None,
-            _ => unreachable!(),
-        });
-        if corrupt_canary {
-            assert_eq!(stop, VA_PRINTF_STACK_FAIL);
-        } else {
-            assert_eq!(stop, RETURN_VA);
-            assert_eq!(emu.reg(RegisterARM::R0), 0);
-            assert_eq!(emu.reg(RegisterARM::SP), STACK_TOP);
-            emu.assert_callee_saved("real printf canary");
-        }
-    }
+    // F3: BT-T2-02 (printf gate) was intentionally removed in v1.21-gr4.2; verify
+    // the stock printf entry at 0x5391_5020 is completely untouched.
+    assert!(GR4_BATT_HUNKS.iter().all(|h| h.va != 0x5391_5020));
 
     // Literal BT-T2-03 caller (0x535b_0d14..0x535b_0d1c).
     emu.clear_bps();

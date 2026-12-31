@@ -52,7 +52,8 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
     self as gate, GR4_BOOT_GATE_CAVE_BYTES, GR4_BOOT_GATE_CAVE_SHA256, GR4_BOOT_GATE_HUNK,
-    GR4_BOOT_GATE_RO_EXT_VA,
+    GR4_BOOT_GATE_RO_EXT_VA, GR4_RECOVERY_VENEERS_BYTES, GR4_RECOVERY_VENEERS_SHA256,
+    GR4_RECOVERY_VENEERS_VA,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_ui::{
     self as ui, UiTier, GR4_UI_CAVE_BYTES, GR4_UI_CAVE_SHA256, GR4_UI_CAVE_VA, GR4_UI_HUNKS,
@@ -73,9 +74,9 @@ pub const CAMERA_SLUG: &str = "ricoh-gr-iv";
 /// Human-readable camera display name.
 pub const CAMERA_DISPLAY_NAME: &str = "Ricoh GR IV";
 /// Release revision identifier.
-pub const RELEASE_VERSION: &str = "v1.21-gr4.1";
+pub const RELEASE_VERSION: &str = "v1.21-gr4.2";
 /// Release date (ISO-8601, Pacific calendar date).
-pub const RELEASE_DATE: &str = "2026-12-29";
+pub const RELEASE_DATE: &str = "2026-12-31";
 /// Canonical `INITFS` pillar composition order.
 pub const INITFS_COMPOSITION_ORDER: [&str; 4] = ["ui", "batt", "af", "wifi"];
 /// Schema identifier for [`CleanRoomPatchBundle`].
@@ -85,9 +86,9 @@ pub const BUILD_RECEIPT_SCHEMA: &str = "libimg.camera.build-receipt/v1";
 /// Schema identifier for the verified stock backup ZIP manifest.
 pub const BACKUP_MANIFEST_SCHEMA: &str = "libimg.camera.stock-backup/v1";
 /// Standard filename for the exported clean-room patch manifest.
-pub const PATCH_BUNDLE_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.1.patch.json";
+pub const PATCH_BUNDLE_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.2.patch.json";
 /// Standard filename for the JSON build receipt.
-pub const BUILD_RECEIPT_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.1.receipt.json";
+pub const BUILD_RECEIPT_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.2.receipt.json";
 /// Standard filename for the verified stock `v1.21` backup ZIP.
 pub const STOCK_BACKUP_ZIP_FILENAME: &str = "ricoh-gr-iv-v1.21-stock-backup.zip";
 /// Standard filename for the pinned clean-room AF artifact bundle.
@@ -128,11 +129,11 @@ pub const PINNED_AF_WEIGHTS_LEN: usize = 108_456;
 pub const PINNED_AF_WEIGHTS_SHA256: &str =
     "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754";
 
-/// Pinned clean-room `v1.21-gr4.1` AF artifact bundle digests
+/// Pinned clean-room `v1.21-gr4.2` AF artifact bundle digests
 /// (matches `artifacts/artifacts_meta.json`, built by `scripts/build_gr4_cfw_afpack.py`).
-pub const PINNED_AFPACK_LEN: usize = 673_677;
+pub const PINNED_AFPACK_LEN: usize = 675_704;
 pub const PINNED_AFPACK_SHA256: &str =
-    "c2358c949ddde7e6613680dd9b8fb96024cccf15c686dbeae8257d6d55e10b61";
+    "a9b67c1455772aa2782917747d2b4d5cf8b7ed8970b2d774eee26f538aaf3647";
 pub const PINNED_AF_CAVE_B_LEN: usize = 4_414;
 pub const PINNED_AF_CAVE_B_SHA256: &str =
     "072e42b40bb23ae342cdee9514140a427903b298960034fbd231c7834101c564";
@@ -140,26 +141,26 @@ pub const PINNED_AF_CAVE_A_LEN: usize = 7_088;
 pub const PINNED_AF_CAVE_A_SHA256: &str =
     "474409383e919da9d52f94fb5192e5c599030b561be9e5f42f05b1286e6db011";
 pub const PINNED_AF_RO_EXT_SHA256: &str =
-    "7fa5a323cdc06edd7d5cc1bb803cbfccead0dfd948ba292a2c97e648df6be98d";
-pub const PINNED_AF_CAMD_LEN: usize = 974_068;
+    "aa6faeae75833b72d4ffe058c5f51b07927123bbf3ecd864a2ae9d44d6c6a95b";
+pub const PINNED_AF_CAMD_LEN: usize = 975_716;
 pub const PINNED_AF_CAMD_SHA256: &str =
-    "eac269b28216536f6978116140a3d83d4334ae257cd457cee0a597c7d47da3cb";
+    "cdf12c4ec89afa0a95f8713898b16e8bb08b8db16b798c2e9db1ce571edd5fc6";
 
-/// Pinned deterministic `v1.21-gr4.1` patched `fwdc248b.bin` size and digests.
-pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_274_024;
+/// Pinned deterministic `v1.21-gr4.2` patched `fwdc248b.bin` size and digests.
+pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_264_508;
 pub const PINNED_RELEASE_V1_PATCHED_SHA256: &str =
-    "913661a61322b0b0a45859ca964f5f9ebeb53b0074630b121148cfce94c77d5f";
-pub const PINNED_RELEASE_V1_UNPACKED_LEN: usize = 70_791_396;
+    "93b30c44be1cf649bbfa3fadcab8103206e2dae820992aba608a04bc265c79e4";
+pub const PINNED_RELEASE_V1_UNPACKED_LEN: usize = 70_799_588;
 pub const PINNED_RELEASE_V1_UNPACKED_SHA256: &str =
-    "a833001b7162595b3285042c108b9f92d852963c006d4a61a43b3c4c37805be9";
+    "ebee928ea6b2862d8aa655c26f50a2fd14c0eb25eb47b282934a68a5f479910b";
 
-/// Expected total disjoint 4-byte `A7RTOS` hook hunks in `v1.21-gr4.1`
-/// (`1` boot_gate + `23` AF + `22` UI + `13` BATT + `4` WIFI = `63`).
-pub const EXPECTED_RELEASE_V1_HUNK_COUNT: usize = 63;
+/// Expected total disjoint 4-byte `A7RTOS` hook hunks in `v1.21-gr4.2`
+/// (`1` boot_gate + `23` AF + `22` UI + `11` BATT + `4` WIFI = `61`).
+pub const EXPECTED_RELEASE_V1_HUNK_COUNT: usize = 61;
 
-/// Expected number of clean-room `A7RTOS` cave blobs in `v1.21-gr4.1`
-/// (`cave_b`, `cave_a`, `boot_gate`, `af_ro_ext`, `instant_ui`, `battery`, `wifi`).
-pub const EXPECTED_RELEASE_V1_CAVE_COUNT: usize = 7;
+/// Expected number of clean-room `A7RTOS` cave blobs in `v1.21-gr4.2`
+/// (`cave_b`, `cave_a`, `recovery_veneers`, `boot_gate`, `af_ro_ext`, `instant_ui`, `battery`, `wifi`).
+pub const EXPECTED_RELEASE_V1_CAVE_COUNT: usize = 8;
 
 /// Clean-room Core 3 Linux conditional `af-camd` launcher script.
 pub const AF_CAMD_LAUNCHER_SH: &str =
@@ -168,16 +169,16 @@ pub const AF_CAMD_LAUNCHER_SH: &str =
 /// Full versioned Markdown changelog from `changelogs/ricoh-gr-iv.md`.
 pub const RELEASE_CHANGELOG_MD: &str = include_str!("../../../../changelogs/ricoh-gr-iv.md");
 
-/// Pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.1.patch.json` manifest.
+/// Pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.2.patch.json` manifest.
 pub const PINNED_PATCH_BUNDLE_JSON: &str =
-    include_str!("artifacts/ricoh-gr-iv-v1.21-gr4.1.patch.json");
+    include_str!("artifacts/ricoh-gr-iv-v1.21-gr4.2.patch.json");
 
 /// Parses and verifies the embedded pinned [`CleanRoomPatchBundle`] without
 /// requiring a local copy of stock `fwdc248b.bin`.
 pub fn pinned_patch_bundle() -> Result<CleanRoomPatchBundle> {
     if PINNED_PATCH_BUNDLE_JSON.is_empty() {
         return Err(Gr4CfwError::PatchSetInvalid(
-            "pinned v1.21-gr4.1 patch bundle is not yet stamped".to_owned(),
+            "pinned v1.21-gr4.2 patch bundle is not yet stamped".to_owned(),
         ));
     }
     let bundle: CleanRoomPatchBundle = serde_json::from_str(PINNED_PATCH_BUNDLE_JSON)
@@ -189,7 +190,7 @@ pub fn pinned_patch_bundle() -> Result<CleanRoomPatchBundle> {
 /// Concise per-pillar changelog summary stamped into `GR/README.txt` and JSON
 /// build receipts.
 pub const RELEASE_CHANGELOG_SUMMARY: &str = "\
-Changelog summary — v1.21-gr4.1 (2026-12-29, pre-hardware release):
+Changelog summary — v1.21-gr4.2 (2026-12-31, pre-hardware hardened release):
 - Autofocus (af=1, 23 hunks + Core 3 af-camd): PhaseConf-MLP + Q16 af_frontier
   (<150 us @ 400 Hz, 0 VFP/NEON in RTOS), 3-regime SubjectTracker (96 KiB pivot
   stack), PersonHead-Nano Q7 Tier-B (sleeps at 0% NEON when idle, <=2-tick
@@ -199,23 +200,25 @@ Changelog summary — v1.21-gr4.1 (2026-12-29, pre-hardware release):
   overlap with lens/sensor readiness, fast DISPOFF/DISPON wake (~133.3 ms @
   60 Hz), skips 1,000 ms normal goodbye hold (error warnings & 5-way flush
   intact), 6,000->5 ms welcome splash, zero slide animations, faster inputs &
-  G4LX-gated Linux boot/shutdown. [binary-verified]
-- Battery Life (battery=1, 13 hunks, 980 B cave + INITFS): fixes +-0.5 deg IMU
+  G4LX+complement-guard Linux boot/shutdown (0 /dev/mem writes on Stage-0). [binary-verified]
+- Battery Life (battery=1, 11 hunks, 916 B cave + INITFS): fixes +-0.5 deg IMU
   MonPS deadband & ExitMonPS-during-Sleep bugs, 3 s MonPS / 13 nt dim / 10 s
-  sleep cap / 20 s deep-sleep demote, idle WFI, lazy webapid & IW612 load,
-  side-by-side 500 ms eco daemons. Projected DB-120 gains [datasheet-estimate,
-  pending on-camera measurement]: CIPA handheld 252->329 shots (T1, +30.2%);
-  Street Walk 324->529 shots (+63.2% vs default 30 s sleep, +12.8% vs manual
-  10 s sleep).
-- Wi-Fi & GR World (wifi=1, 4 hunks, 676 B cave + 2,280 B shim + INITFS):
+  sleep cap / 20 s deep-sleep demote, lazy webapid & IW612 load (stock sync
+  rc.local ordering preserved when disabled), side-by-side 500 ms eco daemons.
+  Stock 3-core SMP IDLE and printf are 100% unmodified (BT-T2-01/02 removed).
+  Projected DB-120 gains [datasheet-estimate, pending on-camera measurement].
+- Wi-Fi & GR World (wifi=1, 4 hunks, 676 B cave + 3,372 B RTLD_NEXT shim + INITFS):
   16-bug camera-side pack for stock GR World (hostapd state=ENABLED, locked
-  start/stop/ble/IW612, /tmp/wlan_mode pre-create, WPA2/WPA3/ch165 fixes,
-  9->99 DHCP IPs with RAM lease file, TCP_NODELAY + keepalive + 25 s
-  TCP_USER_TIMEOUT, 14 sysctls, 5->15 s webapid keep-alive, handoff sleep/APO
-  guard). 0/25 lib/firmware/* regulatory files touched. [binary-verified]
-- Safety & Recovery (boot_gate, 1 hunk, 1,924 B cave): 11/13 partitions 0-byte
-  diff, 0/68 forbidden VA ranges touched, 0/25 lib/firmware/* touched, version
-  un-bumped at 1.21.10.12, auto-zeroed kill-switch, 3-layer stock recovery.";
+  start/stop/ble/IW612, /tmp/wlan_mode pre-create, WPA2/WPA3 transition & ch165
+  fixes, 9->99 DHCP IPs with RAM lease file, dlsym(RTLD_NEXT) TCP-only shim
+  scoped strictly to webapid via run_app /bin/busybox env, 14 sysctls, 5->15 s
+  webapid keep-alive, handoff sleep/APO guard). 0/25 lib/firmware/* touched.
+- Safety & Recovery (boot_gate, 1 hunk, 2,100 B cave + 576 B in-stock-span
+  recovery veneers at 0x53003db0): 11/13 partitions 0-byte diff, 0/68 forbidden
+  VA ranges touched, 0/25 lib/firmware/* touched, version un-bumped at 1.21.10.12,
+  in-firmware hardware model-ID gate (0x027c GR IV / 0x028a HDF only; 0x0289
+  Monochrome blocked), zero-write Stage-0 dry-run default (enable=0), Mode-6
+  recovery independent of appended RTOS tail, stock-matched 32 KiB RELC block 0.";
 
 /// Raw, unpinned entries decoded from a `GR4AFP1` container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -790,6 +793,9 @@ fn require_utf8<'a>(path: &str, bytes: &'a [u8]) -> Result<&'a str> {
 fn verify_embedded_pillar_caves() -> Result<()> {
     gate::verify_pinned_boot_gate_cave()
         .map_err(|e| Gr4CfwError::PatchSetInvalid(format!("boot_gate cave invalid: {e}")))?;
+    gate::verify_pinned_recovery_veneers_cave().map_err(|e| {
+        Gr4CfwError::PatchSetInvalid(format!("recovery_veneers cave invalid: {e}"))
+    })?;
     if !ui::verify_cave_bytes_sha256() {
         return Err(Gr4CfwError::PatchSetInvalid(
             "instant_ui cave SHA-256 mismatch".to_owned(),
@@ -1113,6 +1119,11 @@ pub fn assemble_release_v1_patchset(
             bytes: af.cave_a.clone(),
         },
         RtosCaveBlob {
+            name: "recovery_veneers".to_owned(),
+            va: GR4_RECOVERY_VENEERS_VA,
+            bytes: GR4_RECOVERY_VENEERS_BYTES.to_vec(),
+        },
+        RtosCaveBlob {
             name: "boot_gate".to_owned(),
             va: GR4_BOOT_GATE_RO_EXT_VA,
             bytes: GR4_BOOT_GATE_CAVE_BYTES.to_vec(),
@@ -1155,6 +1166,14 @@ pub fn assemble_release_v1_patchset(
             va: RTOS_CAVE_A_START_VA,
             len: af.cave_a.len(),
             sha256: cave_a_sha.clone(),
+        },
+        PatchCaveManifest {
+            name: "recovery_veneers".to_owned(),
+            pillar: PatchPillar::Core,
+            region: "CAVE_A".to_owned(),
+            va: GR4_RECOVERY_VENEERS_VA,
+            len: GR4_RECOVERY_VENEERS_BYTES.len(),
+            sha256: GR4_RECOVERY_VENEERS_SHA256.to_owned(),
         },
         PatchCaveManifest {
             name: "boot_gate".to_owned(),
@@ -1459,7 +1478,7 @@ pub fn assemble_release_v1_patchset(
     let budget_max = (RTOS_RO_EXT_BUDGET_END_VA - RTOS_LOAD_VA) as usize;
     if layout.target_rtos_len > budget_max {
         return Err(Gr4CfwError::LimitExceeded {
-            component: "RTOS payload (v1.21-gr4.1 RO_EXT budget)",
+            component: "RTOS payload (v1.21-gr4.2 RO_EXT budget)",
             actual: layout.target_rtos_len,
             limit: budget_max,
         });
@@ -1636,6 +1655,12 @@ pub fn verify_patch_bundle(bundle: &CleanRoomPatchBundle) -> Result<()> {
             RTOS_CAVE_A_START_VA,
             PINNED_AF_CAVE_A_LEN,
             PINNED_AF_CAVE_A_SHA256,
+        ),
+        (
+            "recovery_veneers",
+            GR4_RECOVERY_VENEERS_VA,
+            GR4_RECOVERY_VENEERS_BYTES.len(),
+            GR4_RECOVERY_VENEERS_SHA256,
         ),
         (
             "boot_gate",
@@ -2332,26 +2357,41 @@ pub fn restore_stock_to_dir(
         Err(e) => return Err(Gr4CfwError::io("stat restore target", e)),
     }
 
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&dest)
-            .map_err(|e| Gr4CfwError::io("open restore target", e))?;
-        f.write_all(&stock_packed)
-            .map_err(|e| Gr4CfwError::io("write stock fwdc248b.bin", e))?;
-        f.sync_all()
-            .map_err(|e| Gr4CfwError::io("sync stock fwdc248b.bin", e))?;
-    }
-
-    let readback = fs::read(&dest).map_err(|e| Gr4CfwError::io("read back stock restore", e))?;
-    let sha256 = check_pin(
-        "restored stock fwdc248b.bin",
-        &readback,
-        STOCK_V121_PACKED_LEN,
-        STOCK_V121_PACKED_SHA256,
-    )?;
+    let tmp_dest = sd_root.join(format!(
+        ".{GR4_PACKED_FILENAME}.tmp.{}",
+        std::process::id()
+    ));
+    let write_res = (|| -> Result<String> {
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_dest)
+                .map_err(|e| Gr4CfwError::io("open restore temp file", e))?;
+            f.write_all(&stock_packed)
+                .map_err(|e| Gr4CfwError::io("write stock fwdc248b.bin", e))?;
+            f.sync_all()
+                .map_err(|e| Gr4CfwError::io("sync stock fwdc248b.bin", e))?;
+        }
+        let readback =
+            fs::read(&tmp_dest).map_err(|e| Gr4CfwError::io("read back stock restore", e))?;
+        let sha256 = check_pin(
+            "restored stock fwdc248b.bin",
+            &readback,
+            STOCK_V121_PACKED_LEN,
+            STOCK_V121_PACKED_SHA256,
+        )?;
+        fs::rename(&tmp_dest, &dest).map_err(|e| Gr4CfwError::io("rename stock restore", e))?;
+        Ok(sha256)
+    })();
+    let sha256 = match write_res {
+        Ok(sha) => sha,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_dest);
+            return Err(err);
+        }
+    };
 
     let mut removed_enable_cfg = false;
     if remove_enable_cfg {

@@ -143,6 +143,25 @@ self.addEventListener("message", async (event) => {
         break;
       }
 
+      case "verify_saved_backup": {
+        const bytes = new Uint8Array(payload.buffer);
+        const zipSha256 = compute_sha256_hex(bytes);
+        const info = JSON.parse(inspect_firmware_json(bytes));
+        self.postMessage({
+          id,
+          type: "ok",
+          result: {
+            zipSha256,
+            byteLen: bytes.byteLength,
+            acceptedAsStock: Boolean(info.accepted_as_stock),
+            kind: info.kind,
+            packedSha256: info.packed_sha256,
+            message: info.message,
+          },
+        });
+        break;
+      }
+
       case "build_release": {
         if (!stockAccepted || !stockBytes) {
           throw new Error("Load and verify official stock Ricoh GR IV v1.21 firmware first.");

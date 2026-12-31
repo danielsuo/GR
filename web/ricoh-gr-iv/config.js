@@ -1,7 +1,7 @@
-// Static, zero-backend configuration for the Ricoh GR IV v1.21-gr4.1 patcher PWA.
+// Static, zero-backend configuration for the Ricoh GR IV v1.21-gr4.2 patcher PWA.
 export const SITE_CONFIG = Object.freeze({
   cameraSlug: "ricoh-gr-iv",
-  appVersion: "v1.21-gr4.1",
+  appVersion: "v1.21-gr4.2",
   gitCommit: "dev",
   repoUrl: "https://github.com/libimg/camera",
   cliUrl: "https://github.com/libimg/camera/tree/main/cli/ricoh-gr-iv",

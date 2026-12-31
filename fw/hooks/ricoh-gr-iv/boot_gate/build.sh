@@ -83,3 +83,33 @@ BIN="${OUT_DIR}/gr4_boot_gate.bin"
 SIZE="$(wc -c < "${BIN}" | tr -d ' ')"
 SHA256="$(sha256sum "${BIN}" | awk '{print $1}')"
 echo "gr4_boot_gate.bin: ${SIZE} bytes, sha256=${SHA256}"
+
+VENEER_BASE="${VENEER_BASE:-0x53003db0}"
+RV_OBJ="${OUT_DIR}/gr4_recovery_veneers.o"
+RV_ELF="${OUT_DIR}/gr4_recovery_veneers.elf"
+RV_BIN="${OUT_DIR}/gr4_recovery_veneers.bin"
+
+"${CLANG}" \
+  --target=armv7a-none-eabi \
+  -marm \
+  -mcpu=cortex-a7 \
+  -mfloat-abi=soft \
+  -mfpu=none \
+  -c "${SCRIPT_DIR}/gr4_recovery_veneers.S" \
+  -o "${RV_OBJ}"
+
+"${LLD_CMD[@]}" \
+  -nostdlib \
+  --no-undefined \
+  --build-id=none \
+  --orphan-handling=error \
+  "--defsym=VENEER_BASE=${VENEER_BASE}" \
+  -T "${SCRIPT_DIR}/gr4_recovery_veneers.ld" \
+  "${RV_OBJ}" \
+  -o "${RV_ELF}"
+
+"${OBJCOPY}" -O binary -j .text "${RV_ELF}" "${RV_BIN}"
+
+RV_SIZE="$(wc -c < "${RV_BIN}" | tr -d ' ')"
+RV_SHA256="$(sha256sum "${RV_BIN}" | awk '{print $1}')"
+echo "gr4_recovery_veneers.bin: ${RV_SIZE} bytes, sha256=${RV_SHA256}"

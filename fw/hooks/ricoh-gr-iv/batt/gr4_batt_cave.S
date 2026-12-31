@@ -62,8 +62,7 @@
     .equ BT_F_AUTOBRIGHT_PAUSE, 0x0040
     .equ BT_F_LPM_DEMOTE,       0x0080
     /* 0x0100 BT_F_LX_WEBAPID_LAZY, 0x0200 BT_F_LX_QUIET_LOG (Core 3) */
-    .equ BT_F_IDLE_WFI,         0x0400
-    .equ BT_F_QUIET_RTOS_LOG,   0x0800
+    /* 0x0400, 0x0800 reserved (BT-T2-01/BT-T2-02 removed in v1.21-gr4.2) */
     .equ BT_F_WL_LAZY_BOOT,     0x1000
     /* 0x2000 BT_F_LX_POLL_COALESCE, 0x4000 BT_F_LX_BLE_ADV_SLOW (Core 3) */
     /* 0x8000 BT_F_EXS_GATE (deferred pending silicon probe) */
@@ -400,43 +399,11 @@ bt_t1_end:
     .section .text.bt_t2, "ax", %progbits
     .p2align 2
 
-/* BT-T2-01 @ 0x53ad3c74: wfe -> b bt_idle_wfi (IDLE0/1/2 infinite loop).
- * Zero stack, zero stores. Fail-closed to stock WFE when disabled.
- */
-    .global bt_idle_wfi
-    .type bt_idle_wfi, %function
-bt_idle_wfi:
-    bl      bt_read_t2_flags
-    tst     r12, #BT_F_IDLE_WFI
-    beq     .Lidle_wfe
-    dsb     sy
-    wfi
-    b       stock_idle_loop
-.Lidle_wfe:
-    wfe
-    b       stock_idle_loop
-
-/* BT-T2-02 @ 0x53915024: ldrb r8, [r5, #0x3f] -> b bt_printf_gate
- * Skips mutex + vsnprintf when BT_F_QUIET_RTOS_LOG && logctrl.uart_en (+0x3b) == 0.
- * Live at 0x53915024: r4, r5, r6, r7, r11, sp (lr saved at 0x53914fc4; stack
- * canary at [r11, #-40] is untouched and checked by 0x53914ffc).
- */
-    .global bt_printf_gate
-    .type bt_printf_gate, %function
-bt_printf_gate:
-    bl      bt_read_t2_flags
-    tst     r12, #BT_F_QUIET_RTOS_LOG
-    beq     .Lpf_stock
-    ldrb    r2, [r5, #0x3b]             /* uart_en */
-    cmp     r2, #0
-    beq     stock_printf_ret0           /* 0x53914ffc */
-.Lpf_stock:
-    ldrb    r8, [r5, #0x3f]
-    b       stock_printf_cont           /* 0x53915028 */
-
 /* BT-T2-03 @ 0x535b0d18: bl 0x535f96b0 (WirelessController::Init(r0=this, r1=1))
  * When BT_F_WL_LAZY_BOOT is set, calls SetBlePower(0) via 0x535f9800 and
  * Init(this, 0) instead of leaving IW612 powered ON at boot.
+ * (BT-T2-01 idle WFE->WFI and BT-T2-02 printf gate removed in v1.21-gr4.2 so
+ * stock 3-core SMP IDLE and RTOS printf remain 100% unmodified.)
  */
     .global bt_wl_init_lazy
     .type bt_wl_init_lazy, %function

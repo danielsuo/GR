@@ -2,97 +2,80 @@
  * Clean-room freestanding LD_PRELOAD socket-tuning shim for Ricoh GR IV v1.21
  * Core 3 Linux webapid (ARMv7-A EABI soft-float, /lib/ld-linux.so.3).
  *
- * Loaded ONLY when Core 3 G4LX (0x50ac1000 == 0x584c3447) has b31 | b26 armed
- * (via `LD_PRELOAD=/usr/lib/gr4-wifi/libgr4_wifi_sock.so`). Stock
- * /usr/bin/webapid remains 100% byte-identical on SquashFS.
+ * Loaded ONLY for webapid (via `/usr/bin/run_app /bin/busybox env LD_PRELOAD=...`,
+ * never inherited by run_app itself) when Core 3 G4LX (0x50ac1000 == 0x584c3447)
+ * has b31 | b26 armed and passes the complement guard. Stock /usr/bin/webapid
+ * remains 100% byte-identical on SquashFS.
  *
- * Intercepts accept(2) (and accept4(2) for completeness; webapid imports
- * accept@GLIBC_2.4 at GOT 0xda814 / PLT 0x2ea94). Uses raw ARM EABI syscalls
- * (zero libdl/dlsym, zero libc constructor, zero heap, zero static globals)
- * and sets __errno_location() on syscall error. Leaves non-IP sockets (such
- * as gRPC AF_UNIX unix:/tmp/webapid_camev.sock) completely untouched.
+ * Intercepts accept(2) and accept4(2), forwarding to libc via
+ * dlsym(RTLD_NEXT, ...) so glibc pthread cancellation-point semantics are
+ * preserved verbatim (F10). Checks both getsockname() (AF_INET / AF_INET6) and
+ * getsockopt(SOL_SOCKET, SO_TYPE) == SOCK_STREAM before applying best-effort
+ * TCP_NODELAY + keepalive + TCP_USER_TIMEOUT, preserving errno and leaving
+ * AF_UNIX (e.g. gRPC /tmp/webapid_camev.sock) and non-stream sockets untouched.
  *
- * Compiled as a freestanding C TU resolving only libc.so.6's
- * __errno_location@GLIBC_2.4 (already DT_NEEDED by webapid and run_app).
+ * Compiled as a freestanding C TU resolving only libc.so.6 symbols (glibc >=2.34
+ * ships dlsym directly inside libc.so.6, already DT_NEEDED by webapid).
  */
 typedef unsigned int u32;
 typedef unsigned short u16;
 typedef unsigned char u8;
 
 extern int *__errno_location(void);
+extern void *dlsym(void *handle, const char *symbol);
+extern int getsockname(int sockfd, void *addr, u32 *addrlen);
+extern int getsockopt(int sockfd, int level, int optname, void *optval, u32 *optlen);
+extern int setsockopt(int sockfd, int level, int optname, const void *optval, u32 optlen);
 
-#define SYS_accept      285
-#define SYS_getsockname 286
-#define SYS_setsockopt  294
-#define SYS_accept4     366
+#define RTLD_NEXT        ((void *)-1L)
+#define ENOSYS           38
 
-#define AF_INET         2
-#define AF_INET6        10
+#define AF_INET          2
+#define AF_INET6         10
 
-#define SOL_SOCKET      1
-#define SO_KEEPALIVE    9
+#define SOL_SOCKET       1
+#define SO_TYPE          3
+#define SO_KEEPALIVE     9
+#define SOCK_STREAM      1
 
-#define IPPROTO_TCP     6
-#define TCP_NODELAY     1
-#define TCP_KEEPIDLE    4
-#define TCP_KEEPINTVL   5
-#define TCP_KEEPCNT     6
+#define IPPROTO_TCP      6
+#define TCP_NODELAY      1
+#define TCP_KEEPIDLE     4
+#define TCP_KEEPINTVL    5
+#define TCP_KEEPCNT      6
 #define TCP_USER_TIMEOUT 18
 
-static inline int sc3(int nr, long a0, long a1, long a2) {
-    register long r7 __asm__("r7") = nr;
-    register long r0 __asm__("r0") = a0;
-    register long r1 __asm__("r1") = a1;
-    register long r2 __asm__("r2") = a2;
-    __asm__ volatile("svc #0"
-                     : "+r"(r0)
-                     : "r"(r7), "r"(r1), "r"(r2)
-                     : "memory");
-    return (int)r0;
-}
+typedef int (*accept_fn_t)(int, void *, u32 *);
+typedef int (*accept4_fn_t)(int, void *, u32 *, int);
 
-static inline int sc4(int nr, long a0, long a1, long a2, long a3) {
-    register long r7 __asm__("r7") = nr;
-    register long r0 __asm__("r0") = a0;
-    register long r1 __asm__("r1") = a1;
-    register long r2 __asm__("r2") = a2;
-    register long r3 __asm__("r3") = a3;
-    __asm__ volatile("svc #0"
-                     : "+r"(r0)
-                     : "r"(r7), "r"(r1), "r"(r2), "r"(r3)
-                     : "memory");
-    return (int)r0;
-}
-
-static inline int sc5(int nr, long a0, long a1, long a2, long a3, long a4) {
-    register long r7 __asm__("r7") = nr;
-    register long r0 __asm__("r0") = a0;
-    register long r1 __asm__("r1") = a1;
-    register long r2 __asm__("r2") = a2;
-    register long r3 __asm__("r3") = a3;
-    register long r4 __asm__("r4") = a4;
-    __asm__ volatile("svc #0"
-                     : "+r"(r0)
-                     : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4)
-                     : "memory");
-    return (int)r0;
-}
+static accept_fn_t g_real_accept;
+static accept4_fn_t g_real_accept4;
 
 static inline void set_int_opt(int fd, int level, int optname, int val) {
-    (void)sc5(SYS_setsockopt, fd, level, optname, (long)&val, (long)sizeof(val));
+    (void)setsockopt(fd, level, optname, &val, (u32)sizeof(val));
 }
 
 static void tune_tcp_fd(int fd) {
+    int saved_errno = *__errno_location();
     struct {
         u16 family;
         u8 pad[126];
     } ss;
     u32 len = (u32)sizeof(ss);
     ss.family = 0;
-    if (sc3(SYS_getsockname, fd, (long)&ss, (long)&len) != 0) {
+    if (getsockname(fd, &ss, &len) != 0) {
+        *__errno_location() = saved_errno;
         return;
     }
     if (len < sizeof(u16) || (ss.family != AF_INET && ss.family != AF_INET6)) {
+        *__errno_location() = saved_errno;
+        return;
+    }
+    int sock_type = 0;
+    u32 tlen = (u32)sizeof(sock_type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &sock_type, &tlen) != 0 ||
+        tlen != (u32)sizeof(sock_type) || sock_type != SOCK_STREAM) {
+        *__errno_location() = saved_errno;
         return;
     }
     /* Best-effort; never fail an accepted connection or clobber errno.
@@ -108,26 +91,41 @@ static void tune_tcp_fd(int fd) {
     set_int_opt(fd, IPPROTO_TCP, TCP_KEEPINTVL, 3);
     set_int_opt(fd, IPPROTO_TCP, TCP_KEEPCNT, 5);
     set_int_opt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, 25000);
+    *__errno_location() = saved_errno;
 }
 
 __attribute__((visibility("default")))
 int accept(int sockfd, void *addr, u32 *addrlen) {
-    int rc = sc3(SYS_accept, sockfd, (long)addr, (long)addrlen);
-    if ((u32)rc >= (u32)-4095) {
-        *__errno_location() = -rc;
-        return -1;
+    accept_fn_t fn = __atomic_load_n(&g_real_accept, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (accept_fn_t)dlsym(RTLD_NEXT, "accept");
+        if (!fn || fn == accept) {
+            *__errno_location() = ENOSYS;
+            return -1;
+        }
+        __atomic_store_n(&g_real_accept, fn, __ATOMIC_RELEASE);
     }
-    tune_tcp_fd(rc);
+    int rc = fn(sockfd, addr, addrlen);
+    if (rc >= 0) {
+        tune_tcp_fd(rc);
+    }
     return rc;
 }
 
 __attribute__((visibility("default")))
 int accept4(int sockfd, void *addr, u32 *addrlen, int flags) {
-    int rc = sc4(SYS_accept4, sockfd, (long)addr, (long)addrlen, flags);
-    if ((u32)rc >= (u32)-4095) {
-        *__errno_location() = -rc;
-        return -1;
+    accept4_fn_t fn = __atomic_load_n(&g_real_accept4, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = (accept4_fn_t)dlsym(RTLD_NEXT, "accept4");
+        if (!fn || fn == accept4) {
+            *__errno_location() = ENOSYS;
+            return -1;
+        }
+        __atomic_store_n(&g_real_accept4, fn, __ATOMIC_RELEASE);
     }
-    tune_tcp_fd(rc);
+    int rc = fn(sockfd, addr, addrlen, flags);
+    if (rc >= 0) {
+        tune_tcp_fd(rc);
+    }
     return rc;
 }

@@ -7,8 +7,11 @@
 //! This encoder strictly enforces:
 //! - `ext in 1..=255` (`ext == 0x00` is NEVER emitted; match lengths
 //!   `10 + 255 * k` are clamped down by 1).
-//! - Block output `<= 24_576` B (`0x6000`), compressed block payload
-//!   `<= 24_568` B (`0x5ff8`), raw blocks in `1..=24_576` B (never `0x8000`).
+//! - First block output `<= 32_768` B (`0x8000`, matching stock `fwdc248b.bin`'s
+//!   32 KiB compressed block 0, `F7`); subsequent block output `<= 24_576` B
+//!   (`0x6000`); compressed block payload `<= 24_568` B (`0x5ff8`); raw blocks
+//!   strictly in `1..=24_576` B (never `0x8000`; an incompressible >24 KiB first
+//!   chunk splits into raw sub-blocks `<= 24_576` B).
 //! - Explicit `(dist=0, lc=0)` EOB token with zero trailing flag bits.
 //! - Exact `0x0000` stream terminator at `comp_len - 2`.
 //! - `comp_len < uncomp_len` (avoids the `comp_len == uncomp_len`
@@ -148,7 +151,7 @@ struct BlockWriter {
 impl BlockWriter {
     fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(RELC_BLOCK_OUT_LEN + 256),
+            buf: Vec::with_capacity(RELC_STOCK_MAX_BLOCK_OUT_LEN + 256),
             flags_pos: 0,
             flags: 0,
             bit_count: 16,
@@ -234,7 +237,7 @@ pub fn encode_relc_lzss_streaming<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
 ) -> Result<RelcStreamStats> {
-    let mut win = vec![0u8; RELC_WINDOW_LEN + RELC_BLOCK_OUT_LEN];
+    let mut win = vec![0u8; RELC_WINDOW_LEN + RELC_STOCK_MAX_BLOCK_OUT_LEN];
     let mut head = vec![0u32; HASH_SIZE];
     let mut prev = vec![0u32; WINDOW_RING];
     let mut bw = BlockWriter::new();
@@ -242,12 +245,26 @@ pub fn encode_relc_lzss_streaming<R: Read, W: Write>(
 
     let mut hist_len = 0usize;
     let mut global_base = 0usize;
+    let mut carry: Vec<u8> = Vec::new();
 
     loop {
-        let n = read_chunk_full(
-            &mut reader,
-            &mut win[hist_len..hist_len + RELC_BLOCK_OUT_LEN],
-        )?;
+        // F7: Match stock `fwdc248b.bin` framing envelope — block 0 decodes up to
+        // 32,768 B (`0x8000`), and all subsequent blocks decode up to 24,576 B.
+        let chunk_cap = if stats.total_blocks == 0 {
+            RELC_STOCK_MAX_BLOCK_OUT_LEN
+        } else {
+            RELC_BLOCK_OUT_LEN
+        };
+        let mut n = 0usize;
+        if !carry.is_empty() {
+            let take = carry.len().min(chunk_cap);
+            win[hist_len..hist_len + take].copy_from_slice(&carry[..take]);
+            carry.drain(..take);
+            n += take;
+        }
+        if n < chunk_cap {
+            n += read_chunk_full(&mut reader, &mut win[hist_len + n..hist_len + chunk_cap])?;
+        }
         if n == 0 {
             break;
         }
@@ -282,7 +299,7 @@ pub fn encode_relc_lzss_streaming<R: Read, W: Write>(
 
         while !use_raw && pos < total {
             let gpos = global_base + pos;
-            let max_len = total - pos;
+            let max_len = (total - pos).min(RELC_MAX_MATCH);
             let mut best_len = RELC_MIN_MATCH - 1;
             let mut best_dist = 0usize;
 
@@ -366,17 +383,36 @@ pub fn encode_relc_lzss_streaming<R: Read, W: Write>(
             }
         }
 
+        let mut consumed = n;
         if use_raw {
-            let bhdr = 0x8000u16 | (n as u16);
+            // Raw blocks must stay <= RELC_BLOCK_OUT_LEN (24,576 B, never 0x8000).
+            // If a >24 KiB block-0 chunk turns out incompressible, emit exactly
+            // 24,576 B raw and carry the tail into block 1 so worst-case raw
+            // framing never adds an extra block header.
+            if n > RELC_BLOCK_OUT_LEN {
+                debug_assert_eq!(hist_len, 0);
+                consumed = RELC_BLOCK_OUT_LEN;
+                carry.extend_from_slice(&win[consumed..n]);
+                stats.uncomp_len -= n - consumed;
+                head.fill(0);
+                prev.fill(0);
+                let hstart = consumed.saturating_sub(RELC_WINDOW_LEN);
+                let hend = consumed.saturating_sub(2);
+                for p in hstart..hend {
+                    insert_hash(&mut head, &mut prev, &win, p, global_base + p);
+                }
+            }
+            let bhdr = 0x8000u16 | (consumed as u16);
             writer
                 .write_all(&bhdr.to_be_bytes())
                 .map_err(|e| Gr4CfwError::io("write RELC raw header", e))?;
             writer
-                .write_all(&win[hist_len..total])
+                .write_all(&win[hist_len..hist_len + consumed])
                 .map_err(|e| Gr4CfwError::io("write RELC raw block", e))?;
-            stats.comp_len += 2 + n;
+            stats.comp_len += 2 + consumed;
             stats.raw_blocks += 1;
-            stats.max_raw_len = stats.max_raw_len.max(n);
+            stats.total_blocks += 1;
+            stats.max_raw_len = stats.max_raw_len.max(consumed);
         } else {
             let bhdr = bw.buf.len() as u16;
             writer
@@ -387,6 +423,7 @@ pub fn encode_relc_lzss_streaming<R: Read, W: Write>(
                 .map_err(|e| Gr4CfwError::io("write RELC comp block", e))?;
             stats.comp_len += 2 + bw.buf.len();
             stats.comp_blocks += 1;
+            stats.total_blocks += 1;
             stats.max_comp_in_len = stats.max_comp_in_len.max(bw.buf.len());
             stats.max_comp_out_len = stats.max_comp_out_len.max(n);
             stats.max_dist = stats.max_dist.max(blk_max_dist);
@@ -395,12 +432,12 @@ pub fn encode_relc_lzss_streaming<R: Read, W: Write>(
             stats.cross_block_matches += blk_cross;
             stats.overlapping_matches += blk_overlap;
         }
-        stats.total_blocks += 1;
 
-        let keep = total.min(RELC_WINDOW_LEN);
-        let drop_n = total - keep;
+        let consumed_total = hist_len + consumed;
+        let keep = consumed_total.min(RELC_WINDOW_LEN);
+        let drop_n = consumed_total - keep;
         if drop_n > 0 {
-            win.copy_within(drop_n..total, 0);
+            win.copy_within(drop_n..consumed_total, 0);
             global_base += drop_n;
         }
         hist_len = keep;

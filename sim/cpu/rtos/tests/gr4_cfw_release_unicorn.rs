@@ -21,8 +21,8 @@
 //!    (`boot_mode == 6` `MENU`+Power, `boot_mode == 1` `PLAY`+Power,
 //!    `boot_mode in 2..=10`, `menu_power` flag, `boot_reason in {8, 9}`,
 //!    missing / `enable=0` / bad-CRC `ENABLE.CFG`), followed by 100% stock
-//!    execution across all `63/63` hooks (`1` gate + `23` AF + `22` UI +
-//!    `13` BATT + `4` WIFI).
+//!    execution across all `61/61` hooks (`1` gate + `23` AF + `22` UI +
+//!    `11` BATT + `4` WIFI).
 //! 6. All `16/16` `(af, instant_ui, battery, wifi)` toggle subsets via
 //!    `boot_gate` with live per-pillar hook activation/bypass checks (all 23
 //!    AF trampolines, `UI-T1-03`, `UI-T1-11a`, `BT-T2-01`, `WF-RT-T2-01`).
@@ -42,7 +42,7 @@ use gr_fw::targets::ricoh_gr4_cfw::{
     encode_enable_cfg, parse_squashfs_lz4, verify_fenced_firmware_tree, EnableConfig,
     SquashfsNodeKind, CFW_BOOT_MAGIC, CFW_FLAG_AF_DEFAULT, CFW_FLAG_BATTERY_DEFAULT,
     CFW_FLAG_INSTANT_UI_DEFAULT, CFW_FLAG_MASTER_ARMED, CFW_FLAG_WIFI_DEFAULT, LINUX_IPC_MAGIC,
-    RELC_BLOCK_OUT_LEN, RELC_MAX_COMP_IN_LEN,
+    RELC_BLOCK_OUT_LEN, RELC_MAX_COMP_IN_LEN, RELC_STOCK_MAX_BLOCK_OUT_LEN, RTOS_STOCK_LEN,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_af::{self as af_hook, GR4_CFW_AF_HUNKS};
 use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
@@ -50,14 +50,14 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
     self as gate_hook, CFW_KILLSW_FAULT_VA, CFW_KILLSW_FLAGS_VA, CFW_KILLSW_MAGIC_VA,
-    ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY, GR4_BOOT_GATE_HUNK, GR4_BOOT_GATE_SCRATCH_VA,
-    GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC,
-    GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA, GR4_UI_STATE_MAGIC,
-    GR4_UI_STATE_VA, GR4_V121_RTOS_BASE_VA, GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA,
-    STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC, STOCK_MENU_POWER_FLAG_VA,
-    STOCK_VA_BOOT_GATE_CALLER, STOCK_VA_BOOT_GATE_CONT, STOCK_VA_BOOT_MODE_FORK,
-    STOCK_VA_FILESYSTEM_VTBL, STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE,
-    STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN, STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT,
+    ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY, GR4_BOOT_GATE_HUNK, GR4_IPC_WIPE_END_VA,
+    GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA,
+    GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA,
+    GR4_V121_RTOS_BASE_VA, GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA,
+    STOCK_MENU_POWER_FLAG_MAGIC, STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER,
+    STOCK_VA_BOOT_GATE_CONT, STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL,
+    STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE, STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN,
+    STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT,
     STOCK_VA_STORAGE_WAIT_MOUNT,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_ui::{self as ui_hook, UiHunkKind, GR4_UI_HUNKS};
@@ -132,6 +132,7 @@ fn decode_arm_bl_target(va: u32, insn: [u8; 4]) -> u32 {
 fn emulate_relc_hw_lzss(src: &[u8]) -> Result<Vec<u8>, String> {
     let mut pos = 0usize;
     let mut out = Vec::with_capacity(src.len() * 2);
+    let mut block_idx = 0usize;
     loop {
         if pos + 2 > src.len() {
             return Err(format!("truncated block header at {pos}"));
@@ -154,6 +155,7 @@ fn emulate_relc_hw_lzss(src: &[u8]) -> Result<Vec<u8>, String> {
             }
             out.extend_from_slice(&src[pos..pos + raw_len]);
             pos += raw_len;
+            block_idx += 1;
             continue;
         }
         let comp_in = bhdr as usize;
@@ -228,12 +230,26 @@ fn emulate_relc_hw_lzss(src: &[u8]) -> Result<Vec<u8>, String> {
                 "missing EOB or trailing bytes (pos={pos}, bend={bend})"
             ));
         }
-        if out.len() - out_start > RELC_BLOCK_OUT_LEN {
+        let blk_out = out.len() - out_start;
+        // F7: block 0 matches stock 32,768-B framing; subsequent blocks <= 24,576 B.
+        let max_blk_out = if block_idx == 0 {
+            RELC_STOCK_MAX_BLOCK_OUT_LEN
+        } else {
+            RELC_BLOCK_OUT_LEN
+        };
+        if blk_out > max_blk_out {
             return Err(format!(
-                "block output {} > {RELC_BLOCK_OUT_LEN}",
-                out.len() - out_start
+                "block {block_idx} output {blk_out} > {max_blk_out}"
             ));
         }
+        if block_idx == 0 && src.len() >= RELC_STOCK_MAX_BLOCK_OUT_LEN {
+            if blk_out != RELC_STOCK_MAX_BLOCK_OUT_LEN {
+                return Err(format!(
+                    "F7: block 0 output {blk_out} != {RELC_STOCK_MAX_BLOCK_OUT_LEN}"
+                ));
+            }
+        }
+        block_idx += 1;
     }
 }
 
@@ -515,14 +531,26 @@ struct RtosEmu<'a> {
 
 impl<'a> RtosEmu<'a> {
     fn new(rtos: &[u8]) -> Self {
+        Self::new_with_rtos_map(rtos, 0x0200_0000, rtos.len())
+    }
+
+    /// Maps ONLY the original stock `A7RTOS` span `[0x5300_0000, 0x5440_d000)`
+    /// (zero-filling `0x5440_ce00..0x5440_d000`) and leaves the entire appended
+    /// tail `[0x5440_d000, 0x5500_0000)` UNMAPPED (`R1` Mode-6 recovery proof).
+    fn new_stock_span_only(rtos: &[u8]) -> Self {
+        assert!(rtos.len() >= RTOS_STOCK_LEN);
+        Self::new_with_rtos_map(rtos, 0x0140_d000, RTOS_STOCK_LEN)
+    }
+
+    fn new_with_rtos_map(rtos: &[u8], map_len: u64, copy_len: usize) -> Self {
         let mut uc = Unicorn::new(Arch::ARM, Mode::ARM).expect("unicorn");
         uc.mem_map(
             u64::from(GR4_V121_RTOS_BASE_VA),
-            0x0200_0000,
+            map_len,
             Prot::READ | Prot::EXEC,
         )
         .expect("map rtos");
-        uc.mem_write(u64::from(GR4_V121_RTOS_BASE_VA), rtos)
+        uc.mem_write(u64::from(GR4_V121_RTOS_BASE_VA), &rtos[..copy_len])
             .expect("write rtos");
         uc.mem_map(0x5500_0000, 0x0040_0000, Prot::READ | Prot::WRITE)
             .expect("map data");
@@ -626,6 +654,17 @@ impl<'a> RtosEmu<'a> {
         boot_reason: u8,
         file: Option<&[u8]>,
     ) {
+        self.run_boot_gate_with_model(boot_mode, menu_power, boot_reason, Some(0x027c), file);
+    }
+
+    fn run_boot_gate_with_model(
+        &mut self,
+        boot_mode: u8,
+        menu_power: bool,
+        boot_reason: u8,
+        model_id: Option<u32>,
+        file: Option<&[u8]>,
+    ) {
         let boot_util = OBJ_BASE + 0x1000;
         let sysctrl = OBJ_BASE + 0x1200;
         let sd_status = OBJ_BASE + 0x1400;
@@ -633,6 +672,16 @@ impl<'a> RtosEmu<'a> {
         let resource = OBJ_BASE + 0x1800;
         let fs_obj = OBJ_BASE + 0x1a00;
         let fake_handle = OBJ_BASE + 0x1e00;
+        let sysconfig_obj = OBJ_BASE + 0x1f00;
+
+        // Seed stock SystemConfig* pointer @ 0x553a_2558 (GR4-02/F5 Monochrome gate).
+        if let Some(mid) = model_id {
+            wr32(&mut self.uc, 0x553a_2558, sysconfig_obj);
+            wr32(&mut self.uc, sysconfig_obj, 0);
+            wr32(&mut self.uc, sysconfig_obj + 4, mid);
+        } else {
+            wr32(&mut self.uc, 0x553a_2558, 0);
+        }
 
         // Poison kill-switch, RW, and IPC before every boot_gate run.
         wr32(&mut self.uc, CFW_KILLSW_MAGIC_VA, CFW_BOOT_MAGIC);
@@ -722,7 +771,10 @@ impl<'a> RtosEmu<'a> {
                     STOCK_VA_FS_READ => {
                         let data = file.expect("file");
                         let buf = reg(u, RegisterARM::R2);
-                        assert_eq!(buf, GR4_BOOT_GATE_SCRATCH_VA);
+                        assert!(
+                            ((STACK_TOP - 0x2000)..STACK_TOP).contains(&buf),
+                            "F1: read buffer must live on bounded stack frame, got {buf:#010x}"
+                        );
                         assert_eq!(reg(u, RegisterARM::R3) as usize, data.len());
                         u.mem_write(u64::from(buf), data).expect("write cfg");
                         set_reg(u, RegisterARM::R0, 1);
@@ -757,9 +809,23 @@ impl<'a> RtosEmu<'a> {
             0,
             "{label}: G4LX flags"
         );
-        assert_eq!(rd32(&self.uc, GR4_UI_STATE_VA), 0, "{label}: G4IU");
-        assert_eq!(rd32(&self.uc, GR4_BATT_STATE_VA), 0, "{label}: G4BT");
-        assert_eq!(rd32(&self.uc, GR4_WIFI_STATE_VA), 0, "{label}: G4WF");
+        // F1/GR4-05: ZERO Stage-0 RAM wipes to stock DRAM 0x58fe_0000..0x58fe_3000
+        // or 0x50ac_1010..0x50ac_1060 on any disarmed boot.
+        assert_eq!(
+            rd32(&self.uc, GR4_UI_STATE_VA),
+            0xa5a5_a5a5,
+            "{label}: F1 Stage-0 must not wipe 0x58fe_2000"
+        );
+        assert_eq!(
+            rd32(&self.uc, GR4_BATT_STATE_VA),
+            0x5a5a_5a5a,
+            "{label}: F1 Stage-0 must not wipe 0x50ac_1020"
+        );
+        assert_eq!(
+            rd32(&self.uc, GR4_WIFI_STATE_VA),
+            0x5a5a_5a5a,
+            "{label}: F1 Stage-0 must not wipe 0x50ac_1040"
+        );
     }
 
     fn check_bl_hook_off(&mut self, id: &str, va: u32, stock_target: u32, n_args: usize) {
@@ -910,36 +976,17 @@ impl<'a> RtosEmu<'a> {
             verified += 1;
         }
 
-        // 4. BATT: 13 hunks (11 BL, BT-T2-02, BT-T2-01).
+        // 4. BATT: 11 BL hunks (BT-T2-01 & BT-T2-02 removed in v1.21-gr4.2).
         for h in &GR4_BATT_HUNKS {
-            if h.is_branch_link {
-                let target = decode_arm_bl_target(h.va, h.expected_stock);
-                let n_args = match h.id {
-                    "BT-T1-01" | "BT-T1-02a" | "BT-T1-02b" => 1,
-                    "BT-T1-08" | "BT-T2-03" => 2,
-                    "BT-T1-07" => 3,
-                    _ => 4,
-                };
-                self.check_bl_hook_off(h.id, h.va, target, n_args);
-            } else if h.id == "BT-T2-02" {
-                let saved = self.seed_callee();
-                wr8(&mut self.uc, saved[1] + 0x3f, 0x5a);
-                set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
-                set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
-                self.set_bps(&[], false);
-                let stop = self.run_until(h.va, h.va + 4, 256, |_, _| None);
-                assert_eq!(stop, h.va + 4, "{label}: BT-T2-02");
-                assert_eq!(reg(&self.uc, RegisterARM::R8), 0x5a);
-                assert_eq!(reg(&self.uc, RegisterARM::SP), STACK_TOP);
-            } else if h.id == "BT-T2-01" {
-                self.seed_callee();
-                set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
-                self.set_bps(&[], true);
-                let _ = self.run_until(h.va, RETURN_VA, 128, |_, _| None);
-                assert_eq!(self.st.borrow().hit_wfx, Some(ARM_WFE), "{label}: BT-T2-01");
-            } else {
-                panic!("unexpected BATT branch hunk {}", h.id);
-            }
+            assert!(h.is_branch_link, "unexpected BATT branch hunk {}", h.id);
+            let target = decode_arm_bl_target(h.va, h.expected_stock);
+            let n_args = match h.id {
+                "BT-T1-01" | "BT-T1-02a" | "BT-T1-02b" => 1,
+                "BT-T1-08" | "BT-T2-03" => 2,
+                "BT-T1-07" => 3,
+                _ => 4,
+            };
+            self.check_bl_hook_off(h.id, h.va, target, n_args);
             verified += 1;
         }
 
@@ -952,10 +999,98 @@ impl<'a> RtosEmu<'a> {
 
         assert_eq!(verified, EXPECTED_RELEASE_V1_HUNK_COUNT, "{label}");
     }
+
+    /// R1 proof: runs EVERY mode-6-reachable hook (9 UI + 10 BATT + 3 WIFI = 22
+    /// hooks; all 23 AF hooks live strictly in shooting-only AF/LiveView paths)
+    /// on `new_stock_span_only` where `[0x5440_d000, 0x5500_0000)` is COMPLETELY
+    /// UNMAPPED and `[0x5440_ce00, 0x5440_d000)` is watched for zero code fetches,
+    /// proving 0 memory faults during Mode-6 recovery / updater boot.
+    fn verify_mode6_unmapped_tail_recovery(&mut self) {
+        let slack_fetches = Rc::new(RefCell::new(0usize));
+        let slack_fetches_hook = Rc::clone(&slack_fetches);
+        let slack_hook = self
+            .uc
+            .add_code_hook(0x5440_ce00, 0x5440_cfff, move |_uc, _addr, _size| {
+                *slack_fetches_hook.borrow_mut() += 1;
+            })
+            .expect("slack code hook");
+
+        wr32(&mut self.uc, CFW_KILLSW_MAGIC_VA, 0);
+        wr32(&mut self.uc, CFW_KILLSW_FLAGS_VA, 0);
+        wr32(&mut self.uc, CFW_KILLSW_FAULT_VA, 0);
+        let mut count = 0usize;
+
+        for h in GR4_UI_HUNKS.iter().filter(|h| h.boot_mode6_reachable) {
+            match h.kind {
+                UiHunkKind::BranchLink => {
+                    let target = decode_arm_bl_target(h.va, h.expected_stock);
+                    self.check_bl_hook_off(h.id, h.va, target, 4);
+                }
+                UiHunkKind::Branch => {
+                    let saved = self.seed_callee();
+                    let obj = OBJ_BASE + 0x5000;
+                    wr32(&mut self.uc, obj + 0xac, 0x0000_01f4);
+                    set_reg(&mut self.uc, RegisterARM::R0, obj);
+                    set_reg(&mut self.uc, RegisterARM::R1, 0x111);
+                    set_reg(&mut self.uc, RegisterARM::R2, 0x222);
+                    set_reg(&mut self.uc, RegisterARM::R3, 0x333);
+                    set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
+                    set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
+                    self.set_bps(&[], false);
+                    let cont = if h.id == "UI-T2-02" { h.va + 8 } else { h.va + 4 };
+                    let stop = self.run_until(h.va, cont, 256, |_, _| None);
+                    assert_eq!(stop, cont, "R1 unmapped-tail {}", h.id);
+                    assert_eq!(reg(&self.uc, RegisterARM::SP), STACK_TOP, "SP {}", h.id);
+                    assert_eq!(reg(&self.uc, RegisterARM::LR), RETURN_VA, "LR {}", h.id);
+                    match h.id {
+                        "UI-T1-03" => assert_eq!(reg(&self.uc, RegisterARM::R3), 1, "UI-T1-03 r3"),
+                        "UI-T2-02" => {
+                            assert_eq!(reg(&self.uc, RegisterARM::R12), 280, "UI-T2-02 r12");
+                            assert_eq!(reg(&self.uc, RegisterARM::R0), 100, "UI-T2-02 r0");
+                        }
+                        "UI-T2-03a" => {
+                            assert_eq!(reg(&self.uc, RegisterARM::R0), 0x12b, "UI-T2-03a r0");
+                        }
+                        "UI-T1-06" => {
+                            assert_eq!(reg(&self.uc, RegisterARM::R2), 0x1f4, "UI-T1-06 r2");
+                        }
+                        other => panic!("unexpected mode-6 B hunk {other}"),
+                    }
+                    for (i, r) in CALLEE_REGS.iter().enumerate() {
+                        assert_eq!(reg(&self.uc, *r), saved[i]);
+                    }
+                }
+                UiHunkKind::VtableWord => panic!("unexpected mode-6 vtable hunk {}", h.id),
+            }
+            count += 1;
+        }
+        for h in GR4_BATT_HUNKS.iter().filter(|h| h.boot_mode6_reachable) {
+            let target = decode_arm_bl_target(h.va, h.expected_stock);
+            let n_args = match h.id {
+                "BT-T1-01" | "BT-T1-02a" | "BT-T1-02b" => 1,
+                "BT-T1-08" => 2,
+                "BT-T1-07" => 3,
+                _ => 4,
+            };
+            self.check_bl_hook_off(h.id, h.va, target, n_args);
+            count += 1;
+        }
+        for h in GR4_WIFI_HUNKS.iter().filter(|h| h.boot_mode6_reachable) {
+            self.check_bl_hook_off(h.id, h.va, h.stock_target_va, 1);
+            count += 1;
+        }
+        assert_eq!(count, 9 + 10 + 3, "R1 mode-6 unmapped-tail hook count");
+        assert_eq!(
+            *slack_fetches.borrow(),
+            0,
+            "R1: zero instruction fetches allowed in [0x5440_ce00, 0x5440_d000) page slack"
+        );
+        self.uc.remove_hook(slack_hook).expect("remove slack hook");
+    }
 }
 
 #[test]
-fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
+fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
     let Some(fw_path) = find_stock_fw() else {
         return;
     };
@@ -1080,7 +1215,7 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
         );
     }
 
-    // (d) & (e) Fail-closed boot_gate matrix + all 63/63 hooks 100% stock.
+    // (d) & (e) Fail-closed boot_gate matrix + all 61/61 hooks 100% stock.
     let cfg_all_on = encode_enable_cfg(&EnableConfig {
         enable: true,
         af: true,
@@ -1107,6 +1242,20 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
         emu.run_boot_gate(0, false, reason, Some(cfg_all_on.as_bytes()));
         emu.assert_disarmed(&format!("boot_reason={reason}"));
     }
+    // GR4-02/F5: Monochrome (0x0289), unknown (0x0000), and NULL SystemConfig* fail closed.
+    for (lbl, mid) in [
+        ("model=Monochrome(0x0289)", Some(0x0289)),
+        ("model=0x0000", Some(0x0000)),
+        ("model=NULL", None),
+    ] {
+        emu.run_boot_gate_with_model(0, false, 0, mid, Some(cfg_all_on.as_bytes()));
+        emu.assert_disarmed(lbl);
+    }
+    // GR IV HDF (0x028a) is explicitly allowed.
+    emu.run_boot_gate_with_model(0, false, 0, Some(0x028a), Some(cfg_all_on.as_bytes()));
+    assert_eq!(rd32(&emu.uc, CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
+    assert_ne!(rd32(&emu.uc, CFW_KILLSW_FLAGS_VA), 0);
+
     for (label, file) in [
         ("missing ENABLE.CFG", None),
         ("enable=0 dry-run", Some(cfg_dry.as_bytes())),
@@ -1117,11 +1266,64 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
         emu.verify_all_63_hooks_stock_off(label);
     }
 
+    // R1: Full 61-hunk Mode-6 recovery proof with ENTIRE appended tail
+    // `[0x5440_d000, 0x5500_0000)` UNMAPPED + literal stock `BOOT`
+    // `0x50b0_0cdc..0x50b0_0d10` dynamic sector-load emulation for final RTOS length.
+    assert!(
+        patched_rtos.len() <= 0x0148_0000 && patched_rtos.len() % 512 == 0,
+        "RTOS length {:#x} must be 512-B sector-aligned and within 20.5 MiB BOOT envelope",
+        patched_rtos.len()
+    );
+    {
+        let boot_part = patched_pt.get(PartitionKind::Boot).expect("patched BOOT");
+        let boot_bytes =
+            &uc_decoded[boot_part.payload_offset..boot_part.payload_offset + boot_part.payload_len];
+        assert!(
+            !boot_bytes
+                .windows(4)
+                .any(|w| w == (RTOS_STOCK_LEN as u32).to_le_bytes()),
+            "stock BOOT must not hardcode stock RTOS length"
+        );
+        let mut boot_uc = Unicorn::new(Arch::ARM, Mode::ARM).expect("boot unicorn");
+        boot_uc
+            .mem_map(0x50b0_0000, 0x10_000, Prot::READ | Prot::EXEC)
+            .expect("map BOOT");
+        boot_uc.mem_write(0x50b0_0000, boot_bytes).expect("write BOOT");
+        boot_uc
+            .mem_map(0x5800_0000, 0x10_000, Prot::READ | Prot::WRITE)
+            .expect("map BOOT scratch");
+        let ptab: u32 = 0x5800_1000;
+        wr32(&mut boot_uc, ptab + 0x878, 0x5300_0000); // dst
+        wr32(&mut boot_uc, ptab + 0x880, 0x1000); // lba
+        wr32(&mut boot_uc, ptab + 0x884, patched_rtos.len() as u32); // final 21,365,760 B
+        wr32(&mut boot_uc, ptab + 0x888, 0); // nsec = 0 -> ceil(size / 512)
+        set_reg(&mut boot_uc, RegisterARM::R3, 0);
+        set_reg(&mut boot_uc, RegisterARM::R6, ptab);
+        set_reg(&mut boot_uc, RegisterARM::SP, 0x5800_ffc0);
+        set_reg(&mut boot_uc, RegisterARM::CPSR, 0x1d3);
+        boot_uc
+            .emu_start(0x50b0_0cdc, 0x50b0_0d10, 0, 32)
+            .expect("emulate BOOT sector-load");
+        assert_eq!(reg(&boot_uc, RegisterARM::R0), 0x1000);
+        assert_eq!(
+            reg(&boot_uc, RegisterARM::R1),
+            (patched_rtos.len() / 512) as u32,
+            "BOOT must compute exact 41,730 sectors for final RTOS length"
+        );
+        assert_eq!(reg(&boot_uc, RegisterARM::R1), 41_730);
+        assert_eq!(reg(&boot_uc, RegisterARM::R2), 0x5300_0000);
+    }
+    {
+        let mut recovery_emu = RtosEmu::new_stock_span_only(patched_rtos);
+        recovery_emu.verify_mode6_unmapped_tail_recovery();
+    }
+
     // (f) All 16/16 (af, instant_ui, battery, wifi) toggle subsets!
     let ui_delay = GR4_UI_HUNKS.iter().find(|h| h.id == "UI-T1-11a").unwrap();
     let ui_delay_target = decode_arm_bl_target(ui_delay.va, ui_delay.expected_stock);
     let ui_goodbye = GR4_UI_HUNKS.iter().find(|h| h.id == "UI-T1-03").unwrap();
-    let bt_wfi = GR4_BATT_HUNKS.iter().find(|h| h.id == "BT-T2-01").unwrap();
+    let bt_sleep = GR4_BATT_HUNKS.iter().find(|h| h.id == "BT-T1-04").unwrap();
+    let bt_sleep_target = decode_arm_bl_target(bt_sleep.va, bt_sleep.expected_stock);
     let wf_ipc = GR4_WIFI_HUNKS
         .iter()
         .find(|h| h.id == "WF-RT-T2-01")
@@ -1137,6 +1339,11 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
         };
         let encoded = encode_enable_cfg(&cfg);
         emu.run_boot_gate(0, false, 0, Some(encoded.as_bytes()));
+
+        if !cfg.is_any_active() {
+            emu.assert_disarmed("m=0 (enable=1, 0 pillars)");
+            continue;
+        }
 
         let mut want_flags = CFW_FLAG_MASTER_ARMED;
         if cfg.af {
@@ -1190,10 +1397,18 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
 
         // AF: all 23 trampolines dispatch to handler iff (cfg.af && default_enabled).
         for h in &GR4_CFW_AF_HUNKS {
-            let handler_va = rd32(&emu.uc, h.trampoline_va + 0x1c) & !1;
+            let w1c = rd32(&emu.uc, h.trampoline_va + 0x1c);
+            let handler_va = if (w1c & 0xff00_0000) == 0xea00_0000 {
+                // F8: +0x1c is `b <name>_chk`; `.word handler` lives at chk_va + 0x40.
+                let imm24 = ((w1c & 0x00ff_ffff) as i32) << 8 >> 8;
+                let chk_va = ((h.trampoline_va + 0x1c) as i64 + 8 + (imm24 as i64) * 4) as u32;
+                rd32(&emu.uc, chk_va + 0x40) & !1
+            } else {
+                w1c & !1
+            };
             emu.set_bps(&[h.stock_target_va, handler_va], false);
             set_reg(&mut emu.uc, RegisterARM::SP, STACK_TOP);
-            let dst = emu.run_until(h.va, RETURN_VA, 32, |_, _| None);
+            let dst = emu.run_until(h.va, RETURN_VA, 64, |_, _| None);
             let want = if cfg.af && h.default_enabled() {
                 handler_va
             } else {
@@ -1228,14 +1443,20 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
             "m={mask} UI-T1-03"
         );
 
-        // BATT: BT-T2-01 (wfi iff battery, else wfe).
-        emu.set_bps(&[], true);
+        // BATT: BT-T1-04 (sleep sec 300 -> 10 iff battery, else 300).
+        emu.set_bps(&[bt_sleep_target], false);
+        set_reg(&mut emu.uc, RegisterARM::R0, OBJ_BASE + 0x5000);
         set_reg(&mut emu.uc, RegisterARM::SP, STACK_TOP);
-        let _ = emu.run_until(bt_wfi.va, RETURN_VA, 128, |_, _| None);
+        let stop = emu.run_until(bt_sleep.va, bt_sleep.va + 4, 128, |u, bp| {
+            assert_eq!(bp, bt_sleep_target);
+            set_reg(u, RegisterARM::R0, 300);
+            Some(reg(u, RegisterARM::LR))
+        });
+        assert_eq!(stop, bt_sleep.va + 4, "m={mask} BT-T1-04");
         assert_eq!(
-            emu.st.borrow().hit_wfx,
-            Some(if cfg.battery { ARM_WFI } else { ARM_WFE }),
-            "m={mask} BT-T2-01"
+            reg(&emu.uc, RegisterARM::R0),
+            if cfg.battery { 10 } else { 300 },
+            "m={mask} BT-T1-04"
         );
 
         // WIFI: WF-RT-T2-01 (10000 -> 15000 ms iff wifi, even with G4WF seeded).
@@ -1289,7 +1510,7 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_63_hooks() {
     println!(
         "UC-REL-01 PASS: stock FwDecoder+RELC decoded {} B (0 diff, sha256={}), \
          CRT auto-zero OK, boot_mode 0..10 + PLAY(1) + MENU+Power(6) OK, \
-         63/63 hooks stock-OFF x3 (missing/enable=0/bad-CRC), \
+         Mode-6 unmapped-tail OK, 61/61 hooks stock-OFF x3 (missing/enable=0/bad-CRC), \
          16/16 toggle subsets (368 AF + 32 UI + 16 BATT + 16 WIFI) OK, \
          INITFS {} overlays + 25/25 lib/firmware/* OK",
         uc_decoded.len(),

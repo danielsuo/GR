@@ -73,12 +73,21 @@
     "mode": "0755",
     "soname": "libgr4_wifi_sock.so",
     "e_flags": "0x05000200",
-    "byte_len": 2280,
-    "sha256": "3166de1419b0d90778d96149314c8e11e8629c0db8d962de2c88c8be0922e517",
-    "load_prefix_len": 960,
-    "load_prefix_sha256": "c9753db647d27d87cd1c022092e6700472fb8ca729a0ffec1b7d281b6e9c734a",
-    "exports": ["accept", "accept4"],
-    "undefined": ["__errno_location"],
+    "byte_len": 3372,
+    "sha256": "4ee8fba31ecff6e4976de43f6fbd82993ca83357a9cf6bed6b50442cbb53e295",
+    "load_prefix_len": 1488,
+    "load_prefix_sha256": "72c6363a913ba7745ce7391af4130ef42af1d772edcd64a5b3bdaadab1262acc",
+    "exports": [
+      "accept",
+      "accept4"
+    ],
+    "undefined": [
+      "__errno_location",
+      "dlsym",
+      "getsockname",
+      "getsockopt",
+      "setsockopt"
+    ],
     "options": {
       "TCP_NODELAY": 1,
       "SO_KEEPALIVE": 1,
@@ -102,8 +111,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "42fdffeb",
       "expected_stock_sha256": "fa998ed3ed1607c198b79d1f0e542825bafb33929b7de29c30efb3de2dd50dd0",
-      "replacement_hex": "e6fb47eb",
-      "summary": "Bounded Sleep inhibit during SoftAP handoff (60 s) and reconnect (30 s)"
+      "replacement_hex": "718bf6eb",
+      "summary": "Bounded Sleep inhibit during SoftAP handoff (60 s) and reconnect (30 s)",
+      "veneer_va": "0x53003f9c"
     },
     {
       "id": "WF-RT-T1-02",
@@ -118,8 +128,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "4bfdffeb",
       "expected_stock_sha256": "a2928c6748c92dba03037ca92b2bd55b84835b03960008389f22508f54211e9b",
-      "replacement_hex": "ccfb47eb",
-      "summary": "Latch prev_raw=2, refresh stale idle_ts, and guard unique APO while STA connected"
+      "replacement_hex": "518bf6eb",
+      "summary": "Latch prev_raw=2, refresh stale idle_ts, and guard unique APO while STA connected",
+      "veneer_va": "0x53003fb8"
     },
     {
       "id": "WF-RT-T1-03",
@@ -134,8 +145,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "65fdffeb",
       "expected_stock_sha256": "b5bc56d531f6ada5c6cd2c975ff96eba627dab1e1b0cd2c61f7f1817d35fab69",
-      "replacement_hex": "f2fb47eb",
-      "summary": "Bounded APO inhibit during SoftAP handoff (60 s) and reconnect (30 s)"
+      "replacement_hex": "548bf6eb",
+      "summary": "Bounded APO inhibit during SoftAP handoff (60 s) and reconnect (30 s)",
+      "veneer_va": "0x53003fd4"
     },
     {
       "id": "WF-RT-T2-01",
@@ -155,7 +167,12 @@
     }
   ],
   "initfs": {
-    "composition_order": ["ui", "batt", "af", "wifi"],
+    "composition_order": [
+      "ui",
+      "batt",
+      "af",
+      "wifi"
+    ],
     "helper_path": "usr/bin/gr4_wifi_lib.sh",
     "side_by_side_webapid": {
       "id": "WF-LX-T2-01",
@@ -168,7 +185,9 @@
       "replacement_hex": "0f23",
       "summary": "dumb_timer_queue::step_ 5 s -> 15 s (stock /usr/bin/webapid untouched)"
     },
-    "deferred_hil_gated": ["WF-LX-T2-02"],
+    "deferred_hil_gated": [
+      "WF-LX-T2-02"
+    ],
     "fenced_firmware_file_count": 25
   }
 }

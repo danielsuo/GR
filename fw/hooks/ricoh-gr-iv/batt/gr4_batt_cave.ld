@@ -29,10 +29,7 @@ PROVIDE(stock_wl_set_power          = 0x535f9800);
 PROVIDE(stock_get_sys_data_mgr      = 0x53750a58);
 PROVIDE(stock_get_level_roll        = 0x5377be84);
 PROVIDE(stock_get_level_pitch       = 0x5377bec8);
-PROVIDE(stock_printf_ret0           = 0x53914ffc);
-PROVIDE(stock_printf_cont           = 0x53915028);
 PROVIDE(stock_screen_set_brightness = 0x5392371c);
-PROVIDE(stock_idle_loop             = 0x53ad3c74);
 
 SECTIONS {
   . = CAVE_BASE;

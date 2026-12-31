@@ -25,6 +25,9 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use gr_fw::{parse_partitions, PartitionKind};
+use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
+    GR4_RECOVERY_VENEERS_BYTES, GR4_RECOVERY_VENEERS_VA,
+};
 use gr_fw_hooks::targets::ricoh_gr4_cfw_ui::{
     apply_ui_hunks, hunk_by_id, hunks_boot_mode6_unreachable, is_recovery_boot_mode, Gr4UiState,
     UiHunkKind, UiRtosHunk, UiTier, CFW_BOOT_MAGIC, CFW_FAULT_INSTANT_UI, CFW_FAULT_INSTANT_UI_T2,
@@ -526,6 +529,9 @@ fn load_real_rtos() -> Option<&'static A7RtosImage> {
 fn patched_rtos(stock: &[u8], hunks: &[UiRtosHunk]) -> Vec<u8> {
     let mut buf = stock.to_vec();
     apply_ui_hunks(&mut buf, hunks).expect("apply UI hunks");
+    let rv_off = (GR4_RECOVERY_VENEERS_VA - GR4_V121_RTOS_BASE_VA) as usize;
+    buf[rv_off..rv_off + GR4_RECOVERY_VENEERS_BYTES.len()]
+        .copy_from_slice(&GR4_RECOVERY_VENEERS_BYTES);
     buf
 }
 
@@ -1174,12 +1180,14 @@ fn uc_ui_00b_real_v121_boot_mode6_recovery_and_updater_lpm() {
         }
     }
 
-    // (b) 0x5444_0000 UNMAPPED with only the 15 boot_mode6-unreachable hooks patched.
+    // (b) 0x5444_0000 UNMAPPED with ALL 22 UI hooks patched: the 9 mode-6-reachable
+    // hooks now route through in-stock-span recovery veneers (F1/R1) and the 13
+    // unreachable hooks are never executed during mode-6 recovery/updater boot.
     let safe_hunks: Vec<UiRtosHunk> = hunks_boot_mode6_unreachable().copied().collect();
-    assert_eq!(safe_hunks.len(), 15);
-    let safe_rtos = patched_rtos(img.bytes(), &safe_hunks);
+    assert_eq!(safe_hunks.len(), 13);
+    let all_patched_rtos = patched_rtos(img.bytes(), &GR4_UI_HUNKS);
     let mut unmapped = UiEmu::new(
-        &safe_rtos,
+        &all_patched_rtos,
         EmuOpts {
             map_cave: false,
             map_ui_state: true,
@@ -2554,4 +2562,57 @@ fn uc_ui_12_real_v121_ap6_ro_cpacr0_and_image1_faults() {
     let Some(img) = load_real_rtos() else { return };
     let patched = patched_rtos(img.bytes(), &GR4_UI_HUNKS);
     verify_fault_gates(&patched);
+}
+
+#[test]
+fn synthetic_f1_mode6_recovery_veneers_execute_with_ro_ext_unmapped() {
+    // F1/R1 regression: simulate Mode-6 recovery / updater boot where ONLY the
+    // stock RTOS span `[0x5300_0000, 0x5440_ce00)` is mapped and the entire
+    // `RO_EXT` region `[0x5440_0000, 0x5448_0000)` is UNMAPPED. Every UI hook
+    // reachable in Mode 6 must execute cleanly through its in-stock-span
+    // recovery veneer at `0x5300_3db0..0x5300_3ff0` with zero `RO_EXT` fetch.
+    let stock = make_synthetic_stock_rtos();
+    let patched = patched_rtos(&stock, &GR4_UI_HUNKS);
+    let mut emu = UiEmu::new(
+        &patched,
+        EmuOpts {
+            map_cave: false,
+            map_ui_state: false,
+            enable_vfp: false,
+        },
+    );
+    emu.set_killsw(0, 0, 0);
+
+    let veneered_ids = [
+        "UI-T1-03",
+        "UI-T2-01",
+        "UI-T2-02",
+        "UI-T2-03a",
+        "UI-T2-03b",
+        "UI-T1-07",
+        "UI-T1-06",
+        "UI-T1-11a",
+        "UI-T1-11b",
+    ];
+    for id in veneered_ids {
+        let p = ALL_22_PROBES.iter().find(|p| p.id == id).expect("probe");
+        let h = hunk_by_id(id).expect("hunk");
+        match h.kind {
+            UiHunkKind::Branch => emu.stop_at(p.stock_target),
+            UiHunkKind::BranchLink | UiHunkKind::VtableWord => {
+                emu.stub_ret(p.stock_target, 0x1234_5678);
+            }
+        }
+        emu.calls.clear();
+        emu.seed_aapcs(p.args);
+        let until = match h.kind {
+            UiHunkKind::Branch => p.stock_target,
+            UiHunkKind::BranchLink | UiHunkKind::VtableWord => h.va + 4,
+        };
+        let stop = emu
+            .run_until(h.va, until, 8)
+            .unwrap_or_else(|e| panic!("F1 Mode-6 veneer failed for {id} with RO_EXT unmapped: {e:?}"));
+        assert_eq!(stop, until, "F1 Mode-6 veneer {id}");
+        emu.assert_callee_saved(id);
+    }
 }

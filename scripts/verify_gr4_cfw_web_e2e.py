@@ -421,7 +421,23 @@ def main() -> None:
             cdp.eval_js("document.getElementById('btn-save-backup').click()")
             backup_zip, backup_name = wait_cdp_download(cdp, dl_dir, ev_idx, timeout=30)
             assert backup_name == "ricoh-gr-iv-v1.21-stock-backup.zip", backup_name
+            # R7: honest "download dispatched" status + saved-backup-ZIP re-open & SHA-256 verification.
+            cdp.wait_js(
+                "document.getElementById('backup-result-title').textContent.includes('download dispatched')",
+                timeout=10,
+                label="R7 download dispatched status",
+            )
+            cdp.set_file("#input-verify-backup", backup_zip)
+            cdp.wait_js(
+                "document.getElementById('backup-result-title').textContent.includes('verified on disk')",
+                timeout=15,
+                label="R7 backup ZIP verified on disk",
+            )
             cdp.wait_js("!document.getElementById('btn-build').disabled", timeout=15, label="build unlocked")
+            # F6: Stage-0 dry-run checkbox MUST be checked by default on initial page load.
+            assert cdp.eval_js("document.getElementById('cfg-dry-run').checked") is True, (
+                "F6: #cfg-dry-run must default to checked (Stage-0 enable=0)"
+            )
 
             # Monochrome & low battery must re-lock btn-build.
             cdp.eval_js(
@@ -471,8 +487,8 @@ def main() -> None:
             dl_fw = click_dl("btn-dl-fw", "fwdc248b.bin")
             dl_cfg = click_dl("btn-dl-cfg", "ENABLE.CFG")
             dl_readme = click_dl("btn-dl-readme", "README.txt")
-            dl_receipt = click_dl("btn-dl-receipt", "ricoh-gr-iv-v1.21-gr4.1.receipt.json")
-            dl_patch = click_dl("btn-dl-patch", "ricoh-gr-iv-v1.21-gr4.1.patch.json")
+            dl_receipt = click_dl("btn-dl-receipt", "ricoh-gr-iv-v1.21-gr4.2.receipt.json")
+            dl_patch = click_dl("btn-dl-patch", "ricoh-gr-iv-v1.21-gr4.2.patch.json")
 
             assert dl_fw.stat().st_size == args.expected_patched_len, (
                 f"browser fw len {dl_fw.stat().st_size} != {args.expected_patched_len}"
@@ -481,14 +497,15 @@ def main() -> None:
             assert browser_sha == args.expected_patched_sha256, (
                 f"browser SHA {browser_sha} != CLI SHA {args.expected_patched_sha256}"
             )
-            verify_enable_cfg_crc(dl_cfg.read_text("ascii"))
+            cfg_kv = verify_enable_cfg_crc(dl_cfg.read_text("ascii"))
+            assert cfg_kv["enable"] == "0", f"F6: default browser build must emit enable=0, got {cfg_kv}"
             assert args.expected_patched_sha256 in dl_readme.read_text("utf-8")
             rec = json.loads(dl_receipt.read_text("utf-8"))
             assert rec["patched_packed_sha256"] == args.expected_patched_sha256
             assert rec["matches_pinned_release_sha256"] is True
             pb = json.loads(dl_patch.read_text("utf-8"))
             assert pb["zero_proprietary_bytes"] is True
-            assert len(pb["rtos_hunks"]) == 63
+            assert len(pb["rtos_hunks"]) == 61
 
             if args.screenshots_dir:
                 cdp.eval_js("document.getElementById('step-4').scrollIntoView({block:'center'})")
@@ -573,14 +590,14 @@ def main() -> None:
                 })
                 """
             )
-            assert counts["parts"] == 13 and counts["inv"] == 6 and counts["hunks"] == 63 and counts["fw"] == 25, counts
+            assert counts["parts"] == 13 and counts["inv"] == 6 and counts["hunks"] == 61 and counts["fw"] == 25, counts
             assert "11/13" in counts["fenced"].replace(" ", "") and "0/25" in counts["reg"].replace(" ", ""), counts
 
             # 10. Changelog tab.
             cdp.eval_js("document.getElementById('tab-changelog').click()")
             cdp.wait_js("!document.getElementById('panel-changelog').hidden", label="changelog tab")
             cl_txt = cdp.eval_js("document.getElementById('changelog-body').textContent")
-            assert "v1.21-gr4.1" in cl_txt and args.expected_patched_sha256 in cl_txt
+            assert "v1.21-gr4.2" in cl_txt and args.expected_patched_sha256 in cl_txt
             assert "PENDING_AF_STAMP" not in cl_txt
 
             # 11. Theme toggle + desktop/mobile zero horizontal overflow.

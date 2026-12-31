@@ -8,7 +8,7 @@
 // 3. Never caches user firmware, backups, photos, or cross-origin requests.
 
 const CACHE_PREFIX = "ricoh-gr-iv-pwa-";
-const CACHE_NAME = "ricoh-gr-iv-pwa-v1.21-gr4.1";
+const CACHE_NAME = "ricoh-gr-iv-pwa-v1.21-gr4.2";
 
 const PRECACHE_ASSETS = [
   "./",

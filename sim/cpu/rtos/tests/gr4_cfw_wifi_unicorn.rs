@@ -45,8 +45,9 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
     CFW_FLAG_WIFI_DEFAULT, CFW_KILLSW_FAULT_VA, CFW_KILLSW_FLAGS_VA, CFW_KILLSW_LEN,
     CFW_KILLSW_LMA_VA, CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH, ENABLE_CFG_MAX_BYTES,
     FS_OPEN_MODE_RDONLY, GR4_BOOT_GATE_CAVE_BYTES, GR4_BOOT_GATE_HUNK, GR4_BOOT_GATE_RO_EXT_VA,
-    GR4_BOOT_GATE_SCRATCH_VA, GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA,
-    GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA,
+    GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC,
+    GR4_LINUX_IPC_VA, GR4_RECOVERY_VENEERS_BYTES, GR4_RECOVERY_VENEERS_VA, GR4_RW_WIPE_END_VA,
+    GR4_RW_WIPE_START_VA,
     GR4_UI_FLAGS_DEFAULT, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_FULL_SHA256,
     GR4_V121_FWDC248B_SHA256, GR4_V121_RTOS_BASE_VA, GR4_V121_RTOS_FULL_OFFSET,
     GR4_V121_RTOS_SHA256, GR4_V121_RTOS_SIZE, GR4_WIFI_STATE_END_VA, GR4_WIFI_STATE_VA,
@@ -271,6 +272,7 @@ impl<'a> Emu<'a> {
         for (base, len) in [
             (DATA_VMA_BASE, DATA_MAP_SIZE),
             (HTCOMM_BSS_PAGE, 0x1000),
+            (0x553a_2000, 0x1000), // SystemConfig* @ 0x553a_2558 (F4 Monochrome gate)
             (STOCK_BOOT_MAILBOX_VA, 0x1000),
             (GR4_IPC_WIPE_START_VA, IPC_MAP_SIZE),
             (GR4_RW_WIPE_START_VA, RW_MAP_SIZE),
@@ -1009,6 +1011,12 @@ fn run_boot_gate(
     );
     emu.w32(GR4_IPC_WIPE_END_VA, 0xcafe_0004);
 
+    // Seed stock SystemConfig* pointer @ 0x553a_2558 with GR IV model ID 0x027c (F4).
+    let sysconfig_obj = OBJ_BASE + 0x1f00;
+    emu.w32(0x553a_2558, sysconfig_obj);
+    emu.w32(sysconfig_obj, 0);
+    emu.w32(sysconfig_obj + 4, 0x027c);
+
     emu.w32(STOCK_BOOT_REASON_VA, 0);
     emu.w32(
         STOCK_MENU_POWER_FLAG_VA,
@@ -1106,7 +1114,10 @@ fn run_boot_gate(
             STOCK_VA_FS_READ => {
                 let data = file.expect("file");
                 let buf = e.reg(RegisterARM::R2);
-                assert_eq!(buf, GR4_BOOT_GATE_SCRATCH_VA);
+                assert!(
+                    (STACK_BASE..STACK_TOP).contains(&buf),
+                    "R1: read buffer must live on bounded stack frame, got {buf:#010x}"
+                );
                 assert!(data.len() <= ENABLE_CFG_MAX_BYTES);
                 e.write_bytes(buf, data);
                 e.set_reg(RegisterARM::R0, 1);
@@ -1117,11 +1128,19 @@ fn run_boot_gate(
         Some(e.reg(RegisterARM::LR))
     });
 
-    // GR4_WIFI_STATE must always be wiped to zero; adjacent guard preserved.
-    assert_eq!(
-        emu.read_bytes(GR4_WIFI_STATE_VA, GR4_WIFI_STATE_LEN),
-        vec![0u8; GR4_WIFI_STATE_LEN]
-    );
+    // When armed, GR4_WIFI_STATE is wiped to zero; when disarmed, R1/GR4-05 leaves
+    // stock DRAM untouched (0x5a sentinel preserved). Adjacent guard always preserved.
+    if emu.r32(CFW_KILLSW_FLAGS_VA) != 0 {
+        assert_eq!(
+            emu.read_bytes(GR4_WIFI_STATE_VA, GR4_WIFI_STATE_LEN),
+            vec![0u8; GR4_WIFI_STATE_LEN]
+        );
+    } else {
+        assert_eq!(
+            emu.read_bytes(GR4_WIFI_STATE_VA, GR4_WIFI_STATE_LEN),
+            vec![0x5au8; GR4_WIFI_STATE_LEN]
+        );
+    }
     assert_eq!(emu.r32(GR4_IPC_WIPE_END_VA), 0xcafe_0004);
 }
 
@@ -1277,13 +1296,13 @@ fn synthetic_wifi_abi_fences_and_zero_overlap() {
     assert_eq!(cfw::LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_FLAGS_VA);
 
     assert_eq!(FORBIDDEN_RTOS_VA_RANGES.len(), 68);
-    let mut siblings = Vec::with_capacity(59);
+    let mut siblings = Vec::with_capacity(57);
     siblings.extend_from_slice(&SIBLING_AF_HOOK_VAS);
     siblings.extend(GR4_UI_HUNKS.iter().map(|h| h.va));
     siblings.extend(GR4_BATT_HUNKS.iter().map(|h| h.va));
     siblings.push(GR4_BOOT_GATE_HUNK.va);
-    assert_eq!(siblings.len(), 59);
-    assert_eq!(siblings.iter().copied().collect::<BTreeSet<_>>().len(), 59);
+    assert_eq!(siblings.len(), 57);
+    assert_eq!(siblings.iter().copied().collect::<BTreeSet<_>>().len(), 57);
 
     let mut wifi_ranges: Vec<(&str, u32, u32)> = GR4_WIFI_HUNKS
         .iter()
@@ -1374,6 +1393,7 @@ fn synthetic_wifi_abi_fences_and_zero_overlap() {
 #[test]
 fn synthetic_wifi_cave_all_4_hooks_off_and_on() {
     let mut emu = Emu::new(None);
+    emu.write_bytes(GR4_RECOVERY_VENEERS_VA, &GR4_RECOVERY_VENEERS_BYTES);
     for h in &GR4_WIFI_HUNKS {
         emu.write_bytes(h.va, &h.replacement);
         emu.w32(h.va + 4, ARM_NOP);
@@ -1648,8 +1668,36 @@ fn setup_sandbox(sb: &Path, load_iw612: Option<&str>) {
     write_exec(
         &sb.join("usr/bin/run_app"),
         "#!/bin/sh\n\
-         echo \"run_app preload=${MOCK_LD_PRELOAD:-} log=${WEBAPID_LOG_LEVEL:-} $*\" >> \"$MOCK_LOG\"\n\
+         _ra_preload=\"${MOCK_LD_PRELOAD:-}\"\n\
+         _ra_cmd=\"$1\"\n\
          case \"$1\" in\n\
+           */busybox)\n\
+             if [ \"${2:-}\" = \"env\" ]; then\n\
+               shift 2\n\
+               while [ $# -gt 0 ]; do\n\
+                 case \"$1\" in\n\
+                   MOCK_LD_PRELOAD=*) _ra_preload=\"${1#MOCK_LD_PRELOAD=}\"; shift ;;\n\
+                   *=*) shift ;;\n\
+                   *) break ;;\n\
+                 esac\n\
+               done\n\
+               _ra_cmd=\"$1\"\n\
+             fi\n\
+             ;;\n\
+           */env)\n\
+             shift\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 MOCK_LD_PRELOAD=*) _ra_preload=\"${1#MOCK_LD_PRELOAD=}\"; shift ;;\n\
+                 *=*) shift ;;\n\
+                 *) break ;;\n\
+               esac\n\
+             done\n\
+             _ra_cmd=\"$1\"\n\
+             ;;\n\
+         esac\n\
+         echo \"run_app preload=${_ra_preload} log=${WEBAPID_LOG_LEVEL:-} $*\" >> \"$MOCK_LOG\"\n\
+         case \"$_ra_cmd\" in\n\
            */camctld)\n\
              if [ -n \"${CAMCTLD_RESTRICT:-}\" ]; then\n\
                echo restrict > \"$SB/tmp/startup_mode\"\n\
@@ -1714,9 +1762,7 @@ fn setup_sandbox(sb: &Path, load_iw612: Option<&str>) {
         "#!/bin/sh\n\
          if [ -f \"$SB/moal_loaded\" ]; then echo 'moal 12345 0'; fi\n",
     );
-    write_exec(
-        &bin.join("devmem2"),
-        "#!/bin/sh\n\
+    let devmem2_body = "#!/bin/sh\n\
          if [ $# -ge 3 ]; then\n\
            if [ \"${DM_FAIL_W:-}\" = \"$1\" ]; then exit 1; fi\n\
            echo \"dm_w $1 $3\" >> \"$MOCK_LOG\"\n\
@@ -1725,12 +1771,22 @@ fn setup_sandbox(sb: &Path, load_iw612: Option<&str>) {
          case \"$1\" in\n\
            0x50ac1000) [ -n \"${DM_LM:-}\" ] && echo \"Read at address  0x50AC1000 (0xb6f): $DM_LM\" || exit 1 ;;\n\
            0x50ac1004) [ -n \"${DM_LF:-}\" ] && echo \"Read at address  0x50AC1004 (0xb6f): $DM_LF\" || exit 1 ;;\n\
+           0x50ac1008)\n\
+             if [ -n \"${DM_LG:-}\" ]; then\n\
+               echo \"Read at address  0x50AC1008 (0xb6f): $DM_LG\"\n\
+             elif [ -n \"${DM_LF:-}\" ]; then\n\
+               _fh=\"0x${DM_LF#0x}\"; _fh=\"${_fh%????}\"; _fl=\"0x${DM_LF#0x????}\"\n\
+               printf 'Read at address  0x50AC1008 (0xb6f): 0x%04X%04X\\n' $((_fh ^ 65535)) $((_fl ^ 65535))\n\
+             else\n\
+               exit 1\n\
+             fi ;;\n\
            0x50ac1020) [ -n \"${DM_BM:-}\" ] && echo \"Read at address  0x50AC1020 (0xb6f): $DM_BM\" || exit 1 ;;\n\
            0x50ac1024) [ -n \"${DM_BF:-}\" ] && echo \"Read at address  0x50AC1024 (0xb6f): $DM_BF\" || exit 1 ;;\n\
            0x4fe90100) echo \"Read at address  0x4FE90100 (0xb6f): ${DM_REG:-0x00000000}\" ;;\n\
            0x4fe90110) echo \"Read at address  0x4FE90110 (0xb6f): ${DM_FAB:-0x00000001}\" ;;\n\
-         esac\n",
-    );
+         esac\n";
+    write_exec(&bin.join("devmem2"), devmem2_body);
+    write_exec(&sb.join("usr/bin/devmem2"), devmem2_body);
     write_exec(
         &bin.join("usleep"),
         "#!/bin/sh\n\
@@ -2244,10 +2300,30 @@ done
                 assert_eq!(dw2["ieee80211w"], "0");
                 assert!(!dw2.contains_key("sae_pwe"));
 
-                let d64 = run_san(&base24.replace("passphrase123", &hex64));
-                assert!(!d64.contains_key("wpa_passphrase"));
-                assert_eq!(d64["wpa_psk"], hex64);
-                assert_eq!(d64["sae_password"], hex64);
+                // GR4-04: 64-hex wpa_passphrase -> wpa_psk conversion MUST happen ONLY
+                // when `!has_sae` (WPA2-PSK only), preserving WPA-PSK+SAE transition
+                // and SAE-only association.
+                let d64_trans = run_san(&base24.replace("passphrase123", &hex64));
+                assert_eq!(d64_trans["wpa_passphrase"], hex64);
+                assert!(!d64_trans.contains_key("wpa_psk"));
+                assert_eq!(d64_trans["sae_password"], hex64);
+
+                let d64_sae = run_san(
+                    &base24
+                        .replace("SAE WPA-PSK", "SAE")
+                        .replace("passphrase123", &hex64),
+                );
+                assert_eq!(d64_sae["wpa_passphrase"], hex64);
+                assert!(!d64_sae.contains_key("wpa_psk"));
+                assert_eq!(d64_sae["sae_password"], hex64);
+
+                let d64_wpa2 = run_san(
+                    &base24
+                        .replace("SAE WPA-PSK", "WPA-PSK")
+                        .replace("passphrase123", &hex64),
+                );
+                assert!(!d64_wpa2.contains_key("wpa_passphrase"));
+                assert_eq!(d64_wpa2["wpa_psk"], hex64);
 
                 let dnh = run_san(&base24.replace("passphrase123", &nonhex64));
                 assert_eq!(dnh["wpa_passphrase"], nonhex64);
@@ -3084,6 +3160,9 @@ fn stock_rtos_slice(full: &[u8]) -> &[u8] {
 
 fn patch_all_4_pillars(stock: &[u8]) -> Vec<u8> {
     let mut out = stock.to_vec();
+    let rv_off = (GR4_RECOVERY_VENEERS_VA - GR4_V121_RTOS_BASE_VA) as usize;
+    out[rv_off..rv_off + GR4_RECOVERY_VENEERS_BYTES.len()]
+        .copy_from_slice(&GR4_RECOVERY_VENEERS_BYTES);
     let goff = GR4_BOOT_GATE_HUNK.rtos_offset();
     assert_eq!(&out[goff..goff + 4], &GR4_BOOT_GATE_HUNK.expected_stock);
     out[goff..goff + 4].copy_from_slice(&GR4_BOOT_GATE_HUNK.replacement);

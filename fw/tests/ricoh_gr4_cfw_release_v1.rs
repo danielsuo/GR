@@ -81,8 +81,8 @@ fn offline_release_v1_hunks_are_63_sorted_disjoint_and_flash_gates_closed() {
             PatchPillar::Wifi => wifi += 1,
         }
     }
-    assert_eq!((core, af, ui, batt, wifi), (1, 23, 22, 13, 4));
-    assert_eq!(EXPECTED_RELEASE_V1_CAVE_COUNT, 7);
+    assert_eq!((core, af, ui, batt, wifi), (1, 23, 22, 11, 4));
+    assert_eq!(EXPECTED_RELEASE_V1_CAVE_COUNT, 8);
 
     // Every one of the 25 lib/firmware/* files is fenced against ReplaceFile & AddFile.
     assert_eq!(GR4_WIFI_FENCED_FIRMWARE_FILES.len(), 25);
@@ -183,8 +183,8 @@ fn offline_pinned_afpack_weights_patch_bundle_and_changelogs_consistent() {
         pb.patched_unpacked_sha256,
         PINNED_RELEASE_V1_UNPACKED_SHA256
     );
-    assert_eq!(pb.rtos_hunks.len(), 63);
-    assert_eq!(pb.rtos_caves.len(), 7);
+    assert_eq!(pb.rtos_hunks.len(), 61);
+    assert_eq!(pb.rtos_caves.len(), 8);
     assert_eq!(pb.fenced_firmware_files.len(), 25);
     assert!(pb.audit.all_passed);
 

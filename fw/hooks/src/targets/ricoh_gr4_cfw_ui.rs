@@ -380,6 +380,10 @@ pub struct UiRtosHunk {
     pub va: u32,
     pub shim_symbol: &'static str,
     pub shim_va: u32,
+    /// Optional in-stock-span Mode-6 recovery veneer VA (`0x5300_3db0..0x5300_3ff0`,
+    /// `R1`). When `Some`, `replacement` branches to this veneer instead of directly
+    /// into the appended tail (`>= 0x5440_ce00`).
+    pub veneer_va: Option<u32>,
     pub flag_mask: u32,
     pub boot_mode6_reachable: bool,
     pub expected_stock: [u8; 4],
@@ -389,6 +393,15 @@ pub struct UiRtosHunk {
 }
 
 impl UiRtosHunk {
+    /// Direct branch/BL/vtable target encoded in `replacement` (recovery veneer
+    /// when present, otherwise `shim_va`).
+    pub const fn branch_target_va(self) -> u32 {
+        match self.veneer_va {
+            Some(v) => v,
+            None => self.shim_va,
+        }
+    }
+
     /// Byte offset of this hunk inside the `A7RTOS` partition payload.
     pub const fn rtos_offset(self) -> usize {
         (self.va - GR4_V121_RTOS_BASE_VA) as usize
@@ -410,6 +423,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5319_5aa0,
         shim_symbol: "ui_get_setup_anim",
         shim_va: 0x5444_01d0,
+        veneer_va: None,
         flag_mask: UI_F_ZERO_ANIM,
         boot_mode6_reachable: false,
         expected_stock: [0xf0, 0x26, 0x04, 0xeb],
@@ -424,11 +438,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x531b_b228,
         shim_symbol: "ui_goodbye_entry",
         shim_va: 0x5444_019c,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_GOODBYE_ENTRY),
         flag_mask: UI_F_SKIP_GOODBYE,
         boot_mode6_reachable: true,
         expected_stock: [0x01, 0x30, 0xa0, 0xe3],
         expected_stock_sha256: "87ac4d96795e01007091eeb0094ceceb3645eeeab89dda23cc41a1135447a820",
-        replacement: [0xdb, 0x13, 0x4a, 0xea],
+        replacement: [0xe0, 0x22, 0xf9, 0xea],
         description: "GoodByeController::OnStart normal cases 0/1/10 skip 1000 ms logo hold",
     },
     UiRtosHunk {
@@ -438,6 +453,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x531b_b63c,
         shim_symbol: "ui_lpm_wake",
         shim_va: 0x5444_0160,
+        veneer_va: None,
         flag_mask: UI_F_FAST_LPM_WAKE,
         boot_mode6_reachable: false,
         expected_stock: [0x5a, 0xc0, 0x02, 0xeb],
@@ -452,6 +468,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x531b_b704,
         shim_symbol: "ui_lpm_enter",
         shim_va: 0x5444_0108,
+        veneer_va: None,
         flag_mask: UI_F_FAST_LPM_WAKE,
         boot_mode6_reachable: false,
         expected_stock: [0x32, 0xc0, 0x02, 0xeb],
@@ -466,6 +483,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x531e_b7c8,
         shim_symbol: "ui_qv_timer",
         shim_va: 0x5444_0430,
+        veneer_va: None,
         flag_mask: UI_F_FAST_QV,
         boot_mode6_reachable: false,
         expected_stock: [0x9f, 0xd8, 0x01, 0xeb],
@@ -480,6 +498,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5323_7024,
         shim_symbol: "ui_welcome_timer",
         shim_va: 0x5444_01b8,
+        veneer_va: None,
         flag_mask: UI_F_SKIP_WELCOME,
         boot_mode6_reachable: false,
         expected_stock: [0x88, 0xaa, 0x00, 0xeb],
@@ -494,11 +513,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5327_3254,
         shim_symbol: "ui_dpad_timer",
         shim_va: 0x5444_0314,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_DPAD_TIMER),
         flag_mask: UI_F_FAST_DPAD,
         boot_mode6_reachable: true,
         expected_stock: [0xfc, 0xb9, 0xff, 0xeb],
         expected_stock_sha256: "32841d8cb0bb24120da60fcf6433bdf9dd7e8a55eabe6c7a8722b971b231680f",
-        replacement: [0x2e, 0x34, 0x47, 0xeb],
+        replacement: [0xdd, 0x42, 0xf6, 0xeb],
         description: "SwitchModel diagonal-chord hold 50 ms -> 20 ms",
     },
     UiRtosHunk {
@@ -508,11 +528,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5327_3e08,
         shim_symbol: "ui_repeat_init",
         shim_va: 0x5444_032c,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_REPEAT_INIT),
         flag_mask: UI_F_FAST_REPEAT,
         boot_mode6_reachable: true,
         expected_stock: [0x46, 0xcf, 0xa0, 0xe3],
         expected_stock_sha256: "19d4dbc6ed1b7755a78613b15ca7514f40ccdb4366b541ce5825a79242ae87d7",
-        replacement: [0x47, 0x31, 0x47, 0xea],
+        replacement: [0xf7, 0x3f, 0xf6, 0xea],
         description: "SwitchModel default key repeat 280/100 ms -> 180/50 ms",
     },
     UiRtosHunk {
@@ -522,11 +543,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5327_70a8,
         shim_symbol: "ui_touch_cmp",
         shim_va: 0x5444_0350,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_TOUCH_CMP),
         flag_mask: UI_F_FAST_TOUCH,
         boot_mode6_reachable: true,
         expected_stock: [0x2b, 0x01, 0x00, 0xe3],
         expected_stock_sha256: "8b0d2ca994e0b8b5f6acefd74a14411de5bcc24fe050a62e814a4c764ae94ebd",
-        replacement: [0xa8, 0x24, 0x47, 0xea],
+        replacement: [0x57, 0x33, 0xf6, 0xea],
         description: "TouchModel double-tap compare threshold 299 -> 179 ms",
     },
     UiRtosHunk {
@@ -536,11 +558,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5327_70e8,
         shim_symbol: "ui_touch_timer",
         shim_va: 0x5444_036c,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_TOUCH_TIMER),
         flag_mask: UI_F_FAST_TOUCH,
         boot_mode6_reachable: true,
         expected_stock: [0x57, 0xaa, 0xff, 0xeb],
         expected_stock_sha256: "53c9546a6c770bbf713ddecbc385e8af7c81e2a74bd2658e8447a3580521c0ff",
-        replacement: [0x9f, 0x24, 0x47, 0xeb],
+        replacement: [0x4f, 0x33, 0xf6, 0xeb],
         description: "TouchModel double-tap timer 300 -> 180 ms",
     },
     UiRtosHunk {
@@ -550,11 +573,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5359_5160,
         shim_symbol: "ui_slv_start",
         shim_va: 0x5444_0208,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_SLV_START),
         flag_mask: UI_F_ZERO_ANIM,
         boot_mode6_reachable: true,
         expected_stock: [0x39, 0x32, 0xf3, 0xeb],
         expected_stock_sha256: "3f21d051b2b86f4ec19874e0d1379667944d600b8ed8ce37b1d62304db62c6a4",
-        replacement: [0x28, 0xac, 0x3a, 0xeb],
+        replacement: [0x38, 0xbb, 0xe9, 0xeb],
         description: "ScrollListView::ScrollTo 1 ms step with slv_dirty-gated 24/48 restore",
     },
     UiRtosHunk {
@@ -564,11 +588,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x535a_cd8c,
         shim_symbol: "ui_view_anim_dur",
         shim_va: 0x5444_01ec,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_VIEW_ANIM_DUR),
         flag_mask: UI_F_ZERO_ANIM,
         boot_mode6_reachable: true,
         expected_stock: [0xac, 0x20, 0x90, 0xe5],
         expected_stock_sha256: "69906a1dd91c7484de734ea8709459efac96ad8e8e90ab4877eaa45c56c17b07",
-        replacement: [0x16, 0x4d, 0x3a, 0xea],
+        replacement: [0x34, 0x5c, 0xe9, 0xea],
         description: "View::MoveWithAnimation zero duration for instant SetFrame",
     },
     UiRtosHunk {
@@ -578,11 +603,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x535b_2718,
         shim_symbol: "ui_delay_10ms",
         shim_va: 0x5444_02fc,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_DELAY_10MS),
         flag_mask: UI_F_FAST_POLL,
-        boot_mode6_reachable: false,
+        boot_mode6_reachable: true,
         expected_stock: [0x80, 0x60, 0x0d, 0xeb],
         expected_stock_sha256: "cc019f3108ae390b83d763450d4b45857bb76d2e43932d43f5dc80b850629fa5",
-        replacement: [0xf7, 0x36, 0x3a, 0xeb],
+        replacement: [0xd9, 0x45, 0xe9, 0xeb],
         description: "HTShutdownControl Linux-wait poll A 100 ms -> 10 ms",
     },
     UiRtosHunk {
@@ -592,11 +618,12 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x535b_2a80,
         shim_symbol: "ui_delay_10ms",
         shim_va: 0x5444_02fc,
+        veneer_va: Some(super::ricoh_gr4_cfw_gate::SYM_RV_UI_DELAY_10MS),
         flag_mask: UI_F_FAST_POLL,
-        boot_mode6_reachable: false,
+        boot_mode6_reachable: true,
         expected_stock: [0xa6, 0x5f, 0x0d, 0xeb],
         expected_stock_sha256: "0dd23bd1ec19365a2aad3a7fa66783af1876fda2f7cac20b820d6cf46eb45c64",
-        replacement: [0x1d, 0x36, 0x3a, 0xeb],
+        replacement: [0xff, 0x44, 0xe9, 0xeb],
         description: "HTShutdownControl Linux-wait poll B 100 ms -> 10 ms",
     },
     UiRtosHunk {
@@ -606,6 +633,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5365_32e0,
         shim_symbol: "ui_lvc_poll_delay",
         shim_va: 0x5444_0268,
+        veneer_va: None,
         flag_mask: UI_F_FAST_POLL,
         boot_mode6_reachable: false,
         expected_stock: [0x8e, 0xdd, 0x0a, 0xeb],
@@ -620,6 +648,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5365_3f44,
         shim_symbol: "ui_lvc_poll_delay",
         shim_va: 0x5444_0268,
+        veneer_va: None,
         flag_mask: UI_F_FAST_POLL,
         boot_mode6_reachable: false,
         expected_stock: [0x75, 0xda, 0x0a, 0xeb],
@@ -634,6 +663,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5366_48b8,
         shim_symbol: "ui_delay_5ms",
         shim_va: 0x5444_02a4,
+        veneer_va: None,
         flag_mask: UI_F_FAST_POLL,
         boot_mode6_reachable: false,
         expected_stock: [0x18, 0x98, 0x0a, 0xeb],
@@ -648,6 +678,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x536c_324c,
         shim_symbol: "ui_psm_poll_delay",
         shim_va: 0x5444_0384,
+        veneer_va: None,
         flag_mask: UI_F_FAST_POLL_T2,
         boot_mode6_reachable: false,
         expected_stock: [0xb3, 0x1d, 0x09, 0xeb],
@@ -662,6 +693,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x5374_48a4,
         shim_symbol: "ui_bestill_poll_delay",
         shim_va: 0x5444_03dc,
+        veneer_va: None,
         flag_mask: UI_F_FAST_POLL_T2,
         boot_mode6_reachable: false,
         expected_stock: [0x1d, 0x18, 0x07, 0xeb],
@@ -676,6 +708,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x538f_241c,
         shim_symbol: "ui_dpc_poll_delay",
         shim_va: 0x5444_02bc,
+        veneer_va: None,
         flag_mask: UI_F_FAST_POLL,
         boot_mode6_reachable: false,
         expected_stock: [0x3f, 0x61, 0x00, 0xeb],
@@ -690,6 +723,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x53dc_1fcc,
         shim_symbol: "ui_ul_onstart",
         shim_va: 0x5444_0074,
+        veneer_va: None,
         flag_mask: UI_F_EARLY_HUD,
         boot_mode6_reachable: false,
         expected_stock: [0xe4, 0x04, 0x19, 0x53],
@@ -704,6 +738,7 @@ pub const GR4_UI_HUNKS: [UiRtosHunk; 22] = [
         va: 0x53dc_1fd8,
         shim_symbol: "ui_ul_onevent",
         shim_va: 0x5444_00d8,
+        veneer_va: None,
         flag_mask: UI_F_EARLY_HUD,
         boot_mode6_reachable: false,
         expected_stock: [0xb8, 0x05, 0x19, 0x53],
@@ -899,19 +934,27 @@ done";
     fn g4lx_gate_snippet(marker: &str) -> String {
         format!(
             "\
-{marker} (fail-closed to stock unless G4LX b31|b20|b21 are set)
+{marker} (fail-closed to stock unless G4LX b31|b20|b21 + ~flags guard + non-restrict)
 GR4_UI_T2=0
-GR4_LX_MAGIC=$({{ devmem2 0x50ac1000 w 2>/dev/null || true; }} | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{{8\\}}\\)$/\\1/p' || true)
-case \"$GR4_LX_MAGIC\" in
-    0x584[Cc]3447)
-        GR4_LX_FLAGS=$({{ devmem2 0x50ac1004 w 2>/dev/null || true; }} | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{{8\\}}\\)$/\\1/p' || true)
-        case \"$GR4_LX_FLAGS\" in
-            0x[89AaBbCcDdEeFf][0-9AaBbCcDdEeFf][37BbFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf])
-                GR4_UI_T2=1
-                ;;
-        esac
-        ;;
-esac"
+GR4_LX_MAGIC=\"\"
+if [ ! -f /tmp/startup_mode ] || [ \"$(cat /tmp/startup_mode 2>/dev/null || true)\" != \"restrict\" ]; then
+    GR4_LX_MAGIC=$({{ devmem2 0x50ac1000 w 2>/dev/null || true; }} | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{{8\\}}\\)$/\\1/p' || true)
+    case \"$GR4_LX_MAGIC\" in
+        0x584[Cc]3447)
+            GR4_LX_FLAGS=$({{ devmem2 0x50ac1004 w 2>/dev/null || true; }} | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{{8\\}}\\)$/\\1/p' || true)
+            GR4_LX_GUARD=$({{ devmem2 0x50ac1008 w 2>/dev/null || true; }} | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{{8\\}}\\)$/\\1/p' || true)
+            case \"$GR4_LX_FLAGS:$GR4_LX_GUARD\" in
+                0x[89AaBbCcDdEeFf][0-9AaBbCcDdEeFf][37BbFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf][0-9AaBbCcDdEeFf]:0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])
+                    _gr4_fh=\"0x${{GR4_LX_FLAGS#0x}}\"; _gr4_fh=\"${{_gr4_fh%????}}\"; _gr4_fl=\"0x${{GR4_LX_FLAGS#0x????}}\"
+                    _gr4_gh=\"0x${{GR4_LX_GUARD#0x}}\"; _gr4_gh=\"${{_gr4_gh%????}}\"; _gr4_gl=\"0x${{GR4_LX_GUARD#0x????}}\"
+                    if [ $((_gr4_fh ^ _gr4_gh)) -eq 65535 ] && [ $((_gr4_fl ^ _gr4_gl)) -eq 65535 ]; then
+                        GR4_UI_T2=1
+                    fi
+                    ;;
+            esac
+            ;;
+    esac
+fi"
         )
     }
 
@@ -1314,9 +1357,24 @@ fi";
         }
 
         let gate = g4lx_gate_snippet(SHUTDOWN_SH_MARKER);
+        // F4: Clear G4LX header on shutdown ONLY when G4LX holds magic 0x584C3447
+        // (checked directly even if /tmp/startup_mode is `restrict`), so Stage-0
+        // Linux performs 0 /dev/mem writes and clean warm reboots never leave stale G4LX.
         let rev_repl = format!(
             "\
 {gate}
+_sd_lx=\"$GR4_LX_MAGIC\"
+if [ -z \"$_sd_lx\" ]; then
+    _sd_lx=$({{ devmem2 0x50ac1000 w 2>/dev/null || true; }} | sed -n 's/.*: \\(0x[0-9A-Fa-f]\\{{8\\}}\\)$/\\1/p' || true)
+fi
+case \"$_sd_lx\" in
+    0x584[Cc]3447)
+        devmem2 0x50ac1000 w 0 >/dev/null 2>&1 || true
+        devmem2 0x50ac1004 w 0 >/dev/null 2>&1 || true
+        devmem2 0x50ac1008 w 0 >/dev/null 2>&1 || true
+        devmem2 0x50ac100c w 0 >/dev/null 2>&1 || true
+        ;;
+esac
 
 if [ \"$GR4_UI_T2\" != \"1\" ]; then
     MOD_REVISIONS=/etc/revisions
@@ -1392,13 +1450,13 @@ mod tests {
 
         assert_eq!(hunks_for_tier(UiTier::Tier1).count(), 15);
         assert_eq!(hunks_for_tier(UiTier::Tier2).count(), 7);
-        assert_eq!(hunks_boot_mode6_unreachable().count(), 15);
+        assert_eq!(hunks_boot_mode6_unreachable().count(), 13);
         assert_eq!(
             GR4_UI_HUNKS
                 .iter()
                 .filter(|h| h.boot_mode6_reachable)
                 .count(),
-            7
+            9
         );
 
         let mut prev_end = 0u32;
@@ -1416,11 +1474,19 @@ mod tests {
                 h.id
             );
             assert_eq!(
-                encode_a32_replacement(h.va, h.shim_va, h.kind),
+                encode_a32_replacement(h.va, h.branch_target_va(), h.kind),
                 Some(h.replacement),
                 "{} replacement encoding",
                 h.id
             );
+            if h.boot_mode6_reachable {
+                assert!(
+                    h.veneer_va
+                        .is_some_and(|v| (0x5300_3db0..0x5300_4000).contains(&v)),
+                    "mode-6-reachable {} must use in-stock-span recovery veneer",
+                    h.id
+                );
+            }
             assert_eq!(
                 GR4_UI_CAVE_SYMBOLS
                     .iter()
@@ -1824,10 +1890,20 @@ exit 0
 
         let log_s = log.display();
         let root_s = root.display();
+        let guard = flags
+            .strip_prefix("0x")
+            .or_else(|| flags.strip_prefix("0X"))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .map(|v| format!("0x{:08x}", !v))
+            .unwrap_or_else(|| "0x00000000".to_string());
         write_exec(
             &bin.join("devmem2"),
             &format!(
                 "#!/bin/sh\n\
+if [ -n \"$3\" ]; then\n\
+  echo \"devmem2_write $1 $3\" >> '{log_s}'\n\
+  exit 0\n\
+fi\n\
 case \"$1\" in\n\
   0x4fe90100) echo 'Read at address  0x4FE90100 (0x0): 0x00000001' ;;\n\
   0x4fe90110) echo 'Read at address  0x4FE90110 (0x0): 0x00000001' ;;\n\
@@ -1837,6 +1913,9 @@ case \"$1\" in\n\
   0x50ac1004)\n\
     if [ '{flags}' = 'FAIL' ]; then echo 'bus err' >&2; exit 1; fi\n\
     echo 'Read at address  0x50AC1004 (0x0): {flags}' ;;\n\
+  0x50ac1008)\n\
+    if [ '{flags}' = 'FAIL' ]; then echo 'bus err' >&2; exit 1; fi\n\
+    echo 'Read at address  0x50AC1008 (0x0): {guard}' ;;\n\
   *) exit 1 ;;\n\
 esac\n"
             ),

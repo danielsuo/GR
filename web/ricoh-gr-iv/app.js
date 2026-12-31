@@ -12,6 +12,8 @@ const state = {
   metadata: null,
   stockInfo: null,
   backupDownloaded: false,
+  backupVerifiedOnDisk: false,
+  backupVerifyFailed: false,
   backupZipSha256: null,
   build: null,
   sdReadbackSha256: null,
@@ -449,6 +451,7 @@ function isStep2Complete() {
   return (
     stockOk &&
     state.backupDownloaded &&
+    !state.backupVerifyFailed &&
     !isMono &&
     battOk &&
     $("chk-model").checked &&
@@ -469,6 +472,7 @@ async function refreshGatesAndUi() {
   const isMono = $("select-model").value === "gr4_mono";
   $("model-warning").hidden = !isMono;
   $("btn-save-backup").disabled = !state.ready || !stockOk || state.busy;
+  $("btn-verify-backup").disabled = !state.ready || !state.backupDownloaded || state.busy;
 
   const step2Ok = isStep2Complete();
   const builtOk = Boolean(state.build);
@@ -525,7 +529,7 @@ async function refreshGatesAndUi() {
     user_confirmed_model: $("chk-model").checked,
     tier0_ram_trial_passed: $("chk-tier0").checked,
     silicon_relc_decoded_sha256: relcSha.length === 64 ? relcSha : null,
-    tier1_backup_verified: state.backupDownloaded && $("chk-dcim").checked,
+    tier1_backup_verified: state.backupVerifiedOnDisk && $("chk-dcim").checked,
     sd_readback_sha256: state.sdReadbackSha256,
     battery_percent: $("chk-battery").checked ? rawBatt : 0,
     sd_free_bytes: $("chk-sd").checked ? state.metadata.min_sd_free_bytes : 0,
@@ -561,6 +565,7 @@ async function handleStockFile(file) {
   state.busy = true;
   state.stockInfo = null;
   state.backupDownloaded = false;
+  state.backupVerifiedOnDisk = false;
   state.backupZipSha256 = null;
   state.build = null;
   state.sdReadbackSha256 = null;
@@ -640,14 +645,16 @@ async function handleSaveBackup() {
     const blob = new Blob([res.buffer], { type: "application/zip" });
     triggerDownload(blob, res.filename);
     state.backupDownloaded = true;
+    state.backupVerifiedOnDisk = false;
+    state.backupVerifyFailed = false;
     state.backupZipSha256 = res.zipSha256;
     setCallout(
       $("backup-result"),
       $("backup-result-title"),
       $("backup-result-msg"),
-      "ok",
-      "Stock v1.21 backup verified & downloaded",
-      `${res.filename} (${fmtInt(res.byteLen)} bytes) · ZIP SHA-256: ${res.zipSha256}`,
+      "warn",
+      "Backup download dispatched — re-open saved ZIP to verify on disk",
+      `Download dispatched for ${res.filename} (${fmtInt(res.byteLen)} bytes, official stock v1.21 installer image — distinct from a raw camera NAND dump). Expected ZIP SHA-256: ${res.zipSha256}. Click “Verify saved backup ZIP” after saving to confirm disk integrity.`,
     );
   } catch (err) {
     setCallout(
@@ -660,6 +667,56 @@ async function handleSaveBackup() {
     );
   } finally {
     $("btn-save-backup").textContent = "Download verified stock v1.21 backup ZIP";
+    state.busy = false;
+    await refreshGatesAndUi();
+  }
+}
+
+async function handleVerifyBackupFile(file) {
+  if (!state.ready || state.busy || !state.backupZipSha256) return;
+  state.busy = true;
+  $("btn-verify-backup").textContent = "Verifying saved ZIP…";
+  await refreshGatesAndUi();
+  try {
+    const buffer = await file.arrayBuffer();
+    const res = await callWorker("verify_saved_backup", { buffer }, [buffer]);
+    if (res.zipSha256 === state.backupZipSha256 && res.acceptedAsStock) {
+      state.backupVerifiedOnDisk = true;
+      state.backupVerifyFailed = false;
+      setCallout(
+        $("backup-result"),
+        $("backup-result-title"),
+        $("backup-result-msg"),
+        "ok",
+        "Saved stock v1.21 backup ZIP verified on disk",
+        `${file.name} (${fmtInt(res.byteLen)} bytes) matches expected ZIP SHA-256 ${res.zipSha256} and contains unmodified stock v1.21 fwdc248b.bin (distinct from device NAND).`,
+      );
+    } else {
+      state.backupVerifiedOnDisk = false;
+      state.backupVerifyFailed = true;
+      setCallout(
+        $("backup-result"),
+        $("backup-result-title"),
+        $("backup-result-msg"),
+        "err",
+        "Saved backup ZIP verification failed",
+        `Expected ZIP SHA-256 ${state.backupZipSha256}, got ${res.zipSha256} (${res.message}). Re-download and re-verify before flashing.`,
+      );
+    }
+  } catch (err) {
+    state.backupVerifiedOnDisk = false;
+    state.backupVerifyFailed = true;
+    setCallout(
+      $("backup-result"),
+      $("backup-result-title"),
+      $("backup-result-msg"),
+      "err",
+      "Could not verify saved backup ZIP",
+      err.message,
+    );
+  } finally {
+    $("btn-verify-backup").textContent = "Verify saved backup ZIP";
+    $("input-verify-backup").value = "";
     state.busy = false;
     await refreshGatesAndUi();
   }
@@ -956,6 +1013,11 @@ async function main() {
   $("input-readback-file").addEventListener("change", () => {
     const f = $("input-readback-file").files && $("input-readback-file").files[0];
     if (f) handleReadbackFile(f);
+  });
+  $("btn-verify-backup").addEventListener("click", () => $("input-verify-backup").click());
+  $("input-verify-backup").addEventListener("change", () => {
+    const f = $("input-verify-backup").files && $("input-verify-backup").files[0];
+    if (f) handleVerifyBackupFile(f);
   });
 
   for (const id of ["solo-af", "solo-ui", "solo-batt", "solo-wifi", "solo-dry-run"]) {

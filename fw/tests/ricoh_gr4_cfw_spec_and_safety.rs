@@ -179,7 +179,7 @@ fn relc_encoder_never_emits_ext_zero_across_boundaries_and_prng() {
 
     let sizes = [
         0usize, 1, 2, 3, 9, 10, 11, 12, 16, 264, 265, 266, 267, 520, 521, 8191, 8192, 24_575,
-        24_576, 24_577, 49_152, 60_000,
+        24_576, 24_577, 32_767, 32_768, 32_769, 49_152, 60_000,
     ];
     for &sz in &sizes {
         // Repeated byte run forces exact 1 + (sz - 1) match lengths (10, 265, 520, ...).
@@ -192,7 +192,14 @@ fn relc_encoder_never_emits_ext_zero_across_boundaries_and_prng() {
         assert_eq!(enc_stats.missing_eob_count, 0);
         assert_eq!(enc_stats.nonzero_trailing_flag_bits, 0);
         assert!(enc_stats.max_comp_in_len <= RELC_MAX_COMP_IN_LEN);
-        assert!(enc_stats.max_comp_out_len <= RELC_BLOCK_OUT_LEN);
+        assert!(enc_stats.max_comp_out_len <= RELC_STOCK_MAX_BLOCK_OUT_LEN);
+        assert!(enc_stats.max_raw_len <= RELC_BLOCK_OUT_LEN);
+        if sz >= RELC_STOCK_MAX_BLOCK_OUT_LEN {
+            assert_eq!(
+                enc_stats.max_comp_out_len, RELC_STOCK_MAX_BLOCK_OUT_LEN,
+                "F7: compressible stream >= 32 KiB must emit a 32,768-B first block (size {sz})"
+            );
+        }
 
         let ver_stats = verify_relc_stream_envelope(&stream, sz).expect("verify envelope");
         assert_eq!(ver_stats, enc_stats);

@@ -35,11 +35,14 @@ const MAX_INPUT_BYTES: usize = MAX_PACKED_LEN + 4 * 1024 * 1024;
 /// Maximum input file size accepted for `.patch.json` manifests (4 MiB).
 const MAX_PATCH_JSON_BYTES: usize = 4 * 1024 * 1024;
 
+const MONOCHROME_EXCLUSION_NOTICE: &str =
+    "Supported bodies: Ricoh GR IV (0x027c) and Ricoh GR IV HDF (0x028a) ONLY; Ricoh GR IV Monochrome (0x0289) is explicitly excluded and blocked in firmware.";
+
 #[derive(Parser, Debug)]
 #[command(
     name = "ricoh-gr-iv",
     version = RELEASE_VERSION,
-    about = "Clean-room deterministic patcher, verifier, ENABLE.CFG tool, and stock restore CLI for Ricoh GR IV v1.21"
+    about = "Clean-room deterministic patcher, verifier, ENABLE.CFG tool, and stock restore CLI for Ricoh GR IV / GR IV HDF v1.21 (GR IV Monochrome excluded & blocked in firmware)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -48,7 +51,7 @@ struct Cli {
 
 #[derive(Args, Debug, Clone)]
 struct ArtifactArgs {
-    /// Path to the pinned clean-room `ricoh-gr-iv-v1.21-gr4.1.afpack` bundle
+    /// Path to the pinned clean-room `.afpack` bundle
     /// (auto-discovered beside the executable, cwd, or workspace root).
     #[arg(long)]
     af_pack: Option<PathBuf>,
@@ -61,8 +64,15 @@ struct ArtifactArgs {
 
 #[derive(Args, Debug, Clone, Copy)]
 struct ToggleArgs {
-    /// Master opt-in switch (`false` writes a Stage-0 100% stock dry-run config).
-    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    /// Master opt-in switch (F6: defaults to `false` = Stage-0 100% stock dry-run;
+    /// pass `--enable` or `--enable true` to arm selected pillars).
+    #[arg(
+        long,
+        default_value_t = false,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = clap::ArgAction::Set
+    )]
     enable: bool,
 
     /// Convenience alias for `--enable false` (Stage-0 first-boot stock dry-run).
@@ -266,12 +276,101 @@ fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
-fn write_synced_verified(path: &Path, bytes: &[u8]) -> Result<String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create directory {}", parent.display()))?;
+/// Resolves `path` to a normalized absolute path even if the leaf does not yet
+/// exist (canonicalizing the nearest existing ancestor directory).
+fn resolve_comparable_path(path: &Path) -> Result<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Ok(canon);
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("get current working directory")?
+            .join(path)
+    };
+    let mut tail = Vec::new();
+    let mut cur: &Path = &abs;
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
         }
+        let Some(name) = cur.file_name() else {
+            return Ok(abs);
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(abs);
+        };
+        cur = parent;
+    }
+}
+
+/// Returns `true` when `a` and `b` refer to the same path or underlying Unix
+/// inode `(dev, ino)` (covering symlinks, hardlinks, and relative aliases).
+fn paths_overlap(a: &Path, b: &Path) -> Result<bool> {
+    let ra = resolve_comparable_path(a)?;
+    let rb = resolve_comparable_path(b)?;
+    if ra == rb {
+        return Ok(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(a), fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_no_overlap(label_a: &str, a: &Path, label_b: &str, b: &Path) -> Result<()> {
+    if paths_overlap(a, b)? {
+        bail!(
+            "refusing overlapping paths: {label_a} ({}) and {label_b} ({}) resolve to the same file; choose a separate output directory",
+            a.display(),
+            b.display()
+        );
+    }
+    Ok(())
+}
+
+/// Refuses overwriting an existing `fwdc248b.bin` that matches the verified
+/// stock `v1.21` SHA-256 (even if copied into a different directory).
+fn refuse_overwrite_existing_stock(dest: &Path) -> Result<()> {
+    match fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to overwrite symlink {}", dest.display());
+            }
+            if meta.file_type().is_file() && meta.len() as usize <= MAX_INPUT_BYTES {
+                let existing = read_bounded(dest, MAX_INPUT_BYTES)?;
+                if sha256_hex(&existing) == STOCK_V121_PACKED_SHA256 {
+                    bail!(
+                        "refusing to overwrite existing unmodified stock v1.21 firmware at {} (SHA-256 {}); choose a clean --out-dir",
+                        dest.display(),
+                        STOCK_V121_PACKED_SHA256
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("stat {}", dest.display())),
+    }
+    Ok(())
+}
+
+fn write_synced_verified(path: &Path, bytes: &[u8]) -> Result<String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("create directory {}", dir.display()))?;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -279,27 +378,55 @@ fn write_synced_verified(path: &Path, bytes: &[u8]) -> Result<String> {
         }
     }
     let expected_sha = sha256_hex(bytes);
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .with_context(|| format!("open {} for write", path.display()))?;
-        f.write_all(bytes)
-            .with_context(|| format!("write {}", path.display()))?;
-        f.sync_all()
-            .with_context(|| format!("sync {}", path.display()))?;
+    let leaf = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let tmp_name = format!(".{leaf}.tmp.{}", std::process::id());
+    let tmp_path = match parent {
+        Some(dir) => dir.join(tmp_name),
+        None => PathBuf::from(tmp_name),
+    };
+
+    let res = (|| -> Result<String> {
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .with_context(|| format!("open temp file {} for write", tmp_path.display()))?;
+            f.write_all(bytes)
+                .with_context(|| format!("write {}", tmp_path.display()))?;
+            f.sync_all()
+                .with_context(|| format!("sync {}", tmp_path.display()))?;
+        }
+        let readback =
+            fs::read(&tmp_path).with_context(|| format!("read back {}", tmp_path.display()))?;
+        let actual_sha = sha256_hex(&readback);
+        if actual_sha != expected_sha {
+            bail!(
+                "read-back SHA-256 mismatch for {}: expected {expected_sha}, got {actual_sha}",
+                tmp_path.display()
+            );
+        }
+        fs::rename(&tmp_path, path)
+            .with_context(|| format!("atomically rename {} -> {}", tmp_path.display(), path.display()))?;
+        #[cfg(unix)]
+        if let Some(dir) = parent {
+            if let Ok(df) = fs::File::open(dir) {
+                let _ = df.sync_all();
+            }
+        }
+        Ok(expected_sha)
+    })();
+    match res {
+        Ok(sha) => Ok(sha),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            Err(err)
+        }
     }
-    let readback = fs::read(path).with_context(|| format!("read back {}", path.display()))?;
-    let actual_sha = sha256_hex(&readback);
-    if actual_sha != expected_sha {
-        bail!(
-            "read-back SHA-256 mismatch for {}: expected {expected_sha}, got {actual_sha}",
-            path.display()
-        );
-    }
-    Ok(expected_sha)
 }
 
 fn resolve_artifact(
@@ -433,6 +560,7 @@ fn run() -> Result<()> {
                         meta.fenced_firmware_count,
                         meta.expected_hunk_count
                     );
+                    println!("  Models:       {MONOCHROME_EXCLUSION_NOTICE}");
                 }
                 return Ok(());
             }
@@ -468,23 +596,34 @@ fn run() -> Result<()> {
             artifacts,
             json,
         } => {
-            let stock_input = read_bounded(&stock, MAX_INPUT_BYTES)?;
-            // Mandatory verified stock v1.21 backup written & read-back-verified BEFORE patching.
-            let backup = build_stock_backup_zip(&stock_input)
-                .context("verify stock v1.21 and create mandatory backup ZIP")?;
-            let backup_path = backup_out.unwrap_or_else(|| out_dir.join(&backup.filename));
-            let backup_zip_sha256 = write_synced_verified(&backup_path, &backup.bytes)?;
-
-            let af = load_af_bundle(&artifacts)?;
-            let cfg = toggles.to_config();
-            let built = build_release_v1(&stock_input, &af, &cfg)
-                .context("build and audit v1.21-gr4.1 firmware")?;
-
             let patched_path = out_dir.join(GR4_PACKED_FILENAME);
             let enable_cfg_path = out_dir.join("GR").join("ENABLE.CFG");
             let readme_path = out_dir.join("GR").join("README.txt");
             let receipt_path = out_dir.join(BUILD_RECEIPT_FILENAME);
             let patch_bundle_path = out_dir.join(PATCH_BUNDLE_FILENAME);
+            let backup_path = backup_out.unwrap_or_else(|| {
+                out_dir.join(gr_fw::targets::ricoh_gr4_cfw::release_v1::STOCK_BACKUP_ZIP_FILENAME)
+            });
+
+            // R6: Reject input/output/backup path or (dev, ino) overlap and refuse
+            // overwriting any existing unmodified stock v1.21 fwdc248b.bin BEFORE writing.
+            ensure_no_overlap("--stock", &stock, "patched fwdc248b.bin", &patched_path)?;
+            ensure_no_overlap("--stock", &stock, "backup ZIP", &backup_path)?;
+            ensure_no_overlap("--stock", &stock, "receipt", &receipt_path)?;
+            ensure_no_overlap("--stock", &stock, "patch bundle", &patch_bundle_path)?;
+            ensure_no_overlap("backup ZIP", &backup_path, "patched fwdc248b.bin", &patched_path)?;
+            refuse_overwrite_existing_stock(&patched_path)?;
+
+            let stock_input = read_bounded(&stock, MAX_INPUT_BYTES)?;
+            // Mandatory verified stock v1.21 backup written & read-back-verified BEFORE patching.
+            let backup = build_stock_backup_zip(&stock_input)
+                .context("verify stock v1.21 and create mandatory backup ZIP")?;
+            let backup_zip_sha256 = write_synced_verified(&backup_path, &backup.bytes)?;
+
+            let af = load_af_bundle(&artifacts)?;
+            let cfg = toggles.to_config();
+            let built = build_release_v1(&stock_input, &af, &cfg)
+                .with_context(|| format!("build and audit {RELEASE_VERSION} firmware"))?;
 
             let patched_sha256 = write_synced_verified(&patched_path, &built.packed)?;
             let enable_cfg_sha256 =
@@ -523,6 +662,7 @@ fn run() -> Result<()> {
                     summary.fenced_partitions_identical,
                     summary.fenced_firmware_files_verified
                 );
+                println!("  Models:       {MONOCHROME_EXCLUSION_NOTICE}");
                 println!(
                     "  Backup ZIP:   {} (sha256 {})",
                     summary.backup_zip_path, summary.backup_zip_sha256
@@ -531,7 +671,11 @@ fn run() -> Result<()> {
                     "  Patched BIN:  {} ({} B, sha256 {})",
                     summary.patched_path, summary.patched_len, summary.patched_sha256
                 );
-                println!("  ENABLE.CFG:   {}", summary.enable_cfg_path);
+                println!(
+                    "  ENABLE.CFG:   {} (enable={})",
+                    summary.enable_cfg_path,
+                    u8::from(cfg.enable)
+                );
                 println!("  README.txt:   {}", summary.readme_path);
                 println!("  Receipt:      {}", summary.receipt_path);
                 println!("  Patch bundle: {}", summary.patch_bundle_path);
@@ -780,6 +924,8 @@ fn run() -> Result<()> {
             keep_enable_cfg,
             json,
         } => {
+            let dest = sd.join(GR4_PACKED_FILENAME);
+            ensure_no_overlap("--stock", &stock, "restore destination", &dest)?;
             let stock_input = read_bounded(&stock, MAX_INPUT_BYTES)?;
             let receipt = restore_stock_to_dir(&stock_input, &sd, !keep_enable_cfg)?;
             if json {

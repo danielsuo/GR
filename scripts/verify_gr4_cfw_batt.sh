@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deterministic verification gate for the Ricoh GR IV v1.21 Eco-Instant battery
-# cave (0x54450000, 13 A7RTOS hunks + INITFS transforms) and shared normal-boot
+# cave (0x54450000, 11 A7RTOS hunks + INITFS transforms) and shared normal-boot
 # C:\GR\ENABLE.CFG boot_gate loader (0x5440f000, BG-01 @ 0x53aa3cac).
 #
 # Usage:
@@ -39,10 +39,10 @@ READELF="$(find_tool llvm-readelf)"
 OBJDUMP="$(find_tool llvm-objdump)"
 NM="$(find_tool llvm-nm)"
 
-EXPECTED_BATT_LEN=980
-EXPECTED_BATT_SHA="0118e716b55e18e1d38bffbe8fefe6c891b3b32a736a8c9b7dda01ba9da3dbdc"
-EXPECTED_GATE_LEN=1924
-EXPECTED_GATE_SHA="16316c335d53f4a7cf4731d09e09dcf371976d2bc2c16f9c498a362595ee8a91"
+EXPECTED_BATT_LEN=916
+EXPECTED_BATT_SHA="4244fd38ac73e6f22b048b70e54b1ba702c117d0856437e1655c8bb2c6bc3bf0"
+EXPECTED_GATE_LEN=2100
+EXPECTED_GATE_SHA="86064e1ae88269175aae819d9b5e4231918de3d006f9376b10660a4c621774e8"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -126,7 +126,6 @@ audit_cave "boot_gate" \
 python3 -B - "${TMP_DIR}/boot_gate/gr4_boot_gate.bin" <<'PY'
 import pathlib, sys
 data = pathlib.Path(sys.argv[1]).read_bytes()
-tail = data[0x720:]
 expected = (
     b"C:\\GR\\ENABLE.CFG\x00"
     b"schema=gr4-cfw-enable/v1"
@@ -138,9 +137,10 @@ expected = (
     b"wifi="
     b"crc32=\x00\x00\x00"
 )
+tail = data[len(data) - len(expected):]
 assert tail == expected, f"unexpected boot_gate tail: {tail!r}"
 for bad in (b"I:\\", b"H:\\", b"DCIM"):
-    assert bad not in tail
+    assert bad not in data
 print(f"    TAIL OK (boot_gate): {len(tail)} B exact ASCII + 3 zero-pad bytes")
 PY
 

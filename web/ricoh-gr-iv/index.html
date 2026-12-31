@@ -11,10 +11,10 @@
     <meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
-      content="Patch your official Ricoh GR IV v1.21 firmware locally in WebAssembly to v1.21-gr4.1: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Zero uploads, mandatory stock backup, reversible anytime."
+      content="Patch your official Ricoh GR IV v1.21 firmware locally in WebAssembly to v1.21-gr4.2: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Zero uploads, mandatory stock backup, reversible anytime."
     />
     <meta name="referrer" content="no-referrer" />
-    <title>Ricoh GR IV — v1.21-gr4.1 Local Firmware Patcher</title>
+    <title>Ricoh GR IV — v1.21-gr4.2 Local Firmware Patcher</title>
     <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
     <link rel="apple-touch-icon" href="./icons/icon-180.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -27,7 +27,7 @@
       <div class="header-inner">
         <div class="brand">
           <a class="brand-mark" href="../">GR<span class="brand-dot">.</span></a>
-          <span class="brand-tagline">Ricoh GR IV · <span id="hdr-version">v1.21-gr4.1</span></span>
+          <span class="brand-tagline">Ricoh GR IV · <span id="hdr-version">v1.21-gr4.2</span></span>
         </div>
         <div class="header-controls">
           <span id="wasm-pill" class="status-pill" aria-live="polite">
@@ -56,22 +56,24 @@
           stock.
         </p>
         <p class="hero-meta">
-          GR IV &amp; GR IV HDF (not Monochrome) · Base <code>v1.21</code> (1.21.10.12) →
-          <code id="hero-release">v1.21-gr4.1</code> · 11/13 partitions untouched · 0/25 regulatory
+          GR IV &amp; GR IV HDF (Monochrome excluded &amp; blocked in firmware) · Base <code>v1.21</code> (1.21.10.12) →
+          <code id="hero-release">v1.21-gr4.2</code> · 11/13 partitions untouched · 0/25 regulatory
           files touched · Byte-identical to <code>ricoh-gr-iv</code> CLI
         </p>
       </section>
 
       <div class="callout is-warn callout-top" role="note">
-        <p class="callout-title">Pre-hardware clean-room release — start with a Stage-0 dry-run</p>
+        <p class="callout-title">Pre-hardware clean-room release — defaults to Stage-0 dry-run (<code>enable=0</code>)</p>
         <p>
-          <code>v1.21-gr4.1</code> is verified against stock <code>v1.21</code> by lossless
+          <code>v1.21-gr4.2</code> is verified against stock <code>v1.21</code> by lossless
           round-trip, stock decoder-driver emulation against a strict Type-2 LZSS hardware-envelope
           model, and ARM/Linux cold emulation. On-camera silicon decompression (<code>G3</code>) and
           physical-camera testing remain pending, and battery gains are
-          <strong>component-datasheet projections</strong> pending on-camera measurement. Flash with
-          no <code>GR/ENABLE.CFG</code> (or <code>enable=0</code>) first to verify a normal stock
-          boot before flipping <code>enable=1</code>.
+          <strong>component-datasheet projections</strong> pending on-camera measurement. Single-bank
+          eMMC flashing is not power-loss atomic — keep your DB-120 ≥ 80% and never remove power or
+          the microSD card during flashing. <code>GR/ENABLE.CFG</code> defaults to
+          <code>enable=0</code> (Stage-0 stock dry-run) so your first boot stays 100% stock until
+          you explicitly opt in.
         </p>
       </div>
 
@@ -201,14 +203,20 @@
               <span id="state-step-2" class="section-state">Locked</span>
             </div>
             <p class="section-copy">
-              Before building, save a round-trip-verified stock <code>v1.21</code> backup ZIP
-              (<code>fwdc248b.bin</code>, <code>SHA256SUMS.txt</code>, and restore instructions) and
+              Before building, download a round-trip-verified backup ZIP of the official stock
+              <code>v1.21</code> updater image (<code>fwdc248b.bin</code>,
+              <code>SHA256SUMS.txt</code>, and restore instructions — distinct from a raw camera
+              NAND dump), optionally re-open the saved ZIP from disk to verify its SHA-256, and
               complete the safety checklist.
             </p>
             <div class="btn-row">
               <button id="btn-save-backup" class="btn btn-primary" type="button" disabled>
                 Download verified stock v1.21 backup ZIP
               </button>
+              <button id="btn-verify-backup" class="btn" type="button" disabled>
+                Verify saved backup ZIP
+              </button>
+              <input id="input-verify-backup" class="sr-only" type="file" accept=".zip,application/zip" />
             </div>
             <div id="backup-result" class="callout" hidden aria-live="polite">
               <p id="backup-result-title" class="callout-title"></p>
@@ -333,17 +341,17 @@
                 </span>
               </label>
               <label class="toggle-card toggle-card-full">
-                <input id="cfg-dry-run" type="checkbox" />
+                <input id="cfg-dry-run" type="checkbox" checked />
                 <span>
-                  <span class="toggle-title">First-Boot Stock Dry-Run (<code>enable=0</code>)</span>
-                  <span class="toggle-desc">Recommended for your very first boot: keeps all 63 hooks 100% stock while verifying the flashed image boots normally. Switch to <code>enable=1</code> anytime in Update Toggles.</span>
+                  <span class="toggle-title">First-Boot Stock Dry-Run (<code>enable=0</code> — default)</span>
+                  <span class="toggle-desc">Checked by default for your first boot: keeps all 61 hooks 100% stock (0 state writes) while verifying the flashed image boots normally. Uncheck only when ready to arm selected pillars, or switch to <code>enable=1</code> anytime in Update Toggles.</span>
                 </span>
               </label>
             </div>
 
             <div class="btn-row">
               <button id="btn-build" class="btn btn-accent" type="button" disabled>
-                Build v1.21-gr4.1 in WebAssembly
+                Build v1.21-gr4.2 in WebAssembly
               </button>
               <span id="build-gate-hint" class="muted-note">Complete Step 1 and Step 2 to unlock building.</span>
             </div>
@@ -407,14 +415,14 @@
                 </div>
                 <div class="download-row">
                   <div class="download-meta">
-                    <div class="download-name">ricoh-gr-iv-v1.21-gr4.1.receipt.json</div>
+                    <div class="download-name">ricoh-gr-iv-v1.21-gr4.2.receipt.json</div>
                     <div class="download-hint">Deterministic build receipt with SHA-256s, toggles, changelog summary, and <code>I1</code>–<code>I6</code> audit.</div>
                   </div>
                   <button id="btn-dl-receipt" class="btn btn-sm" type="button">Download</button>
                 </div>
                 <div class="download-row">
                   <div class="download-meta">
-                    <div class="download-name">ricoh-gr-iv-v1.21-gr4.1.patch.json</div>
+                    <div class="download-name">ricoh-gr-iv-v1.21-gr4.2.patch.json</div>
                     <div class="download-hint">Optional inspectable clean-room patch manifest (0 proprietary Ricoh bytes).</div>
                   </div>
                   <button id="btn-dl-patch" class="btn btn-sm" type="button">Download</button>
@@ -449,7 +457,7 @@
               <span id="solo-cfg-state" class="section-state is-ok">CRC-32 signed</span>
             </div>
             <p class="section-copy">
-              Already running <code>v1.21-gr4.1</code>? Generate a fresh CRC-32-protected
+              Already running <code>v1.21-gr4.2</code>? Generate a fresh CRC-32-protected
               <code>GR/ENABLE.CFG</code> and drop it into <code>GR/</code> on your removable microSD
               card. Any edited or corrupted file fails closed to 100% stock <code>v1.21</code>.
             </p>
@@ -483,10 +491,10 @@
                 </span>
               </label>
               <label class="toggle-card toggle-card-full">
-                <input id="solo-dry-run" type="checkbox" />
+                <input id="solo-dry-run" type="checkbox" checked />
                 <span>
-                  <span class="toggle-title">Stage-0 Stock Dry-Run (<code>enable=0</code>)</span>
-                  <span class="toggle-desc">Forces every pillar off so the camera boots 100% stock <code>v1.21</code>.</span>
+                  <span class="toggle-title">Stage-0 Stock Dry-Run (<code>enable=0</code> — default)</span>
+                  <span class="toggle-desc">Forces every pillar off so the camera boots 100% stock <code>v1.21</code>. Uncheck to emit <code>enable=1</code> with the selected pillars.</span>
                 </span>
               </label>
             </div>
@@ -517,14 +525,15 @@
               <span class="section-state is-ok">Version un-bumped</span>
             </div>
             <p class="section-copy">
-              <code>v1.21-gr4.1</code> keeps the numeric firmware version at
-              <code>1.21.10.12</code> and leaves the entire boot and updater path untouched, so you
-              can return to stock at any time without special tools.
+              <code>v1.21-gr4.2</code> keeps the numeric firmware version at
+              <code>1.21.10.12</code> and leaves the entire boot and updater path untouched (with
+              in-stock-span recovery veneers for all mode-6-reachable hooks), so you can return to
+              stock at any time without special tools.
             </p>
             <ol class="layer-list">
               <li class="layer-card">
                 <h3>Layer 1 — Remove microSD or delete <code>GR/ENABLE.CFG</code></h3>
-                <p>Power off, eject the microSD card (or delete <code>GR/ENABLE.CFG</code> / set <code>enable=0</code>), and power on. All 63 hooks stay 100% stock immediately.</p>
+                <p>Power off, eject the microSD card (or delete <code>GR/ENABLE.CFG</code> / set <code>enable=0</code>), and power on. All 61 hooks stay 100% stock immediately.</p>
               </li>
               <li class="layer-card">
                 <h3>Layer 2 — Hold <code>PLAY</code> + Power at boot</h3>
@@ -655,7 +664,7 @@
 
             <div class="btn-row">
               <button id="btn-audit-dl-patch" class="btn btn-sm" type="button" disabled>
-                Download ricoh-gr-iv-v1.21-gr4.1.patch.json
+                Download ricoh-gr-iv-v1.21-gr4.2.patch.json
               </button>
             </div>
           </div>
@@ -687,7 +696,7 @@
         <p>
           <strong>Local-only privacy.</strong> Zero uploads, cookies, analytics, or third-party
           requests (enforced by <code>connect-src 'self'</code>). Build
-          <code id="footer-build">v1.21-gr4.1</code>.
+          <code id="footer-build">v1.21-gr4.2</code>.
         </p>
         <div class="footer-links">
           <a href="../">All camera tools</a>

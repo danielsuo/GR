@@ -103,8 +103,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "0130a0e3",
       "expected_stock_sha256": "87ac4d96795e01007091eeb0094ceceb3645eeeab89dda23cc41a1135447a820",
-      "replacement_hex": "db134aea",
-      "description": "GoodByeController::OnStart normal cases 0/1/10 skip 1000 ms logo hold"
+      "replacement_hex": "e022f9ea",
+      "description": "GoodByeController::OnStart normal cases 0/1/10 skip 1000 ms logo hold",
+      "veneer_va": "0x53003db0"
     },
     {
       "id": "UI-T1-02b",
@@ -183,8 +184,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "fcb9ffeb",
       "expected_stock_sha256": "32841d8cb0bb24120da60fcf6433bdf9dd7e8a55eabe6c7a8722b971b231680f",
-      "replacement_hex": "2e3447eb",
-      "description": "SwitchModel diagonal-chord hold 50 ms -> 20 ms"
+      "replacement_hex": "dd42f6eb",
+      "description": "SwitchModel diagonal-chord hold 50 ms -> 20 ms",
+      "veneer_va": "0x53003dd0"
     },
     {
       "id": "UI-T2-02",
@@ -199,8 +201,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "46cfa0e3",
       "expected_stock_sha256": "19d4dbc6ed1b7755a78613b15ca7514f40ccdb4366b541ce5825a79242ae87d7",
-      "replacement_hex": "473147ea",
-      "description": "SwitchModel default key repeat 280/100 ms -> 180/50 ms"
+      "replacement_hex": "f73ff6ea",
+      "description": "SwitchModel default key repeat 280/100 ms -> 180/50 ms",
+      "veneer_va": "0x53003dec"
     },
     {
       "id": "UI-T2-03a",
@@ -215,8 +218,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "2b0100e3",
       "expected_stock_sha256": "8b0d2ca994e0b8b5f6acefd74a14411de5bcc24fe050a62e814a4c764ae94ebd",
-      "replacement_hex": "a82447ea",
-      "description": "TouchModel double-tap compare threshold 299 -> 179 ms"
+      "replacement_hex": "5733f6ea",
+      "description": "TouchModel double-tap compare threshold 299 -> 179 ms",
+      "veneer_va": "0x53003e0c"
     },
     {
       "id": "UI-T2-03b",
@@ -231,8 +235,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "57aaffeb",
       "expected_stock_sha256": "53c9546a6c770bbf713ddecbc385e8af7c81e2a74bd2658e8447a3580521c0ff",
-      "replacement_hex": "9f2447eb",
-      "description": "TouchModel double-tap timer 300 -> 180 ms"
+      "replacement_hex": "4f33f6eb",
+      "description": "TouchModel double-tap timer 300 -> 180 ms",
+      "veneer_va": "0x53003e2c"
     },
     {
       "id": "UI-T1-07",
@@ -247,8 +252,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "3932f3eb",
       "expected_stock_sha256": "3f21d051b2b86f4ec19874e0d1379667944d600b8ed8ce37b1d62304db62c6a4",
-      "replacement_hex": "28ac3aeb",
-      "description": "ScrollListView::ScrollTo 1 ms step with slv_dirty-gated 24/48 restore"
+      "replacement_hex": "38bbe9eb",
+      "description": "ScrollListView::ScrollTo 1 ms step with slv_dirty-gated 24/48 restore",
+      "veneer_va": "0x53003e48"
     },
     {
       "id": "UI-T1-06",
@@ -263,8 +269,9 @@
       "boot_mode6_reachable": true,
       "expected_stock_hex": "ac2090e5",
       "expected_stock_sha256": "69906a1dd91c7484de734ea8709459efac96ad8e8e90ab4877eaa45c56c17b07",
-      "replacement_hex": "164d3aea",
-      "description": "View::MoveWithAnimation zero duration for instant SetFrame"
+      "replacement_hex": "345ce9ea",
+      "description": "View::MoveWithAnimation zero duration for instant SetFrame",
+      "veneer_va": "0x53003e64"
     },
     {
       "id": "UI-T1-11a",
@@ -276,11 +283,12 @@
       "shim": "ui_delay_10ms",
       "shim_va": "0x544402fc",
       "flag": "UI_F_FAST_POLL",
-      "boot_mode6_reachable": false,
+      "boot_mode6_reachable": true,
       "expected_stock_hex": "80600deb",
       "expected_stock_sha256": "cc019f3108ae390b83d763450d4b45857bb76d2e43932d43f5dc80b850629fa5",
-      "replacement_hex": "f7363aeb",
-      "description": "HTShutdownControl Linux-wait poll A 100 ms -> 10 ms"
+      "replacement_hex": "d945e9eb",
+      "description": "HTShutdownControl Linux-wait poll A 100 ms -> 10 ms",
+      "veneer_va": "0x53003e84"
     },
     {
       "id": "UI-T1-11b",
@@ -292,11 +300,12 @@
       "shim": "ui_delay_10ms",
       "shim_va": "0x544402fc",
       "flag": "UI_F_FAST_POLL",
-      "boot_mode6_reachable": false,
+      "boot_mode6_reachable": true,
       "expected_stock_hex": "a65f0deb",
       "expected_stock_sha256": "0dd23bd1ec19365a2aad3a7fa66783af1876fda2f7cac20b820d6cf46eb45c64",
-      "replacement_hex": "1d363aeb",
-      "description": "HTShutdownControl Linux-wait poll B 100 ms -> 10 ms"
+      "replacement_hex": "ff44e9eb",
+      "description": "HTShutdownControl Linux-wait poll B 100 ms -> 10 ms",
+      "veneer_va": "0x53003e84"
     },
     {
       "id": "UI-T1-08a",
