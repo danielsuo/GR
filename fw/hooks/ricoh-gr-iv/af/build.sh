@@ -11,6 +11,11 @@
 # Usage: build.sh <out_dir> [--with-af-camd]
 set -euo pipefail
 
+export LC_ALL=C
+export LANG=C
+export TZ=UTC
+export SOURCE_DATE_EPOCH=0
+
 if [[ $# -lt 1 ]]; then
   echo "usage: $0 <out_dir> [--with-af-camd]" >&2
   exit 2
@@ -61,13 +66,112 @@ ARM_TARGET="armv7a-none-eabi"
 REPO_ROOT_REAL="$(cd "${REPO_ROOT}" && pwd -P)"
 CARGO_HOME_REAL="$(cd "${CARGO_HOME:-${HOME}/.cargo}" 2>/dev/null && pwd -P || printf '%s' "${CARGO_HOME:-${HOME}/.cargo}")"
 HOME_REAL="$(cd "${HOME}" 2>/dev/null && pwd -P || printf '%s' "${HOME}")"
-SCRIPT_DIR_REAL="$(cd "${SCRIPT_DIR}" && pwd -P)"
-# Note: rustc applies --remap-path-prefix in reverse order (last match wins).
-# The trailing SCRIPT_DIR remap pins the historical v1.21-gr4.1 panic-location
-# string embedded in tracker_ro so the released af_ro_ext SHA-256 stays
-# byte-identical after migrating to fw/hooks/ricoh-gr-iv/ (drop on next release).
-ARM_REMAP_FLAGS="--remap-path-prefix=${CARGO_HOME_REAL}=/cargo --remap-path-prefix=${REPO_ROOT_REAL}=/src --remap-path-prefix=${REPO_ROOT}=/src --remap-path-prefix=${HOME_REAL}=/build --remap-path-prefix=${HOME}=/build --remap-path-prefix=${SCRIPT_DIR_REAL}=/src/fw/hooks/gr4_cfw/af --remap-path-prefix=${SCRIPT_DIR}=/src/fw/hooks/gr4_cfw/af"
-ARM_RUSTFLAGS="-C opt-level=z -C panic=abort -C force-unwind-tables=no -C codegen-units=1 -C debuginfo=0 -C strip=none -C target-cpu=cortex-a7 -C target-feature=+thumb-mode,-neon,-vfp2,-vfp3,-vfp4 -C relocation-model=static ${ARM_REMAP_FLAGS}"
+WORK_DIR_REAL="$(cd "${WORK_DIR}" && pwd -P)"
+
+# Deterministic RUSTC_WRAPPER:
+#   1. Injects --remap-path-prefix outside RUSTFLAGS so Cargo never hashes host
+#      or repo-root paths into `-C metadata`.
+#   2. Normalizes `-C metadata=<hash>` to a deterministic hash of
+#      (crate_name, crate_types, target, remapped_src_path, sorted_cfgs),
+#      eliminating root-path-dependent LLVM -Oz fat-LTO symbol/rodata drift (R5)
+#      while leaving `-C extra-filename` intact for Cargo's `--extern` wiring.
+DET_RUSTC="${WORK_DIR}/det_rustc.py"
+cat > "${DET_RUSTC}" <<'PY'
+#!/usr/bin/env python3
+import hashlib, os, sys
+
+rustc = sys.argv[1]
+args = list(sys.argv[2:])
+
+is_probe = any(a in ("-vV", "--version", "--print") or a.startswith("--print=") for a in args)
+if is_probe:
+    os.execv(rustc, [rustc] + args)
+
+raw_remaps = [p for p in os.environ.get("GR_DET_REMAPS", "").split("\n") if "=" in p]
+remaps = []
+for pair in raw_remaps:
+    src, dst = pair.split("=", 1)
+    if src:
+        remaps.append((src, dst))
+
+def remap_path(p: str) -> str:
+    # Match rustc's reverse-order (last match wins) --remap-path-prefix rule.
+    for src, dst in reversed(remaps):
+        if p == src or p.startswith(src + "/"):
+            return dst + p[len(src):]
+    return p
+
+crate_name = ""
+target = ""
+crate_types = []
+cfgs = []
+src_rs = ""
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--crate-name" and i + 1 < len(args):
+        crate_name = args[i + 1]
+        i += 2
+        continue
+    if a == "--target" and i + 1 < len(args):
+        target = args[i + 1]
+        i += 2
+        continue
+    if a == "--crate-type" and i + 1 < len(args):
+        crate_types.append(args[i + 1])
+        i += 2
+        continue
+    if a == "--cfg" and i + 1 < len(args):
+        cfgs.append(args[i + 1])
+        i += 2
+        continue
+    if not a.startswith("-") and a.endswith(".rs"):
+        src_rs = remap_path(os.path.realpath(a) if os.path.exists(a) else a)
+    i += 1
+
+det_key = "\0".join([
+    crate_name,
+    ",".join(sorted(crate_types)),
+    target,
+    src_rs,
+    "\x1f".join(sorted(cfgs)),
+]).encode("utf-8")
+det_meta = hashlib.sha256(det_key).hexdigest()[:16]
+
+out_args = []
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "-C" and i + 1 < len(args) and args[i + 1].startswith("metadata="):
+        out_args.extend(["-C", f"metadata={det_meta}"])
+        i += 2
+        continue
+    if a.startswith("-Cmetadata="):
+        out_args.append(f"-Cmetadata={det_meta}")
+        i += 1
+        continue
+    out_args.append(a)
+    i += 1
+
+for src, dst in remaps:
+    out_args.append(f"--remap-path-prefix={src}={dst}")
+
+os.execv(rustc, [rustc] + out_args)
+PY
+chmod +x "${DET_RUSTC}"
+
+GR_DET_REMAPS="$(printf '%s\n' \
+  "${HOME_REAL}=/build" \
+  "${HOME}=/build" \
+  "${CARGO_HOME_REAL}=/cargo" \
+  "${WORK_DIR_REAL}=/work" \
+  "${WORK_DIR}=/work" \
+  "${REPO_ROOT_REAL}=/src" \
+  "${REPO_ROOT}=/src")"
+export GR_DET_REMAPS
+
+# Keep RUSTFLAGS 100% free of host/repo/work paths.
+ARM_RUSTFLAGS="-C opt-level=z -C panic=abort -C force-unwind-tables=no -C codegen-units=1 -C debuginfo=0 -C strip=none -C target-cpu=cortex-a7 -C target-feature=+thumb-mode,-neon,-vfp2,-vfp3,-vfp4 -C relocation-model=static"
 
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 
@@ -75,8 +179,9 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 CORE_OBJ="${WORK_DIR}/gr_af_core.o"
 env -u CARGO_ENCODED_RUSTFLAGS \
   CARGO_TARGET_DIR="${TARGET_DIR}" \
+  RUSTC_WRAPPER="${DET_RUSTC}" \
   RUSTFLAGS="${ARM_RUSTFLAGS}" \
-  "${CARGO_BIN}" rustc --release -p gr-af-core --lib \
+  "${CARGO_BIN}" rustc --release --offline -p gr-af-core --lib \
     --no-default-features --features embedded-abi \
     --target "${ARM_TARGET}" --quiet \
     --manifest-path "${REPO_ROOT}/Cargo.toml" \
@@ -209,19 +314,19 @@ __aeabi_uwrite8:
   pop {r0, r1, r2, pc}
   .size __aeabi_uwrite8, .-__aeabi_uwrite8
 ASM
-"${LLVM_MC}" --triple=thumbv7a-none-eabi --mcpu=cortex-a7 --filetype=obj \
-  "${WORK_DIR}/rt_mem.s" -o "${WORK_DIR}/rt_mem.o"
+(cd "${WORK_DIR}" && "${LLVM_MC}" --triple=thumbv7a-none-eabi --mcpu=cortex-a7 --filetype=obj \
+  rt_mem.s -o rt_mem.o)
 
 # 2. Link CAVE_B + CAVE_A (gr4_cfw_af_frontier.elf).
 FRONTIER_ELF="${OUT_DIR}/gr4_cfw_af_frontier.elf"
-"${RUST_LLD}" -flavor gnu --gc-sections --icf=all --orphan-handling=error \
+"${RUST_LLD}" -flavor gnu --build-id=none --gc-sections --icf=all --orphan-handling=error \
   --unresolved-symbols=report-all \
   -T "${SCRIPT_DIR}/gr4_cfw_af_frontier.ld" \
   "${CORE_OBJ}" "${WORK_DIR}/rt_mem.o" -o "${FRONTIER_ELF}"
 
 # 3. Link standalone PYRAMID_RO_EXT (0x54412000..0x54416000).
 PYRAMID_ELF="${OUT_DIR}/gr4_cfw_af_pyramid.elf"
-"${RUST_LLD}" -flavor gnu --gc-sections --icf=all --orphan-handling=error \
+"${RUST_LLD}" -flavor gnu --build-id=none --gc-sections --icf=all --orphan-handling=error \
   --unresolved-symbols=report-all \
   -T "${SCRIPT_DIR}/gr4_cfw_af_pyramid.ld" \
   "${CORE_OBJ}" "${WORK_DIR}/rt_mem.o" -o "${PYRAMID_ELF}"
@@ -271,8 +376,8 @@ lines += [".global af_frontier_raw_pyramid", ".type af_frontier_raw_pyramid, %fu
           f".set af_frontier_raw_pyramid, {va:#010x}"]
 open(out_s, "w").write("\n".join(lines) + "\n")
 PY
-"${LLVM_MC}" --triple=thumbv7a-none-eabi --mcpu=cortex-a7 --filetype=obj \
-  "${WORK_DIR}/ext_syms.s" -o "${WORK_DIR}/ext_syms.o"
+(cd "${WORK_DIR}" && "${LLVM_MC}" --triple=thumbv7a-none-eabi --mcpu=cortex-a7 --filetype=obj \
+  ext_syms.s -o ext_syms.o)
 
 # 5. Build gr-af-vision (no_std, zero neon, zero alloc) + tracker_shim staticlib
 #    via a scratch standalone Cargo manifest (inherits repo Cargo.lock, fat LTO).
@@ -306,6 +411,7 @@ TOML
 cp "${REPO_ROOT}/Cargo.lock" "${TRK_PKG}/Cargo.lock"
 env -u CARGO_ENCODED_RUSTFLAGS \
   CARGO_TARGET_DIR="${TARGET_DIR}/tracker" \
+  RUSTC_WRAPPER="${DET_RUSTC}" \
   RUSTFLAGS="${ARM_RUSTFLAGS}" \
   "${CARGO_BIN}" build --release --offline \
     --target "${ARM_TARGET}" --quiet \
@@ -313,20 +419,30 @@ env -u CARGO_ENCODED_RUSTFLAGS \
 TRACKER_LIB="${TARGET_DIR}/tracker/${ARM_TARGET}/release/libgr4_tracker_shim.a"
 
 # 6. Compile ARM32 stock-symbol TU, trampolines/pivots/mem + Thumb-2 C++17.
-"${CLANG}" --target=armv7a-none-eabi -mcpu=cortex-a7 -mfloat-abi=soft -mfpu=none \
+ASM_FLAGS=(
+  --target=armv7a-none-eabi -mcpu=cortex-a7 -mfloat-abi=soft -mfpu=none
+  -fno-ident
+  "-ffile-prefix-map=${REPO_ROOT_REAL}=/src"
+  "-ffile-prefix-map=${REPO_ROOT}=/src"
+  "-fdebug-prefix-map=${REPO_ROOT_REAL}=/src"
+  "-fdebug-prefix-map=${REPO_ROOT}=/src"
+)
+"${CLANG}" "${ASM_FLAGS[@]}" \
   -c "${SCRIPT_DIR}/gr4_cfw_af_syms.S" -o "${WORK_DIR}/gr4_cfw_af_syms.o"
-"${CLANG}" --target=armv7a-none-eabi -mcpu=cortex-a7 -mfloat-abi=soft -mfpu=none \
+"${CLANG}" "${ASM_FLAGS[@]}" \
   -c "${SCRIPT_DIR}/gr4_cfw_af_tramp.S" -o "${WORK_DIR}/gr4_cfw_af_tramp.o"
 
 CXX_FLAGS=(
   --target=armv7a-none-eabi -mcpu=cortex-a7 -mthumb
   -mfloat-abi=soft -mfpu=none
-  -std=c++17 -Oz -ffreestanding -fno-builtin
+  -std=c++17 -Oz -ffreestanding -fno-builtin -fno-ident
   -fno-exceptions -fno-rtti -fno-unwind-tables -fno-asynchronous-unwind-tables
   -fno-stack-protector -fno-pic -fno-pie
   -ffunction-sections -fdata-sections
   "-ffile-prefix-map=${REPO_ROOT_REAL}=/src"
   "-ffile-prefix-map=${REPO_ROOT}=/src"
+  "-fdebug-prefix-map=${REPO_ROOT_REAL}=/src"
+  "-fdebug-prefix-map=${REPO_ROOT}=/src"
   -Wall -Wextra -Werror -nostdinc++ -nostdlib
 )
 "${CLANG}" "${CXX_FLAGS[@]}" -c "${HOOKS_DIR}/cpp/gr4_v121_hooks.cpp" \
@@ -338,7 +454,7 @@ CXX_FLAGS=(
 
 # 7. Link unified HOOKS_RO_EXT + AF_CDAF_RO_EXT + TRACKER_RO_EXT ELF.
 EXT_ELF="${OUT_DIR}/gr4_cfw_af_ext.elf"
-"${RUST_LLD}" -flavor gnu --gc-sections --icf=all --orphan-handling=error \
+"${RUST_LLD}" -flavor gnu --build-id=none --gc-sections --icf=all --orphan-handling=error \
   --unresolved-symbols=report-all \
   -T "${SCRIPT_DIR}/gr4_cfw_af.ld" \
   "${WORK_DIR}/gr4_cfw_af_syms.o" \
@@ -410,13 +526,15 @@ PY
 if [[ "${WITH_AF_CAMD}" -eq 1 ]]; then
   (
     cd "${REPO_ROOT}"
-    env -u CARGO_ENCODED_RUSTFLAGS -u RUSTFLAGS \
+    env -u CARGO_ENCODED_RUSTFLAGS \
+      RUSTC_WRAPPER="${DET_RUSTC}" \
+      RUSTFLAGS="-C target-cpu=cortex-a7 -C target-feature=+crt-static -C link-self-contained=yes -C link-arg=--build-id=none" \
       CARGO_TARGET_DIR="${TARGET_DIR}" \
-      "${CARGO_BIN}" build --release -p gr-fw-hil-ricoh-gr4 --bin af-camd \
+      "${CARGO_BIN}" build --release --offline -p gr-fw-hil-ricoh-gr4 --bin af-camd \
         --target armv7-unknown-linux-musleabihf --quiet
   )
   cp "${TARGET_DIR}/armv7-unknown-linux-musleabihf/release/af-camd" "${OUT_DIR}/af-camd.unstripped"
-  "${LLVM_STRIP}" --strip-all -o "${OUT_DIR}/af-camd" "${OUT_DIR}/af-camd.unstripped"
+  "${LLVM_STRIP}" --strip-all -R .comment -o "${OUT_DIR}/af-camd" "${OUT_DIR}/af-camd.unstripped"
   cp "${REPO_ROOT}/af/vision/weights/person_head_nano_v1.q7" "${OUT_DIR}/person_head_nano_v1.q7"
   cp "${SCRIPT_DIR}/af_camd_rc_local.sh" "${OUT_DIR}/af_camd_rc_local.sh"
   chmod +x "${OUT_DIR}/af-camd" "${OUT_DIR}/af_camd_rc_local.sh"

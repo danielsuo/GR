@@ -14,14 +14,21 @@
 
 @ =============================================================================
 @ Universal 32-byte ARM32 kill-switch trampoline table (0x5441_0000..0x5441_0400)
-@ On bypass (bit == 0): 5 insns, touches ONLY r12 and APSR.NZCV; preserves
-@ r0-r11, sp, lr, all stack args [sp+0..], and d0-d31/FPSCR.
+@ + per-hook magic/fault verification continuation (.af_tramp_chk).
+@
+@ Disabled-path contract (F8): verifies (flags & hook_bit), (flags & b31 master),
+@ cfw_fault_flags (0x550584FC) == 0, and cfw_boot_magic (0x550584F4) == 0x47523431
+@ ("GR41") using ONLY r12 (ip) and APSR.NZCV — zero writes to RAM/stack and exact
+@ preservation of r0-r11, sp, lr, stacked 5th/6th args [sp+0..], and d0-d31/FPSCR.
+@ Stage-0 fast exit (flags == 0): 5 insns straight to stock_fn.
 @ =============================================================================
 .section .af_tramp, "ax", %progbits
 .arm
 .balign 32
 
 .macro AF_TRAMP name, bit, stock_fn, handler
+    .section .af_tramp, "ax", %progbits
+    .arm
     .global \name
     .type \name, %function
     .balign 32
@@ -29,12 +36,36 @@
     movw    r12, #0x84f8            @ +0x00: &cfw_enable_flags (0x550584F8)
     movt    r12, #0x5505            @ +0x04
     ldr     r12, [r12]              @ +0x08
-    tst     r12, #(1 << \bit)       @ +0x0C
+    tst     r12, #(1 << \bit)       @ +0x0C: Stage-0 / per-hook fast test
     beq     \stock_fn               @ +0x10: direct ARM32 branch to stock
-    ldr     r12, [pc, #0]           @ +0x14: load handler address (bit0=1 if Thumb)
-    bx      r12                     @ +0x18
-    .word   \handler                @ +0x1C
+    tst     r12, #0x80000000        @ +0x14: master enable bit 31
+    beq     \stock_fn               @ +0x18: master clear -> direct branch to stock
+    b       \name\()_chk            @ +0x1C: verify fault==0 & magic=="GR41"
     .size \name, . - \name
+
+    .section .af_tramp_chk, "ax", %progbits
+    .arm
+    .type \name\()_chk, %function
+    .balign 4
+\name\()_chk:
+    movw    r12, #0x84fc            @ &cfw_fault_flags (0x550584FC)
+    movt    r12, #0x5505
+    ldr     r12, [r12]
+    cmp     r12, #0                 @ any latched fault (AF or sibling pillar) -> stock
+    bne     \stock_fn
+    movw    r12, #0x84f4            @ &cfw_boot_magic (0x550584F4)
+    movt    r12, #0x5505
+    ldr     r12, [r12]
+    eor     r12, r12, #0x47000000   @ single-register check against 0x47523431 ("GR41")
+    eor     r12, r12, #0x00520000
+    eor     r12, r12, #0x00003400
+    cmp     r12, #0x31
+    bne     \stock_fn
+    dmb     ish                     @ SMP acquire before handler entry
+    ldr     r12, [pc, #0]           @ load handler address (bit0=1 if Thumb)
+    bx      r12
+    .word   \handler
+    .size \name\()_chk, . - \name\()_chk
 .endm
 
 AF_TRAMP gr4_af_tramp_p01,  0, stock_ZafWaveData_SelectStackCount,      gr4_cfw_p01_zaf_stack
@@ -62,6 +93,9 @@ AF_TRAMP gr4_af_tramp_p22, 15, stock_Cvcs_IsContrastAfSensorMode,       gr4_cfw_
 AF_TRAMP gr4_af_tramp_p23, 16, stock_LiveViewControl_RequestModeSwitch, gr4_cfw_p23_h9_revert
 
 @ Reserved slots 23..31 (9 * 32 = 288 B -> total 1,024 B exact).
+.section .af_tramp, "ax", %progbits
+.arm
+.balign 32
 .rept 9
     bx      lr
     nop

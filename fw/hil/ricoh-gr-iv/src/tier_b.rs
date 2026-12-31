@@ -367,6 +367,15 @@ pub fn run_tier_b_loop(
     q7_bytes: &[u8],
     cfg: TierBConfig,
 ) -> Result<TierBStats, TetherError> {
+    // Fail-closed gate check BEFORE parsing weights, allocating inference
+    // arenas, or spawning the heartbeat thread.
+    if cfg.exit_if_disabled {
+        let (magic, flags) = bus.read_g4lx_gate();
+        if !g4lx_af_enabled(magic, flags) {
+            return Ok(TierBStats::default());
+        }
+    }
+
     let mut owned = Box::new(OwnedPersonHeadWeights::new());
     owned
         .load_from_q7_bytes(q7_bytes)
@@ -570,5 +579,37 @@ mod tests {
         assert!(!g4lx_af_enabled(0x4734_4C58, (1 << 31) | 1));
         assert!(!g4lx_af_enabled(0x584C_3447, 1 << 31));
         assert!(!g4lx_af_enabled(0x584C_3447, 1));
+    }
+
+    #[test]
+    fn exit_if_disabled_skips_weights_ipc_and_heartbeat_thread() {
+        struct GateOnlyBus;
+        impl TierBIpcBus for GateOnlyBus {
+            fn read_ipc_u32(&self, _word_idx: usize) -> u32 {
+                panic!("disabled gate must not read IPC page");
+            }
+            fn write_ipc_u32(&self, _word_idx: usize, _val: u32) {
+                panic!("disabled gate must not write IPC page");
+            }
+            fn read_g4lx_gate(&self) -> (u32, u32) {
+                (0, 0)
+            }
+            fn dmb_sy(&self) {}
+            fn dsb_sy(&self) {}
+            fn read_small_ycc(&self, _ycc_pa: u32, _dst: &mut [u8]) -> Result<(), TetherError> {
+                panic!("disabled gate must not read SmallYcc");
+            }
+            fn boost_heartbeat_thread(&self) {
+                panic!("disabled gate must not spawn heartbeat thread");
+            }
+        }
+
+        let cfg = TierBConfig {
+            exit_if_disabled: true,
+            ..TierBConfig::default()
+        };
+        // Corrupt/empty weights would error if parsed; returning Ok proves early exit.
+        let stats = run_tier_b_loop(Arc::new(GateOnlyBus), &[], cfg).unwrap();
+        assert_eq!(stats, TierBStats::default());
     }
 }

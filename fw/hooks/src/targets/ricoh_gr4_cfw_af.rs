@@ -655,11 +655,11 @@ pub const GR4_CFW_AF_EXCLUDED_REGIONS: [AfVaRegion; 10] = [
 
 /// Returns `true` iff `CFW_KILLSW` authorizes AF hook `bit` (`0..=19`).
 pub const fn cfw_af_hook_armed(magic: u32, flags: u32, fault: u32, bit: u8) -> bool {
-    if bit > 19 || magic != CFW_BOOT_MAGIC {
+    if bit > 19 || magic != CFW_BOOT_MAGIC || fault != 0 {
         return false;
     }
     let need = CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_FENCE | (1u32 << bit);
-    (flags & need) == need && (fault & ((1u32 << bit) | CFW_FLAG_AF_FENCE)) == 0
+    (flags & need) == need
 }
 
 /// Pure `#![no_std]` IEEE 802.3 CRC-32 (`0xEDB8_8320`) used for `AF_RO_GUARD`.
@@ -934,44 +934,113 @@ fi";
         Ok(audit)
     }
 
-    fn verify_trampolines(hooks_ro: &[u8]) -> Result<(), CaveBuildError> {
-        if hooks_ro.len() < 1024 {
+    fn verify_trampolines(af_ro_ext: &[u8]) -> Result<(), CaveBuildError> {
+        if af_ro_ext.len() < AF_RO_EXT_SIZE as usize {
             return Err(CaveBuildError::AuditFailed {
-                artifact: "hooks_ro.bin".into(),
-                reason: format!("shorter than 1,024 B trampoline table: {}", hooks_ro.len()),
+                artifact: "af_ro_ext.bin".into(),
+                reason: format!("shorter than AF_RO_EXT_SIZE: {}", af_ro_ext.len()),
             });
         }
         for h in &GR4_CFW_AF_HUNKS {
             let off = usize::from(h.slot) * 32;
             let w = |i: usize| {
-                let s = &hooks_ro[off + i * 4..off + i * 4 + 4];
+                let s = &af_ro_ext[off + i * 4..off + i * 4 + 4];
                 u32::from_le_bytes([s[0], s[1], s[2], s[3]])
             };
+            let master_beq_imm =
+                (h.stock_target_va.wrapping_sub(h.trampoline_va + 0x20) >> 2) & 0x00ff_ffff;
+            let want_master_beq = 0x0a00_0000 | master_beq_imm;
             if (w(0), w(1), w(2), w(4), w(5), w(6))
                 != (
-                    0xe308_c4f8,
-                    0xe345_c505,
-                    0xe59c_c000,
-                    h.tramp_beq_u32,
-                    0xe59f_c000,
-                    0xe12f_ff1c,
+                    0xe308_c4f8,     // movw r12, #0x84f8
+                    0xe345_c505,     // movt r12, #0x5505
+                    0xe59c_c000,     // ldr  r12, [r12]
+                    h.tramp_beq_u32, // beq  stock_fn (Stage-0 / hook_bit fast exit)
+                    0xe31c_0102,     // tst  r12, #0x80000000 (master bit 31)
+                    want_master_beq, // beq  stock_fn
                 )
             {
                 return Err(CaveBuildError::AuditFailed {
-                    artifact: "hooks_ro.bin".into(),
+                    artifact: "af_ro_ext.bin".into(),
                     reason: format!(
-                        "{} trampoline drift (beq={:#010x}, expected={:#010x})",
+                        "{} trampoline slot drift (beq={:#010x}, w5={:#010x}, w6={:#010x})",
                         h.id,
                         w(4),
-                        h.tramp_beq_u32
+                        w(5),
+                        w(6)
                     ),
                 });
             }
-            let want_thumb = u32::from(h.id != "P19");
-            if (w(7) & 1) != want_thumb {
+            // w(7) must be an unconditional ARM32 branch `b <name>_chk` inside `af_ro_ext.bin`.
+            let b_chk = w(7);
+            if (b_chk & 0xff00_0000) != 0xea00_0000 {
                 return Err(CaveBuildError::AuditFailed {
-                    artifact: "hooks_ro.bin".into(),
-                    reason: format!("{} handler interwork bit mismatch: {:#010x}", h.id, w(7)),
+                    artifact: "af_ro_ext.bin".into(),
+                    reason: format!("{} slot w(7) is not `b _chk`: {b_chk:#010x}", h.id),
+                });
+            }
+            let rel_words = ((b_chk & 0x00ff_ffff) as i32) << 8 >> 8;
+            let chk_va = (h.trampoline_va + 0x1c + 8).wrapping_add((rel_words * 4) as u32);
+            let chk_off = chk_va
+                .checked_sub(AF_HOOKS_RO_VA)
+                .ok_or_else(|| CaveBuildError::AuditFailed {
+                    artifact: "af_ro_ext.bin".into(),
+                    reason: format!("{} _chk VA out of range: {chk_va:#010x}", h.id),
+                })? as usize;
+            if chk_off + 17 * 4 > af_ro_ext.len() {
+                return Err(CaveBuildError::AuditFailed {
+                    artifact: "af_ro_ext.bin".into(),
+                    reason: format!("{} _chk truncated at offset {chk_off:#x}", h.id),
+                });
+            }
+            let cw = |idx: usize| -> u32 {
+                let p = chk_off + idx * 4;
+                u32::from_le_bytes([
+                    af_ro_ext[p],
+                    af_ro_ext[p + 1],
+                    af_ro_ext[p + 2],
+                    af_ro_ext[p + 3],
+                ])
+            };
+            let bne_fault_imm =
+                (h.stock_target_va.wrapping_sub(chk_va + 4 * 4 + 8) >> 2) & 0x00ff_ffff;
+            let bne_magic_imm =
+                (h.stock_target_va.wrapping_sub(chk_va + 12 * 4 + 8) >> 2) & 0x00ff_ffff;
+            let want_chk: [u32; 16] = [
+                0xe308_c4fc,                 // movw r12, #0x84fc
+                0xe345_c505,                 // movt r12, #0x5505
+                0xe59c_c000,                 // ldr  r12, [r12]
+                0xe35c_0000,                 // cmp  r12, #0
+                0x1a00_0000 | bne_fault_imm, // bne  stock_fn
+                0xe308_c4f4,                 // movw r12, #0x84f4
+                0xe345_c505,                 // movt r12, #0x5505
+                0xe59c_c000,                 // ldr  r12, [r12]
+                0xe22c_c447,                 // eor  r12, r12, #0x47000000
+                0xe22c_c852,                 // eor  r12, r12, #0x00520000
+                0xe22c_cb0d,                 // eor  r12, r12, #0x00003400 (0x0d ROR 22)
+                0xe35c_0031,                 // cmp  r12, #0x31
+                0x1a00_0000 | bne_magic_imm, // bne  stock_fn
+                0xf57f_f05b,                 // dmb  ish
+                0xe59f_c000,                 // ldr  r12, [pc, #0]
+                0xe12f_ff1c,                 // bx   r12
+            ];
+            for (i, &want) in want_chk.iter().enumerate() {
+                if cw(i) != want {
+                    return Err(CaveBuildError::AuditFailed {
+                        artifact: "af_ro_ext.bin".into(),
+                        reason: format!(
+                            "{} _chk[{i}] drift: got={:#010x} want={want:#010x}",
+                            h.id,
+                            cw(i)
+                        ),
+                    });
+                }
+            }
+            let want_thumb = u32::from(h.id != "P19");
+            if (cw(16) & 1) != want_thumb {
+                return Err(CaveBuildError::AuditFailed {
+                    artifact: "af_ro_ext.bin".into(),
+                    reason: format!("{} handler interwork bit mismatch: {:#010x}", h.id, cw(16)),
                 });
             }
         }
@@ -1039,7 +1108,7 @@ fi";
                 reason: format!("expected {AF_RO_EXT_SIZE} B, got {}", af_ro_ext.len()),
             });
         }
-        verify_trampolines(&hooks_ro)?;
+        verify_trampolines(&af_ro_ext)?;
 
         let n = af_ro_ext.len();
         let magic = u32::from_le_bytes([
@@ -1261,6 +1330,7 @@ mod tests {
         ));
         assert!(!cfw_af_hook_armed(CFW_BOOT_MAGIC, ok, 1 << 3, 3));
         assert!(!cfw_af_hook_armed(CFW_BOOT_MAGIC, ok, CFW_FLAG_AF_FENCE, 3));
+        assert!(!cfw_af_hook_armed(CFW_BOOT_MAGIC, ok, 1 << 20, 0)); // sibling UI fault disables AF
         assert!(!cfw_af_hook_armed(CFW_BOOT_MAGIC, ok, 0, 20)); // UI bit
     }
 
@@ -1309,5 +1379,149 @@ exit 0
         assert_eq!(transform_rc_local_for_af_camd(&ui_once).unwrap(), ui_once);
 
         assert!(transform_rc_local_for_af_camd("#!/bin/sh\nexit 0\n").is_err());
+    }
+
+    #[cfg(all(feature = "std", unix))]
+    #[test]
+    fn af_camd_launcher_fails_closed_under_stock_rootfs_path() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let src_path = gr4_cfw_af_dir().join("af_camd_rc_local.sh");
+        let raw = std::fs::read_to_string(&src_path).unwrap();
+        // Zero legacy `devmem` fallback (only `devmem2` exists in stock GR IV rootfs).
+        for tok in raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            assert_ne!(tok, "devmem", "af_camd_rc_local.sh must not reference devmem");
+        }
+        assert!(raw.contains("/usr/bin/devmem2"));
+        assert!(raw.contains("/tmp/startup_mode"));
+        let syn = Command::new("sh").arg("-n").arg(&src_path).status().unwrap();
+        assert!(syn.success(), "sh -n failed on af_camd_rc_local.sh");
+
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let mounted = root.join("mounted");
+        let startup_mode = root.join("startup_mode");
+        let fake_camd = root.join("af-camd");
+        let fake_weights = root.join("person_head_nano_v1.q7");
+        let hits = root.join("hits.log");
+        std::fs::write(&mounted, b"").unwrap();
+        std::fs::write(&fake_weights, b"Q7").unwrap();
+        std::fs::write(
+            &fake_camd,
+            format!("#!/bin/sh\necho \"$*\" >> \"{}\"\n", hits.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_camd, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let script = root.join("launcher.sh");
+        let patched = raw
+            .replace("/tmp/mounted", &mounted.display().to_string())
+            .replace("/tmp/startup_mode", &startup_mode.display().to_string())
+            .replace("/usr/bin/af-camd", &fake_camd.display().to_string())
+            .replace(
+                "/usr/share/gr4-cfw/person_head_nano_v1.q7",
+                &fake_weights.display().to_string(),
+            )
+            .replace("/run/af-camd", &root.join("no_run").display().to_string());
+        std::fs::write(&script, patched).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Build a restricted PATH with ONLY stock BusyBox applets (`sed`, `cat`) — zero `devmem`.
+        let bin_no_dm = root.join("bin_no_dm");
+        let bin_with_dm = root.join("bin_with_dm");
+        std::fs::create_dir_all(&bin_no_dm).unwrap();
+        std::fs::create_dir_all(&bin_with_dm).unwrap();
+        for tool in ["sed", "cat"] {
+            let real = ["/bin/", "/usr/bin/"]
+                .iter()
+                .map(|p| std::path::PathBuf::from(format!("{p}{tool}")))
+                .find(|p| p.exists())
+                .unwrap_or_else(|| panic!("missing host {tool}"));
+            std::os::unix::fs::symlink(&real, bin_no_dm.join(tool)).unwrap();
+            std::os::unix::fs::symlink(&real, bin_with_dm.join(tool)).unwrap();
+        }
+        let mock_dm = bin_with_dm.join("devmem2");
+
+        let run_case = |path_dir: &std::path::Path, dm_body: Option<&str>| -> usize {
+            let _ = std::fs::remove_file(&hits);
+            if let Some(body) = dm_body {
+                std::fs::write(&mock_dm, body).unwrap();
+                std::fs::set_permissions(&mock_dm, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+            let st = Command::new("/bin/sh")
+                .arg(&script)
+                .env_clear()
+                .env("PATH", path_dir)
+                .status()
+                .unwrap();
+            assert!(st.success(), "launcher must exit 0");
+            // Wait briefly for backgrounded fake_camd if spawned.
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            std::fs::read_to_string(&hits)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // 1. Missing devmem2 -> fail closed (0 exec).
+        assert_eq!(run_case(&bin_no_dm, None), 0);
+
+        // 2. Stock GR IV `Read at address` format with zero magic -> 0 exec.
+        assert_eq!(
+            run_case(
+                &bin_with_dm,
+                Some("#!/bin/sh\necho 'Read at address  0x50AC1000 (0xb6f00000): 0x00000000'\n")
+            ),
+            0
+        );
+
+        // 3. `Value at address` format with zero magic -> 0 exec.
+        assert_eq!(
+            run_case(
+                &bin_with_dm,
+                Some("#!/bin/sh\necho 'Value at address 0x50AC1000 (0xb6f00000): 0x00000000'\n")
+            ),
+            0
+        );
+
+        // 4. Non-zero exit code from devmem2 (even with valid stdout) -> 0 exec.
+        assert_eq!(
+            run_case(
+                &bin_with_dm,
+                Some("#!/bin/sh\necho 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447'\nexit 1\n")
+            ),
+            0
+        );
+
+        // 5. Malformed output -> 0 exec.
+        assert_eq!(
+            run_case(&bin_with_dm, Some("#!/bin/sh\necho 'garbage'\n")),
+            0
+        );
+
+        // 6. Valid magic, missing master or AF bit -> 0 exec.
+        for bad_flags in ["0x00000001", "0x80000000", "0x80007FFE", "0x7FFFFFFF"] {
+            let body = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): {bad_flags}' ;;\nesac\n"
+            );
+            assert_eq!(run_case(&bin_with_dm, Some(&body)), 0, "bad_flags={bad_flags}");
+        }
+
+        // 7. Valid magic + flags (stock `Read at address` format), but restrict mode -> 0 exec.
+        let valid_stock = "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): 0x80000001' ;;\nesac\n";
+        std::fs::write(&startup_mode, b"restrict\n").unwrap();
+        assert_eq!(run_case(&bin_with_dm, Some(valid_stock)), 0);
+
+        // 8. Normal mode + valid `0x584C3447` & `0x80000001` -> launches af-camd once!
+        std::fs::write(&startup_mode, b"normal\n").unwrap();
+        assert_eq!(run_case(&bin_with_dm, Some(valid_stock)), 1);
+        let cmdline = std::fs::read_to_string(&hits).unwrap();
+        assert!(cmdline.contains("--tier-b"));
+        assert!(cmdline.contains("--exit-if-disabled"));
+
+        // 9. Also works with `Value at address` format + lowercase hex.
+        let valid_val = "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Value at address 0x50AC1000 (0xb6f00000): 0x584c3447' ;;\n  0x50ac1004) echo 'Value at address 0x50AC1004 (0xb6f00004): 0x80007fff' ;;\nesac\n";
+        assert_eq!(run_case(&bin_with_dm, Some(valid_val)), 1);
     }
 }

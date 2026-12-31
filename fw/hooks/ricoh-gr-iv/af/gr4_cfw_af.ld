@@ -70,6 +70,7 @@ SECTIONS {
   } > AF_CDAF_RO_EXT
 
   .tracker_ro 0x5441a000 : ALIGN(4) {
+    KEEP(*(.af_tramp_chk))
     *(.tracker_text .tracker_text.*)
     *(.text .text.*)
   } > TRACKER_RO_EXT

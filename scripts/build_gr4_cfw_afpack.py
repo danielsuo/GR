@@ -94,23 +94,23 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
     env["GR_CLANG"] = clang
     env.setdefault("CARGO_BUILD_JOBS", "8")
     env["RUSTUP_TOOLCHAIN"] = toolchain
+    env["LC_ALL"] = "C"
+    env["LANG"] = "C"
+    env["TZ"] = "UTC"
     env["SOURCE_DATE_EPOCH"] = "0"
     subprocess.run(["bash", str(af_script), str(af_out)], cwd=repo_root, env=env, check=True)
 
-    # Build size-optimized, path-remapped static ARMv7 NEON af-camd.
-    # Stage into a minimal scratch workspace inside work_dir using the historical
-    # v1.21-gr4.1 relative member path for fw/hil/ricoh-gr-iv: Cargo hashes the
-    # workspace-relative member path (and RUSTFLAGS) into `-C metadata`, which
-    # otherwise perturbs LLVM -Oz fat-LTO symbol ordering and .ARM.exidx by 16 B
-    # in addition to rustc panic-location strings. Drop on the next release.
+    # Build size-optimized, path-remapped static ARMv7 NEON af-camd in a
+    # minimal scratch workspace with a deterministic RUSTC_WRAPPER (keeps
+    # host/temp/repo paths out of RUSTFLAGS and normalizes `-C metadata` so
+    # LLVM -Oz fat-LTO symbol/rodata ordering is 100% root-path-independent).
     camd_ws = work_dir / "camd_ws"
     camd_ws.mkdir(parents=True, exist_ok=True)
-    for sub in (".cargo", "af/core", "af/hil", "af/vision"):
+    for sub in (".cargo", "af/core", "af/hil", "af/vision", "fw/hil/ricoh-gr-iv"):
         shutil.copytree(repo_root / sub, camd_ws / sub)
-    shutil.copytree(repo_root / "fw/hil/ricoh-gr-iv", camd_ws / "fw/hil/ricoh_gr4")
     ws_toml, n_sub = re.subn(
         r"members = \[.*?\]",
-        'members = [\n    "af/core",\n    "af/hil",\n    "af/vision",\n    "fw/hil/ricoh_gr4",\n]',
+        'members = [\n    "af/core",\n    "af/hil",\n    "af/vision",\n    "fw/hil/ricoh-gr-iv",\n]',
         (repo_root / "Cargo.toml").read_text("utf-8"),
         count=1,
         flags=re.S,
@@ -125,22 +125,39 @@ def build_artifacts(repo_root: Path, toolchain: str, work_dir: Path) -> tuple[by
     cargo_home = os.path.realpath(os.environ.get("CARGO_HOME", os.path.join(home_real, ".cargo")))
     repo_real = os.path.realpath(repo_root)
     camd_ws_real = os.path.realpath(camd_ws)
+    work_dir_real = os.path.realpath(work_dir)
+
+    det_rustc = af_out / "_work" / "det_rustc.py"
+    if not det_rustc.is_file():
+        raise SystemExit(f"FAIL: missing deterministic rustc wrapper {det_rustc}")
+
+    remaps = []
+    if home_real:
+        remaps.append(f"{home_real}=/build")
+    if home and home != home_real:
+        remaps.append(f"{home}=/build")
+    remaps.extend([
+        f"{cargo_home}=/cargo",
+        f"{work_dir_real}=/work",
+        f"{work_dir}=/work",
+        f"{repo_real}=/src",
+        f"{camd_ws_real}=/src",
+        f"{camd_ws}=/src",
+    ])
+
+    # Keep RUSTFLAGS 100% free of host/repo/work paths.
     rustflags = [
         "-C", "target-cpu=cortex-a7",
         "-C", "target-feature=+crt-static",
         "-C", "link-self-contained=yes",
         "-C", "link-arg=--build-id=none",
-        f"--remap-path-prefix={cargo_home}=/cargo",
-        f"--remap-path-prefix={camd_ws_real}=/src",
     ]
-    if home_real:
-        rustflags.append(f"--remap-path-prefix={home_real}=/build")
-    if home and home != home_real:
-        rustflags.append(f"--remap-path-prefix={home}=/build")
 
     camd_target = work_dir / "camd_target"
     camd_env = env.copy()
     camd_env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    camd_env["RUSTC_WRAPPER"] = str(det_rustc)
+    camd_env["GR_DET_REMAPS"] = "\n".join(remaps)
     camd_env["RUSTFLAGS"] = " ".join(rustflags)
     camd_env["CARGO_TARGET_DIR"] = str(camd_target)
     camd_env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = "z"

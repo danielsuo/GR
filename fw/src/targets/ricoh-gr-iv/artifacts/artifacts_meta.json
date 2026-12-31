@@ -6,8 +6,8 @@
   "format_version": 1,
   "clean_room_from_source": true,
   "zero_proprietary_bytes": true,
-  "byte_len": 673677,
-  "sha256": "c2358c949ddde7e6613680dd9b8fb96024cccf15c686dbeae8257d6d55e10b61",
+  "byte_len": 675704,
+  "sha256": "a9b67c1455772aa2782917747d2b4d5cf8b7ed8970b2d774eee26f538aaf3647",
   "build_recipe": {
     "script": "scripts/build_gr4_cfw_afpack.py",
     "af_cave_script": "fw/hooks/ricoh-gr-iv/af/build.sh",
@@ -16,7 +16,7 @@
     "af_camd_target": "armv7-unknown-linux-musleabihf",
     "af_camd_profile": "opt-level=z, lto=fat, codegen-units=1, panic=abort, strip-all",
     "af_camd_pl0_cntpct_mrrc_count": 0,
-    "af_ro_ext_tail_crc32": "0x60b20af5"
+    "af_ro_ext_tail_crc32": "0x3e6fd259"
   },
   "entries": [
     {
@@ -32,12 +32,12 @@
     {
       "name": "af_ro_ext",
       "raw_len": 196608,
-      "raw_sha256": "7fa5a323cdc06edd7d5cc1bb803cbfccead0dfd948ba292a2c97e648df6be98d"
+      "raw_sha256": "aa6faeae75833b72d4ffe058c5f51b07927123bbf3ecd864a2ae9d44d6c6a95b"
     },
     {
       "name": "af-camd",
-      "raw_len": 974068,
-      "raw_sha256": "eac269b28216536f6978116140a3d83d4334ae257cd457cee0a597c7d47da3cb"
+      "raw_len": 975716,
+      "raw_sha256": "cdf12c4ec89afa0a95f8713898b16e8bb08b8db16b798c2e9db1ce571edd5fc6"
     }
   ]
 }

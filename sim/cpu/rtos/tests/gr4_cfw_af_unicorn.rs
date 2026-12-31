@@ -695,40 +695,107 @@ fn u01_killswitch_off_and_fault_bypass_all_23_hooks() {
         assert_eq!(uc.reg_read(RegisterARM::FPSCR).unwrap(), fpscr_before);
     }
 
-    // Wrong magic while flags armed -> bypasses stock, clears b00..b19, latches fault.
+    // F8: master=0, fault!=0 (per-hook AND sibling-pillar 1<<20), and magic!=0x47523431
+    // MUST bypass directly inside the ARM32 trampoline across ALL 23 sites touching ONLY
+    // r12 (ip) and APSR.NZCV — zero stack usage, zero RAM writes, exact r0-r11/sp/lr/args/FPSCR!
+    for h in &GR4_CFW_AF_HUNKS {
+        let all = CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_ALL;
+        for (label, magic, flags, fault) in [
+            ("master_clear", CFW_BOOT_MAGIC, all & !CFW_FLAG_MASTER_ARMED, 0u32),
+            ("hook_fault", CFW_BOOT_MAGIC, all, 1u32 << h.enable_bit),
+            ("sibling_ui_fault", CFW_BOOT_MAGIC, all, 1u32 << 20),
+            ("wrong_magic_swap", 0x3134_5247, all, 0),
+            ("wrong_magic_zero", 0, all, 0),
+            ("wrong_magic_lo_byte", 0x4752_3430, all, 0),
+        ] {
+            wr_u32(&mut uc, CFW_KILLSW_MAGIC_VA, magic);
+            wr_u32(&mut uc, CFW_KILLSW_FLAGS_VA, flags);
+            wr_u32(&mut uc, CFW_KILLSW_FAULT_VA, fault);
+            let fpscr_before = uc.reg_read(RegisterARM::FPSCR).unwrap();
+            {
+                let mut b = st.borrow_mut();
+                b.calls.clear();
+                b.insns = 0;
+                b.min_sp_task = u32::MAX;
+                b.track_sp = true;
+            }
+            for (r, &val) in [
+                RegisterARM::R4,
+                RegisterARM::R5,
+                RegisterARM::R6,
+                RegisterARM::R7,
+                RegisterARM::R8,
+                RegisterARM::R9,
+                RegisterARM::R10,
+                RegisterARM::R11,
+            ]
+            .iter()
+            .zip(want_r4_r11.iter())
+            {
+                uc.reg_write(*r, u64::from(val)).unwrap();
+            }
+            uc.reg_write(RegisterARM::SP, u64::from(STACK_TOP_VA)).unwrap();
+            for (i, r) in [
+                RegisterARM::R0,
+                RegisterARM::R1,
+                RegisterARM::R2,
+                RegisterARM::R3,
+            ]
+            .iter()
+            .enumerate()
+            {
+                uc.reg_write(*r, u64::from(want_args[i])).unwrap();
+            }
+            for i in 0..3 {
+                wr_u32(&mut uc, STACK_TOP_VA + (i as u32) * 4, want_args[4 + i]);
+            }
+            uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
+            uc.emu_start(u64::from(h.va), u64::from(h.va + 4), SECOND_SCALE, 100)
+                .unwrap();
+            let b = st.borrow();
+            assert_eq!(b.calls.len(), 1, "{} ({label})", h.id);
+            let c = &b.calls[0];
+            assert_eq!(c.va, h.stock_target_va, "{} ({label})", h.id);
+            assert_eq!(c.args, want_args, "{} ({label})", h.id);
+            assert_eq!(c.regs_r4_r11, want_r4_r11, "{} ({label})", h.id);
+            assert_eq!(c.sp, STACK_TOP_VA, "{} ({label})", h.id);
+            assert_eq!(c.lr, h.va + 4, "{} ({label})", h.id);
+            assert_eq!(b.min_sp_task, STACK_TOP_VA, "{} ({label}) must not touch stack", h.id);
+            assert_eq!(rd_u32(&uc, CFW_KILLSW_FLAGS_VA), flags, "{} ({label})", h.id);
+            assert_eq!(rd_u32(&uc, CFW_KILLSW_FAULT_VA), fault, "{} ({label})", h.id);
+            assert_eq!(uc.reg_read(RegisterARM::FPSCR).unwrap(), fpscr_before);
+        }
+    }
+
+    // Also verify b11=0 (fence bit clear) bypasses cleanly across all 23 hooks.
     st.borrow_mut().track_sp = false;
+    for h in &GR4_CFW_AF_HUNKS {
+        let all = CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_ALL;
+        wr_u32(&mut uc, CFW_KILLSW_MAGIC_VA, CFW_BOOT_MAGIC);
+        wr_u32(&mut uc, CFW_KILLSW_FLAGS_VA, all & !CFW_FLAG_AF_FENCE);
+        wr_u32(&mut uc, CFW_KILLSW_FAULT_VA, 0);
+        st.borrow_mut().calls.clear();
+        let _ = call_fn(&mut uc, h.trampoline_va, &want_args);
+        assert_eq!(st.borrow().calls.len(), 1, "{}", h.id);
+        assert_eq!(st.borrow().calls[0].va, h.stock_target_va, "{}", h.id);
+    }
+
+    // Defense-in-depth: direct call to C++ `gr4_cfw_gate_enter(0)` with wrong magic
+    // clears b00..b19, preserves sibling UI (b20) & BATT (b24) bits, and latches fault.
+    let gate_enter_va = p.symbol_va("gr4_cfw_gate_enter").unwrap() | 1;
     wr_u32(&mut uc, CFW_KILLSW_MAGIC_VA, 0x3134_5247);
+    wr_u32(&mut uc, CFW_KILLSW_FAULT_VA, 0);
     wr_u32(
         &mut uc,
         CFW_KILLSW_FLAGS_VA,
         CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_DEFAULT | (1 << 20) | (1 << 24),
     );
-    st.borrow_mut().calls.clear();
-    let _ = call_fn(&mut uc, GR4_CFW_AF_HUNKS[0].trampoline_va, &[0, 1]);
-    assert_eq!(st.borrow().calls[0].va, GR4_CFW_AF_HUNKS[0].stock_target_va);
+    assert_eq!(call_fn(&mut uc, gate_enter_va, &[0]), 0);
     let fl = rd_u32(&uc, CFW_KILLSW_FLAGS_VA);
     assert_eq!(fl & CFW_FLAG_AF_ALL, 0);
-    // Sibling UI (b20) and BATT (b24) bits must remain untouched!
     assert_eq!(fl & ((1 << 20) | (1 << 24)), (1 << 20) | (1 << 24));
     assert_ne!(rd_u32(&uc, CFW_KILLSW_FAULT_VA) & 1, 0);
-
-    // Fault bit set / b31=0 / b11=0 bypass cleanly across all 23 hooks without touching RAM.
-    for h in &GR4_CFW_AF_HUNKS {
-        let all = CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_ALL;
-        for (flags, fault) in [
-            (all & !CFW_FLAG_MASTER_ARMED, 0),
-            (all & !CFW_FLAG_AF_FENCE, 0),
-            (all, 1u32 << h.enable_bit),
-        ] {
-            wr_u32(&mut uc, CFW_KILLSW_MAGIC_VA, CFW_BOOT_MAGIC);
-            wr_u32(&mut uc, CFW_KILLSW_FLAGS_VA, flags);
-            wr_u32(&mut uc, CFW_KILLSW_FAULT_VA, fault);
-            st.borrow_mut().calls.clear();
-            let _ = call_fn(&mut uc, h.trampoline_va, &want_args);
-            assert_eq!(st.borrow().calls.len(), 1, "{}", h.id);
-            assert_eq!(st.borrow().calls[0].va, h.stock_target_va, "{}", h.id);
-        }
-    }
+    wr_u32(&mut uc, CFW_KILLSW_MAGIC_VA, CFW_BOOT_MAGIC);
 
     // Stale un-zeroed AF_STATE_4K (init_state=0, magic!=0) fails closed & latches fault.
     wr_u32(&mut uc, AF_STATE_4K_VA + 8, 0);
@@ -1579,8 +1646,9 @@ fn u05_actuator_fence_p12_to_p17_and_temp_mutex() {
     let _ = call_fn(&mut uc, 0x5441_0200, &[lfc, 0x8916, 0, 0, 2_500]);
     assert_eq!(st.borrow().calls[0].args[4], 120);
     wr_u8(&mut uc, lfc + 0x371, 0);
-    // T = 420 dC latches thermal cutout (stays latched on E_TMOUT, cleared by < 420).
-    refresh_and_check(&mut uc, 420, 2_500);
+    // T = 420 dC latches thermal cutout, clamps speed to <= 1,200 pps (R3),
+    // stays latched on E_TMOUT and cooling > 400 dC, cleared by <= 400 dC.
+    refresh_and_check(&mut uc, 420, 1_200);
     assert_ne!(
         rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_THERMAL_LATCHED,
         0
@@ -2512,4 +2580,354 @@ fn real_v121_u01_to_u07_cold_emulation() {
         assert_eq!(uc.reg_read(RegisterARM::R1).unwrap(), 41_472);
         assert_eq!(uc.reg_read(RegisterARM::R2).unwrap(), 0x5300_0000);
     }
+}
+
+/// R4: Exact Core 3 IPC watchdog boundary (`199,999` fresh, `200,000` expired,
+/// `200,001` expired), `u32::MAX` wraparound, and consumption-time freshness
+/// enforcement under `h11_poll_lock` contention across P04, P06, and P19.
+#[test]
+fn u09_r4_watchdog_exact_boundary_wrap_and_contention() {
+    let p = pack();
+    let (mut uc, st) = new_synth_emu(p);
+    arm_cfw(&mut uc, CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_DEFAULT);
+
+    let caf = SCRATCH_VA + 0x1000;
+    let alc = SCRATCH_VA + 0xa000;
+    let lfc = SCRATCH_VA + 0xa100;
+    init_lfc(&mut uc, lfc, 2, [-176, -160, -160, 400, 400, 416], 100);
+    wr_u32(&mut uc, alc + 0x0c, lfc);
+    wr_u32(&mut uc, caf + 0x4c, alc);
+
+    // Trigger lazy init via P08 at base timestamp 10_000_000.
+    st.borrow_mut().cntpct = 10_000_000;
+    wr_u32(&mut uc, AF_STATE_4K_VA + HDR_H11_FRAME_ID, 20);
+    wr_u32(&mut uc, IPC_VA + 0x180, 1);
+    write_h11_rx(&mut uc, 2, 20, 1, false);
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0
+    );
+    let drops0 = rd_u32(&uc, AF_STATE_4K_VA + HDR_TIER_B_DROPS);
+
+    // Exact delta == 199,999 -> STILL FRESH!
+    st.borrow_mut().cntpct = 10_000_000 + 199_999;
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0,
+        "delta=199,999 must stay fresh"
+    );
+    assert_eq!(rd_u32(&uc, AF_STATE_4K_VA + HDR_TIER_B_DROPS), drops0);
+
+    // Exact delta == 200,000 -> EXPIRED (bit cleared, drop_count += 1, stage flags=0)!
+    st.borrow_mut().cntpct = 10_000_000 + 200_000;
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_eq!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0,
+        "delta=200,000 must expire"
+    );
+    assert_eq!(rd_u32(&uc, AF_STATE_4K_VA + HDR_TIER_B_DROPS), drops0 + 1);
+    assert_eq!(rd_u32(&uc, STAGE_CORE3_VA + 12), 0); // StageHdr.flags cleared
+
+    // Re-arm and test delta == 200,001 -> EXPIRED.
+    st.borrow_mut().cntpct = 20_000_000;
+    wr_u32(&mut uc, IPC_VA + 0x180, 2);
+    write_h11_rx(&mut uc, 4, 20, 1, false);
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0
+    );
+    st.borrow_mut().cntpct = 20_000_000 + 200_001;
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_eq!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0
+    );
+    assert_eq!(rd_u32(&uc, AF_STATE_4K_VA + HDR_TIER_B_DROPS), drops0 + 2);
+
+    // Wraparound across u32::MAX (0x0000_0000_FFFF_FFF0 -> 0x0000_0001_0003_0D2F / 0x0000_0001_0003_0D30).
+    let wrap_base: u64 = 0x0000_0000_ffff_fff0;
+    st.borrow_mut().cntpct = wrap_base;
+    wr_u32(&mut uc, IPC_VA + 0x180, 3);
+    write_h11_rx(&mut uc, 6, 20, 1, false);
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0
+    );
+    st.borrow_mut().cntpct = wrap_base + 199_999;
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0,
+        "wraparound delta=199,999 must stay fresh"
+    );
+    st.borrow_mut().cntpct = wrap_base + 200_000;
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_eq!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0,
+        "wraparound delta=200,000 must expire"
+    );
+    assert_eq!(rd_u32(&uc, AF_STATE_4K_VA + HDR_TIER_B_DROPS), drops0 + 3);
+
+    // Lock-contention consumption test: re-arm at wrap_base + 500_000, then hold
+    // h11_poll_lock (AF_EXT_STATE_VA = 1) and advance by exact 200,000 ticks!
+    // Even though poll_h11_tier_b returns early (leaving HDR_FL_TIER_B_FRESH=1),
+    // P04 and P06 MUST treat the prior as stale at consumption time!
+    let cont_base = wrap_base + 500_000;
+    st.borrow_mut().cntpct = cont_base;
+    wr_u32(&mut uc, IPC_VA + 0x180, 4);
+    write_h11_rx(&mut uc, 8, 20, 1, false);
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0
+    );
+    // Stage a bimodal far-jump SAD49 (bottom_count=2, min_idx=5) which P04 rejects
+    // ONLY when `has_prior` is true (kHdrTrackingActive == 0).
+    let stage_sad49_va = AF_STAGE_4K_VA;
+    let stage_frame_va = AF_STAGE_4K_VA + 0x100;
+    wr_u32(&mut uc, stage_sad49_va, 2); // seq=2
+    wr_u32(&mut uc, stage_sad49_va + 4, 1); // count=1
+    wr_u32(&mut uc, stage_sad49_va + 12, 1); // flags=1
+    wr_u8(&mut uc, stage_sad49_va + 16 + 216, 5); // min_idx < 10
+    wr_u8(&mut uc, stage_sad49_va + 16 + 217, 2); // bottom_count >= 2
+    wr_u8(&mut uc, stage_sad49_va + 16 + 218, 0); // repetition = 0
+    wr_u8(&mut uc, stage_sad49_va + 16 + 219, 0); // fake_bottom = 0
+    wr_u16(&mut uc, AF_HOOK_STATE_VA + 20, 0x0010); // Gr4HookState.core3_tile_mask
+
+    let next_st = SCRATCH_VA + 0x100;
+    wr_u16(&mut uc, next_st, 4);
+    wr_u8(&mut uc, AF_EXT_STATE_VA, 1); // hold h11_poll_lock!
+
+    // At delta == 199,999 under lock contention: prior is STILL FRESH ->
+    // P04 rejects bimodal far-jump (returns 0), P06 uses core3_tile_mask 0x0010.
+    st.borrow_mut().cntpct = cont_base + 199_999;
+    st.borrow_mut().rets.insert(0x5362_2bc0, 1); // stock_CafProcess_ZafPreSlew returns 1 if called
+    st.borrow_mut().calls.clear();
+    assert_eq!(call_fn(&mut uc, 0x5441_0060, &[caf]), 0, "P04 must see fresh prior at 199,999");
+    let _ = call_fn(&mut uc, 0x5441_00a0, &[caf, 0, next_st]); // P06
+    assert_eq!(
+        rd_u16(&uc, stage_frame_va + 16 + 36),
+        0x0010,
+        "P06 must keep core3_tile_mask while fresh"
+    );
+
+    // At delta == 200,000 under lock contention: P08 cannot clear HDR_FL_TIER_B_FRESH,
+    // yet BOTH P04 (passes through to stock returning 1) AND P06 (falls back to
+    // kAllTilesMask = 0x01ff) MUST reject the stale prior at consumption time!
+    st.borrow_mut().cntpct = cont_base + 200_000;
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]); // P08 sees lock contended
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0,
+        "confirm lock contention prevented poll from clearing bit"
+    );
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0060, &[caf]),
+        1,
+        "P04 must reject expired prior at 200,000 even under lock contention"
+    );
+    let _ = call_fn(&mut uc, 0x5441_00a0, &[caf, 0, next_st]); // P06
+    assert_eq!(
+        rd_u16(&uc, stage_frame_va + 16 + 36),
+        0x01ff,
+        "P06 must fall back to kAllTilesMask at 200,000 even under lock contention"
+    );
+    // Release lock and verify P08 now clears HDR_FL_TIER_B_FRESH cleanly.
+    wr_u8(&mut uc, AF_EXT_STATE_VA, 0);
+    let _ = call_fn(&mut uc, 0x5441_00e0, &[caf]);
+    assert_eq!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_TIER_B_FRESH,
+        0
+    );
+}
+
+/// R3: Thermal hot (`>= 420 dC`) unconditionally clamps P12/P13/P14/P17 speed to
+/// `<= 1,200 pps` (NEVER `2,500 pps`, completely decoupled from `kHdrPreS1InFlight`),
+/// inhibits P09 wobble, clears `SnapTgtCache` in P11 on hot/unarmed transitions,
+/// preserves immediate P15 `AlcStopFocus` & P16 mode-0 coil release, enforces
+/// cooling hysteresis (`410 dC` stays hot, `400 dC` releases), and falls back to
+/// `1,500 pps` cold/derated cap on stale temperature.
+#[test]
+fn u10_r3_thermal_hot_hysteresis_and_stale_across_opcodes() {
+    let p = pack();
+    let (mut uc, st) = new_synth_emu(p);
+    arm_cfw(&mut uc, CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_DEFAULT);
+
+    let caf = SCRATCH_VA + 0x1000;
+    let oaf = SCRATCH_VA + 0x9800;
+    let alc = SCRATCH_VA + 0xa000;
+    let lfc = SCRATCH_VA + 0xa100;
+    let temp_obj = SCRATCH_VA + 0xb000;
+    let holder = SCRATCH_VA + 0xb600;
+    let inner = SCRATCH_VA + 0xb700;
+    let calc = SCRATCH_VA + 0xb800;
+    let mtx_map = SCRATCH_VA + 0xb900;
+
+    // Exact Astra R3 repro LFC geometry: idx=2, stops [-176,-160,-160,400,400,416], cur=200.
+    init_lfc(&mut uc, lfc, 2, [-176, -160, -160, 400, 400, 416], 200);
+    wr_u32(&mut uc, lfc + 0x5c, temp_obj);
+    wr_u32(&mut uc, lfc + 0x6c, calc);
+    wr_u32(&mut uc, temp_obj + 0x2c + 4, 7); // valid T-Kernel mtxid
+    wr_u32(&mut uc, temp_obj + 0x518, holder);
+    wr_u32(&mut uc, holder, inner);
+    wr_u32(&mut uc, 0x553a_1cc8, mtx_map);
+    wr_u32(&mut uc, alc + 0x0c, lfc);
+    wr_u32(&mut uc, alc + 0x10, calc);
+    wr_u32(&mut uc, caf + 0x4c, alc);
+    wr_u32(&mut uc, oaf + 0x4c, alc);
+
+    let refresh_temp = |uc: &mut Unicorn<'_, ()>, temp_dc: i32| {
+        let mut b = st.borrow_mut();
+        b.cntpct += 101 * CNTPCT_PER_MS;
+        b.rets.insert(VA_MTX_IS_OWNER, 0);
+        b.rets.insert(VA_MTX_LOCK, 1);
+        b.rets.insert(VA_TEMP_READ, temp_dc as u32);
+        b.calls.clear();
+        drop(b);
+        let _ = call_fn(uc, 0x5441_00e0, &[caf]); // P08
+    };
+
+    // 1. Latch hot at 420 dC (kHdrPreS1InFlight == 0!).
+    refresh_temp(&mut uc, 420);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_THERMAL_LATCHED,
+        0
+    );
+    assert_eq!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & (1 << 10),
+        0,
+        "pre-S1 bit 10 must be 0"
+    );
+
+    // 2. P13 (0x5908) exact Astra repro: cur=200, target=250, req=2,500 pps -> clamped to 1,200 pps!
+    st.borrow_mut().calls.clear();
+    st.borrow_mut().rets.insert(VA_LFC_SUBMIT, 0);
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0180, &[lfc, 0, 0x5908, 0, 250, 2_500]),
+        0
+    );
+    assert_eq!(st.borrow().calls[0].va, VA_LFC_SUBMIT);
+    assert_eq!(
+        st.borrow().calls[0].args[5],
+        1_200,
+        "P13 must NEVER submit 2,500 pps while hot"
+    );
+
+    // 3. P12 (0x8900) relative move at 2,500 pps -> clamped to 1,200 pps; safe 600 pps passes through.
+    st.borrow_mut().cntpct += 10 * CNTPCT_PER_MS;
+    wr_u8(&mut uc, lfc + 0xcc, 0); // idle
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 0, 10, 2_500]),
+        0
+    );
+    assert_eq!(st.borrow().calls[0].args[5], 1_200);
+    st.borrow_mut().cntpct += 10 * CNTPCT_PER_MS;
+    wr_u8(&mut uc, lfc + 0xcc, 0);
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 0, 10, 600]),
+        0
+    );
+    assert_eq!(
+        st.borrow().calls[0].args[5],
+        600,
+        "safe low-speed stock move/retract must pass through"
+    );
+
+    // 4. P14 (0x5906) inv_dist move at 2,500 pps -> clamped to 1,200 pps!
+    st.borrow_mut().cntpct += 10 * CNTPCT_PER_MS;
+    wr_u8(&mut uc, lfc + 0xcc, 0);
+    st.borrow_mut().rets.insert(0x5396_afdc, 0); // GetModeFlag
+    st.borrow_mut().rets.insert(0x5396_b6ec, 220); // InvDistToPulse -> 220 (same dir=0)
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_01a0, &[lfc, 0, 0x5906, 0, 500, 2_500]),
+        0
+    );
+    let submit_call = st
+        .borrow()
+        .calls
+        .iter()
+        .find(|c| c.va == VA_LFC_SUBMIT)
+        .cloned()
+        .unwrap();
+    assert_eq!(submit_call.args[5], 1_200);
+
+    // 5. P17 (0x8916) speed change at 2,500 pps -> clamped to 1,200 pps!
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_0200, &[lfc, 0x8916, 0, 0, 2_500]);
+    assert_eq!(st.borrow().calls[0].args[4], 1_200);
+
+    // 6. P09 suppresses wobble step while hot.
+    st.borrow_mut().calls.clear();
+    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 0]), 0);
+    assert!(st.borrow().calls.is_empty());
+
+    // 7. P15 AlcStopFocus and P16 mode-0 execute immediately while hot (and P16 forces mode=4 -> 0).
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_01c0, &[lfc, 0x8010, 0, 0, 0]);
+    assert_eq!(st.borrow().calls[0].va, VA_LFC_CTRL);
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_01e0, &[lfc, 0x5928, 0, 0, 0]);
+    assert_eq!(st.borrow().calls[0].va, VA_LFC_CTRL);
+    assert_eq!(st.borrow().calls[0].args[2], 0);
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_01e0, &[lfc, 0x5928, 4, 0, 0]);
+    assert_eq!(st.borrow().calls[0].args[2], 0);
+
+    // 8. P11 clears stale SnapTgtCache on hot transition AND on unarmed transition!
+    let snap_valid_va = AF_STAGE_4K_VA + 0x6c0 + 16 + 12; // kStageSnapCacheVa + StageHdr + valid
+    wr_u32(&mut uc, snap_valid_va, 1);
+    let _ = call_fn(&mut uc, 0x5441_0140, &[oaf]); // P11 while hot
+    assert_eq!(rd_u32(&uc, snap_valid_va), 0, "P11 must clear snap cache when hot");
+    let p11_va = p.symbol_va("gr4_cfw_p11_snap").unwrap() | 1;
+    let saved_ks = rd_u32(&uc, CFW_KILLSW_FLAGS_VA);
+    wr_u32(&mut uc, snap_valid_va, 1);
+    wr_u32(&mut uc, CFW_KILLSW_FLAGS_VA, saved_ks & !(1 << 10)); // disarm P11
+    let _ = call_fn(&mut uc, p11_va, &[oaf]);
+    assert_eq!(rd_u32(&uc, snap_valid_va), 0, "P11 must clear snap cache when unarmed");
+    wr_u32(&mut uc, CFW_KILLSW_FLAGS_VA, saved_ks);
+
+    // 8b. Fresh cached_temp_dc == 420 dC WITHOUT kHdrThermalLatched bit STILL clamps to 1,200 pps!
+    let saved_hdr_fl = rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS);
+    wr_u32(&mut uc, AF_STATE_4K_VA + HDR_FLAGS, saved_hdr_fl & !HDR_FL_THERMAL_LATCHED);
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_0200, &[lfc, 0x8916, 0, 0, 2_500]);
+    assert_eq!(st.borrow().calls[0].args[4], 1_200, "fresh >= 420 dC must clamp even unlatched");
+    wr_u32(&mut uc, AF_STATE_4K_VA + HDR_FLAGS, saved_hdr_fl);
+
+    // 9. Cooling hysteresis: 410 dC stays latched (1,200 pps); 400 dC releases (2,500 pps)!
+    refresh_temp(&mut uc, 410);
+    assert_ne!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_THERMAL_LATCHED,
+        0,
+        "410 dC must stay latched under 2.0 C hysteresis"
+    );
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_0200, &[lfc, 0x8916, 0, 0, 2_500]);
+    assert_eq!(st.borrow().calls[0].args[4], 1_200);
+
+    refresh_temp(&mut uc, 400);
+    assert_eq!(
+        rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS) & HDR_FL_THERMAL_LATCHED,
+        0,
+        "400 dC must release thermal latch"
+    );
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_0200, &[lfc, 0x8916, 0, 0, 2_500]);
+    assert_eq!(st.borrow().calls[0].args[4], 2_500);
+
+    // 10. Stale temperature (> 1.0 s) after cooling falls back to cold/derated cap (1,500 pps).
+    st.borrow_mut().cntpct += 1_001 * CNTPCT_PER_MS;
+    st.borrow_mut().calls.clear();
+    let _ = call_fn(&mut uc, 0x5441_0200, &[lfc, 0x8916, 0, 0, 2_500]);
+    assert_eq!(st.borrow().calls[0].args[4], 1_500);
 }

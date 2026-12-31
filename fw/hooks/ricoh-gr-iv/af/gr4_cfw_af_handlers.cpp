@@ -133,6 +133,7 @@ namespace {
 constexpr uint16_t kMaxSlewPps[4] = {1500u, 2000u, 2500u, 2500u};
 constexpr uint16_t kMinPps[4] = {100u, 60u, 60u, 60u};
 constexpr uint16_t kColdCapPps[4] = {1000u, 1000u, 1500u, 1500u};
+constexpr uint16_t kThermalHotCapPps[4] = {1000u, 1000u, 1200u, 1200u};
 constexpr uint32_t kRevSettleTicks[4] = {
     10u * kCntpctPerMs, 10u * kCntpctPerMs,
     5u * kCntpctPerMs,  5u * kCntpctPerMs,
@@ -390,7 +391,7 @@ inline void seq_end(StageHdr* sh, uint32_t next_even, uint32_t cntpct_lo) {
 // Bounded (<= 2 tries) tear-free SMP seqlock reader for AF_STAGE_4K slots.
 __attribute__((noinline))
 bool seq_read_slot(uint32_t slot_va, void* dst, uint32_t len,
-                   uint32_t* flags_out) {
+                   uint32_t* flags_out, uint32_t* cntpct_lo_out = nullptr) {
   const auto* sh = reinterpret_cast<const volatile StageHdr*>(slot_va);
   for (uint32_t attempt = 0u; attempt < 2u; ++attempt) {
     const uint32_t s0 = sh->seq;
@@ -398,6 +399,7 @@ bool seq_read_slot(uint32_t slot_va, void* dst, uint32_t len,
     dmb_ish();
     const uint32_t cnt = sh->count;
     const uint32_t fl = sh->flags;
+    const uint32_t ts_lo = sh->cntpct_lo;
     if (cnt > 0u && dst != nullptr && len > 0u) {
       memcpy(dst, reinterpret_cast<const void*>(slot_va + sizeof(StageHdr)),
              len);
@@ -406,6 +408,7 @@ bool seq_read_slot(uint32_t slot_va, void* dst, uint32_t len,
     if (sh->seq == s0) {
       if (cnt == 0u) return false;
       if (flags_out != nullptr) *flags_out = fl;
+      if (cntpct_lo_out != nullptr) *cntpct_lo_out = ts_lo;
       return true;
     }
   }
@@ -529,12 +532,24 @@ bool read_cached_temp(const CfwAfHeader* h, uint64_t now, int16_t* out_dc) {
   return false;
 }
 
+inline bool is_thermal_hot(const CfwAfHeader* h, uint64_t now) {
+  if ((h->flags & kHdrThermalLatched) != 0u) return true;
+  int16_t temp_dc = 0;
+  return read_cached_temp(h, now, &temp_dc) && temp_dc >= kThermalCutoutDc;
+}
+
 uint16_t clamp_pps_for_lfc(const CfwAfHeader* h, const LfcBounds& b,
                            uint32_t req_pps, uint64_t now, bool* clamped) {
   int16_t temp_dc = 0;
   const bool fresh = read_cached_temp(h, now, &temp_dc);
-  uint16_t pps_max = (!fresh || temp_dc <= kColdTempDc) ? kColdCapPps[b.idx]
-                                                        : kMaxSlewPps[b.idx];
+  const bool hot =
+      ((h->flags & kHdrThermalLatched) != 0u) ||
+      (fresh && temp_dc >= kThermalCutoutDc);
+  uint16_t pps_max = hot
+                         ? kThermalHotCapPps[b.idx]
+                         : ((!fresh || temp_dc <= kColdTempDc)
+                                ? kColdCapPps[b.idx]
+                                : kMaxSlewPps[b.idx]);
   if (b.quiet != 0u && pps_max > kQuietCapPps) pps_max = kQuietCapPps;
   const uint16_t pps_min = kMinPps[b.idx];
   uint32_t out = req_pps;
@@ -600,7 +615,10 @@ void refresh_temp_dc_if_due(const uint8_t* lfc, uint64_t now) {
       atomic_or_u32(&h->flags, kHdrTempValid);
       if (dc >= kThermalCutoutDc) {
         atomic_or_u32(&h->flags, kHdrThermalLatched);
-      } else {
+        // Clear any staged snap cache immediately on hot transition.
+        reinterpret_cast<SnapTgtCache*>(kStageSnapCacheVa + sizeof(StageHdr))
+            ->valid = 0u;
+      } else if (dc <= kThermalReleaseDc) {
         atomic_bic_u32(&h->flags, kHdrThermalLatched);
       }
       af_hs()->cold_temp = (dc <= kColdTempDc) ? 1u : 0u;
@@ -683,10 +701,32 @@ inline void clear_snap_cache() {
   dmb_ish();
 }
 
-// Dead-man Core 3 Tier-B H11 seqlock + PL1 CNTPCT liveness poll (<= 2 ticks).
+// Lock-free Core 3 Tier-B prior freshness check at consumption time (exact `<`
+// deadline; returns false when elapsed >= hb_lim or elapsed >= rx_lim, even if
+// `poll_h11_tier_b` was skipped due to `h11_poll_lock` contention).
+inline bool is_tier_b_fresh(const CfwAfHeader* h, uint64_t now) {
+  const uint32_t fl = h->flags;
+  if ((fl & (kHdrTierBFresh | kHdrLastHbSeen | kHdrLastRxSeen)) !=
+      (kHdrTierBFresh | kHdrLastHbSeen | kHdrLastRxSeen)) {
+    return false;
+  }
+  const uint32_t hb_lim =
+      (h->af_tick_hz == 200u) ? kHbTimeout200HzTicks : kHbTimeout400HzTicks;
+  const uint32_t rx_lim =
+      (h->vision_hz == 30u) ? kRxTimeout30HzTicks : kRxTimeout60HzTicks;
+  if (sat_sub_u64(now, h->last_hb_cntpct) >= static_cast<uint64_t>(hb_lim)) {
+    return false;
+  }
+  if (sat_sub_u64(now, h->last_rx_cntpct) >= static_cast<uint64_t>(rx_lim)) {
+    return false;
+  }
+  return true;
+}
+
+// Dead-man Core 3 Tier-B H11 seqlock + PL1 CNTPCT liveness poll (< 2 ticks).
 // Single-writer serialized across P08 (CafProcess) and P19 (TrackObjPipeSvc)
-// via non-blocking `h11_poll_lock`; on contention callers read existing
-// `kStageCore3Va` via `seq_read_slot`.
+// via non-blocking `h11_poll_lock`; on contention callers enforce freshness
+// directly via `is_tier_b_fresh` and `StageHdr.cntpct_lo`.
 __attribute__((noinline, section(".tracker_text.poll_h11")))
 void poll_h11_tier_b() {
   CfwAfExtState* ext = af_ext();
@@ -713,7 +753,7 @@ void poll_h11_tier_b() {
       (h->af_tick_hz == 200u) ? kHbTimeout200HzTicks : kHbTimeout400HzTicks;
   const bool hb_ok =
       ((h->flags & kHdrLastHbSeen) != 0u) &&
-      (sat_sub_u64(now, h->last_hb_cntpct) <= static_cast<uint64_t>(hb_lim));
+      (sat_sub_u64(now, h->last_hb_cntpct) < static_cast<uint64_t>(hb_lim));
 
   const uint32_t rx_seq_before = rx[0];
   Gr4H11Req req{};
@@ -742,10 +782,10 @@ void poll_h11_tier_b() {
   const bool age_ok = (st == 0u) && (af_hs()->core3_age_frames <= 2u);
   const bool rx_ok =
       ((h->flags & kHdrLastRxSeen) != 0u) &&
-      (sat_sub_u64(now, h->last_rx_cntpct) <= static_cast<uint64_t>(rx_lim));
+      (sat_sub_u64(now, h->last_rx_cntpct) < static_cast<uint64_t>(rx_lim));
 
+  StageHdr* sh = reinterpret_cast<StageHdr*>(kStageCore3Va);
   if (hb_ok && age_ok && rx_ok) {
-    StageHdr* sh = reinterpret_cast<StageHdr*>(kStageCore3Va);
     const uint32_t ne = seq_begin(sh);
     memcpy(reinterpret_cast<void*>(kStageCore3Va + sizeof(StageHdr)), &prior,
            sizeof(prior));
@@ -755,6 +795,9 @@ void poll_h11_tier_b() {
   } else {
     if ((h->flags & kHdrTierBFresh) != 0u) {
       h->tier_b_drops += 1u;
+      const uint32_t ne = seq_begin(sh);
+      sh->flags = 0u;
+      seq_end(sh, ne, static_cast<uint32_t>(now));
     }
     atomic_bic_u32(&h->flags, kHdrTierBFresh);
     af_hs()->core3_tile_mask = kAllTilesMask;
@@ -931,7 +974,7 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
   // `b.no_ov == 1`). Track `actual_ov` separately for seated-flank direction.
   if (steps > kFenceMaxStepPls) return reject_locked();
   const bool fence_ov = (dir == 1u && steps > 0u && b.ov != 0u);
-  const bool actual_ov = fence_ov && (b.no_ov == 0u);
+  bool actual_ov = fence_ov && (b.no_ov == 0u);
   if (fence_ov) {
     if (static_cast<uint32_t>(b.ov) > kFenceMaxStepPls ||
         (steps + static_cast<uint32_t>(b.ov)) > kFenceMaxStepPls ||
@@ -940,15 +983,30 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
     }
   }
 
-  // Rule 2: 0-syscall cold-temp & quiet velocity clamp.
+  // Rule 2: 0-syscall thermal-hot, cold-temp & quiet velocity clamp (R3: hot
+  // cap applies unconditionally whenever latched or fresh >= 42.0 C, independent
+  // of kHdrPreS1InFlight; inhibits custom overshoot-suppression overrides).
+  const bool hot = is_thermal_hot(h, now);
   bool clamped = false;
   const uint16_t pps = clamp_pps_for_lfc(h, b, a5, now, &clamped);
   if (clamped) h->fence_clamps += 1u;
 
-  const uint32_t fl = h->flags;
+  uint32_t fl = h->flags;
+  if (hot && (fl & kHdrNoOvArmed) != 0u) {
+    atomic_bic_u32(&h->flags, kHdrNoOvArmed);
+    fl &= ~kHdrNoOvArmed;
+    if (b.busy == 0u && b.no_ov != 0u) {
+      (void)stock_LensFocusControl_CtrlCmd(lfc, kCmdSetNoOvershoot, 0u, 0u, 0u);
+      af_hs()->overshoot_disabled = 0u;
+      b.no_ov = 0u;
+      actual_ov = fence_ov;
+    } else if (b.no_ov != 0u) {
+      atomic_or_u32(&h->flags, kHdrNoOvPendingClear);
+    }
+  }
   const bool is_pre_s1 = (fl & kHdrPreS1InFlight) != 0u;
   if (is_pre_s1 &&
-      ((fl & kHdrThermalLatched) != 0u ||
+      (hot ||
        (steps > 0u && static_cast<int32_t>(steps) < kPreS1DeadbandPls))) {
     return reject_locked();
   }
@@ -1065,7 +1123,7 @@ AF_EXPORT uint32_t gr4_cfw_gate_enter(uint32_t bit) {
     return 0u;
   }
   const uint32_t fault = *ks_fault();
-  if ((fault & ((1u << bit) | kCfwFlagFence)) != 0u) return 0u;
+  if (fault != 0u) return 0u;
 
   CfwAfHeader* h = af_hdr();
   const uint32_t st = h->init_state;
@@ -1142,7 +1200,7 @@ AF_EXPORT uint32_t gr4_cfw_gate_enter(uint32_t bit) {
 // --- P01: ZafWaveData::SelectStackCount (b00) ---
 AF_EXPORT uint32_t gr4_cfw_p01_zaf_stack(uint8_t* zwd, uint32_t allow_stall) {
   if (!gr4_cfw_gate_enter(kBitP01ZafStack) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+      is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
     return stock_ZafWaveData_SelectStackCount(zwd, allow_stall);
   }
   uint8_t valid_cnt = 0u;
@@ -1165,7 +1223,7 @@ AF_EXPORT uint32_t gr4_cfw_p01_zaf_stack(uint8_t* zwd, uint32_t allow_stall) {
 AF_EXPORT uint32_t gr4_cfw_p02_zaf_conf(uint8_t* self, const uint16_t* wave_l,
                                         const uint16_t* wave_r, uint32_t count) {
   if (!gr4_cfw_gate_enter(kBitP02ZafConf) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+      is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
     return stock_ZafContrast_EvaluateContrastGate(self, wave_l, wave_r, count);
   }
   const uint32_t stock_ok =
@@ -1238,7 +1296,10 @@ AF_EXPORT uint32_t gr4_cfw_p03_pyr_on_pivot(const uint16_t* wave_l,
   auto* zout = reinterpret_cast<Gr4FrontierZaf49*>(kStageZaf49Va + sizeof(StageHdr));
   Gr4FrontierZaf49 tmp_out;
   memset(&tmp_out, 0, sizeof(tmp_out));
-  af_frontier_raw_pyramid(&raw, zout, af_hs()->core3_tile_mask, 0u, &tmp_out);
+  const uint16_t subj_mask =
+      is_tier_b_fresh(h, gr4_cfw_read_cntpct()) ? af_hs()->core3_tile_mask
+                                                : kAllTilesMask;
+  af_frontier_raw_pyramid(&raw, zout, subj_mask, 0u, &tmp_out);
 
   if (!check_guard(kPyrPivotBaseVa, kPyrPivotGuardBytes, kPyrPivotCanary)) {
     latch_fault(1u << kBitF7Pyramid, 1u << kBitF7Pyramid);
@@ -1258,7 +1319,7 @@ AF_EXPORT uint32_t gr4_cfw_p03_pyr_on_pivot(const uint16_t* wave_l,
 AF_EXPORT void gr4_cfw_p03_zaf_corr(uint8_t* zaf_corr, const uint16_t* wave_l,
                                     const uint16_t* wave_r, uint32_t len) {
   if (!gr4_cfw_gate_enter(kBitP03ZafCorr) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+      is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
     stock_ZafCorrelation_Run(zaf_corr, wave_l, wave_r, len);
     return;
   }
@@ -1283,8 +1344,11 @@ AF_EXPORT void gr4_cfw_p03_zaf_corr(uint8_t* zaf_corr, const uint16_t* wave_l,
 
 // --- P04: CafProcess::ZafPreSlew (b03) ---
 AF_EXPORT uint32_t gr4_cfw_p04_zaf_preslew(uint8_t* caf) {
-  if (!gr4_cfw_gate_enter(kBitP04ZafPreSlew) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+  if (!gr4_cfw_gate_enter(kBitP04ZafPreSlew)) {
+    return stock_CafProcess_ZafPreSlew(caf);
+  }
+  const uint64_t now = gr4_cfw_read_cntpct();
+  if (is_thermal_hot(af_hdr(), now)) {
     return stock_CafProcess_ZafPreSlew(caf);
   }
   StageDiag* d = af_diag();
@@ -1299,7 +1363,8 @@ AF_EXPORT uint32_t gr4_cfw_p04_zaf_preslew(uint8_t* caf) {
   auto* sad = reinterpret_cast<Gr4H3SadExport*>(kStageSadSnapVa);
   if (seq_read_slot(kStageSad49Va, sad, sizeof(*sad), &sflags) && sflags != 0u) {
     const bool has_prior =
-        (af_hdr()->flags & (kHdrTierBFresh | kHdrTrackingActive)) != 0u;
+        is_tier_b_fresh(af_hdr(), now) ||
+        (af_hdr()->flags & kHdrTrackingActive) != 0u;
     // Background-grab suppression: reject periodic/fake secondary peaks and
     // far-jump bimodal peaks behind an active subject/mask prior.
     if ((sad->bottom_count >= 2u && (sad->repetition != 0u || sad->fake_bottom != 0u)) ||
@@ -1321,7 +1386,7 @@ AF_EXPORT void gr4_cfw_p05_caf_init(uint8_t* caf) {
   uint8_t* lfc = lfc_from_alc(alc_from_owner(caf));
   try_observe_lfc_busy(lfc);
   refresh_temp_dc_if_due(lfc, now);
-  if ((af_hdr()->flags & kHdrThermalLatched) == 0u) {
+  if (!is_thermal_hot(af_hdr(), now)) {
     Gr4HookState* hs = af_hs();
     hs->s1_active = 1u;
     af_ext()->p06_flank_holds = 0u;
@@ -1335,12 +1400,15 @@ AF_EXPORT void gr4_cfw_p05_caf_init(uint8_t* caf) {
 // --- P06: CafProcess::SCANNING (b05) ---
 AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
                                     uint16_t* next_state) {
-  if (!gr4_cfw_gate_enter(kBitP06CafScan) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+  if (!gr4_cfw_gate_enter(kBitP06CafScan)) {
     stock_CafProcess_Scanning(caf, r1, next_state);
     return;
   }
   const uint64_t now = gr4_cfw_read_cntpct();
+  if (is_thermal_hot(af_hdr(), now)) {
+    stock_CafProcess_Scanning(caf, r1, next_state);
+    return;
+  }
   uint8_t* alc = alc_from_owner(caf);
   uint8_t* lfc = lfc_from_alc(alc);
   StageDiag* d = af_diag();
@@ -1371,7 +1439,8 @@ AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
   fr->cdaf_subj_hi = fv_hi;
   fr->cdaf_subj_sd = fv_sd;
   fr->commanded_pulse = static_cast<int16_t>(pos);
-  fr->subj_tile_mask = af_hs()->core3_tile_mask;
+  fr->subj_tile_mask =
+      is_tier_b_fresh(af_hdr(), now) ? af_hs()->core3_tile_mask : kAllTilesMask;
   fr->shooting_ap_q4 = 45u;  // f/2.8
   fr->sensor_mode = Gr4SensorMode::Sm26Caf400;
   auto* zsnap = reinterpret_cast<Gr4FrontierZaf49*>(kStageCafSnapVa);
@@ -1422,7 +1491,7 @@ AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
 AF_EXPORT void gr4_cfw_p07_caf_peak_ret(uint8_t* caf, uint32_t r1,
                                         uint16_t* next_state) {
   if (!gr4_cfw_gate_enter(kBitP07CafPeakRet) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+      is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
     stock_CafProcess_PeakReturn(caf, r1, next_state);
     return;
   }
@@ -1497,7 +1566,7 @@ AF_EXPORT uint32_t gr4_cfw_p08_caf_wobble_tick(uint8_t* caf) {
   poll_h11_tier_b();
 
   if ((*ks_flags() & (1u << kBitF6PreS1)) != 0u &&
-      (h->flags & kHdrThermalLatched) == 0u) {
+      !is_thermal_hot(h, now)) {
     int16_t temp_dc = 0;
     if (read_cached_temp(h, now, &temp_dc) &&
         (h->pre_s1_last_cntpct == 0u ||
@@ -1517,7 +1586,7 @@ AF_EXPORT uint32_t gr4_cfw_p09_caf_wobble_step(uint8_t* caf, uint32_t r1) {
     return stock_CafProcess_WobbleStep(caf, r1);
   }
   StageDiag* d = af_diag();
-  if ((af_hdr()->flags & kHdrThermalLatched) != 0u ||
+  if (is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct()) ||
       should_suppress_afc_move(lfc_from_alc(alc_from_owner(caf)))) {
     d->p09_suppressed += 1u;
     return 0u;
@@ -1529,7 +1598,7 @@ AF_EXPORT uint32_t gr4_cfw_p09_caf_wobble_step(uint8_t* caf, uint32_t r1) {
 AF_EXPORT void gr4_cfw_p10_afc_retrig(uint8_t* caf, uint32_t r1, uint32_t r2,
                                       uint32_t r3, uint32_t a4, uint32_t a5) {
   if (!gr4_cfw_gate_enter(kBitP10AfcRetrig) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+      is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
     stock_CafProcess_AfcRetrigger(caf, r1, r2, r3, a4, a5);
     return;
   }
@@ -1542,11 +1611,16 @@ AF_EXPORT void gr4_cfw_p10_afc_retrig(uint8_t* caf, uint32_t r1, uint32_t r2,
 
 // --- P11: OtherafProcess::Snap (b10; clears SnapTgtCache.valid on ALL exits) ---
 AF_EXPORT uint32_t gr4_cfw_p11_snap(uint8_t* oaf) {
-  if (!gr4_cfw_gate_enter(kBitP11Snap) ||
-      (af_hdr()->flags & kHdrThermalLatched) != 0u) {
+  if (!gr4_cfw_gate_enter(kBitP11Snap)) {
+    if (af_hdr()->init_state == 2u) {
+      clear_snap_cache();
+    }
     return stock_OtherafProcess_Snap(oaf);
   }
   clear_snap_cache();
+  if (is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
+    return stock_OtherafProcess_Snap(oaf);
+  }
   uint8_t* alc = alc_from_owner(oaf);
   uint8_t* lfc = lfc_from_alc(alc);
   LfcBounds b{};
@@ -1680,7 +1754,8 @@ AF_EXPORT uint32_t gr4_cfw_p16_set_ctrl_mode(uint8_t* lfc, uint32_t cmd,
   }
   uint32_t eff_mode = mode;
   const uint32_t fl = af_hdr()->flags;
-  if (eff_mode > 4u || (fl & (kHdrPreS1InFlight | kHdrThermalLatched)) != 0u) {
+  if (eff_mode > 4u || (fl & kHdrPreS1InFlight) != 0u ||
+      is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
     eff_mode = 0u;  // force unheld coil (0 mW)
   }
   af_hs()->focus_ctrl_mode = static_cast<uint8_t>(eff_mode);
@@ -1844,11 +1919,16 @@ uint32_t gr4_cfw_p19_on_pivot(uint8_t* self, uint8_t* req) {
       }
     }
   }
-  if ((h->flags & kHdrTierBFresh) != 0u && nc < 8u) {
+  const uint64_t prior_now = gr4_cfw_read_cntpct();
+  if (is_tier_b_fresh(h, prior_now) && nc < 8u) {
     Core3PriorQ16 prior;
     uint32_t cflags = 0u;
-    if (seq_read_slot(kStageCore3Va, &prior, sizeof(prior), &cflags) &&
-        cflags == 1u) {
+    uint32_t c_ts_lo = 0u;
+    const uint32_t hb_lim =
+        (h->af_tick_hz == 200u) ? kHbTimeout200HzTicks : kHbTimeout400HzTicks;
+    if (seq_read_slot(kStageCore3Va, &prior, sizeof(prior), &cflags, &c_ts_lo) &&
+        cflags == 1u &&
+        (static_cast<uint32_t>(prior_now) - c_ts_lo) < hb_lim) {
       if (prior.bbox.x0_q16 < prior.bbox.x1_q16 &&
           prior.bbox.y0_q16 < prior.bbox.y1_q16) {
         treq.cands[nc].x0_q16 = prior.bbox.x0_q16;

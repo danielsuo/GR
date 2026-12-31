@@ -297,28 +297,50 @@ fn run_tier_b_cli(_args: &Args) -> Result<(), TetherError> {
 
 #[cfg(target_os = "linux")]
 fn run_tier_b_cli(args: &Args) -> Result<(), TetherError> {
-    use gr_fw_hil_ricoh_gr4::tier_b::{run_tier_b_loop, TierBConfig};
+    use gr_fw_hil_ricoh_gr4::tier_b::{g4lx_af_enabled, run_tier_b_loop, TierBConfig, TierBStats};
     use std::sync::Arc;
 
     let weights_path = args.weights.as_ref().ok_or_else(|| {
         TetherError::InvalidArgument("--tier-b requires --weights <person_head_nano.q7>".into())
     })?;
     assert_zero_flash_path(weights_path)?;
-    let q7_bytes = fs::read(weights_path)
-        .map_err(|e| TetherError::Io(format!("read `{}`: {e}", weights_path.display())))?;
 
-    let bus = match (&args.shm_ipc, &args.shm_ycc) {
+    let shm_pair = match (&args.shm_ipc, &args.shm_ycc) {
         (Some(ipc), Some(ycc)) => {
             assert_zero_flash_path(ipc)?;
             assert_zero_flash_path(ycc)?;
-            devmem_bus::MmapIpcBus::open_shm(ipc, ycc)?
+            Some((ipc.as_path(), ycc.as_path()))
         }
-        (None, None) => devmem_bus::MmapIpcBus::open_devmem()?,
+        (None, None) => None,
         _ => {
             return Err(TetherError::InvalidArgument(
                 "--shm-ipc and --shm-ycc must be passed together".into(),
             ));
         }
+    };
+
+    // Fail-closed read-only 4 KiB G4LX gate check FIRST when `--exit-if-disabled`
+    // is set — before reading `.q7` weights, opening `/dev/mem` `O_RDWR`,
+    // allocating inference arenas, or spawning any thread.
+    if args.exit_if_disabled {
+        let (magic, flags) = match shm_pair {
+            Some((ipc, _)) => devmem_bus::probe_g4lx_shm_ro(ipc)?,
+            None => devmem_bus::probe_g4lx_devmem_ro()?,
+        };
+        if !g4lx_af_enabled(magic, flags) {
+            let json = serde_json::to_string_pretty(&TierBStats::default())
+                .map_err(|e| TetherError::Protocol(format!("tier-b stats JSON: {e}")))?;
+            println!("{json}");
+            return Ok(());
+        }
+    }
+
+    let q7_bytes = fs::read(weights_path)
+        .map_err(|e| TetherError::Io(format!("read `{}`: {e}", weights_path.display())))?;
+
+    let bus = match shm_pair {
+        Some((ipc, ycc)) => devmem_bus::MmapIpcBus::open_shm(ipc, ycc)?,
+        None => devmem_bus::MmapIpcBus::open_devmem()?,
     };
 
     let cfg = TierBConfig {
@@ -425,6 +447,63 @@ mod devmem_bus {
     unsafe impl Send for MmapIpcBus {}
     unsafe impl Sync for MmapIpcBus {}
 
+    fn dmb_sy_barrier() {
+        #[cfg(target_arch = "arm")]
+        // SAFETY: `dmb sy` is an unprivileged ARMv7 full-system memory barrier.
+        unsafe {
+            core::arch::asm!("dmb sy", options(nostack, preserves_flags));
+        }
+        #[cfg(not(target_arch = "arm"))]
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn read_g4lx_region(g4lx: &MappedRegion) -> (u32, u32) {
+        let base = g4lx.ptr.as_ptr().cast::<u32>();
+        // SAFETY: `g4lx.ptr` is page-aligned (4 KiB, PROT_READ); words 0 and 1 are in bounds.
+        let magic = unsafe { ptr::read_volatile(base) };
+        dmb_sy_barrier();
+        let flags = unsafe { ptr::read_volatile(base.add(1)) };
+        (magic, flags)
+    }
+
+    /// Opens `/dev/mem` strictly `O_RDONLY | O_SYNC` and maps only the 4 KiB
+    /// `G4LX` gate page (`0x50AC_1000`, `PROT_READ`) to read `(magic, flags)`.
+    pub fn probe_g4lx_devmem_ro() -> Result<(u32, u32), TetherError> {
+        let ro = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_SYNC)
+            .open("/dev/mem")
+            .map_err(|e| TetherError::Io(format!("open /dev/mem O_RDONLY|O_SYNC: {e}")))?;
+        let g4lx = MappedRegion::map(
+            &ro,
+            u64::from(GR4_LINUX_IPC_PAGE_VA),
+            PAGE_SIZE,
+            libc::PROT_READ,
+        )?;
+        Ok(read_g4lx_region(&g4lx))
+    }
+
+    /// Opens `--shm-ipc` strictly `O_RDONLY` and maps only the 4 KiB `G4LX`
+    /// gate page (`offset = 0x1000`, `PROT_READ`) to read `(magic, flags)`.
+    pub fn probe_g4lx_shm_ro(ipc_path: &Path) -> Result<(u32, u32), TetherError> {
+        let ro = File::open(ipc_path)
+            .map_err(|e| TetherError::Io(format!("open `{}`: {e}", ipc_path.display())))?;
+        let meta = ro
+            .metadata()
+            .map_err(|e| TetherError::Io(format!("stat `{}`: {e}", ipc_path.display())))?;
+        if meta.len() < (H11_IPC_PAGE_BYTES + PAGE_SIZE) as u64 {
+            return Err(TetherError::InvalidArgument(format!(
+                "--shm-ipc `{}` must be >= {} bytes (got {})",
+                ipc_path.display(),
+                H11_IPC_PAGE_BYTES + PAGE_SIZE,
+                meta.len()
+            )));
+        }
+        let g4lx =
+            MappedRegion::map(&ro, H11_IPC_PAGE_BYTES as u64, PAGE_SIZE, libc::PROT_READ)?;
+        Ok(read_g4lx_region(&g4lx))
+    }
+
     impl MmapIpcBus {
         pub fn open_devmem() -> Result<Self, TetherError> {
             let rw = OpenOptions::new()
@@ -508,22 +587,11 @@ mod devmem_bus {
         }
 
         fn read_g4lx_gate(&self) -> (u32, u32) {
-            let base = self.g4lx.ptr.as_ptr().cast::<u32>();
-            // SAFETY: `g4lx.ptr` is page-aligned (4 KiB, PROT_READ); words 0 and 1 are in bounds.
-            let magic = unsafe { ptr::read_volatile(base) };
-            self.dmb_sy();
-            let flags = unsafe { ptr::read_volatile(base.add(1)) };
-            (magic, flags)
+            read_g4lx_region(&self.g4lx)
         }
 
         fn dmb_sy(&self) {
-            #[cfg(target_arch = "arm")]
-            // SAFETY: `dmb sy` is an unprivileged ARMv7 full-system memory barrier.
-            unsafe {
-                core::arch::asm!("dmb sy", options(nostack, preserves_flags));
-            }
-            #[cfg(not(target_arch = "arm"))]
-            std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+            dmb_sy_barrier();
         }
 
         fn dsb_sy(&self) {

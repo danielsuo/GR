@@ -139,6 +139,7 @@ inline constexpr int32_t kFenceBaseMinFloor = -256;
 inline constexpr int32_t kFenceBaseMaxCeil = 400;
 inline constexpr uint32_t kFenceMaxStepPls = 692u;
 inline constexpr int16_t kColdTempDc = 50;                 // <= 5.0 C
+inline constexpr int16_t kThermalReleaseDc = 400;          // <= 40.0 C (2.0 C hysteresis)
 inline constexpr int16_t kThermalCutoutDc = 420;           // >= 42.0 C
 inline constexpr uint16_t kQuietCapPps = 120u;
 
