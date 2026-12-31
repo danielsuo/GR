@@ -601,7 +601,7 @@ function applyVendorCopy() {
     $("readonly-gate-tier").textContent = "isolated_gated_patcher · Read-only here";
     const gateEl = $("readonly-gate-copy");
     gateEl.textContent =
-      "This shared inspector is strictly read-only for Fujifilm X half (X-HF1). For mandatory-backup G1–G8-gated v2.0.0-x.5.1 DNG 1.4 setup, restore, and offline RAW → DNG conversion, ";
+      "This shared inspector is strictly read-only for Fujifilm X half (X-HF1). For mandatory-backup G1–G8-gated v2.0.0-x.5.2 DNG 1.4 setup, restore, and offline RAW → DNG conversion, ";
     const x5Link = document.createElement("a");
     x5Link.href = "./fujifilm-x-half/";
     x5Link.textContent = "open the dedicated x.5 web app →";

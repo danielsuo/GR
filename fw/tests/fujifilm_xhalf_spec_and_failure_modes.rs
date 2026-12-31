@@ -1318,10 +1318,68 @@ fn tier1_backup_manifest_rejects_every_corruption_class() {
         recovery_brn_sha256: SHA256_STOCK_BRN,
     };
 
-    // Minimal (only mandatory COLD.BIN + LSCIQ.BIN present; optional HDR3 absent) succeeds.
+    // Minimal (only mandatory 5 HDR3 files present; 16 optional HDR3 absent) succeeds and reports
+    // exact X4 present/absent counts (never conflates absent optional records with verified files).
     let minimal = build_backup_manifest(&make_base()).unwrap();
     assert!(minimal.cold_bin.stock_usb_mode);
     assert!(minimal.lsciq.per_unit_calibrated);
+    assert!(HDR3_SPECS.iter().all(|s| s.two_pass_critical));
+    let min_inv = minimal.hdr3_inventory();
+    assert_eq!(min_inv.total_records, 21);
+    assert_eq!(min_inv.mandatory_present_count, 5);
+    assert_eq!(min_inv.optional_present_count, 0);
+    assert_eq!(min_inv.present_count, 5);
+    assert_eq!(min_inv.absent_optional_count, 16);
+    assert_eq!(min_inv.dual_read_verified_count, 5);
+    assert_eq!(
+        min_inv.summary_line(),
+        "5 present (5 mandatory + 0 optional), 16 optional absent / 21 HDR3 records"
+    );
+
+    // X4: 5 mandatory + 10 present optional + 6 absent optional -> passes iff all 15 present files
+    // have matching pass-1 & pass-2 SHA-256, and reports exact breakdown.
+    let opt_bytes = b"optional-hdr3-payload-v1";
+    let opt_bad = b"optional-hdr3-payload-v2";
+    let mut x4_in = make_base();
+    for spec in HDR3_SPECS.iter().filter(|s| !s.mandatory).take(10) {
+        x4_in.vfs_files.push(ObservedVfsFile {
+            vfs_path: spec.vfs_path,
+            pass1: Some(opt_bytes),
+            pass2: Some(opt_bytes),
+        });
+    }
+    let x4_manifest = build_backup_manifest(&x4_in).unwrap();
+    let x4_inv = x4_manifest.hdr3_inventory();
+    assert_eq!(x4_inv.total_records, 21);
+    assert_eq!(x4_inv.present_count, 15);
+    assert_eq!(x4_inv.mandatory_present_count, 5);
+    assert_eq!(x4_inv.optional_present_count, 10);
+    assert_eq!(x4_inv.absent_optional_count, 6);
+    assert_eq!(x4_inv.dual_read_verified_count, 15);
+    assert_eq!(
+        x4_inv.summary_line(),
+        "15 present (5 mandatory + 10 optional), 6 optional absent / 21 HDR3 records"
+    );
+
+    // X4: missing pass-2 on ANY present optional HDR3 file (e.g. BPVIDEO0.BIN) -> E_BACKUP_HASH_MISMATCH.
+    let mut x4_no_p2 = x4_in.clone();
+    x4_no_p2.vfs_files.last_mut().unwrap().pass2 = None;
+    assert_eq!(
+        build_backup_manifest(&x4_no_p2)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::EBackupHashMismatch
+    );
+
+    // X4: pass-1 vs pass-2 mismatch on ANY present optional HDR3 file -> E_BACKUP_HASH_MISMATCH.
+    let mut x4_bad_p2 = x4_in.clone();
+    x4_bad_p2.vfs_files.last_mut().unwrap().pass2 = Some(opt_bad);
+    assert_eq!(
+        build_backup_manifest(&x4_bad_p2)
+            .unwrap_err()
+            .diagnostic_code(),
+        DiagnosticErrorCode::EBackupHashMismatch
+    );
 
     // Missing COLD.BIN -> E_BACKUP_MISSING_FILE.
     let mut no_cold = make_base();
@@ -2020,10 +2078,11 @@ fn diagnostics_allowlist_non_pii_and_url_budget_enforced() {
         assert!(mailto.starts_with("mailto:feedback@example.com?subject="));
     }
 
-    // Firmware-aligned release tags (`v2.0.0-x.5.1`, `v2.0.0-x.5.1+06d3e7c`) are valid AppVersions.
+    // Firmware-aligned release tags (`v2.0.0-x.5.1`, `v2.0.0-x.5.2`, `v2.0.0-x.5.2+06d3e7c`) are valid AppVersions.
     assert!(AppVersion::new("v2.0.0-x.5.1").is_ok());
-    assert!(AppVersion::new("v2.0.0-x.5.1+06d3e7c").is_ok());
-    assert_eq!(AppVersion::current_release_tag().as_str(), "v2.0.0-x.5.1");
+    assert!(AppVersion::new("v2.0.0-x.5.2").is_ok());
+    assert!(AppVersion::new("v2.0.0-x.5.2+06d3e7c").is_ok());
+    assert_eq!(AppVersion::current_release_tag().as_str(), "v2.0.0-x.5.2");
 }
 
 #[test]

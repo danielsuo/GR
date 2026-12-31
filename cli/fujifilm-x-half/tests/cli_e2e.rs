@@ -236,7 +236,7 @@ fn cli_trial_verify_sd_prepare_and_non_pii_probe_diagnostics() {
     let list_json: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
     assert_eq!(list_json[0]["fuji_version"], "2.0.0");
     assert_eq!(list_json[0]["fuji_internal_version"], "2.00.06");
-    assert_eq!(list_json[0]["x5_release_tag"], "v2.0.0-x.5.1");
+    assert_eq!(list_json[0]["x5_release_tag"], "v2.0.0-x.5.2");
 
     let future_fw = tmp.path().join("FPUPDATE_210.DAT");
     let mut future_bytes = vec![0u8; 0x1000];
@@ -305,7 +305,7 @@ fn cli_real_firmware_end_to_end_when_env_set() {
     assert_eq!(id_json["result"]["status"], "supported");
     assert_eq!(id_json["result"]["fuji_version"], "2.0.0");
     assert_eq!(id_json["result"]["fuji_internal_version"], "2.00.06");
-    assert_eq!(id_json["result"]["x5_release_tag"], "v2.0.0-x.5.1");
+    assert_eq!(id_json["result"]["x5_release_tag"], "v2.0.0-x.5.2");
     assert_eq!(id_json["result"]["stock_sha256"], SHA256_STOCK_FPUPDATE_HEX);
     assert_eq!(
         id_json["result"]["supported_profiles"],
@@ -644,12 +644,13 @@ fn changelog_subcommand_matches_stored_markdown_offline() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(v["release_version"], "v2.0.0-x.5.1");
+    assert_eq!(v["release_version"], "v2.0.0-x.5.2");
     assert_eq!(v["path"], "changelogs/fujifilm-x-half.md");
     assert_eq!(v["sha256"].as_str().map(str::len), Some(64));
     let md = v["markdown"].as_str().expect("markdown present");
-    assert!(md.contains("v2.0.0-x.5.1"));
-    assert!(md.contains("73b88bb20d50d9d0a4202bdd035b5b1a5ec6952860e88ecf7a86905151c4e16a"));
+    assert!(md.contains("v2.0.0-x.5.2"));
+    assert!(md.contains(SHA256_FPUPDATE_V1_V6_HEX));
+    assert!(md.contains(SHA256_FPUPDATE_V1_V7_HEX));
     assert!(md.contains("docs/fujifilm-x-half.md"));
 
     let sum_json = x5_bin()
@@ -659,14 +660,14 @@ fn changelog_subcommand_matches_stored_markdown_offline() {
     assert!(sum_json.status.success());
     let sv: serde_json::Value = serde_json::from_slice(&sum_json.stdout).expect("json");
     assert!(sv["markdown"].is_null());
-    assert!(sv["summary"].as_str().unwrap().contains("v2.0.0-x.5.1"));
+    assert!(sv["summary"].as_str().unwrap().contains("v2.0.0-x.5.2"));
 
     let sum = x5_bin()
         .args(["changelog", "--summary"])
         .output()
         .expect("changelog --summary");
     assert!(sum.status.success());
-    assert!(String::from_utf8_lossy(&sum.stdout).contains("v2.0.0-x.5.1"));
+    assert!(String::from_utf8_lossy(&sum.stdout).contains("v2.0.0-x.5.2"));
 
     let raw = x5_bin().arg("changelog").output().expect("changelog");
     assert!(raw.status.success());

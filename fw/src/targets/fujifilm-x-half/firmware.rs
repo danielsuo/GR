@@ -201,7 +201,7 @@ impl PatchProfile {
     pub fn v1() -> Self {
         Self {
             id: "v1".to_string(),
-            summary: "Unified v2.0.0-x.5.1 (L+RAW menu + HUD RAW badge + native in-camera DNG 1.4 with factory lens & color metadata)".to_string(),
+            summary: "Unified v2.0.0-x.5.2 (L+RAW menu + HUD RAW badge + D:\\XHALF.OFF kill-switch + hardened transactional in-camera DNG 1.4)".to_string(),
             builtin: Some(BuiltinPatchId::V1),
             edits: v1_word_patches(),
             bump_subversion: false,

@@ -887,6 +887,33 @@ pub struct LsciqBackupSummary {
     pub per_unit_calibrated: bool,
 }
 
+/// Exact presence and dual-read SHA-256 verification breakdown over all 21 `SUNP BURN HDR 3`
+/// records (`X4`: never conflates absent optional records with saved/verified payloads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hdr3InventorySummary {
+    pub total_records: usize,
+    pub present_count: usize,
+    pub mandatory_present_count: usize,
+    pub optional_present_count: usize,
+    pub absent_optional_count: usize,
+    pub dual_read_verified_count: usize,
+}
+
+impl Hdr3InventorySummary {
+    /// Human-readable one-line breakdown:
+    /// `"15 present (5 mandatory + 10 optional), 6 optional absent / 21 HDR3 records"`.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} present ({} mandatory + {} optional), {} optional absent / {} HDR3 records",
+            self.present_count,
+            self.mandatory_present_count,
+            self.optional_present_count,
+            self.absent_optional_count,
+            self.total_records
+        )
+    }
+}
+
 /// Embedded summary of live NAND `FW1.BIN` (`DRAM CODE`) and staged recovery `firmware.brn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BinaryArtifactRecord {
@@ -1172,6 +1199,41 @@ impl BackupManifest {
     /// First 8 lowercase hex characters of `camera_fingerprint` for `x5-backup-<YYYYMMDD>-<fp8>`.
     pub fn short_fingerprint(&self) -> &str {
         &self.camera_fingerprint[..self.camera_fingerprint.len().min(8)]
+    }
+
+    /// Exact `HDR3` calibration/user-data presence and dual-read verification breakdown across all
+    /// 21 `SUNP BURN HDR 3` records (`X4`).
+    pub fn hdr3_inventory(&self) -> Hdr3InventorySummary {
+        let total_records = self.hdr3_files.len();
+        let mandatory_present_count = self
+            .hdr3_files
+            .iter()
+            .filter(|f| f.present && f.mandatory)
+            .count();
+        let optional_present_count = self
+            .hdr3_files
+            .iter()
+            .filter(|f| f.present && !f.mandatory)
+            .count();
+        let present_count = mandatory_present_count + optional_present_count;
+        let absent_optional_count = self
+            .hdr3_files
+            .iter()
+            .filter(|f| !f.present && !f.mandatory)
+            .count();
+        let dual_read_verified_count = self
+            .hdr3_files
+            .iter()
+            .filter(|f| f.present && f.two_pass_verified)
+            .count();
+        Hdr3InventorySummary {
+            total_records,
+            present_count,
+            mandatory_present_count,
+            optional_present_count,
+            absent_optional_count,
+            dual_read_verified_count,
+        }
     }
 
     pub fn to_json_pretty(&self) -> Result<String> {

@@ -1009,10 +1009,12 @@ fn cmd_backup(args: BackupArgs) -> Result<()> {
                 manifest.recovery_brn.size,
                 manifest.recovery_brn.sha256
             );
+            let inv = manifest.hdr3_inventory();
             println!(
-                "  HDR3 archived:   {}/{} present, LSCIQ tables={}, MTD partitions={}",
-                manifest.hdr3_files.iter().filter(|f| f.present).count(),
-                manifest.hdr3_files.len(),
+                "  HDR3 archived:   {} (dual-read SHA-256 verified: {}/{} present), LSCIQ tables={}, MTD partitions={}",
+                inv.summary_line(),
+                inv.dual_read_verified_count,
+                inv.present_count,
                 manifest.lsciq.table_count,
                 manifest.mtd_partitions.len()
             );
@@ -1378,13 +1380,16 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
                     "OK: All gates G1-G8 PASSED and 5 volatile Path 2B RAM-stub commands acknowledged (profile={}, V0={}).",
                     receipt.profile_id, receipt.bump_subversion
                 );
-                println!("  Next (DO NOT power-cycle before step 2):");
+                println!("  Next (DO NOT power-cycle before step 2; cold-boot I-cache gate: must NOT have opened MENU -> FIRMWARE before this step because cmd> exposes dcachewb only):");
                 println!("    1. Unplug the USB-C cable while the camera remains ON.");
                 println!(
-                    "    2. Open SET UP -> USER SETTING -> FIRMWARE and confirm the update (~90 s)."
+                    "    2. Open SET UP -> USER SETTING -> FIRMWARE and confirm the update (~90 s). If rejected with 0 writes, power off, cold-boot, and re-run without opening FIRMWARE first."
                 );
                 println!(
                     "    3. Wait for the camera to finish writing and complete before touching power or SD."
+                );
+                println!(
+                    "    4. Runtime safety kill-switch: creating D:\\XHALF.OFF on SD reverts L+RAW/DNG hooks to stock 3-row L/M/S JPEG-only behavior without re-flashing."
                 );
             }
         }
@@ -1765,7 +1770,7 @@ fn cmd_revert_stage(args: RevertStageArgs) -> Result<()> {
                 println!("  Removed service files: {}.", removed.join(", "));
             }
             println!(
-                "  Insert this <= 32 GiB MBR/FAT32 SD card with a charged battery and switch POWER ON for automatic Stage-1 ISP recovery (§5.5).\n  \
+                "  Insert this <= 32 GiB MBR/FAT32 SD card with a charged battery and switch POWER ON for automatic Stage-1 ISP recovery (§5.5; statically verified pre-hardware).\n  \
                  After recovery, delete firmware.brn from the card immediately before any normal boot."
             );
         }
@@ -1813,8 +1818,8 @@ fn cmd_revert_stage(args: RevertStageArgs) -> Result<()> {
                 println!("  Removed service files: {}.", removed.join(", "));
             }
             println!(
-                "  Set STILL/MOVIE = STILL and FLASH = OFF (battery >= 80%), hold [PLAY] while powering on, and confirm the stock update prompt (§5.4).\n  \
-                 Optional: run SET UP -> USER SETTING -> RESET afterward if you also want factory-default menu settings."
+                "  Set STILL/MOVIE = STILL and FLASH = OFF (battery >= 80%), hold [PLAY] while powering on, and confirm the stock update prompt (§5.4; statically verified pre-hardware).\n  \
+                 Note: L+RAW menu selection persists in B:\\USER_RES\\UISETUPO.BIN (+0x11e); switch IMAGE SIZE to L/M/S before reverting or run SET UP -> USER SETTING -> RESET afterward to clear persisted L+RAW."
             );
         }
     }

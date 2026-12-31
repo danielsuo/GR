@@ -38,7 +38,7 @@ fn real_ver200_verification_streaming_patches_recovery_and_fif1_dng() {
         return;
     };
 
-    // 0. FirmwareRegistry + streaming FirmwareIdentifier match Ver.2.00 -> `v2.0.0-x.5.1`, and
+    // 0. FirmwareRegistry + streaming FirmwareIdentifier match Ver.2.00 -> `v2.0.0-x.5.2`, and
     //    flag a simulated re-spun `v2.0x00.0x07` as `UnsupportedVersion` with a 1-click issue URL.
     let fw_match = identify_firmware(BufReader::new(File::open(&fw_path).unwrap())).unwrap();
     let expected_entry = FirmwareSupportEntry::x_hf1_v2_0_0();
@@ -46,7 +46,7 @@ fn real_ver200_verification_streaming_patches_recovery_and_fif1_dng() {
     assert_eq!(expected_entry.fuji_version, "2.0.0");
     assert_eq!(expected_entry.fuji_display_version, "2.00");
     assert_eq!(expected_entry.fuji_internal_version, "2.00.06");
-    assert_eq!(expected_entry.x5_release_tag, "v2.0.0-x.5.1");
+    assert_eq!(expected_entry.x5_release_tag, "v2.0.0-x.5.2");
     assert_eq!(expected_entry.stock_sha256, SHA256_STOCK_FPUPDATE_HEX);
     assert_eq!(
         expected_entry.supported_profiles,

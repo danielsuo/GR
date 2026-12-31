@@ -42,8 +42,8 @@ use gr_fw::targets::fujifilm_xhalf::{
     DiagnosticErrorCode, DiagnosticsSnapshot, DngOptions, Ep0InRequest, Ep0OutTransfer,
     Fif1Archive, FirmwareDiagStatus, FirmwareIdentifier, FirmwareMatch, FirmwareRegistry,
     FirmwareSupportReport, FirmwareVerificationReport, GDbgCompletion, GDbgStatus, GateId,
-    GateOutcome, GateReport, Hdr3FileDigest, IssueCategory, LastGate, LeniqArchive,
-    LinuxRootBridge, LscArchive, Md5Hasher, MtdDeviceDigest, MtdReceiptAlgorithm,
+    GateOutcome, GateReport, Hdr3FileDigest, Hdr3InventorySummary, IssueCategory, LastGate,
+    LeniqArchive, LinuxRootBridge, LscArchive, Md5Hasher, MtdDeviceDigest, MtdReceiptAlgorithm,
     ObservedMtdPartition, ObservedVfsFile, OsFamily, PatchProfile, PatchedBrnReceipt, PollPolicy,
     PreflightInput, Raw2DngInputs, RecoveryBrnReceipt, SelectedMode, StagedInstallArtifact,
     StoreZipWriter, StreamingBrnPatcher, StreamingBrnReadbackVerifier,
@@ -140,6 +140,8 @@ struct ProtocolConstantsDto {
     recovery_brn_filename: &'static str,
     fpupdate_filename: &'static str,
     backup_manifest_filename: &'static str,
+    kill_switch_sd_filename: &'static str,
+    kill_switch_sd_vfs_path: &'static str,
     min_install_battery_percent: u8,
     min_install_sd_headroom_bytes: u64,
     min_backup_sd_free_bytes: u64,
@@ -179,6 +181,8 @@ pub fn protocol_constants_json() -> Result<String, JsError> {
         recovery_brn_filename: RECOVERY_BRN_FILENAME,
         fpupdate_filename: FPUPDATE_FILENAME,
         backup_manifest_filename: BACKUP_MANIFEST_FILENAME,
+        kill_switch_sd_filename: "XHALF.OFF",
+        kill_switch_sd_vfs_path: r"D:\XHALF.OFF",
         min_install_battery_percent: MIN_INSTALL_BATTERY_PERCENT,
         min_install_sd_headroom_bytes: MIN_INSTALL_SD_HEADROOM_BYTES,
         min_backup_sd_free_bytes: MIN_BACKUP_SD_FREE_BYTES,
@@ -1323,6 +1327,8 @@ struct VerifiedManifestSummaryDto {
     manifest: BackupManifest,
     short_fingerprint: String,
     present_hdr3_count: usize,
+    hdr3_inventory: Hdr3InventorySummary,
+    hdr3_summary_line: String,
     present_extra_count: usize,
     mtd_partition_count: usize,
     has_calibrated_lsciq: bool,
@@ -1335,7 +1341,9 @@ fn summarize_manifest(manifest: BackupManifest) -> Result<VerifiedManifestSummar
     // Round-trip verify identical to `fujifilm-x-half-cli`.
     let verified = BackupManifest::from_json_verified(&manifest_json)?;
     let short_fingerprint = verified.short_fingerprint().to_string();
-    let present_hdr3_count = verified.hdr3_files.iter().filter(|f| f.present).count();
+    let hdr3_inventory = verified.hdr3_inventory();
+    let hdr3_summary_line = hdr3_inventory.summary_line();
+    let present_hdr3_count = hdr3_inventory.present_count;
     let present_extra_count = verified
         .extra_vfs_files
         .iter()
@@ -1349,6 +1357,8 @@ fn summarize_manifest(manifest: BackupManifest) -> Result<VerifiedManifestSummar
         manifest: verified,
         short_fingerprint,
         present_hdr3_count,
+        hdr3_inventory,
+        hdr3_summary_line,
         present_extra_count,
         mtd_partition_count,
         has_calibrated_lsciq,
@@ -2436,7 +2446,7 @@ mod tests {
     fn protocol_constants_and_sd_assets_match_x5_core() {
         let val: serde_json::Value =
             serde_json::from_str(&protocol_constants_json().unwrap()).unwrap();
-        assert_eq!(val["app_release_tag"], "v2.0.0-x.5.1");
+        assert_eq!(val["app_release_tag"], "v2.0.0-x.5.2");
         assert_eq!(val["fpupdate_size"], FPUPDATE_SIZE);
         assert_eq!(val["brn_size"], BRN_SIZE);
         assert_eq!(val["usb"]["vendor_id"], 0x2AAD);
@@ -2571,8 +2581,8 @@ mod tests {
                 other => panic!("unexpected step kind {other}"),
             }
         }
-        // 24 pass1 + 10 pass2 + rsvhdr + rsvfwr + write + wifi linux 1 + mkdir + ampmount + dump_mtd = 41
-        assert_eq!(cmd_count, 41);
+        // 24 pass1 + 22 pass2 (all 21 HDR3 + COLDDATA.BIN, X4) + rsvhdr + rsvfwr + write + wifi linux 1 + mkdir + ampmount + dump_mtd = 53
+        assert_eq!(cmd_count, 53);
         assert_eq!(sleep_durations, vec![5_000, 1_000]);
     }
 
@@ -2814,7 +2824,7 @@ mod tests {
         }
         let id_res: serde_json::Value = serde_json::from_str(&id.finish().unwrap()).unwrap();
         assert_eq!(id_res["firmware_match"]["status"], "supported");
-        assert_eq!(id_res["firmware_match"]["x5_release_tag"], "v2.0.0-x.5.1");
+        assert_eq!(id_res["firmware_match"]["x5_release_tag"], "v2.0.0-x.5.2");
 
         let ver_res: serde_json::Value = serde_json::from_str(&ver.finish().unwrap()).unwrap();
         exact_rb.finish().unwrap();
@@ -2976,9 +2986,13 @@ mod tests {
 
     #[test]
     fn changelog_markdown_exposes_stored_release() {
+        use gr_fw::targets::fujifilm_xhalf::constants::{
+            SHA256_FPUPDATE_V1_V6_HEX, SHA256_FPUPDATE_V1_V7_HEX,
+        };
         let md = changelog_markdown();
-        assert!(md.contains("v2.0.0-x.5.1"));
-        assert!(md.contains("73b88bb20d50d9d0a4202bdd035b5b1a5ec6952860e88ecf7a86905151c4e16a"));
+        assert!(md.contains("v2.0.0-x.5.2"));
+        assert!(md.contains(SHA256_FPUPDATE_V1_V6_HEX));
+        assert!(md.contains(SHA256_FPUPDATE_V1_V7_HEX));
         assert!(md.contains("docs/fujifilm-x-half.md"));
     }
 }

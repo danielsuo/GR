@@ -15,11 +15,12 @@ Clean-room multi-camera firmware tooling, tethered testing, and whole-system aut
   `lib/firmware/*` regulatory files touched, and one-step stock `v1.21` restore. See
   [`docs/ricoh-gr-iv.md`](docs/ricoh-gr-iv.md) and
   [`changelogs/ricoh-gr-iv.md`](changelogs/ricoh-gr-iv.md).
-- **Fujifilm X half (`x.5`, `v2.0.0-x.5.1`):** [https://libimg.github.io/camera/fujifilm-x-half/](https://libimg.github.io/camera/fujifilm-x-half/) —
+- **Fujifilm X half (`x.5`, `v2.0.0-x.5.2`):** [https://libimg.github.io/camera/fujifilm-x-half/](https://libimg.github.io/camera/fujifilm-x-half/) —
   standalone, 100% client-side WebUSB/WebAssembly PWA for Fujifilm X half (`X-HF1`, `Ver. 2.00` →
-  `v2.0.0-x.5.1`) native in-camera uncompressed DNG 1.4 + JPEG setup (mandatory verified backup,
-  `G1`–`G8` safety gates, one-step restore, emergency `firmware.brn` recovery) and offline
-  `.RAW` → DNG 1.4 conversion. See [`docs/fujifilm-x-half.md`](docs/fujifilm-x-half.md) and
+  `v2.0.0-x.5.2`) native in-camera uncompressed DNG 1.4 + JPEG setup (`D:\XHALF.OFF` runtime
+  kill-switch, mandatory verified backup, `G1`–`G8` safety gates, one-step restore, emergency
+  `firmware.brn` recovery; pre-hardware validation) and offline `.RAW` → DNG 1.4 conversion. See
+  [`docs/fujifilm-x-half.md`](docs/fujifilm-x-half.md) and
   [`changelogs/fujifilm-x-half.md`](changelogs/fujifilm-x-half.md).
 - **Autofocus Lab:** [https://libimg.github.io/camera/af-lab/](https://libimg.github.io/camera/af-lab/) —
   interactive 60 fps browser lab running the production `#![no_std]` Rust/WASM autofocus stack.
@@ -39,7 +40,7 @@ Fujifilm X targets keep persistent flash writes unconditionally disabled
 custom-firmware patchers are strictly isolated behind exact stock SHA-256 verification, mandatory
 verified stock backups, and `I1`–`I6` / `G1`–`G8` gates: Ricoh GR IV `v1.21-gr4.1` in
 `fw/src/targets/ricoh-gr-iv/`, `cli/ricoh-gr-iv` (`ricoh-gr-iv`), and `wasm/ricoh-gr-iv`
-(`web/ricoh-gr-iv/`, `CFW_FLASH_STAGE_ENABLED = false`), and Fujifilm X half `v2.0.0-x.5.1`
+(`web/ricoh-gr-iv/`, `CFW_FLASH_STAGE_ENABLED = false`), and Fujifilm X half `v2.0.0-x.5.2`
 `DRAM CODE`-only in `fw/src/targets/fujifilm-x-half/`, `cli/fujifilm-x-half` (`fujifilm-x-half`),
 and `wasm/fujifilm-x-half` (`web/fujifilm-x-half/`, MIT-licensed; see
 [`fw/src/targets/fujifilm-x-half/LICENSE`](fw/src/targets/fujifilm-x-half/LICENSE)).
@@ -60,7 +61,7 @@ Run `cargo run -p gr-cli -- targets` (or `--json`) to inspect the live catalog (
 | `fujifilm-x-t30-iii` | `fujifilm-xt30iii`, `xt30iii`, `fuji_xt30iii` | Fujifilm | Interchangeable X-mount body (X-T30 III, 26.1 MP X-Trans) | `tether_and_sim_only` | AF sim, read-only `FPUPDATE.DAT` inspect | Never |
 | `fujifilm-xf23f2` | `xf23f2` | Fujifilm | Interchangeable X-mount lens (XF 23 mm f/2 R WR) | `tether_and_sim_only` | AF sim (with X-T30 III), read-only `XF*.DAT` inspect | Never |
 | `fujifilm-xc15-45` | `xc15-45`, `fuji_xt30iii_xc15_45` | Fujifilm | Interchangeable X-mount lens (XC 15–45 mm f/3.5–5.6 OIS PZ) | `tether_and_sim_only` | AF sim (with X-T30 III), read-only `XC*.DAT` inspect | Never |
-| `fujifilm-x-half` | `fujifilm-xhalf`, `xhalf`, `x-half`, `x-hf1`, `x.5`, `x5`, `kc36d10` | Fujifilm | Fixed-lens body (X half / `X-HF1`, 17.7 MP 1" IMX283, 10.8 mm f/2.8, iCatch `SPCA6500`, pinned `Ver. 2.00` / `2.00.06`) | `isolated_gated_patcher` | Read-only `SUNP BURN FILE` inspect in `gr`; isolated `x.5` (`v2.0.0-x.5.1`) Tier-0 RAM trial, mandatory verified backup, `DRAM CODE`-only DNG 1.4 patch/stage/install, R1/R2/R3 restore, offline `raw2dng` | Never in `gr`; isolated `x.5` only (`G1`–`G8` gated) |
+| `fujifilm-x-half` | `fujifilm-xhalf`, `xhalf`, `x-half`, `x-hf1`, `x.5`, `x5`, `kc36d10` | Fujifilm | Fixed-lens body (X half / `X-HF1`, 17.7 MP 1" IMX283, 10.8 mm f/2.8, iCatch `SPCA6500`, pinned `Ver. 2.00` / `2.00.06`) | `isolated_gated_patcher` | Read-only `SUNP BURN FILE` inspect in `gr`; isolated `x.5` (`v2.0.0-x.5.2`) Tier-0 RAM trial, mandatory verified backup, `DRAM CODE`-only DNG 1.4 patch/stage/install, `D:\XHALF.OFF` kill-switch, R1/R2/R3 restore, offline `raw2dng` | Never in `gr`; isolated `x.5` only (`G1`–`G8` gated) |
 
 In addition to registered hardware targets, `af/profiles/` includes vendor-neutral reference
 profiles (`ref_ff_dualpixel`, `ref_compact_cdaf`) for cross-sensor autofocus benchmarking.
@@ -87,7 +88,7 @@ JavaScript override:
   `RES A/B`, and 21 `HDR3` calibration files are write-fenced.
 - **Power-cycle to 100% stock:** in the shared `gr` workflow (and `x.5` Tier-0 RAM trial), removing
   the SD/microSD card and power-cycling leaves every body and lens running unmodified stock
-  firmware. `DCIM/` photos are never touched. (Persistent X half `v2.0.0-x.5.1` installs are
+  firmware. `DCIM/` photos are never touched. (Persistent X half `v2.0.0-x.5.2` installs are
   performed only via `fujifilm-x-half` / `web/fujifilm-x-half/` with mandatory backup and R1/R2/R3
   return to stock; Ricoh GR IV `v1.21-gr4.1` builds live solely in `ricoh-gr-iv` /
   `web/ricoh-gr-iv/` with `CFW_FLASH_STAGE_ENABLED = false` and 3-layer kill-switch/restore.)

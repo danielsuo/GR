@@ -784,6 +784,12 @@ pub fn linux5_run_mtd_backup_token() -> Linux5Token {
 /// 3. `dcachewb 0x40583fc0 0x40`
 /// 4. `w l 0x4048622c 0xe1a00000` (`SetupMenuVersionUpCheck: bls -> nop`)
 /// 5. `dcachewb 0x40486220 0x40`
+///
+/// Cold-boot I-cache gate (`XHF1-01`): stock `cmd>` exposes `dcachewb` (`0x402facb8`) and
+/// `dcacheinv` (`0x402fab74`) only — there is no I-cache invalidate command in stock `cmd>`.
+/// Path 2B therefore requires a fresh cold boot without opening `MENU -> FIRMWARE` first so
+/// `0x40583fc0` and `0x4048622c` are not warm in L1 I-cache (otherwise stock `VerifyOtaFw`
+/// rejects unsigned `FPUPDATE.DAT` with 0 NAND writes; cold-reboot and retry).
 pub fn path_2b_ram_stub_cmds() -> [ThreadxCmd; 5] {
     [
         cmd_write_u32(VERIFY_OTA_FW_VA, VERIFY_OTA_FW_STUB_WORD0).expect("static valid VA"),

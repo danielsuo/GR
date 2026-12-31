@@ -587,7 +587,7 @@ pub const FUJIFILM_FLASH_SAFETY_POLICY: FlashSafetyPolicy = FlashSafetyPolicy {
 /// the shared `gr`/`gr-wasm` dispatcher.
 ///
 /// The shared dispatcher remains strictly zero-flash (`flash_write_allowed =
-/// false`). Persistent `v2.0.0-x.5.1` `DRAM CODE`-only patching/staging is
+/// false`). Persistent `v2.0.0-x.5.2` `DRAM CODE`-only patching/staging is
 /// isolated exclusively inside `targets::fujifilm_xhalf` (`cli/fujifilm-x-half`,
 /// `web/fujifilm-x-half/`)
 /// behind mandatory `I1`–`I6` invariants, `G1`–`G8` gates, verified backup, and
@@ -610,7 +610,7 @@ pub const FUJIFILM_XHALF_FLASH_SAFETY_POLICY: FlashSafetyPolicy = FlashSafetyPol
     fenced_partitions: &["ISP", "DRAMPAR", "LINUX", "RES_A", "RES_B", "HDR3_CAL"],
     fence_all_partitions: false,
     power_cycle_invariant:
-        "Shared gr/gr-wasm inspection and x.5 Tier-0 RAM trial write zero bytes to flash (power-cycling restores 100% stock). Persistent v2.0.0-x.5.1 DRAM CODE-only setup runs solely through the isolated x.5 workflow (fujifilm-x-half CLI / web/fujifilm-x-half/) under mandatory G1-G8 gates, verified backup, and R1/R2/R3 stock recovery.",
+        "Shared gr/gr-wasm inspection and x.5 Tier-0 RAM trial write zero bytes to flash (power-cycling restores 100% stock). Persistent v2.0.0-x.5.2 DRAM CODE-only setup runs solely through the isolated x.5 workflow (fujifilm-x-half CLI / web/fujifilm-x-half/) under mandatory G1-G8 gates, verified backup, and R1/R2/R3 stock recovery.",
 };
 
 /// Canonical Apotelyt-style `<manufacturer>-<model>` identifier for every target
@@ -1038,7 +1038,7 @@ pub const CAMERA_TARGETS: [CameraTargetDescriptor; 11] = [
         display_name: "Fujifilm X half (X-HF1)",
         kind: TargetKind::FixedLensBody,
         mount: "Fixed",
-        hardware_summary: "17.7 MP 1-inch vertical 3:4 Bayer IMX283 (4864x3648), FUJINON 10.8 mm f/2.8, iCatchtek SPCA6500 (CA6500A) dual-core Cortex-A7 ThreadX + Linux (KC36D10; pinned Ver. 2.00 / 2.00.06, isolated x.5 v2.0.0-x.5.1)",
+        hardware_summary: "17.7 MP 1-inch vertical 3:4 Bayer IMX283 (4864x3648), FUJINON 10.8 mm f/2.8, iCatchtek SPCA6500 (CA6500A) dual-core Cortex-A7 ThreadX + Linux (KC36D10; pinned Ver. 2.00 / 2.00.06, isolated x.5 v2.0.0-x.5.2)",
         cpu_arch: CpuArch::Armv7aCortexA7,
         os_kind: OsKind::HybridRtosLinux,
         support_tier: SupportTier::IsolatedGatedPatcher,

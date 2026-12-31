@@ -14,10 +14,10 @@ export const SITE_CONFIG = Object.freeze({
     "https://github.com/libimg/camera/issues?q=is%3Aissue+is%3Aopen+label%3Awindows",
   fujifilmFirmwareUrl:
     "https://www.fujifilm-x.com/global/support/download/firmware/cameras/x-hf1/",
-  appVersion: "v2.0.0-x.5.1",
+  appVersion: "v2.0.0-x.5.2",
   gitCommit: "dev",
-  // Unified v2.0.0-x.5.1 ships 4-row `IMAGE SIZE -> L / M / S / L+RAW`, live-view `RAW` badge,
-  // and zero-copy native in-camera DNG 1.4.0.0 (`DSCFxxxx.DNG`) with factory lens & color metadata.
+  // Unified v2.0.0-x.5.2 ships 4-row `IMAGE SIZE -> L / M / S / L+RAW`, live-view `RAW` badge,
+  // `D:\XHALF.OFF` SD runtime kill-switch, and hardened transactional in-camera DNG 1.4.0.0 (`DSCFxxxx.DNG`).
   nativeInCameraDng: true,
   feedback: Object.freeze({
     fallbackUrl: "",

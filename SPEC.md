@@ -67,7 +67,7 @@ data/ & docs/                            Dataset manifest/calibration metadata (
    [`docs/ricoh-gr-iv.md`](docs/ricoh-gr-iv.md)). Panasonic Lumix `.bin`/`.lin` inspection lives
    in `fw/src/targets/panasonic-lumix/`; Fujifilm X `.DAT` inspection lives in
    `fw/src/targets/fujifilm-x/`; Fujifilm X half (`X-HF1`, `x.5`) `SUNP BURN FILE` verification,
-   `G1`–`G8`-gated `v2.0.0-x.5.1` patching, SD staging/recovery, and offline `raw2dng` live in
+   `G1`–`G8`-gated `v2.0.0-x.5.2` patching, SD staging/recovery, and offline `raw2dng` live in
    `fw/src/targets/fujifilm-x-half/` (all wired via `#[path = "<dir>/mod.rs"]` in
    `fw/src/targets/mod.rs`). Camera-agnostic hook and mailbox contracts live in
    `fw/hooks/src/contract.rs`, free of Ricoh virtual addresses or partition names, while Ricoh

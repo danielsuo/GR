@@ -84,14 +84,14 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 HEX_ARRAY_RE = re.compile(r"(?:0x[0-9a-fA-F]{2}\s*,\s*){16,}")
 # Exact SHA-256 & byte-length pins for the 4 original clean-room hand-written
 # ARM32 code caves and DNG 1.4.0.0 TIFF/IFD template in Fujifilm X half
-# `v2.0.0-x.5.1` (zero proprietary firmware bytes; every cave patches an
+# `v2.0.0-x.5.2` (zero proprietary firmware bytes; every cave patches an
 # all-zero DRAM CODE span). Any extra hex array or 1-byte drift fails closed.
 PINNED_CLEAN_ROOM_HEX_ARRAYS = {
     "fw/src/targets/fujifilm-x-half/patch_v1.rs": (
-        ("CAVE_C1_DNG14_CODE", 712, "5fa425bcea348f43decf2e41d768b54f4c4c0b5dc49e152bea116ba32585a742"),
+        ("CAVE_C1_DNG14_CODE", 816, "bf77912ea074883fc336244632c29889baa160f314ab50e64efb22c85e8ccdff"),
         ("CAVE_C2_DNG14_TMPL", 1120, "22b440aaa49bd637d8fa4c0d8e410cbb5bbfff01e1c01983181b74a305a465d1"),
-        ("CAVE_C3_MENU_HUD_RAW", 1192, "aba78dac40adf9957de904da9ac4a94595b3f3635dd458d4e7611c0278d530dc"),
-        ("CAVE_C3B_DNG14_ENRICH", 968, "0f0d9ff0b7777b4ef2cce5effdbfb30579e4cecd9a7b4b4ca80d50d2eb4193af"),
+        ("CAVE_C3_MENU_HUD_RAW", 1588, "c77b258dcc7472a63f6a3ecec122c0402a6624b430fef88aafb5d7c9acda45ab"),
+        ("CAVE_C3B_DNG14_ENRICH", 1012, "b84d76bc50ba830c168bf7585db31e4f5e0d17e28d3f9a8e37c7b9f3b08e64db"),
     ),
     "fw/hooks/src/targets/ricoh_gr4_cfw_batt.rs": (
         ("GR4_BATT_CAVE_BYTES", 980, "0118e716b55e18e1d38bffbe8fefe6c891b3b32a736a8c9b7dda01ba9da3dbdc"),

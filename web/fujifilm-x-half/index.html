@@ -256,11 +256,11 @@
             <div id="fw-result-ok" class="callout callout-ok" role="status" hidden>
               <div class="fw-match-row">
                 <p class="callout-title" id="fw-ok-title">Official X half Ver. 2.00 matched</p>
-                <span id="fw-match-badge" class="fw-match-badge">Ver. 2.00 → v2.0.0-x.5.1</span>
+                <span id="fw-match-badge" class="fw-match-badge">Ver. 2.00 → v2.0.0-x.5.2</span>
               </div>
               <p id="fw-ok-body">
                 Unmodified Fujifilm firmware verified against
-                <strong id="fw-match-release">v2.0.0-x.5.1</strong>.
+                <strong id="fw-match-release">v2.0.0-x.5.2</strong>.
               </p>
               <details class="tech-details">
                 <summary>Technical details</summary>
@@ -805,7 +805,15 @@
               </button>
             </div>
             <p class="subtle-note">
-              Reversible anytime — Restore factory firmware needs no USB cable.
+              Pre-hardware safety notes: patched <code>FPUPDATE.DAT</code> is unsigned (rejected
+              with 0 writes by normal stock OTA). Run
+              <strong>Tools → Try RAW in memory first (Tier-0, zero flash writes)</strong> before
+              your first NAND install. Start Path 2B from a <strong>fresh cold boot</strong> without
+              opening <strong>MENU → FIRMWARE</strong> first (stock <code>cmd&gt;</code> exposes
+              <code>dcachewb</code> only, no I-cache invalidate). Anytime after install, creating
+              <code>XHALF.OFF</code> at SD root (<code>D:\XHALF.OFF</code>) disables all hooks and
+              reverts to stock 3-row <code>L/M/S</code> JPEG-only behavior without re-flashing.
+              Restore factory firmware needs no USB cable (statically verified pre-hardware).
             </p>
 
             <div id="install-progress" class="progress-block" hidden>
@@ -877,7 +885,7 @@
           <div class="sheet-section">
             <div class="section-head">
               <h2 id="heading-ready">Shooting with x.5</h2>
-              <span id="ready-mode-tag" class="section-state">v2.0.0-x.5.1 · Native DNG</span>
+              <span id="ready-mode-tag" class="section-state">v2.0.0-x.5.2 · Native DNG</span>
             </div>
 
             <!-- Minimalist paired diagram: X half shooting UI + non-destructive DNG 1.4 stack -->
@@ -1429,9 +1437,12 @@
                 <li>
                   <span>
                     Hold <strong>PLAY</strong> while powering on and confirm Fujifilm's standard
-                    firmware update (~2 minutes), then delete <code>FPUPDATE.DAT</code>. Optional:
-                    run <strong>SET UP → USER SETTING → RESET</strong> afterward if you also want
-                    factory-default menu settings.
+                    firmware update (~2 minutes; statically verified pre-hardware), then delete
+                    <code>FPUPDATE.DAT</code>. Note: <code>L+RAW</code> selection persists in
+                    <code>B:\USER_RES\UISETUPO.BIN (+0x11e)</code>; switch
+                    <strong>IMAGE SIZE</strong> to <code>L</code>/<code>M</code>/<code>S</code>
+                    before reverting or run <strong>SET UP → USER SETTING → RESET</strong> afterward
+                    to clear persisted <code>L+RAW</code>.
                   </span>
                 </li>
               </ol>
@@ -1449,7 +1460,8 @@
             </summary>
             <div class="drawer-body">
               <p class="section-copy">
-                The camera's untouched bootloader is never modified by x.5. If power was lost
+                The camera's untouched bootloader is never modified by x.5 (recovery path statically
+                verified pre-hardware). If power was lost
                 mid-update, place the verified recovery <code>firmware.brn</code> (also included in
                 your Step 2 backup <code>.zip</code>) at the root of a
                 <strong>FAT32 SD card (32 GB or smaller)</strong>, insert a full battery, turn the

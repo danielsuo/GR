@@ -1,6 +1,6 @@
 //! Isolated Fujifilm X half (`FINEPIX X-HF1`, `KC36D10`, `x.5`) firmware target —
 //! pure-Rust, `#![forbid(unsafe_code)]`, WASM-ready core implementing the
-//! `Ver.2.00` (`v2.0.0-x.5.1`) Sunplus/iCatch `SUNP BURN FILE` (`.DAT`/`.brn`)
+//! `Ver.2.00` (`v2.0.0-x.5.2`) Sunplus/iCatch `SUNP BURN FILE` (`.DAT`/`.brn`)
 //! verifier & `DRAM CODE`-only patcher, zero-teardown installer safety gates
 //! (`I1`–`I6`, `G1`–`G8`), SD backup/staging/recovery helpers, offline Adobe
 //! DNG 1.4 encoder (`raw2dng`), and non-PII diagnostic snapshot serializer
@@ -10,7 +10,7 @@
 //! bodies and XF/XC lenses): the X half is an iCatchtek `SPCA6500` Cortex-A7
 //! camera. The shared `gr_fw::inspect_firmware_bytes` dispatcher only exposes
 //! read-only inspection here (`flash_write_allowed = false`); the gated
-//! `v2.0.0-x.5.1` patch/stage/install workflow is strictly isolated to this
+//! `v2.0.0-x.5.2` patch/stage/install workflow is strictly isolated to this
 //! module, `cli/fujifilm-x-half` (`fujifilm-x-half`), and
 //! `wasm/fujifilm-x-half` (`web/fujifilm-x-half/`), and is licensed under
 //! MIT (see `fw/src/targets/fujifilm-x-half/LICENSE`).
@@ -30,8 +30,8 @@ pub mod registry;
 pub mod usb;
 pub mod zip;
 
-/// Release date recorded for `v2.0.0-x.5.1` in `changelogs/fujifilm-x-half.md`.
-pub const RELEASE_DATE: &str = "2026-12-29";
+/// Release date recorded for `v2.0.0-x.5.2` in `changelogs/fujifilm-x-half.md`.
+pub const RELEASE_DATE: &str = "2026-12-31";
 
 /// Repository-relative path to the stored Fujifilm X half changelog.
 pub const RELEASE_CHANGELOG_PATH: &str = "changelogs/fujifilm-x-half.md";
@@ -39,21 +39,28 @@ pub const RELEASE_CHANGELOG_PATH: &str = "changelogs/fujifilm-x-half.md";
 /// Full versioned Markdown changelog from `changelogs/fujifilm-x-half.md`.
 pub const RELEASE_CHANGELOG_MD: &str = include_str!("../../../../changelogs/fujifilm-x-half.md");
 
-/// Concise changelog summary for `v2.0.0-x.5.1` (used by `fujifilm-x-half changelog --summary`).
+/// Concise changelog summary for `v2.0.0-x.5.2` (used by `fujifilm-x-half changelog --summary`).
 pub const RELEASE_CHANGELOG_SUMMARY: &str = "\
-Changelog summary — v2.0.0-x.5.1 (2026-12-29, pre-hardware validation):
+Changelog summary — v2.0.0-x.5.2 (2026-12-31, pre-hardware validation):
 - Native in-camera DNG 1.4.0.0: paired DSCFxxxx.JPG + uncompressed 16-bit linear
-  Bayer DSCFxxxx.DNG (4864x3648 RGGB, 35,569,664 B) via zero-copy write with
-  OpcodeList2 lens-shading GainMap (LSCIQ1.BIN), OpcodeList3 WarpRectilinear,
-  dual-illuminant ColorMatrix/ForwardMatrix, live AsShotNeutral, EXIF, and
-  AsShotProfileName across all 13 Film Simulations.
-- Menu & live-view UI: 4-row IMAGE SIZE menu (L, M, S, L+RAW) and live-view RAW
-  badge; L/M/S, Film Camera Mode, 2-in-1 diptych, and .DAK dark frames stay stock.
-- Safety & restore: 17 disjoint 4-byte-aligned DRAM CODE hunks (4,044 B span,
-  3,097 B differing for 2.00.06); 0 B in Stage-1 ISP, DRAMPAR3, Linux, RES A/B,
-  or 21 HDR3 calibration files. Mandatory verified backup, G1-G8 gates, Tier-0
-  RAM-only trial, offline raw2dng, one-step PLAY+Power stock Ver. 2.00 restore,
-  and emergency SD firmware.brn recovery.";
+  Bayer DSCFxxxx.DNG (4864x3648 RGGB, 35,569,664 B) with transactional header/
+  pixel/close error checking + partial-file unlink, OOM .DNG->.RAW fallback,
+  4-field PAR0/80x60/DAT0/0x9600 LSCIQ1.BIN OpcodeList2 guard, OpcodeList3
+  WarpRectilinear, dual-illuminant ColorMatrix/ForwardMatrix, live AsShotNeutral,
+  EXIF, and AsShotProfileName across all 13 Film Simulations.
+- Menu, HUD & SD kill-switch: 4-row IMAGE SIZE menu (L, M, S, L+RAW), live-view
+  RAW badge, and 1-shot lazy SD runtime kill-switch (D:\\XHALF.OFF) reverting all
+  hooks to stock 3-row L/M/S JPEG-only behavior without re-flashing.
+- Safety, backup & restore: 17 disjoint 4-byte-aligned DRAM CODE hunks (4,588 B
+  span, 3,531 B differing for 2.00.06); 0 B in Stage-1 ISP, DRAMPAR3, Linux,
+  RES A/B, or 21 HDR3 calibration records. Patched .06/.07 images are unsigned
+  (rejected with 0 NAND writes by normal stock OTA); Tier-0 RAM-only probe is the
+  mandatory first hardware step, Path 2B requires a fresh cold boot (do not open
+  MENU -> FIRMWARE first; cmd> has no I-cache invalidate command), dual-read
+  SHA-256 verification applies to every present HDR3 file with exact present/
+  absent counts, UISETUPO.BIN +0x11e clears via L/M/S or USER SETTING -> RESET,
+  and PLAY+Power / Stage-1 ISP D:\\firmware.brn recovery are statically verified
+  (pre-hardware).";
 
 pub use diagnostics::{
     build_firmware_support_issue_url, build_firmware_support_mailto_url, build_github_issue_url,
@@ -92,11 +99,11 @@ pub use installer::{
     verify_hdr3_restore_readback, verify_hdr3_restore_sources, verify_path_2a_readback,
     verify_tier0_raw_capture, ApprovedInstallPlan, BackupFileRecord, BackupManifest,
     BackupVerificationInput, BinaryArtifactRecord, ColdBackupSummary, ControlTransportKind,
-    GateCheck, GateReport, Hdr3FileDigest, Hdr3RestoreReceipt, InstallMode, LinuxRootBridge,
-    LsciqBackupSummary, Md5Hasher, MtdDeviceDigest, MtdDoneSentinel, MtdPartitionRecord,
-    MtdReceiptAlgorithm, ObservedMtdPartition, ObservedVfsFile, Path2aReceipt, Path2bReceipt,
-    PreflightInput, ProcMtdEntry, StagedInstallArtifact, Tier0CommandReceipt, Tier0Config,
-    Tier0RawReceipt, Tier1DumpConfig, Tier1DumpReceipt, DUMP_MTD_SCRIPT,
+    GateCheck, GateReport, Hdr3FileDigest, Hdr3InventorySummary, Hdr3RestoreReceipt, InstallMode,
+    LinuxRootBridge, LsciqBackupSummary, Md5Hasher, MtdDeviceDigest, MtdDoneSentinel,
+    MtdPartitionRecord, MtdReceiptAlgorithm, ObservedMtdPartition, ObservedVfsFile, Path2aReceipt,
+    Path2bReceipt, PreflightInput, ProcMtdEntry, StagedInstallArtifact, Tier0CommandReceipt,
+    Tier0Config, Tier0RawReceipt, Tier1DumpConfig, Tier1DumpReceipt, DUMP_MTD_SCRIPT,
     HDR3_RESTORE_VERIFY_REL_DIR,
 };
 pub use registry::{
@@ -313,7 +320,7 @@ pub(crate) fn inspect_firmware(
             hdr3_entry_count,
             matching_x5_release,
             dedicated_workflow_note:
-                "Shared gr/gr-wasm inspection is strictly read-only. Use the isolated x.5 CLI (`fujifilm-x-half`) or web app (`./fujifilm-x-half/`) for mandatory-backup G1-G8-gated v2.0.0-x.5.1 setup, restore, and offline RAW -> DNG 1.4 conversion."
+                "Shared gr/gr-wasm inspection is strictly read-only. Use the isolated x.5 CLI (`fujifilm-x-half`) or web app (`./fujifilm-x-half/`) for mandatory-backup G1-G8-gated v2.0.0-x.5.2 setup, restore, and offline RAW -> DNG 1.4 conversion."
                     .to_owned(),
         })),
     })

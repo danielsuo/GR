@@ -677,7 +677,7 @@ function openDrawer(name, { scroll = true, updateHash = true } = {}) {
 }
 
 function applyReadyModeConfig() {
-  const ver = SITE_CONFIG.appVersion || "v2.0.0-x.5.1";
+  const ver = SITE_CONFIG.appVersion || "v2.0.0-x.5.2";
   $("ready-mode-tag").textContent = `${ver} · Native DNG`;
 }
 
@@ -1279,10 +1279,14 @@ function presentVerifiedBackup(summary, zipLabel, savedHint) {
   const mtdAlgo = String(
     summary.manifest.mtd_partitions?.[0]?.device_receipt_algo || "md5",
   ).toUpperCase();
+  const hdr3Inv = summary.hdr3_inventory;
+  const hdr3Line = summary.hdr3_summary_line
+    ? `${summary.hdr3_summary_line} (dual-read SHA-256: ${hdr3Inv?.dual_read_verified_count ?? summary.present_hdr3_count}/${hdr3Inv?.present_count ?? summary.present_hdr3_count} present)`
+    : `${summary.present_hdr3_count} present / 21 HDR3 records (dual-read SHA-256)`;
   $("backup-tech").textContent = [
     `Archive:             ${zipLabel}`,
     `Created (UTC):       ${summary.manifest.created_at_utc}`,
-    `Calibration files:   ${summary.present_hdr3_count} of 21 verified (2-pass)`,
+    `Calibration files:   ${hdr3Line}`,
     `Lens shading (LSC):  ${summary.has_calibrated_lsciq ? "Per-camera LSCIQ.BIN cached locally" : "Generic table"}`,
     `Camera firmware:     Ver. 2.00 exact match`,
     `Flash partitions:    ${summary.mtd_partition_count} verified (${mtdAlgo} + SHA-256)`,
@@ -1878,7 +1882,7 @@ async function handleStageFactoryRestore() {
       "restore-status",
       "ok",
       "Original Fujifilm Ver. 2.00 FPUPDATE.DAT verified on SD card",
-      `${safeEjectInstruction(state.env.os_family)} Hold PLAY (with STILL and FLASH OFF) while turning the camera on to restore factory firmware. Optional: run SET UP → USER SETTING → RESET afterward to also clear menu preferences.`,
+      `${safeEjectInstruction(state.env.os_family)} Hold PLAY (with STILL and FLASH OFF) while turning the camera on to restore factory firmware (statically verified pre-hardware). Note: L+RAW persists in UISETUPO.BIN (+0x11e); switch IMAGE SIZE to L/M/S before reverting or run SET UP → USER SETTING → RESET afterward to clear persisted L+RAW.`,
       { showActions: false },
     );
   } catch (err) {

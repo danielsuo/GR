@@ -21,7 +21,7 @@ pub const STOCK_FUJI_DISPLAY_VERSION: &str = "2.00";
 /// Internal `FFSD_BRN:KC36D10` version triple (`v2.0x00.0x06` -> `"2.00.06"`).
 pub const STOCK_FUJI_INTERNAL_VERSION: &str = "2.00.06";
 /// Canonical `x.5` firmware-aligned release tag for Fujifilm X half `2.0.0` (`v<fuji>-x.5.<rev>`).
-pub const X5_RELEASE_TAG_V200: &str = "v2.0.0-x.5.1";
+pub const X5_RELEASE_TAG_V200: &str = "v2.0.0-x.5.2";
 /// Sunplus/Ability project identifier checked by `FFSD_BRN:` (`fw+0x09bc4da9`) on Fujifilm X half.
 pub const X5_FUJI_PROJECT_ID: &str = "KC36D10";
 /// ASCII prefix introducing the embedded firmware version banner (`fw+0x08fe46a4`).
@@ -149,17 +149,17 @@ pub const SHA256_TEMPLATE_LENIQ_HEX: &str =
     "4e309b56022e0217832d6943ec375006a4a3c79541faaed6eed6bc0588ed465a";
 
 pub const SHA256_DRAM_V1_V6_HEX: &str =
-    "a52861db5815e0c81b480d69958f61f3477e8389062aee4fb8360f915d7c1821";
+    "434971d8fb43808ab5ef5d7ea3fec1246f0f72285c4db2c28ee10ee83e0e04a9";
 pub const SHA256_DRAM_V1_V7_HEX: &str =
-    "7d38bbaf67423b92f727e83d0489b0470221dd29f8b0d5957f5f5b0375dda2e5";
+    "dbad1a98d49f8e3f7c1285cdab62792dd6676b8af950a2828bafb310aeb6e5f8";
 pub const SHA256_BRN_V1_V6_HEX: &str =
-    "996cc1a7ff8197fa88758a0de305338f085bd5d20f33bb68b5008ae945fefadf";
+    "ae12b6cd670a28ac10d751a1a9cf8908f16dd9b916d810275d63cd1d6cdc8f01";
 pub const SHA256_BRN_V1_V7_HEX: &str =
-    "2aab7a69c69951e2918c13b85a7eecff4eb05eb5a6a2f6d2b94e47ed797d82d0";
+    "af65e25e5edf86705127a86421718097c2c3deb4deae037a34c5a502def0a6d5";
 pub const SHA256_FPUPDATE_V1_V6_HEX: &str =
-    "73b88bb20d50d9d0a4202bdd035b5b1a5ec6952860e88ecf7a86905151c4e16a";
+    "998754c14eb354a4b74cf5ef84c4aaf8a03170a55afb278a8d66a86d3b637b0e";
 pub const SHA256_FPUPDATE_V1_V7_HEX: &str =
-    "2591fad61815c727271c3cbf0b7ed6d17580f163c3271a8e990a317bbde30bb5";
+    "62a8d893f3e0159f19aecc7b423a02bb98c546ccbf320de5fdbe203f5c5a7cbf";
 
 pub const SHA256_DRAM_P1_V6_HEX: &str =
     "2c02b71322be2f1dd147ae74b07af05d2b4ba162b417c446a5798532e07d805d";
@@ -195,20 +195,22 @@ pub const SHA256_BRN_V1_V7: [u8; 32] = decode_sha256_const(SHA256_BRN_V1_V7_HEX)
 pub const SHA256_FPUPDATE_V1_V6: [u8; 32] = decode_sha256_const(SHA256_FPUPDATE_V1_V6_HEX);
 pub const SHA256_FPUPDATE_V1_V7: [u8; 32] = decode_sha256_const(SHA256_FPUPDATE_V1_V7_HEX);
 
-/// Rebalanced `fw+0x1fc` BRN checksum for unified `v2.0.0-x.5.1` (`V1`, default).
-pub const CHECKSUM_V1_V6: u32 = 0x5CA9_0D09;
-/// Rebalanced `fw+0x1fc` BRN checksum for unified `v2.0.0-x.5.1` (`V1 + V0` `v7` bump).
-pub const CHECKSUM_V1_V7: u32 = 0x5CA9_0D08;
+/// Rebalanced `fw+0x1fc` BRN checksum for unified `v2.0.0-x.5.2` (`V1`, default).
+pub const CHECKSUM_V1_V6: u32 = 0xA7C2_964C;
+/// Rebalanced `fw+0x1fc` BRN checksum for unified `v2.0.0-x.5.2` (`V1 + V0` `v7` bump).
+pub const CHECKSUM_V1_V7: u32 = 0xA7C2_964B;
 
 /// Resident ROMFS `BOOTLIQ:LSCIQ1.BIN` inside `DRAM CODE` (`PAR0`/`DAT0` `80×60×4` LSC table).
 pub const BOOTLIQ_LSCIQ1_DRAM_OFFSET: u64 = 0x00A6_4080;
 pub const BOOTLIQ_LSCIQ1_FW_OFFSET: u64 = DRAM_CODE_OFFSET + BOOTLIQ_LSCIQ1_DRAM_OFFSET;
 pub const BOOTLIQ_LSCIQ1_SIZE: usize = 0x9640;
 
-/// Native in-camera `v2.0.0-x.5.1` DNG 1.4.0.0 header / `StripOffsets` (`160 × 512` B).
+/// Native in-camera `v2.0.0-x.5.2` DNG 1.4.0.0 header / `StripOffsets` (`160 × 512` B).
 pub const DNG_V1_STRIP_OFFSET: u32 = 81_920;
-/// Native in-camera `v2.0.0-x.5.1` `DSCFxxxx.DNG` total file size (`81,920 + 35,487,744` B).
+/// Native in-camera `v2.0.0-x.5.2` `DSCFxxxx.DNG` total file size (`81,920 + 35,487,744` B).
 pub const DNG_V1_FILE_SIZE: u64 = DNG_V1_STRIP_OFFSET as u64 + 4864 * 3648 * 2;
+/// SD-card runtime kill-switch filename (`D:\XHALF.OFF`, checked once after `D:` mounts).
+pub const XHALF_KILL_SWITCH_FILENAME: &str = "XHALF.OFF";
 
 pub const SHA256_DRAM_P1_V6: [u8; 32] = decode_sha256_const(SHA256_DRAM_P1_V6_HEX);
 pub const SHA256_DRAM_P1_V7: [u8; 32] = decode_sha256_const(SHA256_DRAM_P1_V7_HEX);
@@ -412,7 +414,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\BPVIDEO0.BIN",
         backup_rel_path: "A/RO_RES/BPVIDEO0.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 5,
@@ -420,7 +422,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\BPVIDEO1.BIN",
         backup_rel_path: "A/RO_RES/BPVIDEO1.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 6,
@@ -428,7 +430,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\BPVIDEO2.BIN",
         backup_rel_path: "A/RO_RES/BPVIDEO2.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 7,
@@ -436,7 +438,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\BPVIDEO3.BIN",
         backup_rel_path: "A/RO_RES/BPVIDEO3.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 8,
@@ -444,7 +446,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\BPVIDEO4.BIN",
         backup_rel_path: "A/RO_RES/BPVIDEO4.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 9,
@@ -452,7 +454,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\VIDEOPIX0.BIN",
         backup_rel_path: "A/RO_RES/VIDEOPIX0.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 10,
@@ -460,7 +462,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\VIDEOPIX1.BIN",
         backup_rel_path: "A/RO_RES/VIDEOPIX1.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 11,
@@ -468,7 +470,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\VIDEOPIX2.BIN",
         backup_rel_path: "A/RO_RES/VIDEOPIX2.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 12,
@@ -476,7 +478,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\VIDEOPIX3.BIN",
         backup_rel_path: "A/RO_RES/VIDEOPIX3.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 13,
@@ -484,7 +486,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"A:\RO_RES\VIDEOPIX4.BIN",
         backup_rel_path: "A/RO_RES/VIDEOPIX4.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 14,
@@ -532,7 +534,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"B:\USER_RES\LOG_DSC0.BIN",
         backup_rel_path: "B/USER_RES/LOG_DSC0.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
     Hdr3EntrySpec {
         index: 20,
@@ -540,7 +542,7 @@ pub const HDR3_SPECS: [Hdr3EntrySpec; HDR3_ENTRY_COUNT] = [
         vfs_path: r"B:\USER_RES\LOG_FMT0.BIN",
         backup_rel_path: "B/USER_RES/LOG_FMT0.BIN",
         mandatory: false,
-        two_pass_critical: false,
+        two_pass_critical: true,
     },
 ];
 
