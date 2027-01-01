@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Thin #![forbid(unsafe_code)] wasm-bindgen bridge over gr_fw::targets::ricoh_gr4_cfw for the offline Ricoh GR IV v1.21-gr4.4 WebAssembly patcher"
+description = "Thin #![forbid(unsafe_code)] wasm-bindgen bridge over gr_fw::targets::ricoh_gr4_cfw for the offline Ricoh GR IV v1.21-gr4.5 WebAssembly patcher"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

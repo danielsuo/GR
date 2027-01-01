@@ -41,8 +41,8 @@ NM="$(find_tool llvm-nm)"
 
 EXPECTED_BATT_LEN=916
 EXPECTED_BATT_SHA="4244fd38ac73e6f22b048b70e54b1ba702c117d0856437e1655c8bb2c6bc3bf0"
-EXPECTED_GATE_LEN=2672
-EXPECTED_GATE_SHA="850950614748b0e62fa1c61926f897526ab42b943b0c1d3ee02d10eb70102839"
+EXPECTED_GATE_LEN=2708
+EXPECTED_GATE_SHA="b818f3a626a17f8d3cbeadae0d30fc11e62c56d34afe53111535af23c81dcc78"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -136,8 +136,9 @@ expected = (
     b"battery="
     b"wifi="
     b"crc32="
-    b"1.21 gr4 "
+    b"Ver.1.21-gr4.5\x00"
     b"SDMTCFSZOPRDCR0\x000\x00MDPL"
+    b"\x00\x00"
 )
 tail = data[len(data) - len(expected):]
 assert tail == expected, f"unexpected boot_gate tail: {tail!r}"

@@ -23,7 +23,7 @@ fn inspect_list_supported_and_rejects_non_stock() {
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(v["camera_slug"], "ricoh-gr-iv");
-    assert_eq!(v["release_version"], "v1.21-gr4.4");
+    assert_eq!(v["release_version"], "v1.21-gr4.5");
     assert_eq!(
         v["stock_packed_sha256"],
         "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"
@@ -61,7 +61,7 @@ fn changelog_and_export_verify_patch_bundle_offline() {
     assert!(cl.status.success());
     let v: serde_json::Value = serde_json::from_slice(&cl.stdout).expect("json");
     let md = v["markdown"].as_str().expect("markdown");
-    assert!(md.contains("v1.21-gr4.4"));
+    assert!(md.contains("v1.21-gr4.5"));
     assert!(md.contains("bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"));
     assert!(!md.contains("PENDING_AF_STAMP"));
     assert!(md.contains("11/13"));
@@ -73,10 +73,10 @@ fn changelog_and_export_verify_patch_bundle_offline() {
         .expect("changelog --summary");
     assert!(sum.status.success());
     let sum_s = String::from_utf8(sum.stdout).expect("utf8");
-    assert!(sum_s.contains("v1.21-gr4.4"));
+    assert!(sum_s.contains("v1.21-gr4.5"));
 
     let td = tempfile::tempdir().expect("tempdir");
-    let patch_path = td.path().join("ricoh-gr-iv-v1.21-gr4.4.patch.json");
+    let patch_path = td.path().join("ricoh-gr-iv-v1.21-gr4.5.patch.json");
     let exp = bin()
         .args(["export-patch", "--out"])
         .arg(&patch_path)
@@ -157,7 +157,7 @@ fn enable_cfg_all_16_subsets_stage_sd_and_restore_rejects_bad_stock() {
         );
         let cfg_path = dir.join("ENABLE.CFG");
         let readme = fs::read_to_string(dir.join("README.txt")).expect("readme");
-        assert!(readme.contains("v1.21-gr4.4"));
+        assert!(readme.contains("v1.21-gr4.5"));
         assert!(readme.contains("bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"));
 
         let ver = bin()

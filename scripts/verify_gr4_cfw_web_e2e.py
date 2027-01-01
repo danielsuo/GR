@@ -26,7 +26,7 @@ and verifies:
      `fwdc248b.bin` (`bf4d6c35...`), and tests optional stock recovery ZIP export.
   9. "Audit & Partition Diff" tab shows 11/13 fenced, 0/25 regulatory files
      touched, 62 hunks, 6 invariants, 25 firmware rows.
- 10. "Changelog" tab renders `v1.21-gr4.4` with exact pinned SHA-256 and zero
+ 10. "Changelog" tab renders `v1.21-gr4.5` with exact pinned SHA-256 and zero
      `PENDING_AF_STAMP`.
  11. Light/dark theme toggle parity and zero horizontal overflow at both
      desktop (`1280x800`) and mobile (`390x844`), saving optional screenshots.
@@ -58,8 +58,8 @@ from pathlib import Path
 
 STOCK_SHA256 = "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"
 STOCK_LEN = 38_917_288
-DEFAULT_PATCHED_SHA256 = "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b"
-DEFAULT_PATCHED_LEN = 41_267_888
+DEFAULT_PATCHED_SHA256 = "44bcdfa1b7abdc4482096eae3af2675b6719f2b121d6ccf78db64996f8ffb176"
+DEFAULT_PATCHED_LEN = 41_267_656
 FORBIDDEN_CHECK_JARGON = (
     "0x0289",
     "Stage-0",
@@ -585,7 +585,7 @@ def main() -> None:
             assert cdp.eval_js("document.getElementById('btn-build').disabled") is False
             assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True
 
-            # 6. Build v1.21-gr4.4 in browser WebAssembly Web Worker!
+            # 6. Build v1.21-gr4.5 in browser WebAssembly Web Worker!
             t0 = time.monotonic()
             cdp.eval_js("document.getElementById('btn-build').click()")
             cdp.wait_js(
@@ -796,8 +796,8 @@ def main() -> None:
             dl_fw = click_dl("btn-dl-fw", "fwdc248b.bin")
             dl_cfg = click_dl("btn-dl-cfg", "ENABLE.CFG")
             dl_readme = click_dl("btn-dl-readme", "README.txt")
-            dl_receipt = click_dl("btn-dl-receipt", "ricoh-gr-iv-v1.21-gr4.4.receipt.json")
-            dl_patch = click_dl("btn-dl-patch", "ricoh-gr-iv-v1.21-gr4.4.patch.json")
+            dl_receipt = click_dl("btn-dl-receipt", "ricoh-gr-iv-v1.21-gr4.5.receipt.json")
+            dl_patch = click_dl("btn-dl-patch", "ricoh-gr-iv-v1.21-gr4.5.patch.json")
 
             assert dl_fw.stat().st_size == args.expected_patched_len, (
                 f"browser fw len {dl_fw.stat().st_size} != {args.expected_patched_len}"
@@ -943,7 +943,7 @@ def main() -> None:
             assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "3"
             assert cdp.eval_js("document.getElementById('after-pane-3').hidden") is False
             assert cdp.eval_js("document.getElementById('after-btn-next').disabled") is True
-            assert "1.21 gr4" in cdp.eval_js("document.getElementById('after-pane-3').textContent")
+            assert "Ver.1.21-gr4.5" in cdp.eval_js("document.getElementById('after-pane-3').textContent")
             cdp.eval_js("document.getElementById('after-tab-1').click()")
             assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "1"
 
@@ -1059,10 +1059,15 @@ def main() -> None:
                 ({
                   cfwMode: document.getElementById('after-update-box').dataset.cfwMode,
                   armBtnHidden: document.getElementById('btn-step-4-arm-sd').hidden,
+                  badge: document.getElementById('after-expected-badge').textContent,
                 })
                 """
             )
-            assert dry_box == {"cfwMode": "dry-run", "armBtnHidden": False}, dry_box
+            assert dry_box == {
+                "cfwMode": "dry-run",
+                "armBtnHidden": False,
+                "badge": "gr4.5 OFF:0",
+            }, dry_box
             # Click 1-button "Clean Up & Arm SD Card" on Step 4!
             cdp.eval_js("document.getElementById('after-tab-1').click(); document.getElementById('btn-step-4-arm-sd').click()")
             cdp.wait_js(
@@ -1085,6 +1090,7 @@ def main() -> None:
                     dcimText: dcim ? new TextDecoder().decode(dcim) : '',
                     rows: Array.from(document.querySelectorAll('#step-4-sd-verify-tbody tr')).map(tr => tr.textContent),
                     cfwMode: document.getElementById('after-update-box').dataset.cfwMode,
+                    badge: document.getElementById('after-expected-badge').textContent,
                   };
                 })()
                 """
@@ -1096,6 +1102,7 @@ def main() -> None:
             assert any("REMOVED" in r for r in s4_sd["rows"]) and any("VERIFIED (enable=1)" in r for r in s4_sd["rows"]), s4_sd["rows"]
             assert all("NaN" not in r for r in s4_sd["rows"]), f"unexpected NaN in Step 4 verify table: {s4_sd['rows']}"
             assert s4_sd["cfwMode"] == "armed", s4_sd
+            assert s4_sd["badge"] == "Ver.1.21-gr4.5", s4_sd
             if args.screenshots_dir:
                 cdp.eval_js("document.getElementById('after-update-box').scrollIntoView({block:'center'});")
                 time.sleep(0.15)
@@ -1357,7 +1364,7 @@ def main() -> None:
             cdp.eval_js("document.getElementById('tab-changelog').click()")
             cdp.wait_js("!document.getElementById('panel-changelog').hidden", label="changelog tab")
             cl_txt = cdp.eval_js("document.getElementById('changelog-body').textContent")
-            assert "v1.21-gr4.4" in cl_txt and args.expected_patched_sha256 in cl_txt
+            assert "v1.21-gr4.5" in cl_txt and args.expected_patched_sha256 in cl_txt
             assert "PENDING_AF_STAMP" not in cl_txt
 
             # 11. Theme toggle + desktop (1280x800) & mobile (390x844) zero horizontal overflow.

@@ -1778,7 +1778,7 @@ fn assert_gate_disarmed(emu: &mut Emu<'_>, expected_diag: u32, expected_badge: &
             .all(|&b| b == 0x5a),
         "{label}: R1/GR4-05 violation — disarmed boot modified 0x50ac_1010..0x50ac_1060!"
     );
-    // On-camera About This Device version badge must render exact disarmed status.
+    // On-camera Camera Information version badge must render exact disarmed status.
     let badge = run_about_ver_badge(emu, label);
     assert_eq!(badge, expected_badge, "{label}: About badge");
 }
@@ -1802,13 +1802,13 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!(c.stats, 0);
-    assert_gate_disarmed(emu, 0, "1.21 gr4 OFF", "null_boot_util");
+    assert_gate_disarmed(emu, 0, "gr4.5 OFF", "null_boot_util");
 
-    // Unrecognized/garbage magic also degrades cleanly to "1.21 gr4 OFF".
+    // Unrecognized/garbage magic also degrades cleanly to "gr4.5 OFF".
     emu.set_killsw(0xdead_beef, 0, 0);
-    assert_eq!(run_about_ver_badge(emu, "garbage_magic"), "1.21 gr4 OFF");
+    assert_eq!(run_about_ver_badge(emu, "garbage_magic"), "gr4.5 OFF");
     emu.set_killsw(cfw_diag_magic(99), 0, 0);
-    assert_eq!(run_about_ver_badge(emu, "oob_diag"), "1.21 gr4 OFF");
+    assert_eq!(run_about_ver_badge(emu, "oob_diag"), "gr4.5 OFF");
 
     for mode in 1u8..=10 {
         let (c, _) = run_gate_case(
@@ -1824,7 +1824,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         assert_gate_disarmed(
             emu,
             BG_DIAG_NON_NORMAL_MODE,
-            "1.21 gr4 OFF:PL",
+            "gr4.5 OFF:PL",
             &format!("boot_mode={mode}"),
         );
     }
@@ -1839,12 +1839,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!(c.stats, 0);
-    assert_gate_disarmed(
-        emu,
-        BG_DIAG_NON_NORMAL_MODE,
-        "1.21 gr4 OFF:PL",
-        "menu_power",
-    );
+    assert_gate_disarmed(emu, BG_DIAG_NON_NORMAL_MODE, "gr4.5 OFF:PL", "menu_power");
 
     for reason in [8u8, 9u8] {
         let (c, _) = run_gate_case(
@@ -1860,7 +1855,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         assert_gate_disarmed(
             emu,
             BG_DIAG_NON_NORMAL_MODE,
-            "1.21 gr4 OFF:PL",
+            "gr4.5 OFF:PL",
             &format!("boot_reason={reason}"),
         );
     }
@@ -1882,7 +1877,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!(c.stats, 0, "F4 model_id={label}");
-        assert_gate_disarmed(emu, BG_DIAG_MODEL_BLOCK, "1.21 gr4 OFF:MD", label);
+        assert_gate_disarmed(emu, BG_DIAG_MODEL_BLOCK, "gr4.5 OFF:MD", label);
     }
     let (c_hdf, _) = run_gate_case(
         emu,
@@ -1899,7 +1894,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
     );
     assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC, "F4 HDF arms");
     assert_ne!(emu.r32(CFW_KILLSW_FLAGS_VA), 0, "F4 HDF arms");
-    assert_eq!(run_about_ver_badge(emu, "hdf_armed"), "1.21 gr4 AUBW");
+    assert_eq!(run_about_ver_badge(emu, "hdf_armed"), "Ver.1.21-gr4.5");
 
     let (c, _) = run_gate_case(
         emu,
@@ -1911,17 +1906,17 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!(c.stats, 0);
-    assert_gate_disarmed(emu, BG_DIAG_NO_CARD, "1.21 gr4 OFF:SD", "no_sd");
+    assert_gate_disarmed(emu, BG_DIAG_NO_CARD, "gr4.5 OFF:SD", "no_sd");
 
     for (field, exp_diag, exp_badge) in [
-        ("sysctrl", BG_DIAG_NO_CARD, "1.21 gr4 OFF:SD"),
-        ("sd_status", BG_DIAG_NO_CARD, "1.21 gr4 OFF:SD"),
-        ("storage_mgr", BG_DIAG_MOUNT_WAIT_FAIL, "1.21 gr4 OFF:MT"),
-        ("resource", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
-        ("fs", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
-        ("vtbl", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
-        ("vtbl_stat", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
-        ("vtbl_close", BG_DIAG_OPEN_FAIL, "1.21 gr4 OFF:OP"),
+        ("sysctrl", BG_DIAG_NO_CARD, "gr4.5 OFF:SD"),
+        ("sd_status", BG_DIAG_NO_CARD, "gr4.5 OFF:SD"),
+        ("storage_mgr", BG_DIAG_MOUNT_WAIT_FAIL, "gr4.5 OFF:MT"),
+        ("resource", BG_DIAG_STAT_FAIL, "gr4.5 OFF:CF"),
+        ("fs", BG_DIAG_STAT_FAIL, "gr4.5 OFF:CF"),
+        ("vtbl", BG_DIAG_STAT_FAIL, "gr4.5 OFF:CF"),
+        ("vtbl_stat", BG_DIAG_STAT_FAIL, "gr4.5 OFF:CF"),
+        ("vtbl_close", BG_DIAG_OPEN_FAIL, "gr4.5 OFF:OP"),
     ] {
         let (c, _) = run_gate_case(
             emu,
@@ -1952,7 +1947,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
     assert_gate_disarmed(
         emu,
         BG_DIAG_MOUNT_WAIT_FAIL,
-        "1.21 gr4 OFF:MT",
+        "gr4.5 OFF:MT",
         "async_mount_fail",
     );
 
@@ -1971,13 +1966,13 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         (1, 1, 1, 1, 1)
     );
     assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
-    assert_eq!(run_about_ver_badge(emu, "async_mount_ok"), "1.21 gr4 AUBW");
+    assert_eq!(run_about_ver_badge(emu, "async_mount_ok"), "Ver.1.21-gr4.5");
 
     // Missing file fast path (single stat, 0 open, bounded instruction count).
     let (c, _) = run_gate_case(emu, &GateCase::default(), real_rtos);
     assert_eq!((c.stats, c.opens, c.reads, c.closes), (1, 0, 0, 0));
     assert!(emu.trace.borrow().cave_insns < 20_000);
-    assert_gate_disarmed(emu, BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF", "missing_cfg");
+    assert_gate_disarmed(emu, BG_DIAG_STAT_FAIL, "gr4.5 OFF:CF", "missing_cfg");
 
     // Stat rejection: dir, volume, >= 4 GiB, empty, 1025 B.
     for (label, case) in [
@@ -2022,7 +2017,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
     ] {
         let (c, _) = run_gate_case(emu, &case, real_rtos);
         assert_eq!((c.stats, c.opens, c.closes), (1, 0, 0), "{label}");
-        assert_gate_disarmed(emu, BG_DIAG_ATTR_OR_SIZE, "1.21 gr4 OFF:SZ", label);
+        assert_gate_disarmed(emu, BG_DIAG_ATTR_OR_SIZE, "gr4.5 OFF:SZ", label);
     }
 
     // Open/Read error paths & unconditional Close guarantee.
@@ -2036,7 +2031,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!((c.opens, c.reads, c.closes), (1, 0, 0));
-    assert_gate_disarmed(emu, BG_DIAG_OPEN_FAIL, "1.21 gr4 OFF:OP", "open_fail");
+    assert_gate_disarmed(emu, BG_DIAG_OPEN_FAIL, "gr4.5 OFF:OP", "open_fail");
 
     let (c, _) = run_gate_case(
         emu,
@@ -2048,23 +2043,11 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!((c.opens, c.reads, c.closes), (1, 0, 0));
-    assert_gate_disarmed(emu, BG_DIAG_OPEN_FAIL, "1.21 gr4 OFF:OP", "open_null");
+    assert_gate_disarmed(emu, BG_DIAG_OPEN_FAIL, "gr4.5 OFF:OP", "open_null");
 
     for (label, read_ok, short_read, exp_diag, exp_badge) in [
-        (
-            "read_fail",
-            false,
-            false,
-            BG_DIAG_READ_FAIL,
-            "1.21 gr4 OFF:RD",
-        ),
-        (
-            "short_read",
-            true,
-            true,
-            BG_DIAG_CRC_FAIL,
-            "1.21 gr4 OFF:CR",
-        ),
+        ("read_fail", false, false, BG_DIAG_READ_FAIL, "gr4.5 OFF:RD"),
+        ("short_read", true, true, BG_DIAG_CRC_FAIL, "gr4.5 OFF:CR"),
     ] {
         let (c, _) = run_gate_case(
             emu,
@@ -2109,7 +2092,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
                 assert_gate_disarmed(
                     emu,
                     diag,
-                    "1.21 gr4 OFF:0",
+                    "gr4.5 OFF:0",
                     &format!("disarmed/{bits}/{wifi:?}"),
                 );
                 continue;
@@ -2117,22 +2100,9 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
             assert_eq!(emu.r32(CFW_KILLSW_FLAGS_VA), exp_flags);
             assert_eq!(emu.r32(CFW_KILLSW_FAULT_VA), 0);
-            let mut want_badge = String::from("1.21 gr4 ");
-            if af {
-                want_badge.push('A');
-            }
-            if ui {
-                want_badge.push('U');
-            }
-            if bt {
-                want_badge.push('B');
-            }
-            if wifi == Some(true) {
-                want_badge.push('W');
-            }
             assert_eq!(
                 run_about_ver_badge(emu, &format!("armed/{bits}/{wifi:?}")),
-                want_badge
+                "Ver.1.21-gr4.5"
             );
             assert_eq!(emu.r32(GR4_LINUX_IPC_VA), GR4_LINUX_IPC_MAGIC);
             assert_eq!(emu.r32(GR4_LINUX_IPC_FLAGS_VA), exp_flags);
@@ -2285,10 +2255,10 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!((c.opens, c.reads, c.closes), (1, 1, 1), "{label}");
-        assert_gate_disarmed(emu, BG_DIAG_CRC_FAIL, "1.21 gr4 OFF:CR", label);
+        assert_gate_disarmed(emu, BG_DIAG_CRC_FAIL, "gr4.5 OFF:CR", label);
     }
 
-    // Sticky fault latch != 0 surfaces exact full 32-bit uppercase hex ("1.21 FXXXXXXXX")
+    // Sticky fault latch != 0 surfaces exact full 32-bit uppercase hex ("gr4.5 FXXXXXXXX")
     // so any tripped AF/UI/BATT/WIFI/master fault is immediately visible on real silicon.
     let all_flags = CFW_FLAG_MASTER_ARMED
         | CFW_FLAG_AF_DEFAULT
@@ -2296,19 +2266,19 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         | CFW_FLAG_BATTERY_DEFAULT
         | CFW_FLAG_WIFI_DEFAULT;
     emu.set_killsw(CFW_BOOT_MAGIC, all_flags, 0x0000_0001);
-    assert_eq!(run_about_ver_badge(emu, "af_fault_bit0"), "1.21 F00000001");
+    assert_eq!(run_about_ver_badge(emu, "af_fault_bit0"), "gr4.5 F00000001");
     emu.set_killsw(CFW_BOOT_MAGIC, all_flags, CFW_FLAG_INSTANT_UI_DEFAULT);
-    assert_eq!(run_about_ver_badge(emu, "ui_faulted"), "1.21 F00300000");
+    assert_eq!(run_about_ver_badge(emu, "ui_faulted"), "gr4.5 F00300000");
     emu.set_killsw(CFW_BOOT_MAGIC, all_flags, 0x8000_0000);
-    assert_eq!(run_about_ver_badge(emu, "master_fault"), "1.21 F80000000");
+    assert_eq!(run_about_ver_badge(emu, "master_fault"), "gr4.5 F80000000");
     emu.set_killsw(CFW_BOOT_MAGIC, all_flags, 0xdead_beef);
-    assert_eq!(run_about_ver_badge(emu, "hex_af_digits"), "1.21 FDEADBEEF");
+    assert_eq!(run_about_ver_badge(emu, "hex_af_digits"), "gr4.5 FDEADBEEF");
     emu.set_killsw(CFW_BOOT_MAGIC, CFW_FLAG_MASTER_ARMED, 0);
-    assert_eq!(run_about_ver_badge(emu, "no_pillar_bits"), "1.21 gr4 OFF");
+    assert_eq!(run_about_ver_badge(emu, "no_pillar_bits"), "gr4.5 OFF");
     emu.set_killsw(CFW_BOOT_MAGIC, all_flags & !CFW_FLAG_MASTER_ARMED, 0);
-    assert_eq!(run_about_ver_badge(emu, "master_clear"), "1.21 gr4 OFF");
+    assert_eq!(run_about_ver_badge(emu, "master_clear"), "gr4.5 OFF");
     emu.set_killsw(0, 0, 0);
-    assert_eq!(run_about_ver_badge(emu, "uninit_zero"), "1.21 gr4 OFF");
+    assert_eq!(run_about_ver_badge(emu, "uninit_zero"), "gr4.5 OFF");
 }
 
 #[test]

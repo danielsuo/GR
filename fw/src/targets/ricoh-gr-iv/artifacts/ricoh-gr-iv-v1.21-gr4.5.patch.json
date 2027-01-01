@@ -2,8 +2,8 @@
   "schema": "libimg.camera.patch-bundle/v1",
   "camera_slug": "ricoh-gr-iv",
   "camera_name": "Ricoh GR IV",
-  "release_version": "v1.21-gr4.4",
-  "release_date": "2026-12-31",
+  "release_version": "v1.21-gr4.5",
+  "release_date": "2027-01-01",
   "zero_proprietary_bytes": true,
   "initfs_composition_order": [
     "ui",
@@ -17,10 +17,10 @@
   "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
   "stock_unpacked_len": 69638884,
   "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
-  "patched_packed_len": 41267888,
-  "patched_packed_sha256": "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b",
+  "patched_packed_len": 41267656,
+  "patched_packed_sha256": "44bcdfa1b7abdc4482096eae3af2675b6719f2b121d6ccf78db64996f8ffb176",
   "patched_unpacked_len": 70799588,
-  "patched_unpacked_sha256": "7f7abcd8bbf36ea3f4bf2bf3dcde7a880426cbad89ae83c713cf8a53258944d3",
+  "patched_unpacked_sha256": "c768132fd7ad2a09848008f6b7a81644e02003fcaba6830a21ebf184adfcb3b5",
   "hunk_counts": {
     "core_boot_gate": 2,
     "autofocus": 23,
@@ -118,7 +118,7 @@
       "target_symbol": "bg_about_ver_set_text",
       "target_va": 1413544040,
       "boot_mode6_reachable": false,
-      "summary": "Display-only MENU->Setup->About This Device version/status badge (1.21 gr4 AUBW / OFF:reason; sole caller 0x531fecec)"
+      "summary": "Display-only MENU->Setup->Camera Information version/status badge (Ver.1.21-gr4.5 / gr4.5 OFF:reason / gr4.5 FXXXXXXXX; sole caller 0x531fecec)"
     },
     {
       "id": "UI-T1-04",
@@ -991,8 +991,8 @@
       "pillar": "core",
       "region": "RO_EXT",
       "va": 1413541888,
-      "len": 2672,
-      "sha256": "850950614748b0e62fa1c61926f897526ab42b943b0c1d3ee02d10eb70102839"
+      "len": 2708,
+      "sha256": "b818f3a626a17f8d3cbeadae0d30fc11e62c56d34afe53111535af23c81dcc78"
     },
     {
       "name": "af_ro_ext",
@@ -1000,7 +1000,7 @@
       "region": "RO_EXT",
       "va": 1413545984,
       "len": 196608,
-      "sha256": "1220e51ec330fefff38684d89e3812e5d20691524b450402bd5936091fe7e23a"
+      "sha256": "b456fb28153c540d71f794ce1e58a03aa5d9772dc79c19181899b4d15b3a3db0"
     },
     {
       "name": "instant_ui",
@@ -1456,8 +1456,8 @@
   ],
   "af_artifacts": {
     "afpack_filename": "ricoh-gr-iv-v1.21-gr4.1.afpack",
-    "afpack_len": 676007,
-    "afpack_sha256": "19e2e6602bf573e388658dea35e10b20aaf40d121a0e56b0b50af2a648fd2770",
+    "afpack_len": 675830,
+    "afpack_sha256": "063ba1b3e507f3be72bfcb31bba85c6ea2cb43e59073461a8fac50ae7aa5dfff",
     "weights_filename": "person_head_nano_v1.q7",
     "weights_len": 108456,
     "weights_sha256": "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754",
@@ -1475,7 +1475,7 @@
       {
         "name": "af_ro_ext",
         "raw_len": 196608,
-        "raw_sha256": "1220e51ec330fefff38684d89e3812e5d20691524b450402bd5936091fe7e23a"
+        "raw_sha256": "b456fb28153c540d71f794ce1e58a03aa5d9772dc79c19181899b4d15b3a3db0"
       },
       {
         "name": "af-camd",
@@ -1591,29 +1591,29 @@
     }
   ],
   "audit": {
-    "patchset_label": "ricoh-gr-iv-v1.21-gr4.4",
+    "patchset_label": "ricoh-gr-iv-v1.21-gr4.5",
     "all_passed": true,
     "flash_stage_enabled": false,
     "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
     "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
-    "repacked_sha256": "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b",
-    "repacked_unpacked_sha256": "7f7abcd8bbf36ea3f4bf2bf3dcde7a880426cbad89ae83c713cf8a53258944d3",
+    "repacked_sha256": "44bcdfa1b7abdc4482096eae3af2675b6719f2b121d6ccf78db64996f8ffb176",
+    "repacked_unpacked_sha256": "c768132fd7ad2a09848008f6b7a81644e02003fcaba6830a21ebf184adfcb3b5",
     "version_word": 18156044,
     "fw_type": 2,
-    "packed_len": 41267888,
-    "comp_len": 41267351,
+    "packed_len": 41267656,
+    "comp_len": 41267120,
     "uncomp_len": 70799588,
-    "pad_len": 1,
-    "outer_file_checksum": 4055073095,
-    "inner_tail_checksum": 3204834632,
+    "pad_len": 0,
+    "outer_file_checksum": 2231483544,
+    "inner_tail_checksum": 3777529714,
     "cpu_checksum_be": 3143240080,
     "sric_checksum_le": 1836149261,
-    "image1_peak_bytes": 127927188,
-    "image1_free_bytes": 450231404,
+    "image1_peak_bytes": 127926956,
+    "image1_free_bytes": 450231636,
     "rtos_len": 21365760,
     "rtos_growth_bytes": 341504,
     "rtos_sectors": 41730,
-    "rtos_changed_bytes": 158239,
+    "rtos_changed_bytes": 158028,
     "rtos_l1_mmu_sections_verified": 21,
     "initfs_len": 22794240,
     "initfs_sectors": 44520,
@@ -1623,7 +1623,7 @@
     "initfs_inode_count": 916,
     "fenced_firmware_files_verified": 25,
     "relc_stats": {
-      "comp_len": 41267351,
+      "comp_len": 41267120,
       "uncomp_len": 70799588,
       "total_blocks": 2881,
       "comp_blocks": 1968,
@@ -1635,11 +1635,11 @@
       "max_dist": 8191,
       "max_match_len": 24576,
       "ext_zero_count": 0,
-      "ext_ff_count": 46268,
+      "ext_ff_count": 46270,
       "missing_eob_count": 0,
       "nonzero_trailing_flag_bits": 0,
-      "cross_block_matches": 214453,
-      "overlapping_matches": 83502
+      "cross_block_matches": 214460,
+      "overlapping_matches": 83500
     },
     "dsp_walk": {
       "real_headers_visited": 13,
@@ -1720,8 +1720,8 @@
         "payload_len": 21365760,
         "stock_payload_len": 21024256,
         "diff_bytes": 353176,
-        "sum32_le": 3401980585,
-        "sha256": "0e46d7cf2f8937774dae66a7cfe7f14f40a13a5056e009ffa2a0946efe2a2ce1"
+        "sum32_le": 2829285503,
+        "sha256": "5ca3575a1620930798bd94ad17277a73de0beae7cca65c2334a82590b82e8d6c"
       },
       {
         "kind": "LINUX",

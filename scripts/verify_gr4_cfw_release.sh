@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end deterministic release verifier for Ricoh GR IV v1.21-gr4.4:
+# End-to-end deterministic release verifier for Ricoh GR IV v1.21-gr4.5:
 #   [1/7] Reproducible GR4AFP1 rebuild check from source (rustc 1.93.0)
 #   [2/7] Native `ricoh-gr-iv` CLI full workflow on real fwdc248b.bin + independent C RELC decode
 #   [3/7] Unicorn ARM32 literal stock FwDecoder+RELC + BOOT dynamic sector-load +
@@ -82,13 +82,13 @@ SKIP_OUT_DIR="${TMP_DIR}/cli_skip_out"
 cmp -s "${OUT_DIR}/fwdc248b.bin" "${SKIP_OUT_DIR}/fwdc248b.bin"
 [[ ! -e "${SKIP_OUT_DIR}/ricoh-gr-iv-v1.21-stock-backup.zip" ]]
 "${CLI}" verify --stock "${STOCK_FW}" --patched "${OUT_DIR}/fwdc248b.bin"
-"${CLI}" verify --patch-bundle "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.4.patch.json"
+"${CLI}" verify --patch-bundle "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.5.patch.json"
 "${CLI}" verify --enable-cfg "${OUT_DIR}/GR/ENABLE.CFG"
 "${CLI}" diff --stock "${STOCK_FW}" --patched "${OUT_DIR}/fwdc248b.bin" --json > "${TMP_DIR}/diff.json"
 "${CLI}" export-patch --out "${TMP_DIR}/exported.patch.json"
-cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.4.patch.json" "${TMP_DIR}/exported.patch.json"
-cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.4.patch.json" \
-  "fw/src/targets/ricoh-gr-iv/artifacts/ricoh-gr-iv-v1.21-gr4.4.patch.json"
+cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.5.patch.json" "${TMP_DIR}/exported.patch.json"
+cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.5.patch.json" \
+  "fw/src/targets/ricoh-gr-iv/artifacts/ricoh-gr-iv-v1.21-gr4.5.patch.json"
 mkdir -p "${TMP_DIR}/sd/DCIM/100RICOH"
 printf 'photo-sentinel' > "${TMP_DIR}/sd/DCIM/100RICOH/R0000001.DNG"
 "${CLI}" stage-sd --sd "${TMP_DIR}/sd" --enable true --af true --instant-ui true --battery true --wifi true
@@ -228,7 +228,7 @@ C
 "${CLANG}" -O2 -Wall -Wextra -Werror "${TMP_DIR}/relc_check.c" -o "${TMP_DIR}/relc_check"
 "${TMP_DIR}/relc_check" "${OUT_DIR}/fwdc248b.bin" "${TMP_DIR}/c_decoded.bin"
 C_DEC_SHA="$(sha256sum "${TMP_DIR}/c_decoded.bin" | awk '{print $1}')"
-EXP_UNP_SHA="$(python3 -B -c "import json,sys; print(json.load(open(sys.argv[1]))['patched_unpacked_sha256'])" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.4.receipt.json")"
+EXP_UNP_SHA="$(python3 -B -c "import json,sys; print(json.load(open(sys.argv[1]))['patched_unpacked_sha256'])" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.5.receipt.json")"
 [[ "${C_DEC_SHA}" == "${EXP_UNP_SHA}" ]] || { echo "FAIL: C-RELC sha256 ${C_DEC_SHA} != ${EXP_UNP_SHA}" >&2; exit 1; }
 rm -f "${TMP_DIR}/c_decoded.bin"
 echo "PASS CLI: patched=${CLI_LEN} B sha256=${CLI_SHA}, C-RELC=${C_DEC_SHA:0:12}, F6 Stage-0 default, R6 same-dir refusal, backup+restore byte-identical"
@@ -248,7 +248,7 @@ EXT_ROOT="${TMP_DIR}/patched_rootfs"
 # (device nodes are still listed and counted in `unsquashfs -ll -n` below).
 "${UNSQUASHFS}" -no-progress -q -f -d "${EXT_ROOT}" -excludes "${INITFS_IMG}" 'dev/*'
 "${UNSQUASHFS}" -ll -n "${INITFS_IMG}" > "${TMP_DIR}/sqfs_list.txt"
-python3 -B - "${EXT_ROOT}" "${STOCK_ROOTFS}" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.4.patch.json" "${TMP_DIR}/sqfs_stat.txt" <<'PY'
+python3 -B - "${EXT_ROOT}" "${STOCK_ROOTFS}" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.5.patch.json" "${TMP_DIR}/sqfs_stat.txt" <<'PY'
 import hashlib, json, os, pathlib, re, sys
 ext, stock, pb_p, stat_p = map(pathlib.Path, sys.argv[1:5])
 pb = json.loads(pb_p.read_text())
@@ -663,4 +663,4 @@ python3 -B scripts/verify_gr4_cfw_web_e2e.py \
 
 echo "=== [7/7] Clean-room repository hygiene check ==="
 python3 -B scripts/check_clean.py
-echo "ALL GR4-CFW v1.21-gr4.4 RELEASE CHECKS PASSED"
+echo "ALL GR4-CFW v1.21-gr4.5 RELEASE CHECKS PASSED"

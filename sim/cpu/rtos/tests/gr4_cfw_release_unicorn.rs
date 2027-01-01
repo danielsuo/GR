@@ -50,13 +50,14 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
     self as gate_hook, cfw_diag_magic, cfw_enable_flags_from_mask, parse_enable_cfg_mask,
-    BG_DIAG_CRC_FAIL, BG_DIAG_ENABLE_ZERO, BG_DIAG_MODEL_BLOCK, BG_DIAG_NON_NORMAL_MODE,
-    BG_DIAG_NO_PILLAR, BG_DIAG_STAT_FAIL, CFW_KILLSW_FAULT_VA, CFW_KILLSW_FLAGS_VA,
-    CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY, GR4_ABOUT_VER_BADGE_HUNK,
-    GR4_BOOT_GATE_HUNK, GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA,
-    GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA,
-    GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_RTOS_BASE_VA, GR4_WIFI_STATE_VA,
-    STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
+    BG_DIAG_ATTR_OR_SIZE, BG_DIAG_CRC_FAIL, BG_DIAG_ENABLE_ZERO, BG_DIAG_MAX, BG_DIAG_MODEL_BLOCK,
+    BG_DIAG_MOUNT_WAIT_FAIL, BG_DIAG_NON_NORMAL_MODE, BG_DIAG_NO_CARD, BG_DIAG_NO_PILLAR,
+    BG_DIAG_OPEN_FAIL, BG_DIAG_READ_FAIL, BG_DIAG_STAT_FAIL, CFW_KILLSW_FAULT_VA,
+    CFW_KILLSW_FLAGS_VA, CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY,
+    GR4_ABOUT_VER_BADGE_HUNK, GR4_BOOT_GATE_HUNK, GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA,
+    GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA,
+    GR4_RW_WIPE_START_VA, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_RTOS_BASE_VA,
+    GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
     STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER, STOCK_VA_BOOT_GATE_CONT,
     STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL, STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE,
     STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN, STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT,
@@ -908,7 +909,7 @@ impl<'a> RtosEmu<'a> {
         assert_eq!(
             self.run_about_ver_badge(label),
             expected_badge,
-            "{label}: About This Device version badge"
+            "{label}: Camera Information version badge"
         );
     }
 
@@ -1087,10 +1088,10 @@ impl<'a> RtosEmu<'a> {
             verified += 1;
         }
 
-        // 1b. BG-02: About This Device version badge (`0x531f_eaf4`).
+        // 1b. BG-02: Camera Information version badge (`0x531f_eaf4`).
         {
             let badge = self.run_about_ver_badge(&format!("{label}: BG-02"));
-            assert_eq!(badge, "1.21 gr4 OFF", "{label}: BG-02 after null-BU bypass");
+            assert_eq!(badge, "gr4.5 OFF", "{label}: BG-02 after null-BU bypass");
             verified += 1;
         }
 
@@ -1338,21 +1339,17 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         emu.run_boot_gate(mode, false, 0, Some(cfg_all_on.as_bytes()));
         emu.assert_disarmed(
             BG_DIAG_NON_NORMAL_MODE,
-            "1.21 gr4 OFF:PL",
+            "gr4.5 OFF:PL",
             &format!("boot_mode={mode}"),
         );
     }
     emu.run_boot_gate(0, true, 0, Some(cfg_all_on.as_bytes()));
-    emu.assert_disarmed(
-        BG_DIAG_NON_NORMAL_MODE,
-        "1.21 gr4 OFF:PL",
-        "MENU+Power flag",
-    );
+    emu.assert_disarmed(BG_DIAG_NON_NORMAL_MODE, "gr4.5 OFF:PL", "MENU+Power flag");
     for reason in [8u8, 9u8] {
         emu.run_boot_gate(0, false, reason, Some(cfg_all_on.as_bytes()));
         emu.assert_disarmed(
             BG_DIAG_NON_NORMAL_MODE,
-            "1.21 gr4 OFF:PL",
+            "gr4.5 OFF:PL",
             &format!("boot_reason={reason}"),
         );
     }
@@ -1363,32 +1360,32 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         ("model=NULL", None),
     ] {
         emu.run_boot_gate_with_model(0, false, 0, mid, Some(cfg_all_on.as_bytes()));
-        emu.assert_disarmed(BG_DIAG_MODEL_BLOCK, "1.21 gr4 OFF:MD", lbl);
+        emu.assert_disarmed(BG_DIAG_MODEL_BLOCK, "gr4.5 OFF:MD", lbl);
     }
     // GR IV HDF (0x028a) is explicitly allowed.
     emu.run_boot_gate_with_model(0, false, 0, Some(0x028a), Some(cfg_all_on.as_bytes()));
     assert_eq!(rd32(&emu.uc, CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
     assert_ne!(rd32(&emu.uc, CFW_KILLSW_FLAGS_VA), 0);
-    assert_eq!(emu.run_about_ver_badge("HDF armed"), "1.21 gr4 AUBW");
+    assert_eq!(emu.run_about_ver_badge("HDF armed"), "Ver.1.21-gr4.5");
 
     for (label, file, exp_diag, exp_badge) in [
         (
             "missing ENABLE.CFG",
             None,
             BG_DIAG_STAT_FAIL,
-            "1.21 gr4 OFF:CF",
+            "gr4.5 OFF:CF",
         ),
         (
             "enable=0 dry-run",
             Some(cfg_dry.as_bytes()),
             BG_DIAG_ENABLE_ZERO,
-            "1.21 gr4 OFF:0",
+            "gr4.5 OFF:0",
         ),
         (
             "bad-CRC ENABLE.CFG",
             Some(cfg_bad_crc.as_bytes()),
             BG_DIAG_CRC_FAIL,
-            "1.21 gr4 OFF:CR",
+            "gr4.5 OFF:CR",
         ),
     ] {
         emu.run_boot_gate(0, false, 0, file);
@@ -1475,34 +1472,29 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         if !cfg.is_any_active() {
             emu.assert_disarmed(
                 BG_DIAG_NO_PILLAR,
-                "1.21 gr4 OFF:0",
+                "gr4.5 OFF:0",
                 "m=0 (enable=1, 0 pillars)",
             );
             continue;
         }
 
         let mut want_flags = CFW_FLAG_MASTER_ARMED;
-        let mut want_badge = String::from("1.21 gr4 ");
         if cfg.af {
             want_flags |= CFW_FLAG_AF_DEFAULT;
-            want_badge.push('A');
         }
         if cfg.instant_ui {
             want_flags |= CFW_FLAG_INSTANT_UI_DEFAULT;
-            want_badge.push('U');
         }
         if cfg.battery {
             want_flags |= CFW_FLAG_BATTERY_DEFAULT;
-            want_badge.push('B');
         }
         if cfg.wifi {
             want_flags |= CFW_FLAG_WIFI_DEFAULT;
-            want_badge.push('W');
         }
         assert_eq!(
             emu.run_about_ver_badge(&format!("m={mask} badge")),
-            want_badge,
-            "m={mask} About badge"
+            "Ver.1.21-gr4.5",
+            "m={mask} Camera Information badge"
         );
         assert_eq!(
             rd32(&emu.uc, CFW_KILLSW_MAGIC_VA),
@@ -1826,7 +1818,7 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
             );
             assert_eq!(
                 emu.run_about_ver_badge(tag),
-                "1.21 gr4 OFF",
+                "gr4.5 OFF",
                 "{tag}: BG-02 must report clean OFF with zero torn state"
             );
         }
@@ -1841,7 +1833,57 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         assert_eq!(rd32(&emu.uc, GR4_LINUX_IPC_FLAGS_VA), full_armed_flags);
         assert_eq!(rd32(&emu.uc, GR4_LINUX_IPC_VA + 8), !full_armed_flags);
         assert_eq!(rd32(&emu.uc, GR4_LINUX_IPC_VA + 0x0c), CFW_BOOT_MAGIC);
-        assert_eq!(emu.run_about_ver_badge("post-arm-all"), "1.21 gr4 AUBW");
+        assert_eq!(emu.run_about_ver_badge("post-arm-all"), "Ver.1.21-gr4.5");
+
+        // BG-02 fault-mask matrix ("gr4.5 FXXXXXXXX") & exhaustive disarm codes ("gr4.5 OFF:<code>").
+        for (tag, fault, want) in [
+            ("fault-af-b0", 0x0000_0001u32, "gr4.5 F00000001"),
+            ("fault-ui", CFW_FLAG_INSTANT_UI_DEFAULT, "gr4.5 F00300000"),
+            ("fault-master", 0x8000_0000u32, "gr4.5 F80000000"),
+            ("fault-hex-af", 0xdead_beefu32, "gr4.5 FDEADBEEF"),
+        ] {
+            wr32(&mut emu.uc, CFW_KILLSW_MAGIC_VA, CFW_BOOT_MAGIC);
+            wr32(&mut emu.uc, CFW_KILLSW_FLAGS_VA, full_armed_flags);
+            wr32(&mut emu.uc, CFW_KILLSW_FAULT_VA, fault);
+            assert_eq!(emu.run_about_ver_badge(tag), want, "{tag}");
+        }
+        for (diag, want) in [
+            (BG_DIAG_NO_CARD, "gr4.5 OFF:SD"),
+            (BG_DIAG_MOUNT_WAIT_FAIL, "gr4.5 OFF:MT"),
+            (BG_DIAG_STAT_FAIL, "gr4.5 OFF:CF"),
+            (BG_DIAG_ATTR_OR_SIZE, "gr4.5 OFF:SZ"),
+            (BG_DIAG_OPEN_FAIL, "gr4.5 OFF:OP"),
+            (BG_DIAG_READ_FAIL, "gr4.5 OFF:RD"),
+            (BG_DIAG_CRC_FAIL, "gr4.5 OFF:CR"),
+            (BG_DIAG_ENABLE_ZERO, "gr4.5 OFF:0"),
+            (BG_DIAG_NO_PILLAR, "gr4.5 OFF:0"),
+            (BG_DIAG_MODEL_BLOCK, "gr4.5 OFF:MD"),
+            (BG_DIAG_NON_NORMAL_MODE, "gr4.5 OFF:PL"),
+        ] {
+            wr32(&mut emu.uc, CFW_KILLSW_MAGIC_VA, cfw_diag_magic(diag));
+            wr32(&mut emu.uc, CFW_KILLSW_FLAGS_VA, 0);
+            wr32(&mut emu.uc, CFW_KILLSW_FAULT_VA, 0);
+            assert_eq!(
+                emu.run_about_ver_badge(&format!("diag={diag}")),
+                want,
+                "diag={diag}"
+            );
+        }
+        for (tag, magic, flags) in [
+            ("oob-diag", cfw_diag_magic(BG_DIAG_MAX + 1), 0u32),
+            ("garbage-magic", 0xdead_beefu32, 0u32),
+            ("no-pillar-bits", CFW_BOOT_MAGIC, CFW_FLAG_MASTER_ARMED),
+            (
+                "master-clear",
+                CFW_BOOT_MAGIC,
+                full_armed_flags & !CFW_FLAG_MASTER_ARMED,
+            ),
+        ] {
+            wr32(&mut emu.uc, CFW_KILLSW_MAGIC_VA, magic);
+            wr32(&mut emu.uc, CFW_KILLSW_FLAGS_VA, flags);
+            wr32(&mut emu.uc, CFW_KILLSW_FAULT_VA, 0);
+            assert_eq!(emu.run_about_ver_badge(tag), "gr4.5 OFF", "{tag}");
+        }
     }
 
     println!(

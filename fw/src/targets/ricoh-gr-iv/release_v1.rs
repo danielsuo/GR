@@ -74,9 +74,9 @@ pub const CAMERA_SLUG: &str = "ricoh-gr-iv";
 /// Human-readable camera display name.
 pub const CAMERA_DISPLAY_NAME: &str = "Ricoh GR IV";
 /// Release revision identifier.
-pub const RELEASE_VERSION: &str = "v1.21-gr4.4";
+pub const RELEASE_VERSION: &str = "v1.21-gr4.5";
 /// Release date (ISO-8601, Pacific calendar date).
-pub const RELEASE_DATE: &str = "2026-12-31";
+pub const RELEASE_DATE: &str = "2027-01-01";
 /// Canonical `INITFS` pillar composition order.
 pub const INITFS_COMPOSITION_ORDER: [&str; 4] = ["ui", "batt", "af", "wifi"];
 /// Schema identifier for [`CleanRoomPatchBundle`].
@@ -86,9 +86,9 @@ pub const BUILD_RECEIPT_SCHEMA: &str = "libimg.camera.build-receipt/v1";
 /// Schema identifier for the verified stock backup ZIP manifest.
 pub const BACKUP_MANIFEST_SCHEMA: &str = "libimg.camera.stock-backup/v1";
 /// Standard filename for the exported clean-room patch manifest.
-pub const PATCH_BUNDLE_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.4.patch.json";
+pub const PATCH_BUNDLE_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.5.patch.json";
 /// Standard filename for the JSON build receipt.
-pub const BUILD_RECEIPT_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.4.receipt.json";
+pub const BUILD_RECEIPT_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.5.receipt.json";
 /// Standard filename for the verified stock `v1.21` backup ZIP.
 pub const STOCK_BACKUP_ZIP_FILENAME: &str = "ricoh-gr-iv-v1.21-stock-backup.zip";
 /// Standard filename for the pinned clean-room AF artifact bundle.
@@ -129,11 +129,11 @@ pub const PINNED_AF_WEIGHTS_LEN: usize = 108_456;
 pub const PINNED_AF_WEIGHTS_SHA256: &str =
     "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754";
 
-/// Pinned clean-room AF artifact bundle digests (carried unchanged from `v1.21-gr4.3`,
-/// matches `artifacts/artifacts_meta.json`, built by `scripts/build_gr4_cfw_afpack.py`).
-pub const PINNED_AFPACK_LEN: usize = 676_007;
+/// Pinned clean-room `v1.21-gr4.5` AF artifact bundle digests
+/// (matches `artifacts/artifacts_meta.json`, built by `scripts/build_gr4_cfw_afpack.py`).
+pub const PINNED_AFPACK_LEN: usize = 675_830;
 pub const PINNED_AFPACK_SHA256: &str =
-    "19e2e6602bf573e388658dea35e10b20aaf40d121a0e56b0b50af2a648fd2770";
+    "063ba1b3e507f3be72bfcb31bba85c6ea2cb43e59073461a8fac50ae7aa5dfff";
 pub const PINNED_AF_CAVE_B_LEN: usize = 4_414;
 pub const PINNED_AF_CAVE_B_SHA256: &str =
     "072e42b40bb23ae342cdee9514140a427903b298960034fbd231c7834101c564";
@@ -141,24 +141,24 @@ pub const PINNED_AF_CAVE_A_LEN: usize = 7_088;
 pub const PINNED_AF_CAVE_A_SHA256: &str =
     "474409383e919da9d52f94fb5192e5c599030b561be9e5f42f05b1286e6db011";
 pub const PINNED_AF_RO_EXT_SHA256: &str =
-    "1220e51ec330fefff38684d89e3812e5d20691524b450402bd5936091fe7e23a";
+    "b456fb28153c540d71f794ce1e58a03aa5d9772dc79c19181899b4d15b3a3db0";
 pub const PINNED_AF_CAMD_LEN: usize = 976_420;
 pub const PINNED_AF_CAMD_SHA256: &str =
     "31384f9b62b6f68e8e9d94ba9c90a497c5a43530daafa81e2163dfb5ce9fd528";
 
-/// Pinned deterministic `v1.21-gr4.4` patched `fwdc248b.bin` size and digests.
-pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_267_888;
+/// Pinned deterministic `v1.21-gr4.5` patched `fwdc248b.bin` size and digests.
+pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_267_656;
 pub const PINNED_RELEASE_V1_PATCHED_SHA256: &str =
-    "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b";
+    "44bcdfa1b7abdc4482096eae3af2675b6719f2b121d6ccf78db64996f8ffb176";
 pub const PINNED_RELEASE_V1_UNPACKED_LEN: usize = 70_799_588;
 pub const PINNED_RELEASE_V1_UNPACKED_SHA256: &str =
-    "7f7abcd8bbf36ea3f4bf2bf3dcde7a880426cbad89ae83c713cf8a53258944d3";
+    "c768132fd7ad2a09848008f6b7a81644e02003fcaba6830a21ebf184adfcb3b5";
 
-/// Expected total disjoint 4-byte `A7RTOS` hook hunks in `v1.21-gr4.4`
-/// (`2` boot_gate [BG-01 + BG-02 About version badge] + `23` AF + `22` UI + `11` BATT + `4` WIFI = `62`).
+/// Expected total disjoint 4-byte `A7RTOS` hook hunks in `v1.21-gr4.5`
+/// (`2` boot_gate [BG-01 + BG-02 Camera Information badge] + `23` AF + `22` UI + `11` BATT + `4` WIFI = `62`).
 pub const EXPECTED_RELEASE_V1_HUNK_COUNT: usize = 62;
 
-/// Expected number of clean-room `A7RTOS` cave blobs in `v1.21-gr4.4`
+/// Expected number of clean-room `A7RTOS` cave blobs in `v1.21-gr4.5`
 /// (`cave_b`, `cave_a`, `recovery_veneers`, `boot_gate`, `af_ro_ext`, `instant_ui`, `battery`, `wifi`).
 pub const EXPECTED_RELEASE_V1_CAVE_COUNT: usize = 8;
 
@@ -169,16 +169,16 @@ pub const AF_CAMD_LAUNCHER_SH: &str =
 /// Full versioned Markdown changelog from `changelogs/ricoh-gr-iv.md`.
 pub const RELEASE_CHANGELOG_MD: &str = include_str!("../../../../changelogs/ricoh-gr-iv.md");
 
-/// Pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.4.patch.json` manifest.
+/// Pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.5.patch.json` manifest.
 pub const PINNED_PATCH_BUNDLE_JSON: &str =
-    include_str!("artifacts/ricoh-gr-iv-v1.21-gr4.4.patch.json");
+    include_str!("artifacts/ricoh-gr-iv-v1.21-gr4.5.patch.json");
 
 /// Parses and verifies the embedded pinned [`CleanRoomPatchBundle`] without
 /// requiring a local copy of stock `fwdc248b.bin`.
 pub fn pinned_patch_bundle() -> Result<CleanRoomPatchBundle> {
     if PINNED_PATCH_BUNDLE_JSON.is_empty() {
         return Err(Gr4CfwError::PatchSetInvalid(
-            "pinned v1.21-gr4.4 patch bundle is not yet stamped".to_owned(),
+            "pinned v1.21-gr4.5 patch bundle is not yet stamped".to_owned(),
         ));
     }
     let bundle: CleanRoomPatchBundle = serde_json::from_str(PINNED_PATCH_BUNDLE_JSON)
@@ -190,22 +190,28 @@ pub fn pinned_patch_bundle() -> Result<CleanRoomPatchBundle> {
 /// Concise per-pillar changelog summary stamped into `GR/README.txt` and JSON
 /// build receipts.
 pub const RELEASE_CHANGELOG_SUMMARY: &str = "\
-Changelog summary — v1.21-gr4.4 (2026-12-31, non-blocking post-spawn boot_gate — 0 ms UI launch delay):
+Changelog summary — v1.21-gr4.5 (2027-01-01, P0 AF-C deadlock/micro-hunt fix + Ver.1.21-gr4.5 Camera Information badge):
+- Autofocus P0 Lockup & Micro-Hunt Fix (af=1, 23 hunks + Core 3 af-camd):
+  eliminates real-silicon AF-C hand-in/out hard lockup and barrel-retract wedge
+  (P09 WobbleStep always runs stock so CafProcess_EventLoop never deadlocks on
+  EventFlag mask 0x02 / blocks Power-Off StopReq; P12/P13/P14 active non-pre-S1
+  moves incl. WobbleObj_Move and CafProcess::FailReturn never reject with
+  return 1, pacing pps on duty_over instead; P12 forwards a4 verbatim so
+  [lfc+0x1e8]==[alc+0x18] without ~16,000-pulse PeakReturn drift; P10 writes
+  *r3=*a4=0 on suppression + 2-frame upward-FV settle ratchet eliminating
+  post-lock micro-hunt; P07 keeps stock backlash compensation and resets
+  afc_hold_latched on state 128; P05/P06 guarded StopScan & unconditional scan
+  reset; P15/P16/P17 LFC/coil-phase parity). [emulation-verified]
+- Clean On-Camera Version Badge (BG-02 @ 0x531feaf4, MENU -> Setup -> Camera Information):
+  shows 'Ver.1.21-gr4.5' when armed with 0 faults (zero pillar letters),
+  'gr4.5 F<8-hex>' if any sticky fault bit tripped, or 'gr4.5 OFF[:<code>]'
+  when disarmed; numeric DSP version remains untouched at 1.21.10.12 for
+  one-step stock v1.21 restore.
 - Non-blocking Post-Spawn Boot Gate (BG-01 @ 0x53aa3a54, sole caller 0x53aa2390):
-  relocated off the pre-spawn critical path (0x53aa3cac) to BootUtility::IsScriptEnabled
-  AFTER SYS/lens (0x535af270), APP/UI (0x53183a70), FE/LiveView/AF (0x536084f4),
-  BE (0x536b73a8), sound preload (0x53aa31a0), Phase 19/20, and boot-complete
-  EventFlag::Set (0x53aa3a4c) have all launched in parallel (0 ms added to UI
-  launch or cold boot). Strictly unreachable in recovery/updater modes {5,6,7,8,10};
-  tear-free single-writer atomic publication across all 6 CFW_KILLSW readers and
-  Core 3 G4LX.
-- Autofocus (af=1, 23 hunks + Core 3 af-camd): fixes 8 real-silicon bugs —
-  zero-freeze P12/P13/P14 soft-stop clamping & reversal-settle (never drops
-  CafProcess callbacks), real m_ardwContrastDataH/V CDAF FV offsets, wrong-
-  direction 3-sample early reversal & bounded post-ZAF scan, indoor low-light
-  P02/P04 multi-area PDAF preservation, 3-state AF-C stationary-hold hysteresis
-  (P09/P10), P01 low-light 2-frame stacking, P19 0=OK/1=LOST polarity, and
-  planar-Y 1 B/px P18/af-camd with G4LX ~flags complement guard. [emulation-verified]
+  runs AFTER SYS/lens, APP/UI, FE/LiveView/AF, BE, sound preload, Phase 19/20,
+  and boot-complete EventFlag::Set launch in parallel (0 ms UI launch delay);
+  strictly unreachable in recovery/updater modes {5,6,7,8,10}; tear-free atomic
+  CFW_KILLSW + Core 3 G4LX publication.
 - Instant UI On (instant_ui=1, 22 hunks, 1,120 B cave + INITFS): early HUD
   overlap with lens/sensor readiness, fast DISPOFF/DISPON wake (~133.3 ms @
   60 Hz), skips 1,000 ms normal goodbye hold (error warnings & 5-way flush
@@ -223,11 +229,11 @@ Changelog summary — v1.21-gr4.4 (2026-12-31, non-blocking post-spawn boot_gate
   fixes, 9->99 DHCP IPs with RAM lease file, dlsym(RTLD_NEXT) TCP-only shim
   scoped strictly to webapid via run_app /bin/busybox env, 14 sysctls, 5->15 s
   webapid keep-alive, handoff sleep/APO guard). 0/25 lib/firmware/* touched.
-- Safety, Recovery & On-Camera Status (boot_gate, 2 hunks BG-01 + BG-02, 2,672 B
+- Safety, Recovery & On-Camera Status (boot_gate, 2 hunks BG-01 + BG-02, 2,708 B
   cave + 576 B in-stock-span recovery veneers at 0x53003db0): 11/13 partitions
   0-byte diff, 0/68 forbidden VA ranges touched, 0/25 lib/firmware/* touched,
   numeric version un-bumped at 1.21.10.12 (1-step stock v1.21 restore preserved),
-  MENU->Setup->About This Device displays live '1.21 gr4 AUBW' / '1.21 F<8-hex>' / '1.21 gr4 OFF:<code>'
+  MENU->Setup->Camera Information displays live 'Ver.1.21-gr4.5' / 'gr4.5 F<8-hex>' / 'gr4.5 OFF:<code>'
   badge, bounded 1,000 ms SD mount wait in parallel with UI when card present (0 ms when absent),
   in-firmware hardware model-ID gate (0x027c GR IV / 0x028a HDF only; 0x0289
   Monochrome blocked), zero-write Stage-0 dry-run default (enable=0), Mode-6
@@ -1491,7 +1497,7 @@ pub fn assemble_release_v1_patchset(
     let budget_max = (RTOS_RO_EXT_BUDGET_END_VA - RTOS_LOAD_VA) as usize;
     if layout.target_rtos_len > budget_max {
         return Err(Gr4CfwError::LimitExceeded {
-            component: "RTOS payload (v1.21-gr4.4 RO_EXT budget)",
+            component: "RTOS payload (v1.21-gr4.5 RO_EXT budget)",
             actual: layout.target_rtos_len,
             limit: budget_max,
         });

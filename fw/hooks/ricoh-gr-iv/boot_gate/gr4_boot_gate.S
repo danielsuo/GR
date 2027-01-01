@@ -1,7 +1,7 @@
 /*
  * Clean-room ARM32 (A32, soft-float, zero VFP/NEON, AP=6 RO, XN=0) shared
  * normal-boot C:\GR\ENABLE.CFG opt-in loader for Ricoh GR IV (KB636) v1.21
- * (v1.21-gr4.4).
+ * (v1.21-gr4.5).
  *
  * Base VA: GR4_BOOT_GATE_RO_EXT_VA = 0x5440f000 (reserved 0x1000 = 4,096 B;
  *          L1 MMU 0x544 = 0x5441c826, AP=6 RO, XN=0).
@@ -59,6 +59,14 @@
     .syntax unified
     .arch armv7-a
     .arm
+
+    /* Single-line CFW release version string for BG-02 Camera Information badge
+     * ("Ver.1.21-gr4.5" when armed, "gr4.5 FXXXXXXXX" on fault, "gr4.5 OFF[:<code>]"
+     * when disarmed). Prefix "Ver.1.21-" is 9 bytes; bytes [+9..] ("gr4.5") are
+     * reused verbatim for fault and disarmed badges so future gr4.6+ bumps are 1 line.
+     */
+#define BG_CFW_VER_STR           "Ver.1.21-gr4.5"
+    .equ BG_CFW_VER_SUFFIX_OFF,  9
 
     .equ CFW_KILLSW_VA,          0x550584f4
     .equ CFW_BOOT_MAGIC,         0x47523431   /* "GR41" (armed only) */
@@ -863,25 +871,25 @@ bg_parse_enable_cfg:
     pop     {r4, r5, r6, r7, r8, r9, r10, pc}
 
 /* Hook BG-02 @ 0x531feaf4 inside InformationController::UpdateView
- * (MENU -> Setup -> About This Device, sole caller 0x531fecec, unreachable in
+ * (MENU -> Setup -> Camera Information, sole caller 0x531fecec, unreachable in
  * Mode 6 / EXIF / USB / MTP). Replaces `bl 0x53590db8` (TextView::SetText).
  *
  * Builds a strictly bounded, NUL-terminated ASCII badge in a 32-byte stack
  * buffer (max 15 chars + NUL = 16 B, zero heap/DRAM writes outside stack) and
  * forwards (TextView*, badge_cstr) to stock TextView::SetText (0x53590db8):
- *   - Armed (0 faults): "1.21 gr4 AUBW" (active pillar initials in A/U/B/W order)
- *   - Armed (fault!=0): "1.21 FXXXXXXXX" (14 chars, full 32-bit sticky fault hex)
- *   - Disarmed: "1.21 gr4 OFF"  (boot_gate never ran / magic == 0 / unknown)
- *               "1.21 gr4 OFF:0"  (enable=0 or 0 pillars)
- *               "1.21 gr4 OFF:SD" (no microSD card inserted)
- *               "1.21 gr4 OFF:MT" (cached-SD mount wait failed)
- *               "1.21 gr4 OFF:CF" (missing C:\GR\ENABLE.CFG)
- *               "1.21 gr4 OFF:SZ" (invalid attr or size)
- *               "1.21 gr4 OFF:OP" (FileSystem::Open failed)
- *               "1.21 gr4 OFF:RD" (FileSystem::Read failed)
- *               "1.21 gr4 OFF:CR" (strict parse or IEEE CRC-32 failed)
- *               "1.21 gr4 OFF:MD" (blocked body model ID, e.g. Monochrome)
- *               "1.21 gr4 OFF:PL" (PLAY+Power / non-normal boot mode)
+ *   - Armed (0 faults): "Ver.1.21-gr4.5" (14 chars, zero pillar letters)
+ *   - Armed (fault!=0): "gr4.5 FXXXXXXXX" (15 chars, full 32-bit sticky fault hex)
+ *   - Disarmed: "gr4.5 OFF"     (boot_gate never ran / magic == 0 / unknown)
+ *               "gr4.5 OFF:0"   (enable=0 or 0 pillars)
+ *               "gr4.5 OFF:SD"  (no microSD card inserted)
+ *               "gr4.5 OFF:MT"  (cached-SD mount wait failed)
+ *               "gr4.5 OFF:CF"  (missing C:\GR\ENABLE.CFG)
+ *               "gr4.5 OFF:SZ"  (invalid attr or size)
+ *               "gr4.5 OFF:OP"  (FileSystem::Open failed)
+ *               "gr4.5 OFF:RD"  (FileSystem::Read failed)
+ *               "gr4.5 OFF:CR"  (strict parse or IEEE CRC-32 failed)
+ *               "gr4.5 OFF:MD"  (blocked body model ID, e.g. Monochrome)
+ *               "gr4.5 OFF:PL"  (PLAY+Power / non-normal boot mode)
  *
  * Preserves r4-r11, sp, lr; returns stock TextView::SetText's r0.
  */
@@ -897,17 +905,6 @@ bg_about_ver_set_text:
     add     r1, sp, #32
     bl      bg_zero_range
 
-    /* Copy 9-byte prefix "1.21 gr4 " into [sp..sp+9). */
-    movw    r1, #:lower16:.Lstr_ver_prefix
-    movt    r1, #:upper16:.Lstr_ver_prefix
-    mov     r5, sp
-    mov     r2, #9
-.Lver_pfx_loop:
-    ldrb    r3, [r1], #1
-    strb    r3, [r5], #1
-    subs    r2, r2, #1
-    bne     .Lver_pfx_loop
-
     /* Inspect CFW_KILLSW (0x550584f4..0x55058500). */
     movw    r0, #:lower16:CFW_KILLSW_VA
     movt    r0, #:upper16:CFW_KILLSW_VA
@@ -920,35 +917,44 @@ bg_about_ver_set_text:
     ldr     r2, [r0, #0x04]                     /* cfw_enable_flags */
     ldr     r3, [r0, #0x08]                     /* cfw_fault_flags */
     cmp     r3, #0
-    bne     .Lver_fault                         /* sticky fault != 0 -> "1.21 F<8-hex>" */
+    bne     .Lver_fault                         /* sticky fault != 0 -> "gr4.5 F<8-hex>" */
     tst     r2, #CFW_FLAG_MASTER
     beq     .Lver_disarmed_plain
 
-    /* Append active pillar initials in A, U, B, W order. */
-    mov     r6, r5
-    movw    r3, #0xffff
-    movt    r3, #0x000f                         /* AF mask (b00..b19) */
-    tst     r2, r3
-    movne   r3, #0x41                           /* 'A' */
-    strbne  r3, [r5], #1
-    tst     r2, #0x00100000                     /* UI T1 (b20) */
-    movne   r3, #0x55                           /* 'U' */
-    strbne  r3, [r5], #1
-    tst     r2, #0x01000000                     /* BATT T1 (b24) */
-    movne   r3, #0x42                           /* 'B' */
-    strbne  r3, [r5], #1
-    tst     r2, #0x04000000                     /* WIFI T1 (b26) */
-    movne   r3, #0x57                           /* 'W' */
-    strbne  r3, [r5], #1
-    cmp     r5, r6                              /* if 0 pillar bits -> OFF */
-    bne     .Lver_call_set_text
-    b       .Lver_disarmed_plain
+    /* Require >= 1 active pillar bit (AF b00..b19, UI b20, BATT b24, WIFI b26). */
+    movw    r6, #0xffff
+    movt    r6, #0x051f                         /* 0x051fffff */
+    tst     r2, r6
+    beq     .Lver_disarmed_plain
+
+    /* Armed, fault == 0: copy BG_CFW_VER_STR ("Ver.1.21-gr4.5", 14 chars). */
+    movw    r1, #:lower16:.Lstr_cfw_ver
+    movt    r1, #:upper16:.Lstr_cfw_ver
+    mov     r5, sp
+.Lver_armed_loop:
+    ldrb    r3, [r1], #1
+    cmp     r3, #0
+    beq     .Lver_call_set_text
+    strb    r3, [r5], #1
+    b       .Lver_armed_loop
 
 .Lver_fault:
-    /* Overwrite "gr4 " at [sp+5..8] with 'F' + 8 uppercase hex nibbles of r3 (14 chars). */
+    /* Copy suffix ("gr4.5") + " F" + 8 uppercase hex nibbles of r3 (15 chars). */
+    movw    r1, #:lower16:.Lstr_cfw_ver
+    movt    r1, #:upper16:.Lstr_cfw_ver
+    add     r1, r1, #BG_CFW_VER_SUFFIX_OFF
+    mov     r5, sp
+.Lver_fault_pfx:
+    ldrb    r0, [r1], #1
+    cmp     r0, #0
+    beq     .Lver_fault_f
+    strb    r0, [r5], #1
+    b       .Lver_fault_pfx
+.Lver_fault_f:
+    mov     r0, #0x20                           /* ' ' */
+    strb    r0, [r5], #1
     mov     r0, #0x46                           /* 'F' */
-    strb    r0, [sp, #5]
-    add     r5, sp, #6
+    strb    r0, [r5], #1
     mov     r6, #28
 .Lver_hex_loop:
     lsr     r0, r3, r6
@@ -965,6 +971,20 @@ bg_about_ver_set_text:
     mov     r1, #0                              /* suppress :diag on magic==GR41 */
 
 .Lver_disarmed:
+    /* Copy suffix ("gr4.5") + " OFF" (9 chars), then optional ":<diag>". */
+    movw    r2, #:lower16:.Lstr_cfw_ver
+    movt    r2, #:upper16:.Lstr_cfw_ver
+    add     r2, r2, #BG_CFW_VER_SUFFIX_OFF
+    mov     r5, sp
+.Lver_dis_pfx:
+    ldrb    r3, [r2], #1
+    cmp     r3, #0
+    beq     .Lver_dis_off
+    strb    r3, [r5], #1
+    b       .Lver_dis_pfx
+.Lver_dis_off:
+    mov     r3, #0x20                           /* ' ' */
+    strb    r3, [r5], #1
     mov     r3, #0x4f                           /* 'O' */
     strb    r3, [r5], #1
     mov     r3, #0x46                           /* 'F' */
@@ -1031,8 +1051,8 @@ bg_code_end:
     .ascii  "wifi="
 .Lstr_crc:
     .ascii  "crc32="
-.Lstr_ver_prefix:
-    .ascii  "1.21 gr4 "
+.Lstr_cfw_ver:
+    .asciz  BG_CFW_VER_STR
 .Ltbl_diag_codes:
     .ascii  "SD"                                /* 1: BG_DIAG_NO_CARD */
     .ascii  "MT"                                /* 2: BG_DIAG_MOUNT_WAIT_FAIL */
@@ -1044,7 +1064,8 @@ bg_code_end:
     .byte   0x30, 0x00                          /* 8: BG_DIAG_ENABLE_ZERO ("0") */
     .byte   0x30, 0x00                          /* 9: BG_DIAG_NO_PILLAR ("0") */
     .ascii  "MD"                                /* 10: BG_DIAG_MODEL_BLOCK */
-    .ascii  "PL"                                /* 11: BG_DIAG_NON_NORMAL_MODE (128 B = 4-B aligned) */
+    .ascii  "PL"                                /* 11: BG_DIAG_NON_NORMAL_MODE */
+    .p2align 2
 
     .global bg_cave_end
 bg_cave_end:

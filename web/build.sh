@@ -423,7 +423,7 @@ xhalf_cache = stamp_pwa(
 gr4_cache = stamp_pwa(
     out / "ricoh-gr-iv",
     r'const CACHE_NAME = "ricoh-gr-iv-pwa-[^"]+";',
-    "ricoh-gr-iv-pwa-v1.21-gr4.4-wizard6-{git_sha}-{digest12}",
+    "ricoh-gr-iv-pwa-v1.21-gr4.5-wizard7-{git_sha}-{digest12}",
 )
 
 # --- Audit: strict CSP, zero external subresources, zero root-relative URLs ---
