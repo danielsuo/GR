@@ -287,6 +287,12 @@
                 accept=".dat,.DAT,application/octet-stream"
               />
             </div>
+            <div class="auto-check-bar">
+              <span id="fw-auto-pill" class="auto-pill" role="status" aria-live="polite">
+                <span id="fw-auto-mark" class="auto-pill-mark" aria-hidden="true">○</span>
+                <span id="fw-auto-text">Waiting for stock firmware file</span>
+              </span>
+            </div>
 
             <div id="fw-progress" class="progress-block" hidden>
               <div class="progress-meta">
@@ -306,7 +312,7 @@
                 <strong id="fw-match-release">v2.0.0-x.5.2</strong>.
               </p>
               <details class="tech-details">
-                <summary>Technical details</summary>
+                <summary>Technical verification details</summary>
                 <pre id="fw-ok-tech" class="code-preview"></pre>
               </details>
             </div>
@@ -422,8 +428,8 @@
 
         <div class="step-next">
           <span class="step-next-spacer" aria-hidden="true"></span>
-          <span id="prepare-next-hint" class="step-next-hint" aria-live="polite">Verify official Ver. 2.00 FPUPDATE.DAT to continue.</span>
-          <button id="btn-step-prepare-next" class="btn btn-primary" type="button" data-goto="install" disabled>
+          <span id="prepare-next-hint" class="step-next-hint" aria-live="polite">Step 1: Select your stock Ver. 2.00 firmware file above.</span>
+          <button id="btn-step-prepare-next" class="btn btn-primary is-gated" type="button" data-goto="install" aria-disabled="true">
             Next →
           </button>
         </div>
@@ -732,46 +738,38 @@
             </div>
           </div>
 
-          <!-- Stage B: Pre-install risk/battery gates + Path 2B unlock + on-camera finish -->
+          <!-- Stage B: Quick safety check + Path 2B unlock + on-camera finish -->
           <div class="sheet-section">
             <div class="section-head">
               <h3>Unlock &amp; install</h3>
-              <span id="install-step-state" class="section-state">Awaiting backup</span>
+              <span id="install-step-state" class="section-state">0 of 2 checks</span>
             </div>
 
-            <ul class="gate-strip" aria-label="Safety checks">
-              <li id="gate-fw" class="gate-chip">
-                <span class="gate-mark" aria-hidden="true">·</span>
-                <span>Firmware</span>
-                <span class="sr-only gate-sr"> — pending</span>
-              </li>
-              <li id="gate-sd" class="gate-chip">
-                <span class="gate-mark" aria-hidden="true">·</span>
-                <span>SD verified</span>
-                <span class="sr-only gate-sr"> — pending</span>
-              </li>
-              <li id="gate-backup" class="gate-chip">
-                <span class="gate-mark" aria-hidden="true">·</span>
-                <span>Backup .zip</span>
-                <span class="sr-only gate-sr"> — pending</span>
-              </li>
-              <li id="gate-raw" class="gate-chip">
-                <span class="gate-mark" aria-hidden="true">·</span>
-                <span>Sensor check</span>
-                <span class="sr-only gate-sr"> — pending</span>
-              </li>
-            </ul>
+            <div class="preflight-auto-row">
+              <span id="x5-auto-pill" class="auto-pill" role="status" aria-live="polite">
+                <span id="x5-auto-mark" class="auto-pill-mark" aria-hidden="true">○</span>
+                <span id="x5-auto-text">Waiting for stock firmware file</span>
+              </span>
+              <span class="preflight-auto-note">
+                Stock firmware SHA-256 and SD card bytes are verified automatically; your photos stay untouched.
+              </span>
+            </div>
 
             <div id="missing-gate-actions" class="missing-gate-actions" hidden>
-              <button id="btn-restage-sd" class="btn btn-sm" type="button" hidden>
-                Stage FPUPDATE.DAT to SD card…
-              </button>
-              <button id="btn-verify-gate-raw" class="btn btn-sm" type="button" hidden>
-                Verify test .RAW from camera…
-              </button>
-              <button id="btn-open-trial-inline" class="link-btn" type="button" hidden>
-                Capture test .RAW in memory
-              </button>
+              <p id="missing-gate-prompt" class="missing-gate-prompt">
+                One quick automatic check remains before unlocking:
+              </p>
+              <div class="missing-gate-btns">
+                <button id="btn-restage-sd" class="btn btn-sm" type="button" hidden>
+                  Stage FPUPDATE.DAT to SD card…
+                </button>
+                <button id="btn-verify-gate-raw" class="btn btn-sm" type="button" hidden>
+                  Verify test .RAW from camera…
+                </button>
+                <button id="btn-open-trial-inline" class="link-btn" type="button" hidden>
+                  Capture test .RAW in memory
+                </button>
+              </div>
               <input
                 id="input-gate-raw"
                 class="sr-only"
@@ -791,15 +789,15 @@
               </li>
               <li>
                 <span>
-                  With the verified SD card (<strong>2 GB+ free</strong>) and battery at
-                  <strong>80%+</strong>, power the camera <strong>on normally</strong> — without
-                  opening <code>FIRMWARE</code> yet — and connect USB-C.
+                  With your verified SD card and battery at <strong>80%+</strong>, power the camera
+                  <strong>on normally</strong> — without opening <code>FIRMWARE</code> yet — and
+                  connect USB-C.
                 </span>
               </li>
               <li>
                 <span>
-                  Confirm below and click <strong>Unlock camera</strong>, then unplug USB-C while
-                  keeping the camera <strong>ON</strong> and run
+                  Confirm the 2 quick checks below and click <strong>Unlock camera</strong>, then
+                  unplug USB-C while keeping the camera <strong>ON</strong> and run
                   <strong>MENU → SET UP → USER SETTING → FIRMWARE</strong> (~90 s–2 min).
                 </span>
               </li>
@@ -824,55 +822,81 @@
               </ul>
             </details>
 
-            <div class="callout callout-warn">
-              <p class="callout-title">Do not power off during the update</p>
-              <p>
-                Once you confirm <strong>FIRMWARE</strong> on the camera, leave it untouched for
-                ~90 seconds to 2 minutes — do not flip the power switch, open the battery door, or
-                remove the SD card until it finishes.
-              </p>
+            <div class="preflight-group" aria-labelledby="x5-preflight-heading">
+              <div class="preflight-group-head">
+                <h4 id="x5-preflight-heading">Confirm 2 quick things</h4>
+                <span id="x5-preflight-count" class="ready-counter" aria-live="polite">0 of 2 ready</span>
+              </div>
+              <div class="preflight-cards">
+                <label id="card-chk-model-version" class="preflight-card" for="chk-model-version">
+                  <input id="chk-model-version" class="preflight-card-input" type="checkbox" />
+                  <span class="preflight-card-box" aria-hidden="true"></span>
+                  <span class="preflight-card-body">
+                    <span class="preflight-card-title">
+                      My camera is a <strong>Fujifilm X half</strong> (<code>X-HF1</code>) on stock firmware <strong>v2.00</strong>
+                    </span>
+                    <span class="preflight-card-hint">
+                      How to check: Hold DISP/BACK while turning on.
+                    </span>
+                  </span>
+                </label>
+                <label id="card-chk-battery-ready" class="preflight-card" for="chk-battery-ready">
+                  <input id="chk-battery-ready" class="preflight-card-input" type="checkbox" />
+                  <span class="preflight-card-box" aria-hidden="true"></span>
+                  <span class="preflight-card-body">
+                    <span class="preflight-card-title">
+                      My battery is charged to <strong>80% or higher</strong>
+                    </span>
+                    <span class="preflight-card-hint">
+                      Do not turn off the camera, open the battery door, or remove the SD card during the ~2-minute update.
+                    </span>
+                  </span>
+                </label>
+              </div>
             </div>
 
-            <label class="check-row">
-              <input id="chk-battery-ready" type="checkbox" />
-              <span>
-                <strong>Battery 80%+ &amp; backup saved:</strong> My
-                <code>x.5-backup-xhalf-*.zip</code> is saved, the camera was just freshly powered on
-                normally (without opening <code>FIRMWARE</code>) with the verified SD card, 2 GB+
-                free, and at least 80% battery, and I will keep power uninterrupted during the
-                update.
-              </span>
-            </label>
-
-            <label class="check-row">
-              <input id="chk-risk-ack" type="checkbox" />
-              <span>
-                <strong>Risk &amp; warranty acknowledgement:</strong> I understand x.5 is an
-                independent, unofficial tool (not affiliated with FUJIFILM Corporation or Adobe
-                Inc.) provided "as is" without warranty, that modifying firmware is at my own risk,
-                may void the manufacturer warranty, and may cause malfunction or data loss, and that
-                the authors accept no liability.
-              </span>
-            </label>
-
-            <div class="btn-row">
-              <button id="btn-run-install" class="btn btn-primary" type="button" disabled>
+            <div class="cta-row">
+              <button id="btn-run-install" class="btn btn-primary is-gated" type="button" aria-disabled="true">
                 Unlock camera
               </button>
+              <span id="install-gate-hint" class="cta-hint" aria-live="polite">
+                Check both boxes above and save your camera backup first.
+              </span>
             </div>
             <p class="subtle-note">
-              Pre-hardware safety notes: patched <code>FPUPDATE.DAT</code> is unsigned (rejected
-              with 0 writes by normal stock OTA). Run
-              <strong>Tools → Try RAW in memory first (Tier-0, zero flash writes)</strong> before
-              your first NAND install. Start Path 2B from a <strong>fresh cold boot</strong> without
-              opening <strong>MENU → FIRMWARE</strong> first (stock <code>cmd&gt;</code> exposes
-              <code>dcachewb</code> only, no I-cache invalidate). Anytime after install, creating
-              <code>XHALF.OFF</code> at SD root (<code>D:\XHALF.OFF</code>) disables all hooks and
-              reverts to stock 3-row <code>L/M/S</code> JPEG-only behavior without re-flashing
-              (cached once per boot — power-cycle the camera after adding or removing
-              <code>XHALF.OFF</code> or swapping SD cards).
-              Restore factory firmware needs no USB cable (statically verified pre-hardware).
+              Unofficial community tool — not affiliated with FUJIFILM Corporation. Use at your own
+              risk; one-step stock v2.00 restore is built in.
             </p>
+
+            <details id="x5-tech-details" class="tech-details">
+              <summary>Technical verification details</summary>
+              <div class="x5-tech-grid">
+                <div class="x5-tech-row">
+                  <span class="x5-tech-label">Stock Ver. 2.00 SHA-256</span>
+                  <span id="x5-tech-fw" class="x5-tech-val">Pending</span>
+                </div>
+                <div class="x5-tech-row">
+                  <span class="x5-tech-label">SD card byte read-back</span>
+                  <span id="x5-tech-sd" class="x5-tech-val">Pending</span>
+                </div>
+                <div class="x5-tech-row">
+                  <span class="x5-tech-label">Per-camera backup .zip</span>
+                  <span id="x5-tech-backup" class="x5-tech-val">Pending</span>
+                </div>
+                <div class="x5-tech-row">
+                  <span class="x5-tech-label">In-memory test .RAW check</span>
+                  <span id="x5-tech-raw" class="x5-tech-val">Pending</span>
+                </div>
+              </div>
+              <p class="subtle-note">
+                Pre-hardware notes: patched <code>FPUPDATE.DAT</code> is unsigned (rejected with 0
+                writes by normal stock OTA). Run <strong>Tools → Try RAW in memory first</strong>
+                before your first NAND install, and start from a fresh cold boot without opening
+                <strong>MENU → FIRMWARE</strong> first. Creating <code>XHALF.OFF</code> at SD root
+                anytime after install disables all hooks and reverts to stock JPEG-only behavior
+                without re-flashing (power-cycle after adding or removing it).
+              </p>
+            </details>
 
             <div id="install-progress" class="progress-block" hidden>
               <div class="progress-meta">
@@ -983,9 +1007,28 @@
                   class="wf-play-btn"
                   type="button"
                   aria-pressed="false"
-                  aria-label="Pause boot animation"
+                  aria-label="Auto-advance through steps"
                 >
-                  Pause
+                  Play demo
+                </button>
+              </div>
+
+              <div class="wf-phases" role="group" aria-label="Click through flash steps">
+                <button class="wf-phase-pill is-active" type="button" data-wf-phase="1" aria-pressed="true">
+                  <span class="wf-phase-num">1</span>
+                  <span class="wf-phase-label">Insert SD</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="2" aria-pressed="false">
+                  <span class="wf-phase-num">2</span>
+                  <span class="wf-phase-label">Hold PLAY ▶</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="3" aria-pressed="false">
+                  <span class="wf-phase-num">3</span>
+                  <span class="wf-phase-label">Power ON</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="4" aria-pressed="false">
+                  <span class="wf-phase-num">4</span>
+                  <span class="wf-phase-label">Confirm</span>
                 </button>
               </div>
 
@@ -1216,75 +1259,99 @@
                 </svg>
               </div>
 
-              <div class="wf-phases" role="group" aria-label="Boot sequence phases">
-                <button class="wf-phase-pill is-active" type="button" data-wf-phase="1" aria-pressed="true">
-                  <span class="wf-phase-num">1</span>
-                  <span class="wf-phase-label">Insert SD</span>
-                </button>
-                <button class="wf-phase-pill" type="button" data-wf-phase="2" aria-pressed="false">
-                  <span class="wf-phase-num">2</span>
-                  <span class="wf-phase-label">Hold PLAY ▶</span>
-                </button>
-                <button class="wf-phase-pill" type="button" data-wf-phase="3" aria-pressed="false">
-                  <span class="wf-phase-num">3</span>
-                  <span class="wf-phase-label">Power ON</span>
-                </button>
-                <button class="wf-phase-pill" type="button" data-wf-phase="4" aria-pressed="false">
-                  <span class="wf-phase-num">4</span>
-                  <span class="wf-phase-label">Confirm Update</span>
-                </button>
+              <div class="wf-step-footer">
+                <figcaption id="wf-caption-ready" class="wf-caption" aria-live="polite">
+                  Insert your verified SD card (camera off, STILL mode, FLASH off).
+                </figcaption>
+                <div class="wf-step-nav">
+                  <button id="wf-btn-prev" class="btn btn-sm wf-nav-prev" type="button" disabled>← Back</button>
+                  <button id="wf-btn-next" class="btn btn-primary btn-sm wf-nav-next" type="button">Next step →</button>
+                </div>
               </div>
-
-              <figcaption id="wf-caption-ready" class="wf-caption" aria-live="polite">
-                Phase 1 of 4 — Insert the verified SD card (FPUPDATE.DAT at root) with battery ≥ 80%, STILL/MOVIE → STILL, and FLASH → OFF.
-              </figcaption>
             </figure>
 
-            <div id="after-update-box" class="after-update-card" role="region" aria-labelledby="after-update-heading">
+            <div
+              id="after-update-box"
+              class="after-update-card post-stepper"
+              data-post-step="1"
+              role="region"
+              aria-labelledby="after-update-heading"
+            >
               <div class="after-update-head">
                 <h3 id="after-update-heading">After update completes</h3>
-                <span class="after-update-badge">2.00 → 2.00 is expected</span>
+                <span class="after-update-badge">2.00 → 2.00 is normal</span>
               </div>
-              <ol class="steps-compact after-update-list">
-                <li>
-                  <span>
-                    <strong>Expect <code>2.00 → 2.00</code> on screen:</strong> The default build keeps the
-                    display version at <code>2.00</code> so official Fujifilm Ver.&nbsp;2.00 restores anytime with
-                    no USB cable.
-                  </span>
-                </li>
-                <li>
-                  <span>
-                    <strong>Wait for completion (~2&nbsp;minutes), then Power Off:</strong> Do not remove the
-                    battery or SD card while the updater progress bar is running.
-                  </span>
-                </li>
-                <li>
-                  <span>
-                    <strong>Remove <code>FPUPDATE.DAT</code> from the SD root</strong> so holding
-                    <code>PLAY</code> + Power later does not re-open the updater.
-                  </span>
-                </li>
-                <li>
-                  <span>
-                    <strong>Confirm x.5 is active:</strong> Power on normally and open
-                    <strong><code>IMAGE SIZE</code></strong> — you will now see
-                    <strong><code>L + RAW</code></strong> (and a live-view <strong><code>RAW</code></strong> badge
-                    when selected).
-                  </span>
-                </li>
-              </ol>
-              <div class="btn-row after-update-actions">
-                <button id="btn-ready-remove-fw" class="btn btn-sm" type="button">
-                  Remove FPUPDATE.DAT from SD Card
+
+              <div class="post-step-tabs" role="tablist" aria-label="After update steps">
+                <button
+                  id="x5-after-tab-1"
+                  class="post-step-tab is-active"
+                  type="button"
+                  role="tab"
+                  data-post-tab="1"
+                  aria-selected="true"
+                  aria-controls="x5-after-pane-1"
+                >
+                  <span class="post-step-num">1</span>
+                  <span class="post-step-label">Clean up card</span>
                 </button>
-                <span class="field-hint">
-                  Re-insert your SD card after flashing to delete only <code>FPUPDATE.DAT</code> (keeps <code>DCIM/</code>).
-                </span>
+                <button
+                  id="x5-after-tab-2"
+                  class="post-step-tab"
+                  type="button"
+                  role="tab"
+                  data-post-tab="2"
+                  aria-selected="false"
+                  aria-controls="x5-after-pane-2"
+                >
+                  <span class="post-step-num">2</span>
+                  <span class="post-step-label">Power on</span>
+                </button>
+                <button
+                  id="x5-after-tab-3"
+                  class="post-step-tab"
+                  type="button"
+                  role="tab"
+                  data-post-tab="3"
+                  aria-selected="false"
+                  aria-controls="x5-after-pane-3"
+                >
+                  <span class="post-step-num">3</span>
+                  <span class="post-step-label">Ready to shoot</span>
+                </button>
               </div>
-              <div id="ready-remove-status" class="callout" role="status" hidden>
-                <p class="callout-title" id="ready-remove-status-title"></p>
-                <p id="ready-remove-status-body"></p>
+
+              <div id="x5-after-pane-1" class="post-step-pane" role="tabpanel" data-post-pane="1" aria-labelledby="x5-after-tab-1">
+                <p class="post-step-copy">
+                  Wait ~2 minutes until the update finishes, power off, put your SD card back in your computer, and click below to remove <code>FPUPDATE.DAT</code> (keeps <code>DCIM/</code>).
+                </p>
+                <div class="btn-row after-update-actions">
+                  <button id="btn-ready-remove-fw" class="btn btn-primary btn-sm" type="button">
+                    Remove FPUPDATE.DAT from SD Card
+                  </button>
+                </div>
+                <div id="ready-remove-status" class="callout" role="status" hidden>
+                  <p class="callout-title" id="ready-remove-status-title"></p>
+                  <p id="ready-remove-status-body"></p>
+                </div>
+              </div>
+
+              <div id="x5-after-pane-2" class="post-step-pane" role="tabpanel" data-post-pane="2" aria-labelledby="x5-after-tab-2" hidden>
+                <p class="post-step-copy">
+                  Safely eject the SD card, insert it into your X half, and turn the camera on normally.
+                </p>
+              </div>
+
+              <div id="x5-after-pane-3" class="post-step-pane" role="tabpanel" data-post-pane="3" aria-labelledby="x5-after-tab-3" hidden>
+                <p class="post-step-copy">
+                  Open <strong>IMAGE SIZE</strong> in the menu and confirm <strong><code>L + RAW</code></strong> appears (with a live-view <strong><code>RAW</code></strong> badge when selected).
+                </p>
+              </div>
+
+              <div class="post-step-footer">
+                <button id="x5-after-btn-prev" class="btn btn-sm post-nav-prev" type="button" disabled>← Back</button>
+                <span id="x5-after-step-counter" class="post-step-counter">Step 1 of 3</span>
+                <button id="x5-after-btn-next" class="btn btn-primary btn-sm post-nav-next" type="button">Next →</button>
               </div>
             </div>
 

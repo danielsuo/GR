@@ -58,6 +58,21 @@ from pathlib import Path
 
 STOCK_SHA256 = "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"
 STOCK_LEN = 38_917_288
+DEFAULT_PATCHED_SHA256 = "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b"
+DEFAULT_PATCHED_LEN = 41_267_888
+FORBIDDEN_CHECK_JARGON = (
+    "0x0289",
+    "Stage-0",
+    "Mode-6",
+    "RELC",
+    "C:\\GR\\ENABLE.CFG",
+    "G4LX",
+    "Partition 11",
+    "KB636",
+    "FWBYPASS",
+    "gate G7",
+    "dcachewb",
+)
 
 mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("application/manifest+json", ".webmanifest")
@@ -271,12 +286,19 @@ def sha256_file(path: Path) -> str:
 
 
 def main() -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    fw_dir = Path(os.environ.get("GR_FW_DIR", "/tmp/ricoh_gr_fw"))
+    default_stock = fw_dir / "gr4" / "fwdc248b.bin"
+    if not default_stock.is_file():
+        default_stock = fw_dir / "fwdc248b.bin"
+    default_fuji = Path(os.environ.get("FUJI_XHALF_FW", "/tmp/fuji_xhalf_fw/FPUPDATE.DAT"))
+
     ap = argparse.ArgumentParser()
-    ap.add_argument("--dist", required=True, type=Path)
-    ap.add_argument("--stock", required=True, type=Path)
-    ap.add_argument("--expected-patched-sha256", required=True)
-    ap.add_argument("--expected-patched-len", required=True, type=int)
-    ap.add_argument("--fuji-stock", type=Path)
+    ap.add_argument("--dist", default=repo_root / "web" / "dist", type=Path)
+    ap.add_argument("--stock", default=default_stock, type=Path)
+    ap.add_argument("--expected-patched-sha256", default=DEFAULT_PATCHED_SHA256)
+    ap.add_argument("--expected-patched-len", default=DEFAULT_PATCHED_LEN, type=int)
+    ap.add_argument("--fuji-stock", default=default_fuji if default_fuji.is_file() else None, type=Path)
     ap.add_argument("--screenshots-dir", type=Path)
     args = ap.parse_args()
 
@@ -418,27 +440,46 @@ def main() -> None:
                 args.screenshots_dir.mkdir(parents=True, exist_ok=True)
                 cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step1.png")
 
-            # Verify strictly single-step wizard & zero redundant mandatory stock backup step.
+            # Verify strictly single-step wizard, auto-verified pill, & zero redundant mandatory stock backup step.
             assert_gr4_visible_step(1)
             assert cdp.eval_js("document.getElementById('btn-save-backup') === null") is True, (
                 "mandatory stock backup button must be removed from Patch flow"
             )
-            assert cdp.eval_js("document.getElementById('btn-step-1-next').disabled") is True
+            assert cdp.eval_js("document.getElementById('btn-step-1-next').getAttribute('aria-disabled')") == "true"
             assert cdp.eval_js("document.getElementById('chip-step-2').disabled") is True
+            assert "Waiting for stock firmware file" in cdp.eval_js(
+                "document.getElementById('stock-auto-pill').textContent"
+            )
+            assert cdp.eval_js("document.getElementById('stock-auto-pill').classList.contains('is-ok')") is False
 
-            # 3. Wrong file rejected; Step 1 Next stays locked.
+            # Clicking gated Step 1 Next must NOT advance, and must pulse the dropzone with a clear hint.
+            cdp.eval_js("document.getElementById('btn-step-1-next').click()")
+            assert_gr4_visible_step(1)
+            assert cdp.eval_js("document.getElementById('stock-dropzone').classList.contains('is-attention')") is True
+
+            # 3. Wrong file rejected; Step 1 Next stays gated and auto-pill reports error cleanly.
             cdp.set_file("#input-stock-file", bogus)
             cdp.wait_js("!document.getElementById('stock-result').hidden", label="bogus result")
             assert_gr4_visible_step(1)
-            assert cdp.eval_js("document.getElementById('btn-step-1-next').disabled") is True
+            assert cdp.eval_js("document.getElementById('btn-step-1-next').getAttribute('aria-disabled')") == "true"
+            assert cdp.eval_js("document.getElementById('stock-auto-pill').classList.contains('is-err')") is True
             assert cdp.eval_js("document.getElementById('chip-step-2').disabled") is True
 
-            # 4. Drop real 38.9 MB fwdc248b.bin -> Step 1 Next enables immediately with ZERO backup download!
+            # 4. Drop real 38.9 MB fwdc248b.bin -> auto-pill turns green & Step 1 Next unlocks with ZERO backup download!
             cdp.set_file("#input-stock-file", args.stock.resolve())
-            cdp.wait_js("!document.getElementById('btn-step-1-next').disabled", timeout=30, label="stock verified")
+            cdp.wait_js(
+                "document.getElementById('btn-step-1-next').getAttribute('aria-disabled') === null",
+                timeout=30,
+                label="stock verified",
+            )
             assert_gr4_visible_step(1)
+            assert cdp.eval_js("document.getElementById('stock-auto-pill').classList.contains('is-ok')") is True
+            assert "Stock v1.21 verified automatically" in cdp.eval_js(
+                "document.getElementById('stock-auto-pill').textContent"
+            )
+            assert cdp.eval_js("document.getElementById('stock-tech-disclosure').open") is False
 
-            # 5. Click Next -> Step 2 (Preflight & Configure Pillars).
+            # 5. Click Next -> Step 2 (Quick Safety Check & Choose Features).
             cdp.eval_js("document.getElementById('btn-step-1-next').click()")
             assert_gr4_visible_step(2)
             assert cdp.eval_js("document.activeElement?.id") == "heading-step-2"
@@ -446,47 +487,92 @@ def main() -> None:
             assert cdp.eval_js("document.getElementById('cfg-dry-run').checked") is True, (
                 "F6: #cfg-dry-run must default to checked (Stage-0 enable=0)"
             )
-            # Step 2 Next disabled until checklist complete.
-            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is True
-            assert cdp.eval_js("document.getElementById('step-2-hint').textContent.length > 0") is True
+            # Legacy confusing preflight controls MUST be gone.
+            for removed_id in (
+                "select-model",
+                "input-battery",
+                "chk-sd",
+                "chk-dcim",
+                "chk-risk",
+                "gates-summary",
+                "input-relc-sha",
+                "chk-tier0",
+            ):
+                assert cdp.eval_js(f"document.getElementById('{removed_id}') === null") is True, (
+                    f"legacy confusing preflight element #{removed_id} must be removed"
+                )
+            # Redesigned auto-check pill, collapsed technical disclosure, and 2 jargon-free human check cards.
+            assert cdp.eval_js("document.getElementById('preflight-auto-pill').classList.contains('is-ok')") is True
+            assert "Stock v1.21 verified automatically" in cdp.eval_js(
+                "document.getElementById('preflight-auto-pill').textContent"
+            )
+            assert cdp.eval_js("document.getElementById('tech-verification-disclosure').open") is False
+            gr4_card_texts = cdp.eval_js(
+                "Array.from(document.querySelectorAll('#step-2 .preflight-card')).map(el => el.textContent)"
+            )
+            assert len(gr4_card_texts) == 2, f"GR IV must have exactly 2 human preflight cards: {gr4_card_texts}"
+            for txt in gr4_card_texts:
+                for jargon in FORBIDDEN_CHECK_JARGON:
+                    assert jargon not in txt, f"jargon {jargon!r} leaked into GR IV check label: {txt!r}"
+            assert cdp.eval_js("document.getElementById('preflight-ready-count').textContent.trim()") == "0 of 2 ready"
+            assert cdp.eval_js("document.getElementById('state-step-2').textContent.trim()") == "2 checks left"
+            assert "Camera Information" in cdp.eval_js("document.getElementById('card-chk-model').textContent")
+            for pid in ("panel-patcher", "panel-toggles", "panel-restore"):
+                assert "About This Device" not in cdp.eval_js(f"document.getElementById('{pid}').textContent"), (
+                    f"GR IV #{pid} must use real-camera menu path 'Camera Information', not 'About This Device'"
+                )
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').getAttribute('aria-disabled')") == "true"
+            assert "both boxes" in cdp.eval_js("document.getElementById('step-2-hint').textContent").lower()
 
-            # Check all safety boxes -> Step 2 Next unlocks immediately (NO mandatory backup ZIP!).
-            cdp.eval_js(
-                """
-                (() => {
-                  const b = document.getElementById('input-battery');
-                  b.value = '85';
-                  b.dispatchEvent(new Event('input', {bubbles: true}));
-                  for (const id of ['chk-model','chk-battery','chk-sd','chk-dcim','chk-risk']) {
-                    const el = document.getElementById(id);
-                    if (!el.checked) el.click();
-                  }
-                })()
-                """
-            )
-            cdp.wait_js("!document.getElementById('btn-step-2-next').disabled", timeout=10, label="step 2 unlocked")
+            # Clicking gated Step 2 Next must NOT advance, and must pulse the first unchecked card (#card-chk-model).
+            cdp.eval_js("document.getElementById('btn-step-2-next').click()")
+            assert_gr4_visible_step(2)
+            assert cdp.eval_js("document.getElementById('card-chk-model').classList.contains('is-attention')") is True
 
-            # Monochrome & low battery must re-lock Step 2 Next.
-            cdp.eval_js(
-                "{ const s=document.getElementById('select-model'); s.value='gr4_mono'; s.dispatchEvent(new Event('change',{bubbles:true})); }"
+            # Click full-row Card 1 -> 1 of 2 ready, clicking Next pulses Card 2 (#card-chk-battery).
+            cdp.eval_js("document.getElementById('card-chk-model').click()")
+            assert cdp.eval_js("document.getElementById('chk-model').checked") is True
+            assert cdp.eval_js("document.getElementById('card-chk-model').classList.contains('is-checked')") is True
+            assert cdp.eval_js("document.getElementById('preflight-ready-count').textContent.trim()") == "1 of 2 ready"
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').getAttribute('aria-disabled')") == "true"
+            if args.screenshots_dir:
+                cdp.eval_js("window.scrollTo(0, 120);")
+                time.sleep(0.1)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step2_partial.png")
+            cdp.eval_js("document.getElementById('btn-step-2-next').click()")
+            assert_gr4_visible_step(2)
+            assert cdp.eval_js("document.getElementById('card-chk-battery').classList.contains('is-attention')") is True
+            assert "battery" in cdp.eval_js("document.getElementById('step-2-hint').textContent").lower()
+
+            # Click full-row Card 2 -> 2 of 2 ready (green) and Step 2 Next unlocks immediately!
+            cdp.eval_js("document.getElementById('card-chk-battery').click()")
+            cdp.wait_js(
+                "document.getElementById('btn-step-2-next').getAttribute('aria-disabled') === null",
+                timeout=10,
+                label="step 2 unlocked",
             )
-            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is True
-            assert cdp.eval_js("!document.getElementById('model-warning').hidden") is True
-            cdp.eval_js(
-                "{ const s=document.getElementById('select-model'); s.value='gr4'; s.dispatchEvent(new Event('change',{bubbles:true})); }"
-            )
-            cdp.eval_js(
-                "{ const b=document.getElementById('input-battery'); b.value='40'; b.dispatchEvent(new Event('input',{bubbles:true})); }"
-            )
-            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is True
-            cdp.eval_js(
-                "{ const b=document.getElementById('input-battery'); b.value='85'; b.dispatchEvent(new Event('input',{bubbles:true})); }"
-            )
-            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is False
+            assert cdp.eval_js("document.getElementById('card-chk-battery').classList.contains('is-checked')") is True
+            assert cdp.eval_js("document.getElementById('preflight-ready-count').textContent.trim()") == "2 of 2 ready"
+            assert cdp.eval_js("document.getElementById('preflight-ready-count').classList.contains('is-ok')") is True
+            assert cdp.eval_js("document.getElementById('state-step-2').textContent.trim()") == "Ready"
+
+            # Unchecking either card re-gates Step 2 Next cleanly; re-checking unlocks it.
+            cdp.eval_js("document.getElementById('card-chk-model').click()")
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').getAttribute('aria-disabled')") == "true"
+            assert cdp.eval_js("document.getElementById('preflight-ready-count').textContent.trim()") == "1 of 2 ready"
+            cdp.eval_js("document.getElementById('card-chk-model').click()")
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').getAttribute('aria-disabled')") is None
+            assert cdp.eval_js("document.querySelectorAll('[style]').length") == 0
 
             if args.screenshots_dir:
-                time.sleep(0.1)
+                cdp.eval_js("window.scrollTo(0, 120);")
+                time.sleep(0.15)
                 cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step2.png")
+                cdp.eval_js("document.getElementById('btn-theme').click()")
+                time.sleep(0.15)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_dark_step2.png")
+                cdp.eval_js("document.getElementById('btn-theme').click()")
+                time.sleep(0.1)
 
             # Test Back -> Step 1 -> Next -> Step 2 -> Next -> Step 3.
             cdp.eval_js("document.getElementById('btn-step-2-back').click()")
@@ -778,28 +864,32 @@ def main() -> None:
             assert_gr4_visible_step(4)
             assert cdp.eval_js("document.activeElement?.id") == "heading-step-4"
 
-            # Verify GR IV animated inline SVG wireframe boot guide, modes, phases, Play/Pause,
-            # prefers-reduced-motion, and context-aware Armed/Dry-Run After Update panel.
+            # Verify GR IV click-through inline SVG wireframe boot guide (NO autoplay by default,
+            # step pills ABOVE <svg>, Back/Next navigation, optional Play demo toggle, and
+            # 3-step click-through After Update stepper).
             wf_info = cdp.eval_js(
                 """
                 (() => {
                   const card = document.getElementById('boot-wireframe');
                   const svg = document.getElementById('wf-svg');
+                  const pills = card ? card.querySelector('.wf-phases') : null;
                   const rect = svg ? svg.getBoundingClientRect() : null;
+                  const pillsRect = pills ? pills.getBoundingClientRect() : null;
                   const box = document.getElementById('after-update-box');
                   return {
                     hasSvg: Boolean(svg && svg.tagName.toLowerCase() === 'svg'),
                     role: svg?.getAttribute('role'),
                     width: rect ? rect.width : 0,
                     height: rect ? rect.height : 0,
+                    svgTop: rect ? rect.top : 0,
+                    pillsBottom: pillsRect ? pillsRect.bottom : 999999,
                     mode: card?.dataset.mode,
                     phase: card?.dataset.phase,
                     running: card?.dataset.running,
                     paused: card?.dataset.paused,
                     inlineStyleCount: document.querySelectorAll('[style]').length,
                     cfwMode: box?.dataset.cfwMode,
-                    armedHidden: document.getElementById('after-update-armed')?.hidden,
-                    dryRunHidden: document.getElementById('after-update-dry-run')?.hidden,
+                    postStep: box?.dataset.postStep,
                     armBtnHidden: document.getElementById('btn-step-4-arm-sd')?.hidden,
                     svgText: svg ? svg.textContent : '',
                   };
@@ -808,26 +898,61 @@ def main() -> None:
             )
             assert wf_info["hasSvg"] and wf_info["role"] == "img", wf_info
             assert wf_info["width"] > 200 and wf_info["height"] > 100, wf_info
-            assert wf_info["mode"] == "flash" and wf_info["running"] == "true" and wf_info["paused"] == "false", wf_info
+            assert wf_info["pillsBottom"] <= wf_info["svgTop"] + 4, (
+                f"GR IV step pills must sit ABOVE the wireframe SVG: {wf_info}"
+            )
+            assert wf_info["mode"] == "flash" and wf_info["phase"] == "1", wf_info
+            assert wf_info["running"] == "false" and wf_info["paused"] == "false", (
+                f"GR IV wireframe must NOT autoplay by default: {wf_info}"
+            )
             assert wf_info["inlineStyleCount"] == 0, f"CSP inline style violation: {wf_info}"
             assert "1.21 → 1.21" in wf_info["svgText"], wf_info["svgText"]
-            assert wf_info["cfwMode"] == "armed" and wf_info["armedHidden"] is False and wf_info["dryRunHidden"] is True, wf_info
+            assert wf_info["cfwMode"] == "armed" and wf_info["postStep"] == "1", wf_info
             assert wf_info["armBtnHidden"] is True, wf_info
 
-            # Click through phases 2, 3, 4 and verify caption + active state update.
-            for ph, want_substr in ((2, "Hold MENU"), (3, "Power"), (4, "1.21 → 1.21")):
-                cdp.eval_js(f"document.querySelector('#boot-wireframe [data-wf-phase=\"{ph}\"]').click()")
+            # Verify wireframe does NOT auto-advance after waiting > 3 seconds.
+            time.sleep(3.1)
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.phase") == "1", (
+                "GR IV wireframe must remain on step 1 with zero autoplay after >3s"
+            )
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false"
+
+            # Click through phases 1 -> 2 -> 3 -> 4 via Next step -> button, and back via Back + step pills.
+            for expected_ph, want_substr in ((2, "MENU"), (3, "Power"), (4, "1.21 → 1.21")):
+                cdp.eval_js("document.getElementById('wf-btn-next').click()")
                 st = cdp.eval_js(
                     "({p: document.getElementById('boot-wireframe').dataset.phase, c: document.getElementById('wf-caption').textContent})"
                 )
-                assert st["p"] == str(ph), st
-                assert want_substr.lower() in st["c"].lower() or ph == 2, st
+                assert st["p"] == str(expected_ph), st
+                assert want_substr.lower() in st["c"].lower(), st
+            assert cdp.eval_js("document.getElementById('wf-btn-next').disabled") is True
+            cdp.eval_js("document.getElementById('wf-btn-prev').click()")
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.phase") == "3"
+            cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"2\"]').click()")
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.phase") == "2"
+
+            # Click through "After update completes" 3-step stepper (1 -> 2 -> 3 -> 1).
+            assert cdp.eval_js("document.getElementById('after-pane-1').hidden") is False
+            assert cdp.eval_js("document.getElementById('after-pane-2').hidden") is True
+            assert cdp.eval_js("document.getElementById('after-pane-3').hidden") is True
+            cdp.eval_js("document.getElementById('after-btn-next').click()")
+            assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "2"
+            assert cdp.eval_js("document.getElementById('after-pane-2').hidden") is False
+            assert cdp.eval_js("document.getElementById('after-pane-1').hidden") is True
+            cdp.eval_js("document.getElementById('after-btn-next').click()")
+            assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "3"
+            assert cdp.eval_js("document.getElementById('after-pane-3').hidden") is False
+            assert cdp.eval_js("document.getElementById('after-btn-next').disabled") is True
+            assert "1.21 gr4" in cdp.eval_js("document.getElementById('after-pane-3').textContent")
+            cdp.eval_js("document.getElementById('after-tab-1').click()")
+            assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "1"
+
             if args.screenshots_dir:
-                # Capture Step 4 desktop light on Phase 3 (MENU held + Power LED ON) and Phase 4 (1.21 -> 1.21 LCD)
+                # Capture Step 4 desktop light on Phase 3 (pills above SVG + After update stepper) and Phase 4
                 cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"3\"]').click(); window.scrollTo(0, 140);")
                 time.sleep(0.15)
                 cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step4.png")
-                cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"4\"]').click(); window.scrollTo(0, 140);")
+                cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"4\"]').click(); document.getElementById('after-update-box').scrollIntoView({block:'center'});")
                 time.sleep(0.15)
                 cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step4_p4.png")
 
@@ -848,16 +973,11 @@ def main() -> None:
             cdp.eval_js("document.getElementById('wf-mode-flash').click()")
             assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.mode") == "flash"
 
-            # Pause / Play toggle
+            # Optional Play demo / Stop demo toggle + prefers-reduced-motion stop.
+            assert cdp.eval_js("document.getElementById('wf-btn-toggle').textContent.trim()") == "Play demo"
             cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
-            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.paused") == "true"
-            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false"
-            assert cdp.eval_js("document.getElementById('wf-btn-toggle').textContent.trim()") == "Play"
-            cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
-            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.paused") == "false"
             assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
-
-            # prefers-reduced-motion: reduce pauses auto-play cleanly; no-preference resumes.
+            assert cdp.eval_js("document.getElementById('wf-btn-toggle').textContent.trim()") == "Stop demo"
             cdp.call(
                 "Emulation.setEmulatedMedia",
                 {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]},
@@ -865,16 +985,16 @@ def main() -> None:
             cdp.wait_js(
                 "document.getElementById('boot-wireframe').dataset.paused === 'true' && document.getElementById('boot-wireframe').dataset.running === 'false'",
                 timeout=5,
-                label="GR IV prefers-reduced-motion pause",
+                label="GR IV prefers-reduced-motion stop demo",
             )
             cdp.call(
                 "Emulation.setEmulatedMedia",
                 {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
             )
             cdp.wait_js(
-                "document.getElementById('boot-wireframe').dataset.paused === 'false' && document.getElementById('boot-wireframe').dataset.running === 'true'",
+                "document.getElementById('boot-wireframe').dataset.paused === 'false' && document.getElementById('boot-wireframe').dataset.running === 'false'",
                 timeout=5,
-                label="GR IV prefers-reduced-motion resume",
+                label="GR IV stays manual after reduced-motion cleared",
             )
 
             # Desktop Dark + Mobile Light screenshots of Step 4 + zero overflow check on Step 4!
@@ -898,14 +1018,16 @@ def main() -> None:
                     {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False},
                 )
 
-            # Timer hygiene: leaving Step 4 MUST stop the animation interval (`data-running === "false"`).
+            # Timer hygiene: starting demo then leaving Step 4 MUST stop the interval (`data-running === "false"`).
+            cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
             cdp.eval_js("document.getElementById('btn-step-4-back').click()")
             assert_gr4_visible_step(3)
             assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false", (
                 "Boot wireframe timer must pause when leaving Step 4"
             )
 
-            # Dry-Run Step 4 context-aware mode + 1-click "Remove fwdc248b.bin & Enable Features on SD" button!
+            # Dry-Run Step 4 context-aware mode + 1-click "Clean Up & Arm SD Card" button!
             cdp.eval_js("document.getElementById('btn-step-3-back').click()")
             assert_gr4_visible_step(2)
             cdp.eval_js(
@@ -932,20 +1054,17 @@ def main() -> None:
             )
             cdp.eval_js("document.getElementById('btn-step-3-next').click()")
             assert_gr4_visible_step(4)
-            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
             dry_box = cdp.eval_js(
                 """
                 ({
                   cfwMode: document.getElementById('after-update-box').dataset.cfwMode,
-                  dryRunHidden: document.getElementById('after-update-dry-run').hidden,
-                  armedHidden: document.getElementById('after-update-armed').hidden,
                   armBtnHidden: document.getElementById('btn-step-4-arm-sd').hidden,
                 })
                 """
             )
-            assert dry_box == {"cfwMode": "dry-run", "dryRunHidden": False, "armedHidden": True, "armBtnHidden": False}, dry_box
-            # Click 1-button "Remove fwdc248b.bin & Enable Features on SD" on Step 4!
-            cdp.eval_js("document.getElementById('btn-step-4-arm-sd').click()")
+            assert dry_box == {"cfwMode": "dry-run", "armBtnHidden": False}, dry_box
+            # Click 1-button "Clean Up & Arm SD Card" on Step 4!
+            cdp.eval_js("document.getElementById('after-tab-1').click(); document.getElementById('btn-step-4-arm-sd').click()")
             cdp.wait_js(
                 "!document.getElementById('step-4-sd-verify-wrap').hidden && document.getElementById('step-4-remove-status').className.includes('is-ok')",
                 timeout=15,
@@ -1091,14 +1210,22 @@ def main() -> None:
             assert_gr4_visible_step(1)
             # Edge Case 1: re-uploading bogus file resets downstream build & locks Steps 2-4.
             cdp.set_file("#input-stock-file", bogus)
-            cdp.wait_js("document.getElementById('btn-step-1-next').disabled", timeout=10, label="re-upload reset")
+            cdp.wait_js(
+                "document.getElementById('btn-step-1-next').getAttribute('aria-disabled') === 'true'",
+                timeout=10,
+                label="re-upload reset",
+            )
             assert cdp.eval_js("document.getElementById('chip-step-2').disabled") is True
             assert cdp.eval_js("document.getElementById('chip-step-3').disabled") is True
             assert cdp.eval_js("document.getElementById('chip-step-4').disabled") is True
             assert cdp.eval_js("document.getElementById('step-3-ready').hidden") is True
             # Restore valid stock file on Step 1 so theme/mobile screenshots show a crisp active state.
             cdp.set_file("#input-stock-file", args.stock.resolve())
-            cdp.wait_js("!document.getElementById('btn-step-1-next').disabled", timeout=30, label="re-verify stock")
+            cdp.wait_js(
+                "document.getElementById('btn-step-1-next').getAttribute('aria-disabled') === null",
+                timeout=30,
+                label="re-verify stock",
+            )
 
             # 7. Standalone Update Toggles Only tab: all 16 subsets + dry-run + verify upload.
             cdp.eval_js("document.getElementById('tab-toggles').click()")
@@ -1162,9 +1289,17 @@ def main() -> None:
                 label="toggles direct SD write + verify",
             )
 
-            # 8. One-step Stock Restore tab (direct SD write + remove ENABLE.CFG + DCIM untouched + optional ZIP).
+            # 8. One-step Stock Restore tab (direct SD write + remove ENABLE.CFG + DCIM untouched + optional ZIP + 3-step post-restore stepper).
             cdp.eval_js("document.getElementById('tab-restore').click()")
             cdp.wait_js("!document.getElementById('panel-restore').hidden", label="restore tab")
+            assert cdp.eval_js("document.getElementById('restore-after-box').dataset.postStep") == "1"
+            cdp.eval_js("document.querySelector('#restore-after-box .post-nav-next').click()")
+            assert cdp.eval_js("document.getElementById('restore-after-box').dataset.postStep") == "2"
+            cdp.eval_js("document.querySelector('#restore-after-box .post-nav-next').click()")
+            assert cdp.eval_js("document.getElementById('restore-after-box').dataset.postStep") == "3"
+            assert "Ver. 1.21" in cdp.eval_js("document.getElementById('restore-after-pane-3').textContent")
+            cdp.eval_js("document.getElementById('restore-after-tab-1').click()")
+            assert cdp.eval_js("document.getElementById('restore-after-box').dataset.postStep") == "1"
             cdp.set_file("#input-restore-file", args.stock.resolve())
             cdp.wait_js("!document.getElementById('btn-dl-restore').disabled", timeout=30, label="restore ready")
             cdp.eval_js("document.getElementById('btn-restore-write-sd').click()")
@@ -1294,7 +1429,15 @@ def main() -> None:
                 )
 
             assert_xhalf_visible_step("prepare")
-            assert cdp.eval_js("document.getElementById('btn-step-prepare-next').disabled") is True
+            assert cdp.eval_js("document.getElementById('btn-step-prepare-next').getAttribute('aria-disabled')") == "true"
+            assert "Waiting for stock firmware file" in cdp.eval_js(
+                "document.getElementById('fw-auto-pill').textContent"
+            )
+            assert cdp.eval_js("document.getElementById('fw-auto-pill').classList.contains('is-ok')") is False
+            # Clicking gated Step 1 Next stays on Step 1 and pulses the dropzone.
+            cdp.eval_js("document.getElementById('btn-step-prepare-next').click()")
+            assert_xhalf_visible_step("prepare")
+            assert cdp.eval_js("document.getElementById('fw-dropzone').classList.contains('is-attention')") is True
             if args.screenshots_dir:
                 time.sleep(0.15)
                 cdp.screenshot(args.screenshots_dir / "xhalf_desktop_light_step1.png")
@@ -1307,10 +1450,17 @@ def main() -> None:
                     timeout=45,
                     label="X half Ver. 2.00 verified",
                 )
-                # Next -> MUST remain disabled until SD card write + read-back SHA-256 verification completes!
-                assert cdp.eval_js("document.getElementById('btn-step-prepare-next').disabled") is True, (
-                    "X half Step 1 Next must stay disabled until SD write + read-back SHA-256 passes"
+                assert cdp.eval_js("document.getElementById('fw-auto-pill').classList.contains('is-ok')") is True
+                assert "Stock v2.00 verified automatically" in cdp.eval_js(
+                    "document.getElementById('fw-auto-pill').textContent"
                 )
+                # Next -> MUST remain gated until SD card write + read-back SHA-256 verification completes!
+                assert cdp.eval_js("document.getElementById('btn-step-prepare-next').getAttribute('aria-disabled')") == "true", (
+                    "X half Step 1 Next must stay gated until SD write + read-back SHA-256 passes"
+                )
+                cdp.eval_js("document.getElementById('btn-step-prepare-next').click()")
+                assert_xhalf_visible_step("prepare")
+                assert cdp.eval_js("document.getElementById('btn-prep-sd').classList.contains('is-attention')") is True
                 # Use native Chromium OPFS (real structured-cloneable FileSystemDirectoryHandle!) as showDirectoryPicker,
                 # seeding a DCIM sentinel to confirm photos are untouched!
                 cdp.eval_js(
@@ -1332,7 +1482,7 @@ def main() -> None:
                 )
                 cdp.eval_js("document.getElementById('btn-prep-sd').click()")
                 cdp.wait_js(
-                    "!document.getElementById('btn-step-prepare-next').disabled",
+                    "document.getElementById('btn-step-prepare-next').getAttribute('aria-disabled') === null",
                     timeout=120,
                     label="X half direct SD write + auto G6 read-back SHA-256",
                 )
@@ -1358,9 +1508,79 @@ def main() -> None:
                 cdp.eval_js("document.getElementById('btn-step-prepare-next').click()")
                 assert_xhalf_visible_step("install")
                 assert cdp.eval_js("document.activeElement?.id") == "heading-install"
+
+                # Verify redesigned X half preflight UX in Step 2 (Unlock & install):
+                # 1) Legacy unclickable gate-strip & legalese box removed.
+                for removed_id in ("gate-fw", "gate-sd", "gate-backup", "gate-raw", "chk-risk-ack"):
+                    assert cdp.eval_js(f"document.getElementById('{removed_id}') === null") is True, (
+                        f"legacy X half preflight element #{removed_id} must be removed"
+                    )
+                # 2) Auto-verified pill green, technical details collapsed, 2 jargon-free human check cards.
+                assert cdp.eval_js("document.getElementById('x5-auto-pill').classList.contains('is-ok')") is True
+                assert "Stock v2.00" in cdp.eval_js("document.getElementById('x5-auto-pill').textContent")
+                assert cdp.eval_js("document.getElementById('x5-tech-details').open") is False
+                x5_card_texts = cdp.eval_js(
+                    "Array.from(document.querySelectorAll('#panel-install .preflight-card')).map(el => el.textContent)"
+                )
+                assert len(x5_card_texts) == 2, f"X half must have exactly 2 human preflight cards: {x5_card_texts}"
+                for txt in x5_card_texts:
+                    for jargon in FORBIDDEN_CHECK_JARGON:
+                        assert jargon not in txt, f"jargon {jargon!r} leaked into X half check label: {txt!r}"
+                assert cdp.eval_js("document.getElementById('x5-preflight-count').textContent.trim()") == "0 of 2 ready"
+                assert cdp.eval_js("document.getElementById('btn-run-install').getAttribute('aria-disabled')") == "true"
+
+                # 3) Clicking gated Unlock camera pulses first unchecked card, then second, then backup button.
+                cdp.eval_js("document.getElementById('btn-run-install').click()")
+                assert cdp.eval_js("document.getElementById('card-chk-model-version').classList.contains('is-attention')") is True
+                cdp.eval_js("document.getElementById('card-chk-model-version').click()")
+                assert cdp.eval_js("document.getElementById('chk-model-version').checked") is True
+                assert cdp.eval_js("document.getElementById('card-chk-model-version').classList.contains('is-checked')") is True
+                assert cdp.eval_js("document.getElementById('x5-preflight-count').textContent.trim()") == "1 of 2 ready"
                 if args.screenshots_dir:
+                    cdp.eval_js("document.getElementById('x5-auto-pill').scrollIntoView({block: 'start'});")
+                    time.sleep(0.1)
+                    cdp.screenshot(args.screenshots_dir / "xhalf_desktop_light_step2_partial.png")
+                cdp.eval_js("document.getElementById('btn-run-install').click()")
+                assert cdp.eval_js("document.getElementById('card-chk-battery-ready').classList.contains('is-attention')") is True
+                cdp.eval_js("document.getElementById('card-chk-battery-ready').click()")
+                assert cdp.eval_js("document.getElementById('chk-battery-ready').checked") is True
+                assert cdp.eval_js("document.getElementById('card-chk-battery-ready').classList.contains('is-checked')") is True
+                assert cdp.eval_js("document.getElementById('x5-preflight-count').textContent.trim()") == "2 of 2 ready"
+                assert cdp.eval_js("document.getElementById('x5-preflight-count').classList.contains('is-ok')") is True
+                assert "save your camera backup" in cdp.eval_js(
+                    "document.getElementById('install-gate-hint').textContent"
+                ).lower()
+                assert cdp.eval_js("document.querySelectorAll('[style]').length") == 0
+
+                if args.screenshots_dir:
+                    cdp.eval_js("document.getElementById('x5-auto-pill').scrollIntoView({block: 'start'});")
                     time.sleep(0.15)
                     cdp.screenshot(args.screenshots_dir / "xhalf_desktop_light_step2.png")
+                    cdp.call(
+                        "Emulation.setEmulatedMedia",
+                        {"features": [{"name": "prefers-color-scheme", "value": "dark"}]},
+                    )
+                    time.sleep(0.15)
+                    cdp.screenshot(args.screenshots_dir / "xhalf_desktop_dark_step2.png")
+                    cdp.call(
+                        "Emulation.setEmulatedMedia",
+                        {"features": [{"name": "prefers-color-scheme", "value": "light"}]},
+                    )
+                    cdp.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+                    )
+                    cdp.eval_js("document.getElementById('x5-auto-pill').scrollIntoView({block: 'start'});")
+                    time.sleep(0.15)
+                    ov_x5_s2 = cdp.eval_js(
+                        "({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})"
+                    )
+                    assert ov_x5_s2["sw"] <= ov_x5_s2["cw"] + 1, f"X half Step 2 mobile overflow: {ov_x5_s2}"
+                    cdp.screenshot(args.screenshots_dir / "xhalf_mobile_light_step2.png")
+                    cdp.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False},
+                    )
                 cdp.eval_js("document.getElementById('btn-step-install-back').click()")
                 assert_xhalf_visible_step("prepare")
                 cdp.eval_js("document.getElementById('btn-step-prepare-next').click()")
@@ -1369,19 +1589,25 @@ def main() -> None:
                 assert_xhalf_visible_step("ready")
                 assert cdp.eval_js("document.activeElement?.id") == "heading-ready"
 
-                # Verify X half animated inline SVG wireframe boot guide on Step 3 (#panel-ready)
+                # Verify X half click-through inline SVG wireframe boot guide on Step 3 (#panel-ready)
+                # (NO autoplay by default, step pills ABOVE <svg>, Back/Next navigation, and 3-step After Update stepper)
                 x5_wf = cdp.eval_js(
                     """
                     (() => {
                       const card = document.getElementById('boot-wireframe');
                       const svg = document.getElementById('wf-svg');
+                      const pills = card ? card.querySelector('.wf-phases') : null;
                       const rect = svg ? svg.getBoundingClientRect() : null;
+                      const pillsRect = pills ? pills.getBoundingClientRect() : null;
                       return {
                         hasSvg: Boolean(svg && svg.tagName.toLowerCase() === 'svg'),
                         role: svg?.getAttribute('role'),
                         width: rect ? rect.width : 0,
                         height: rect ? rect.height : 0,
+                        svgTop: rect ? rect.top : 0,
+                        pillsBottom: pillsRect ? pillsRect.bottom : 999999,
                         mode: card?.dataset.mode,
+                        phase: card?.dataset.phase,
                         running: card?.dataset.running,
                         paused: card?.dataset.paused,
                         inlineStyleCount: document.querySelectorAll('[style]').length,
@@ -1394,14 +1620,44 @@ def main() -> None:
                 )
                 assert x5_wf["hasSvg"] and x5_wf["role"] == "img", x5_wf
                 assert x5_wf["width"] > 200 and x5_wf["height"] > 100, x5_wf
-                assert x5_wf["mode"] == "updater" and x5_wf["running"] == "true" and x5_wf["paused"] == "false", x5_wf
+                assert x5_wf["pillsBottom"] <= x5_wf["svgTop"] + 4, (
+                    f"X half step pills must sit ABOVE the wireframe SVG: {x5_wf}"
+                )
+                assert x5_wf["mode"] == "updater" and x5_wf["phase"] == "1", x5_wf
+                assert x5_wf["running"] == "false" and x5_wf["paused"] == "false", (
+                    f"X half wireframe must NOT autoplay by default: {x5_wf}"
+                )
                 assert x5_wf["inlineStyleCount"] == 0, x5_wf
                 assert x5_wf["hasRestoreClone"] and x5_wf["restoreRunning"] == "false", x5_wf
                 assert "2.00 → 2.00" in x5_wf["svgText"], x5_wf["svgText"]
 
-                # Phase clicks + mode toggle (PLAY + Power <-> Tier-0 / Path 2B Cold Boot) + Pause/Play + reduced-motion
-                cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"3\"]').click()")
+                # Verify X half wireframe does NOT auto-advance after > 3 seconds.
+                time.sleep(3.1)
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.phase") == "1", (
+                    "X half wireframe must remain on step 1 with zero autoplay after >3s"
+                )
+
+                # Click through phases 1 -> 2 -> 3 -> 4 via Next step -> button, and back via Back + step pills.
+                for expected_ph in (2, 3, 4):
+                    cdp.eval_js("document.getElementById('wf-btn-next').click()")
+                    assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.phase") == str(expected_ph)
+                cdp.eval_js("document.getElementById('wf-btn-prev').click()")
                 assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.phase") == "3"
+
+                # Click through X half "After update completes" 3-step stepper (1 -> 2 -> 3 -> 1).
+                assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "1"
+                assert cdp.eval_js("document.getElementById('x5-after-pane-1').hidden") is False
+                assert cdp.eval_js("document.getElementById('x5-after-pane-2').hidden") is True
+                cdp.eval_js("document.getElementById('x5-after-btn-next').click()")
+                assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "2"
+                assert cdp.eval_js("document.getElementById('x5-after-pane-2').hidden") is False
+                cdp.eval_js("document.getElementById('x5-after-btn-next').click()")
+                assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "3"
+                assert cdp.eval_js("document.getElementById('x5-after-pane-3').hidden") is False
+                assert "L + RAW" in cdp.eval_js("document.getElementById('x5-after-pane-3').textContent")
+                cdp.eval_js("document.getElementById('x5-after-tab-1').click()")
+                assert cdp.eval_js("document.getElementById('after-update-box').dataset.postStep") == "1"
+
                 if args.screenshots_dir:
                     cdp.eval_js("window.scrollTo(0, 120);")
                     time.sleep(0.15)
@@ -1438,12 +1694,9 @@ def main() -> None:
                 cdp.eval_js("document.getElementById('wf-mode-updater').click()")
                 assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.mode") == "updater"
 
-                cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
-                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.paused") == "true"
-                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false"
+                # Optional Play demo toggle + prefers-reduced-motion stop + leaving Step 3 stops demo.
                 cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
                 assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
-
                 cdp.call(
                     "Emulation.setEmulatedMedia",
                     {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]},
@@ -1451,17 +1704,19 @@ def main() -> None:
                 cdp.wait_js(
                     "document.getElementById('boot-wireframe').dataset.running === 'false'",
                     timeout=5,
-                    label="X half prefers-reduced-motion pause",
+                    label="X half prefers-reduced-motion stop demo",
                 )
                 cdp.call(
                     "Emulation.setEmulatedMedia",
                     {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
                 )
                 cdp.wait_js(
-                    "document.getElementById('boot-wireframe').dataset.running === 'true'",
+                    "document.getElementById('boot-wireframe').dataset.paused === 'false'",
                     timeout=5,
-                    label="X half prefers-reduced-motion resume",
+                    label="X half prefers-reduced-motion cleared",
                 )
+                cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
 
                 cdp.eval_js("document.getElementById('btn-step-ready-back').click()")
                 assert_xhalf_visible_step("install")
@@ -1490,8 +1745,8 @@ def main() -> None:
                     timeout=60,
                     label="X half corrupt-write detection",
                 )
-                assert cdp.eval_js("document.getElementById('btn-step-prepare-next').disabled") is True, (
-                    "X half corrupt read-back MUST re-lock Step 1 Next!"
+                assert cdp.eval_js("document.getElementById('btn-step-prepare-next').getAttribute('aria-disabled')") == "true", (
+                    "X half corrupt read-back MUST re-gate Step 1 Next!"
                 )
                 assert "MISMATCH" in cdp.eval_js("document.getElementById('sd-verify-tbody').textContent")
 
@@ -1519,19 +1774,14 @@ def main() -> None:
                 )
                 assert x5_after_rm["hasFp"] is False and x5_after_rm["dcimText"] == "SENTINEL_FUJI_JPG", x5_after_rm
 
-                # Verify #restore-boot-wireframe activates inside #drawer-restore and pauses when closed.
+                # Verify #restore-boot-wireframe stays manual (no autoplay) inside #drawer-restore,
+                # and its step pills sit above the SVG & advance cleanly on click.
                 cdp.eval_js("document.getElementById('view-tab-tools').click(); document.getElementById('drawer-restore').open = true; document.getElementById('drawer-restore').dispatchEvent(new Event('toggle'));")
-                cdp.wait_js(
-                    "document.getElementById('restore-boot-wireframe').dataset.running === 'true'",
-                    timeout=5,
-                    label="X half restore drawer wireframe running",
-                )
+                assert cdp.eval_js("document.getElementById('restore-boot-wireframe').dataset.running") == "false"
+                cdp.eval_js("document.getElementById('restore-wf-btn-next').click()")
+                assert cdp.eval_js("document.getElementById('restore-boot-wireframe').dataset.phase") == "2"
                 cdp.eval_js("document.getElementById('drawer-restore').open = false; document.getElementById('drawer-restore').dispatchEvent(new Event('toggle'));")
-                cdp.wait_js(
-                    "document.getElementById('restore-boot-wireframe').dataset.running === 'false'",
-                    timeout=5,
-                    label="X half restore drawer wireframe paused",
-                )
+                assert cdp.eval_js("document.getElementById('restore-boot-wireframe').dataset.running") == "false"
 
                 # Clean up OPFS after test.
                 cdp.eval_js(

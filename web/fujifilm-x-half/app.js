@@ -447,6 +447,41 @@ function isSdStagedAndVerified() {
   return Boolean(state.stagedInstallBuild && state.stagedInstallReadback);
 }
 
+const attentionTimers = new WeakMap();
+
+function pulseAttention(targetEl, focusEl = null) {
+  if (!targetEl) return;
+  const reduced =
+    window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (typeof targetEl.scrollIntoView === "function") {
+    targetEl.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+  }
+  targetEl.classList.remove("is-attention");
+  void targetEl.offsetWidth;
+  targetEl.classList.add("is-attention");
+  const prev = attentionTimers.get(targetEl);
+  if (prev) clearTimeout(prev);
+  attentionTimers.set(
+    targetEl,
+    setTimeout(() => {
+      targetEl.classList.remove("is-attention");
+    }, 1500),
+  );
+  if (focusEl && typeof focusEl.focus === "function") {
+    focusEl.focus({ preventScroll: true });
+  }
+}
+
+function setAutoPill(pillId, markId, textId, mode, text) {
+  const pill = $(pillId);
+  const mark = $(markId);
+  const label = $(textId);
+  if (!pill || !mark || !label) return;
+  pill.className = mode ? `auto-pill is-${mode}` : "auto-pill";
+  mark.textContent = mode === "ok" ? "✓" : mode === "err" ? "✕" : "○";
+  label.textContent = text;
+}
+
 function areAllPreUnlockGatesMet() {
   return Boolean(
     state.fwWitness &&
@@ -456,14 +491,108 @@ function areAllPreUnlockGatesMet() {
   );
 }
 
+function humanChecksDoneCount() {
+  return ([$("chk-model-version").checked, $("chk-battery-ready").checked]).filter(Boolean).length;
+}
+
+function firstMissingHumanCheck() {
+  if (!$("chk-model-version").checked) {
+    return {
+      card: $("card-chk-model-version"),
+      input: $("chk-model-version"),
+      label: "camera model & v2.00",
+    };
+  }
+  if (!$("chk-battery-ready").checked) {
+    return {
+      card: $("card-chk-battery-ready"),
+      input: $("chk-battery-ready"),
+      label: "battery",
+    };
+  }
+  return null;
+}
+
+function getInstallBlocker() {
+  const hasFw = Boolean(state.fwWitness);
+  const sdVerified = isSdStagedAndVerified();
+  const hasBackup = Boolean(state.backupSummary);
+  const hasRaw = Boolean(state.tier0Receipt);
+  const checksDone = humanChecksDoneCount();
+  const miss = firstMissingHumanCheck();
+
+  if (checksDone < 2 && miss) {
+    const base =
+      checksDone === 0
+        ? "Check both boxes above to continue."
+        : `Check the ${miss.label} box above to continue.`;
+    const suffix = !hasBackup
+      ? " (Also save your camera backup above first.)"
+      : !hasRaw
+        ? " (Also verify a test .RAW above first.)"
+        : "";
+    return { message: base + suffix, targetEl: miss.card, focusEl: miss.input };
+  }
+  if (!hasFw) {
+    return {
+      message: "Step 1: Select your stock Ver. 2.00 FPUPDATE.DAT file first.",
+      targetEl: $("fw-dropzone"),
+      focusEl: $("btn-pick-fw"),
+    };
+  }
+  if (!sdVerified) {
+    return {
+      message: "2 of 2 ready — write & verify your SD card first.",
+      targetEl: $("missing-gate-actions").hidden ? $("btn-prep-sd") : $("missing-gate-actions"),
+      focusEl: $("btn-restage-sd").hidden ? $("btn-prep-sd") : $("btn-restage-sd"),
+    };
+  }
+  if (!hasBackup) {
+    return {
+      message: "2 of 2 ready — save your camera backup above first.",
+      targetEl: $("btn-backup-run"),
+      focusEl: $("btn-backup-run"),
+    };
+  }
+  if (!hasRaw) {
+    return {
+      message: "2 of 2 ready — verify a test .RAW from your camera above first.",
+      targetEl: $("missing-gate-actions"),
+      focusEl: $("btn-verify-gate-raw"),
+    };
+  }
+  if (state.usbSessionTainted) {
+    return {
+      message: "Power the camera off, unplug USB-C, and boot fresh before unlocking.",
+      targetEl: $("btn-run-install"),
+      focusEl: $("btn-run-install"),
+    };
+  }
+  if (state.isWindows) {
+    return {
+      message: "2 of 2 ready — direct USB requires macOS, Linux, ChromeOS, or Android.",
+      targetEl: $("btn-run-install"),
+      focusEl: $("btn-run-install"),
+    };
+  }
+  if (!state.webusbAvailable) {
+    return {
+      message: "2 of 2 ready — open in Chrome or Edge to connect your camera via USB.",
+      targetEl: $("btn-run-install"),
+      focusEl: $("btn-run-install"),
+    };
+  }
+  return null;
+}
+
 function isUnlockAllowed() {
   return Boolean(
     state.webusbAvailable &&
       !state.isWindows &&
       !state.usbSessionTainted &&
       areAllPreUnlockGatesMet() &&
-      $("chk-battery-ready").checked &&
-      $("chk-risk-ack").checked,
+      $("chk-model-version").checked &&
+      $("chk-battery-ready").checked,
   );
 }
 
@@ -473,6 +602,7 @@ function updateChrome() {
   const hasBackup = Boolean(state.backupSummary);
   const hasRaw = Boolean(state.tier0Receipt);
   const step1Done = hasFw && sdVerified;
+  const checksDone = humanChecksDoneCount();
 
   // 3-step rail ticks & gating
   $("tab-prepare").classList.toggle("is-done", step1Done);
@@ -485,19 +615,75 @@ function updateChrome() {
   $("tab-ready").disabled = !step1Done;
   $("tab-ready").classList.toggle("is-done", state.installCompleted);
 
+  // Auto-verified inline pills (Step 1 + Step 2)
+  const fwFailed =
+    !hasFw && (state.fwStatus === "unsupported_version" || state.fwStatus === "mismatch");
+  if (hasFw) {
+    setAutoPill(
+      "fw-auto-pill",
+      "fw-auto-mark",
+      "fw-auto-text",
+      "ok",
+      "Stock v2.00 verified automatically",
+    );
+    setAutoPill(
+      "x5-auto-pill",
+      "x5-auto-mark",
+      "x5-auto-text",
+      "ok",
+      sdVerified
+        ? "Stock v2.00 & SD card verified automatically"
+        : "Stock v2.00 verified automatically",
+    );
+  } else if (fwFailed) {
+    setAutoPill(
+      "fw-auto-pill",
+      "fw-auto-mark",
+      "fw-auto-text",
+      "err",
+      "Wrong file — select official Ver. 2.00 FPUPDATE.DAT",
+    );
+    setAutoPill(
+      "x5-auto-pill",
+      "x5-auto-mark",
+      "x5-auto-text",
+      "err",
+      "Wrong file — select official Ver. 2.00 FPUPDATE.DAT",
+    );
+  } else {
+    setAutoPill(
+      "fw-auto-pill",
+      "fw-auto-mark",
+      "fw-auto-text",
+      "",
+      "Waiting for stock firmware file",
+    );
+    setAutoPill(
+      "x5-auto-pill",
+      "x5-auto-mark",
+      "x5-auto-text",
+      "",
+      "Waiting for stock firmware file",
+    );
+  }
+
   // Step 1 -> Step 2 bottom footer Next button & 1-line inline status hint
   const prepNextBtn = $("btn-step-prepare-next");
   const prepHint = $("prepare-next-hint");
-  if (prepNextBtn) prepNextBtn.disabled = !step1Done;
+  if (prepNextBtn) {
+    prepNextBtn.classList.toggle("is-gated", !step1Done);
+    if (step1Done) prepNextBtn.removeAttribute("aria-disabled");
+    else prepNextBtn.setAttribute("aria-disabled", "true");
+  }
   if (prepHint) {
     if (step1Done) {
-      prepHint.textContent = "Firmware and SD card read-back verified — ready for Step 2.";
+      prepHint.textContent = "Stock v2.00 and SD card verified — ready for Step 2.";
       prepHint.className = "step-next-hint is-ok";
     } else if (hasFw) {
-      prepHint.textContent = "Ver. 2.00 verified — select your SD card above to write and auto-verify.";
+      prepHint.textContent = "Stock v2.00 verified — click Select SD Card & Write above to continue.";
       prepHint.className = "step-next-hint";
     } else {
-      prepHint.textContent = "Verify official Ver. 2.00 FPUPDATE.DAT to continue.";
+      prepHint.textContent = "Step 1: Select your stock Ver. 2.00 firmware file above.";
       prepHint.className = "step-next-hint";
     }
   }
@@ -554,33 +740,52 @@ function updateChrome() {
   runBackupBtn.classList.toggle("btn-primary", !emphasizeSave);
   saveZipBtn.classList.toggle("btn-primary", emphasizeSave);
 
-  // Step 2 safety gate strip
-  const setGateChip = (id, met) => {
-    const el = $(id);
-    if (!el) return;
-    el.classList.toggle("is-met", met);
-    const mark = el.querySelector(".gate-mark");
-    if (mark) mark.textContent = met ? "✓" : "·";
-    const sr = el.querySelector(".gate-sr");
-    if (sr) sr.textContent = met ? " — done" : " — pending";
-  };
-  setGateChip("gate-fw", hasFw);
-  setGateChip("gate-sd", sdVerified);
-  setGateChip("gate-backup", hasBackup);
-  setGateChip("gate-raw", hasRaw);
+  // Step 2 quick human check cards & counter
+  const modelChecked = $("chk-model-version").checked;
+  const battChecked = $("chk-battery-ready").checked;
+  $("card-chk-model-version").classList.toggle("is-checked", modelChecked);
+  $("card-chk-battery-ready").classList.toggle("is-checked", battChecked);
+  if (modelChecked) $("card-chk-model-version").classList.remove("is-attention");
+  if (battChecked) $("card-chk-battery-ready").classList.remove("is-attention");
+  const preflightCounter = $("x5-preflight-count");
+  if (preflightCounter) {
+    preflightCounter.textContent = `${checksDone} of 2 ready`;
+    preflightCounter.classList.toggle("is-ok", checksDone === 2);
+  }
 
-  // Surface inline one-click completion buttons only when backup is saved and a specific gate remains
+  // Collapsed technical verification details rows
+  const setTechRow = (id, ok, doneText, pendingText) => {
+    const node = $(id);
+    if (!node) return;
+    node.textContent = ok ? doneText : pendingText;
+    node.classList.toggle("is-ok", ok);
+  };
+  setTechRow("x5-tech-fw", hasFw, "✓ Verified automatically", "Waiting for Step 1");
+  setTechRow("x5-tech-sd", sdVerified, "✓ Byte-for-byte verified", "Waiting for Step 1");
+  setTechRow("x5-tech-backup", hasBackup, "✓ Backup .zip verified", "Save backup above");
+  setTechRow("x5-tech-raw", hasRaw, "✓ Test .RAW verified", "Verify test .RAW");
+
+  // Surface inline one-click completion buttons only when backup is saved and a specific check remains
   const needRestage = hasFw && hasBackup && !sdVerified;
   const needRaw = hasBackup && !hasRaw;
   $("btn-restage-sd").hidden = !needRestage;
   $("btn-verify-gate-raw").hidden = !needRaw;
   $("btn-open-trial-inline").hidden = !needRaw || !state.webusbAvailable;
   $("missing-gate-actions").hidden = !(needRestage || needRaw);
+  const missingPrompt = $("missing-gate-prompt");
+  if (missingPrompt) {
+    missingPrompt.textContent = needRestage
+      ? "Write and verify FPUPDATE.DAT on your SD card to continue:"
+      : "Verify one test .RAW photo from your camera (or capture one in memory) to unlock:";
+  }
 
   const installState = $("install-step-state");
   if (state.installCompleted) {
     installState.textContent = "Unlocked";
     installState.classList.add("is-ok");
+  } else if (checksDone < 2) {
+    installState.textContent = `${checksDone} of 2 checks`;
+    installState.classList.remove("is-ok");
   } else if (areAllPreUnlockGatesMet() && state.usbSessionTainted) {
     installState.textContent = "Power-cycle camera";
     installState.classList.remove("is-ok");
@@ -589,13 +794,13 @@ function updateChrome() {
     installState.classList.add("is-ok");
   } else if (hasBackup) {
     installState.textContent = !hasFw
-      ? "Verify firmware in Step 1"
+      ? "Select firmware in Step 1"
       : !sdVerified
         ? "Verify SD card"
         : "Verify test .RAW";
     installState.classList.remove("is-ok");
   } else {
-    installState.textContent = "Awaiting backup";
+    installState.textContent = "2 of 2 ready · Save backup";
     installState.classList.remove("is-ok");
   }
 
@@ -606,14 +811,34 @@ function updateChrome() {
       ? "Open in Chrome or Edge to connect your camera"
       : "";
 
-  $("btn-run-install").disabled = !isUnlockAllowed();
-  if (usbDisabled) {
-    $("btn-run-install").title = usbDisabledTitle;
-  } else if (state.usbSessionTainted) {
-    $("btn-run-install").title =
-      "Power the camera off, unplug USB-C, and boot fresh before unlocking (Gate G8).";
+  const unlockAllowed = isUnlockAllowed();
+  const unlockBtn = $("btn-run-install");
+  unlockBtn.classList.toggle("is-gated", !unlockAllowed);
+  if (unlockAllowed) {
+    unlockBtn.removeAttribute("aria-disabled");
+    unlockBtn.removeAttribute("title");
   } else {
-    $("btn-run-install").removeAttribute("title");
+    unlockBtn.setAttribute("aria-disabled", "true");
+    if (usbDisabled) {
+      unlockBtn.title = usbDisabledTitle;
+    } else if (state.usbSessionTainted) {
+      unlockBtn.title =
+        "Power the camera off, unplug USB-C, and boot fresh before unlocking.";
+    } else {
+      unlockBtn.removeAttribute("title");
+    }
+  }
+
+  const installGateHint = $("install-gate-hint");
+  if (installGateHint) {
+    if (unlockAllowed) {
+      installGateHint.textContent = "All checks ready — connect USB-C and click Unlock camera.";
+      installGateHint.className = "cta-hint is-ok";
+    } else {
+      const blocker = getInstallBlocker();
+      installGateHint.textContent = blocker ? blocker.message : "Complete the checks above to unlock.";
+      installGateHint.className = "cta-hint";
+    }
   }
 
   // Secondary tools enablement
@@ -671,59 +896,51 @@ function updateChrome() {
 }
 
 // =============================================================================
-// Animated inline SVG camera wireframe boot guide (Step 3 + Restore drawer)
+// Click-through inline SVG camera wireframe boot guide (NO autoplay by default)
 // =============================================================================
 const X5_WF_PHASE_MS = 2400;
 const X5_WF_MODES = {
   updater: {
     ariaLabel:
-      "Animated Fujifilm X half top and rear camera wireframe showing the four-step firmware updater and restore boot sequence: insert SD card, hold PLAY, switch Power ON, and confirm 2.00 to 2.00 update.",
+      "Fujifilm X half top and rear camera wireframe showing the four-step firmware updater and restore boot sequence: insert SD card, hold PLAY, switch Power ON, and confirm 2.00 to 2.00 update.",
     phases: [
       {
         label: "Insert SD",
-        caption:
-          "Phase 1 of 4 — Insert the verified SD card (FPUPDATE.DAT at root) with battery ≥ 80%, STILL/MOVIE → STILL, and FLASH → OFF.",
+        caption: "Insert your verified SD card (camera off, STILL mode, FLASH off).",
       },
       {
         label: "Hold PLAY ▶",
-        caption:
-          "Phase 2 of 4 — Press and hold the upper-right rear PLAY ▶ button before switching power on.",
+        caption: "Press and hold the upper-right rear PLAY ▶ button.",
       },
       {
         label: "Power ON",
-        caption:
-          "Phase 3 of 4 — While still holding PLAY ▶, switch the top Power lever ON until the screen wakes.",
+        caption: "While holding PLAY ▶, switch Power ON until the screen wakes.",
       },
       {
-        label: "Confirm Update",
-        caption:
-          "Phase 4 of 4 — Release PLAY ▶ when 2.00 → 2.00 appears (expected), confirm update (~2 min, battery ≥ 80%), then Power Off and remove FPUPDATE.DAT.",
+        label: "Confirm",
+        caption: "Release PLAY ▶, confirm 2.00 → 2.00 (~2 min), then power off.",
       },
     ],
   },
   path2b: {
     ariaLabel:
-      "Animated Fujifilm X half top and rear camera wireframe showing the Tier-0 and Path 2B sequence: fresh cold boot without opening MENU, connect USB-C, run RAM unlock, then open MENU to FIRMWARE.",
+      "Fujifilm X half top and rear camera wireframe showing the Tier-0 and Path 2B sequence: fresh cold boot without opening MENU, connect USB-C, run RAM unlock, then open MENU to FIRMWARE.",
     phases: [
       {
         label: "Cold Boot",
-        caption:
-          "Phase 1 of 4 — Switch Power ON into a fresh cold boot (Live View). Do not open MENU before connecting USB.",
+        caption: "Switch Power ON normally (do not open MENU yet).",
       },
       {
         label: "Connect USB-C",
-        caption:
-          "Phase 2 of 4 — Plug the USB-C data cable into the left-edge port so WebUSB can connect in Step 2.",
+        caption: "Plug a USB-C data cable into the camera's left-side port.",
       },
       {
         label: "RAM Unlock",
-        caption:
-          "Phase 3 of 4 — Run the Step 2 backup & Tier-0 RAM unlock (active in RAM only; zero flash writes).",
+        caption: "Click Unlock camera in Step 2 (RAM-only, zero flash writes).",
       },
       {
         label: "MENU → FW",
-        caption:
-          "Phase 4 of 4 — Press rear MENU/OK, open FIRMWARE UPDATE, confirm 2.00 → 2.00, wait ~2 min, then Power Off and remove FPUPDATE.DAT.",
+        caption: "Unplug USB-C, open MENU → FIRMWARE, confirm 2.00 → 2.00, then power off.",
       },
     ],
   },
@@ -754,7 +971,7 @@ function renderWfInstance(inst) {
 
   card.dataset.mode = inst.mode;
   card.dataset.phase = String(inst.phase);
-  card.dataset.paused = inst.paused ? "true" : "false";
+  card.dataset.paused = inst.reducedMotion ? "true" : "false";
 
   const svg = card.querySelector(".wf-svg");
   if (svg) svg.setAttribute("aria-label", spec.ariaLabel);
@@ -776,9 +993,20 @@ function renderWfInstance(inst) {
 
   const toggleBtn = card.querySelector(".wf-play-btn");
   if (toggleBtn) {
-    toggleBtn.textContent = inst.paused ? "Play" : "Pause";
-    toggleBtn.setAttribute("aria-pressed", inst.paused ? "true" : "false");
-    toggleBtn.setAttribute("aria-label", inst.paused ? "Play boot animation" : "Pause boot animation");
+    toggleBtn.textContent = inst.autoplay ? "Stop demo" : "Play demo";
+    toggleBtn.setAttribute("aria-pressed", inst.autoplay ? "true" : "false");
+    toggleBtn.setAttribute(
+      "aria-label",
+      inst.autoplay ? "Stop auto-advancing steps" : "Auto-advance through steps",
+    );
+  }
+
+  const prevBtn = card.querySelector(".wf-nav-prev");
+  const nextBtn = card.querySelector(".wf-nav-next");
+  if (prevBtn) prevBtn.disabled = inst.phase <= 1;
+  if (nextBtn) {
+    nextBtn.disabled = inst.phase >= spec.phases.length;
+    nextBtn.textContent = inst.phase >= spec.phases.length ? "Done" : "Next step →";
   }
 
   const caption = card.querySelector(".wf-caption");
@@ -794,14 +1022,14 @@ function stopWfInstanceTimer(inst) {
 }
 
 function syncWfInstanceTimer(inst) {
-  const shouldRun = isWfCardVisible(inst.card) && !inst.paused;
+  const shouldRun = isWfCardVisible(inst.card) && inst.autoplay && !inst.reducedMotion;
   if (!shouldRun) {
     stopWfInstanceTimer(inst);
     return;
   }
   if (inst.timer === null) {
     inst.timer = window.setInterval(() => {
-      if (!isWfCardVisible(inst.card) || inst.paused) {
+      if (!isWfCardVisible(inst.card) || !inst.autoplay || inst.reducedMotion) {
         stopWfInstanceTimer(inst);
         return;
       }
@@ -824,11 +1052,18 @@ function bindWfCard(card, initialMode = "updater") {
     card,
     mode: initialMode,
     phase: 1,
-    paused: mq.matches,
-    userPaused: false,
+    autoplay: false,
+    reducedMotion: mq.matches,
     timer: null,
   };
   x5WfInstances.push(inst);
+
+  const setPhase = (nextPhase) => {
+    inst.phase = Math.max(1, Math.min(4, Number(nextPhase) || 1));
+    inst.autoplay = false;
+    renderWfInstance(inst);
+    syncWfInstanceTimer(inst);
+  };
 
   for (const btn of card.querySelectorAll(".wf-mode-btn")) {
     btn.addEventListener("click", () => {
@@ -836,30 +1071,33 @@ function bindWfCard(card, initialMode = "updater") {
       if (!X5_WF_MODES[nextMode]) return;
       inst.mode = nextMode;
       inst.phase = 1;
+      inst.autoplay = false;
       renderWfInstance(inst);
-      if (inst.timer !== null) {
-        stopWfInstanceTimer(inst);
-        syncWfInstanceTimer(inst);
-      }
+      syncWfInstanceTimer(inst);
     });
   }
 
   for (const pill of card.querySelectorAll(".wf-phase-pill")) {
-    pill.addEventListener("click", () => {
-      inst.phase = Math.max(1, Math.min(4, Number(pill.dataset.wfPhase) || 1));
-      renderWfInstance(inst);
-      if (inst.timer !== null) {
-        stopWfInstanceTimer(inst);
-        syncWfInstanceTimer(inst);
-      }
+    pill.addEventListener("click", () => setPhase(pill.dataset.wfPhase));
+  }
+
+  const prevBtn = card.querySelector(".wf-nav-prev");
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => {
+      if (inst.phase > 1) setPhase(inst.phase - 1);
+    });
+  }
+  const nextBtn = card.querySelector(".wf-nav-next");
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      if (inst.phase < 4) setPhase(inst.phase + 1);
     });
   }
 
   const toggleBtn = card.querySelector(".wf-play-btn");
   if (toggleBtn) {
     toggleBtn.addEventListener("click", () => {
-      inst.paused = !inst.paused;
-      inst.userPaused = inst.paused;
+      inst.autoplay = !inst.autoplay;
       renderWfInstance(inst);
       syncWfInstanceTimer(inst);
     });
@@ -869,10 +1107,54 @@ function bindWfCard(card, initialMode = "updater") {
   syncWfInstanceTimer(inst);
 }
 
+function initPostStepper(box) {
+  if (!box) return;
+  const tabs = Array.from(box.querySelectorAll("[data-post-tab]"));
+  const panes = Array.from(box.querySelectorAll("[data-post-pane]"));
+  const prevBtn = box.querySelector(".post-nav-prev");
+  const nextBtn = box.querySelector(".post-nav-next");
+  const counter = box.querySelector(".post-step-counter");
+  const total = panes.length;
+  if (total === 0) return;
+
+  const setStep = (stepNum) => {
+    const cur = Math.max(1, Math.min(total, Number(stepNum) || 1));
+    box.dataset.postStep = String(cur);
+    tabs.forEach((tab) => {
+      const n = Number(tab.dataset.postTab);
+      const active = n === cur;
+      tab.classList.toggle("is-active", active);
+      tab.classList.toggle("is-done", n < cur);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    panes.forEach((pane) => {
+      pane.hidden = Number(pane.dataset.postPane) !== cur;
+    });
+    if (prevBtn) prevBtn.disabled = cur <= 1;
+    if (nextBtn) {
+      nextBtn.disabled = cur >= total;
+      nextBtn.textContent = cur >= total ? "Done" : "Next →";
+    }
+    if (counter) counter.textContent = `Step ${cur} of ${total}`;
+  };
+
+  tabs.forEach((tab) => {
+    tab.addEventListener("click", () => setStep(tab.dataset.postTab));
+  });
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => setStep((Number(box.dataset.postStep) || 1) - 1));
+  }
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => setStep((Number(box.dataset.postStep) || 1) + 1));
+  }
+  setStep(box.dataset.postStep || 1);
+}
+
 function initBootWireframes() {
   const primary = $("boot-wireframe");
   if (!primary) return;
   bindWfCard(primary, "updater");
+  initPostStepper($("after-update-box"));
 
   // Clone once into #drawer-restore (single SVG source of truth, unique IDs, zero innerHTML).
   const mount = $("restore-wf-mount");
@@ -895,11 +1177,8 @@ function initBootWireframes() {
   const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
   mq.addEventListener("change", (ev) => {
     for (const inst of x5WfInstances) {
-      if (ev.matches) {
-        inst.paused = true;
-      } else if (!inst.userPaused) {
-        inst.paused = false;
-      }
+      inst.reducedMotion = ev.matches;
+      if (ev.matches) inst.autoplay = false;
       renderWfInstance(inst);
       syncWfInstanceTimer(inst);
     }
@@ -2093,7 +2372,18 @@ async function handleImportExistingBackupZip(file) {
 }
 
 async function handleCommitInstallOnCamera() {
-  if (!isUnlockAllowed()) return;
+  if (!isUnlockAllowed()) {
+    const blocker = getInstallBlocker();
+    const hint = $("install-gate-hint");
+    if (blocker) {
+      if (hint) {
+        hint.textContent = blocker.message;
+        hint.className = "cta-hint is-err";
+      }
+      pulseAttention(blocker.targetEl, blocker.focusEl);
+    }
+    return;
+  }
 
   $("install-post-steps").hidden = true;
   const connected = await ensureUsbConnected("install-final-status", () => {
@@ -3285,7 +3575,27 @@ function bindUiEvents() {
     $(`tab-${s}`).addEventListener("click", () => selectStep(s, { focus: true }));
   }
   for (const btn of document.querySelectorAll("[data-goto]")) {
-    btn.addEventListener("click", () => selectStep(btn.getAttribute("data-goto"), { focus: true }));
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-goto");
+      if (btn.id === "btn-step-prepare-next" && !(state.fwWitness && isSdStagedAndVerified())) {
+        const hint = $("prepare-next-hint");
+        if (!state.fwWitness) {
+          if (hint) {
+            hint.textContent = "Step 1: Select your stock Ver. 2.00 firmware file above.";
+            hint.className = "step-next-hint is-err";
+          }
+          pulseAttention($("fw-dropzone"), $("btn-pick-fw"));
+        } else {
+          if (hint) {
+            hint.textContent = "Stock v2.00 verified — click Select SD Card & Write above to continue.";
+            hint.className = "step-next-hint is-err";
+          }
+          pulseAttention($("btn-prep-sd"), $("btn-prep-sd"));
+        }
+        return;
+      }
+      selectStep(target, { focus: true });
+    });
   }
 
   // Quiet single-open accordion behavior for secondary tool drawers
@@ -3375,8 +3685,8 @@ function bindUiEvents() {
     handleVerifyTrialRaw(e.target.files?.[0], { statusId: "install-final-status" });
   });
 
+  $("chk-model-version").addEventListener("change", () => updateChrome());
   $("chk-battery-ready").addEventListener("change", () => updateChrome());
-  $("chk-risk-ack").addEventListener("change", () => updateChrome());
   $("btn-run-install").addEventListener("click", () => handleCommitInstallOnCamera());
   $("btn-cleanup-sd").addEventListener("click", () => handleCleanupSdAfterInstall());
   $("btn-goto-ready").addEventListener("click", () => selectStep("ready"));

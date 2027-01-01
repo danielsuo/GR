@@ -418,12 +418,12 @@ gr_cache = stamp_pwa(out, r'const CACHE_NAME = "gr-pwa-[^"]+";', "gr-pwa-v0.1.0-
 xhalf_cache = stamp_pwa(
     out / "fujifilm-x-half",
     r'const CACHE_NAME = "fujifilm-x-half-pwa-[^"]+";',
-    "fujifilm-x-half-pwa-v2.0.0-x.5.2-{git_sha}-{digest12}",
+    "fujifilm-x-half-pwa-v2.0.0-x.5.2-wizard4-{git_sha}-{digest12}",
 )
 gr4_cache = stamp_pwa(
     out / "ricoh-gr-iv",
     r'const CACHE_NAME = "ricoh-gr-iv-pwa-[^"]+";',
-    "ricoh-gr-iv-pwa-v1.21-gr4.4-wizard5-{git_sha}-{digest12}",
+    "ricoh-gr-iv-pwa-v1.21-gr4.4-wizard6-{git_sha}-{digest12}",
 )
 
 # --- Audit: strict CSP, zero external subresources, zero root-relative URLs ---

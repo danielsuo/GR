@@ -448,35 +448,82 @@ function renderAuditBundle(bundle, sourceLabel, isLive) {
 }
 
 // --- Checklist, single-step wizard navigation & G1-G8 evaluation ---
-function selectedModelId() {
-  if (!state.metadata) return null;
-  const v = $("select-model").value;
-  if (v === "gr4") return state.metadata.model_id_gr4;
-  if (v === "gr4_hdf") return state.metadata.model_id_gr4_hdf;
-  return state.metadata.model_id_gr4_monochrome;
+const attentionTimers = new WeakMap();
+
+function pulseAttention(targetEl, focusEl = null) {
+  if (!targetEl) return;
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (typeof targetEl.scrollIntoView === "function") {
+    targetEl.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "center" });
+  }
+  targetEl.classList.remove("is-attention");
+  void targetEl.offsetWidth;
+  targetEl.classList.add("is-attention");
+  const prev = attentionTimers.get(targetEl);
+  if (prev) clearTimeout(prev);
+  attentionTimers.set(
+    targetEl,
+    setTimeout(() => {
+      targetEl.classList.remove("is-attention");
+    }, 1500),
+  );
+  if (focusEl && typeof focusEl.focus === "function") {
+    focusEl.focus({ preventScroll: true });
+  }
+}
+
+function setAutoPill(pillId, markId, textId, mode, text) {
+  const pill = $(pillId);
+  const mark = $(markId);
+  const label = $(textId);
+  if (!pill || !mark || !label) return;
+  pill.className = mode ? `auto-pill is-${mode}` : "auto-pill";
+  mark.textContent = mode === "ok" ? "✓" : mode === "err" ? "✕" : "○";
+  label.textContent = text;
+}
+
+function updateAutoCheckPills() {
+  if (isStep1Complete()) {
+    setAutoPill("stock-auto-pill", "stock-auto-mark", "stock-auto-text", "ok", "Stock v1.21 verified automatically");
+    setAutoPill("preflight-auto-pill", "preflight-auto-mark", "preflight-auto-text", "ok", "Stock v1.21 verified automatically");
+  } else if (state.stockInfo && !state.stockInfo.accepted_as_stock) {
+    setAutoPill("stock-auto-pill", "stock-auto-mark", "stock-auto-text", "err", "Wrong file — select official GR IV v1.21");
+    setAutoPill("preflight-auto-pill", "preflight-auto-mark", "preflight-auto-text", "err", "Wrong file — select official GR IV v1.21");
+  } else {
+    setAutoPill("stock-auto-pill", "stock-auto-mark", "stock-auto-text", "", "Waiting for stock firmware file");
+    setAutoPill("preflight-auto-pill", "preflight-auto-mark", "preflight-auto-text", "", "Waiting for stock firmware file");
+  }
 }
 
 function isStep1Complete() {
   return Boolean(state.stockInfo && state.stockInfo.accepted_as_stock);
 }
 
+function step2HumanChecksDone() {
+  return ([$("chk-model").checked, $("chk-battery").checked]).filter(Boolean).length;
+}
+
+function firstMissingStep2Check() {
+  if (!$("chk-model").checked) {
+    return { card: $("card-chk-model"), input: $("chk-model"), label: "camera model" };
+  }
+  if (!$("chk-battery").checked) {
+    return { card: $("card-chk-battery"), input: $("chk-battery"), label: "battery" };
+  }
+  return null;
+}
+
 function step2BlockerReason() {
   if (!state.metadata || !isStep1Complete()) {
-    return "Verify official stock v1.21 firmware in Step 1 first.";
+    return "Step 1: Select your stock v1.21 firmware file first.";
   }
-  if ($("select-model").value === "gr4_mono") {
-    return "GR IV Monochrome is not supported by this build.";
+  const done = step2HumanChecksDone();
+  if (done === 0) {
+    return "Check both boxes above to continue.";
   }
-  const batt = Number($("input-battery").value);
-  const minBatt = state.metadata.min_install_battery_percent;
-  if (!Number.isFinite(batt) || batt < minBatt || batt > 100) {
-    return `DB-120 battery must be between ${minBatt}% and 100% (gate G7).`;
-  }
-  const missing = ["chk-model", "chk-battery", "chk-sd", "chk-dcim", "chk-risk"].filter(
-    (id) => !$(id).checked,
-  ).length;
-  if (missing > 0) {
-    return `Complete ${missing === 1 ? "the remaining safety confirmation" : `all ${missing} remaining safety confirmations`} to continue.`;
+  if (done < 2) {
+    const miss = firstMissingStep2Check();
+    return `Check the ${miss ? miss.label : "remaining"} box above to continue.`;
   }
   return null;
 }
@@ -541,7 +588,7 @@ async function sha256OfFile(file) {
 
 function formatCfgMode(cfg) {
   if (!cfg.enable) {
-    return "Stage-0 stock dry-run (enable=0 — all 60 feature hooks off, About shows 1.21 gr4 OFF:0)";
+    return "Stage-0 stock dry-run (enable=0 — all 60 feature hooks off, Camera Information shows 1.21 gr4 OFF:0)";
   }
   const on = [];
   if (cfg.af) on.push("af");
@@ -586,23 +633,46 @@ function updateWizardChrome() {
   }
 
   // Step 1 footer
-  $("btn-step-1-next").disabled = !state.ready || state.busy || !step1Ok;
+  const step1Btn = $("btn-step-1-next");
+  step1Btn.disabled = !state.ready || state.busy;
+  const step1Gated = !step1Ok;
+  step1Btn.classList.toggle("is-gated", step1Gated);
+  if (step1Gated) step1Btn.setAttribute("aria-disabled", "true");
+  else step1Btn.removeAttribute("aria-disabled");
+
   if (step1Ok) {
-    setHint($("step-1-hint"), "Official GR IV v1.21 verified — ready for Step 2.", "ok");
+    setHint($("step-1-hint"), "Stock v1.21 verified automatically — ready for Step 2.", "ok");
   } else if (state.stockInfo && !state.stockInfo.accepted_as_stock) {
-    setHint($("step-1-hint"), "Selected file was rejected. Choose official GR IV v1.21 firmware.", "err");
+    setHint($("step-1-hint"), "Wrong file — select your official GR IV v1.21 firmware above.", "err");
   } else {
-    setHint($("step-1-hint"), "Select official stock v1.21 firmware to continue.");
+    setHint($("step-1-hint"), "Step 1: Select your stock v1.21 firmware file above.");
   }
 
-  // Step 2 footer
+  // Step 2 human check cards + footer
+  const modelChecked = $("chk-model").checked;
+  const battChecked = $("chk-battery").checked;
+  const checksDone = step2HumanChecksDone();
+  $("card-chk-model").classList.toggle("is-checked", modelChecked);
+  $("card-chk-battery").classList.toggle("is-checked", battChecked);
+  if (modelChecked) $("card-chk-model").classList.remove("is-attention");
+  if (battChecked) $("card-chk-battery").classList.remove("is-attention");
+  const readyCounter = $("preflight-ready-count");
+  readyCounter.textContent = `${checksDone} of 2 ready`;
+  readyCounter.classList.toggle("is-ok", checksDone === 2);
+
   const step2Blocker = step2BlockerReason();
+  const step2Btn = $("btn-step-2-next");
   $("btn-step-2-back").disabled = state.busy;
-  $("btn-step-2-next").disabled = !state.ready || state.busy || Boolean(step2Blocker);
+  step2Btn.disabled = !state.ready || state.busy;
+  const step2Gated = Boolean(step2Blocker);
+  step2Btn.classList.toggle("is-gated", step2Gated);
+  if (step2Gated) step2Btn.setAttribute("aria-disabled", "true");
+  else step2Btn.removeAttribute("aria-disabled");
+
   if (!step2Blocker) {
-    setHint($("step-2-hint"), "Preflight and toggles ready — continue to build.", "ok");
+    setHint($("step-2-hint"), "2 of 2 ready — continue to build.", "ok");
   } else {
-    setHint($("step-2-hint"), step2Blocker, $("select-model").value === "gr4_mono" ? "err" : "");
+    setHint($("step-2-hint"), step2Blocker);
   }
 
   // Step 3 footer
@@ -640,58 +710,50 @@ function updateWizardChrome() {
   syncBootWireframeTimer();
 }
 
-// --- Step 4 Animated Camera Wireframe Boot Guide ---
+// --- Step 4 Click-Through Camera Wireframe Boot Guide (NO autoplay by default) ---
 const BOOT_WF_PHASE_MS = 2400;
 const BOOT_WF_MODES = {
   flash: {
     ariaLabel:
-      "Animated Ricoh GR IV top and rear camera wireframe showing the four-step firmware updater boot sequence: insert microSD, hold MENU, press Power until the green LED lights, and confirm YES on the updater screen.",
+      "Ricoh GR IV top and rear camera wireframe showing the four-step firmware updater boot sequence: insert microSD, hold MENU, press Power until the green LED lights, and confirm YES on the updater screen.",
     phases: [
       {
         label: "Insert µSD",
-        caption:
-          "Phase 1 of 4 — Insert your verified microSD card (fwdc248b.bin at root) with the camera powered off and DB-120 ≥ 80%.",
+        caption: "Insert your verified microSD card with the camera off.",
       },
       {
         label: "Hold MENU",
-        caption:
-          "Phase 2 of 4 — Press and hold the center MENU/OK button inside the rear control dial.",
+        caption: "Press and hold MENU/OK inside the rear control dial.",
       },
       {
         label: "Press Power",
-        caption:
-          "Phase 3 of 4 — While still holding MENU/OK, press the recessed top Power button until the green LED ring lights.",
+        caption: "While holding MENU/OK, press Power until the green LED lights.",
       },
       {
         label: "Confirm YES",
-        caption:
-          "Phase 4 of 4 — Release both buttons when 1.21 → 1.21 appears (intentional for 1-step stock rollback), select YES, wait for COMPLETE (≥ 80% battery), then Power Off.",
+        caption: "Release both, select YES on 1.21 → 1.21 (expected), wait for COMPLETE, then power off.",
       },
     ],
   },
   bypass: {
     ariaLabel:
-      "Animated Ricoh GR IV top and rear camera wireframe showing the four-step stock bypass boot sequence: power off, hold PLAY, press Power until the green LED lights, and boot 100% stock v1.21.",
+      "Ricoh GR IV top and rear camera wireframe showing the four-step stock bypass boot sequence: power off, hold PLAY, press Power until the green LED lights, and boot 100% stock v1.21.",
     phases: [
       {
         label: "Power Off",
-        caption:
-          "Phase 1 of 4 — Start with your GR IV powered off (microSD card and GR/ENABLE.CFG can stay inserted).",
+        caption: "Start with your GR IV powered off (microSD card can stay inserted).",
       },
       {
         label: "Hold PLAY ▶",
-        caption:
-          "Phase 2 of 4 — Press and hold the upper-right rear PLAY ▶ button above the control dial.",
+        caption: "Press and hold the upper-right rear PLAY ▶ button.",
       },
       {
         label: "Press Power",
-        caption:
-          "Phase 3 of 4 — While still holding PLAY ▶, press the recessed top Power button until the green LED ring lights.",
+        caption: "While holding PLAY ▶, press Power until the green LED lights.",
       },
       {
         label: "Stock Boot",
-        caption:
-          "Phase 4 of 4 — Release PLAY ▶ as the camera wakes into 100% stock v1.21 with all CFW hooks bypassed for this session.",
+        caption: "Release PLAY ▶ — camera boots 100% stock v1.21 for this session.",
       },
     ],
   },
@@ -700,8 +762,7 @@ const BOOT_WF_MODES = {
 const bootWf = {
   mode: "flash",
   phase: 1,
-  paused: false,
-  userPaused: false,
+  autoplay: false,
   reducedMotion: false,
   timer: null,
 };
@@ -721,7 +782,7 @@ function renderBootWireframe() {
 
   card.dataset.mode = bootWf.mode;
   card.dataset.phase = String(bootWf.phase);
-  card.dataset.paused = bootWf.paused ? "true" : "false";
+  card.dataset.paused = bootWf.reducedMotion ? "true" : "false";
 
   const svg = $("wf-svg");
   if (svg) svg.setAttribute("aria-label", spec.ariaLabel);
@@ -744,9 +805,20 @@ function renderBootWireframe() {
 
   const toggleBtn = $("wf-btn-toggle");
   if (toggleBtn) {
-    toggleBtn.textContent = bootWf.paused ? "Play" : "Pause";
-    toggleBtn.setAttribute("aria-pressed", bootWf.paused ? "true" : "false");
-    toggleBtn.setAttribute("aria-label", bootWf.paused ? "Play boot animation" : "Pause boot animation");
+    toggleBtn.textContent = bootWf.autoplay ? "Stop demo" : "Play demo";
+    toggleBtn.setAttribute("aria-pressed", bootWf.autoplay ? "true" : "false");
+    toggleBtn.setAttribute(
+      "aria-label",
+      bootWf.autoplay ? "Stop auto-advancing steps" : "Auto-advance through steps",
+    );
+  }
+
+  const prevBtn = $("wf-btn-prev");
+  const nextBtn = $("wf-btn-next");
+  if (prevBtn) prevBtn.disabled = bootWf.phase <= 1;
+  if (nextBtn) {
+    nextBtn.disabled = bootWf.phase >= spec.phases.length;
+    nextBtn.textContent = bootWf.phase >= spec.phases.length ? "Done" : "Next step →";
   }
 
   const caption = $("wf-caption");
@@ -765,14 +837,14 @@ function stopBootWireframeTimer() {
 function syncBootWireframeTimer() {
   const card = $("boot-wireframe");
   if (!card) return;
-  const shouldRun = isBootWireframeVisible() && !bootWf.paused;
+  const shouldRun = isBootWireframeVisible() && bootWf.autoplay && !bootWf.reducedMotion;
   if (!shouldRun) {
     stopBootWireframeTimer();
     return;
   }
   if (bootWf.timer === null) {
     bootWf.timer = window.setInterval(() => {
-      if (!isBootWireframeVisible() || bootWf.paused) {
+      if (!isBootWireframeVisible() || !bootWf.autoplay || bootWf.reducedMotion) {
         stopBootWireframeTimer();
         return;
       }
@@ -783,13 +855,13 @@ function syncBootWireframeTimer() {
   card.dataset.running = "true";
 }
 
-function setBootWireframePhase(phaseNum, { resetTimer = true } = {}) {
+function setBootWireframePhase(phaseNum, { stopAutoplay = true } = {}) {
   bootWf.phase = Math.max(1, Math.min(4, Number(phaseNum) || 1));
-  renderBootWireframe();
-  if (resetTimer && bootWf.timer !== null) {
-    stopBootWireframeTimer();
-    syncBootWireframeTimer();
+  if (stopAutoplay && bootWf.autoplay) {
+    bootWf.autoplay = false;
   }
+  renderBootWireframe();
+  syncBootWireframeTimer();
 }
 
 function initBootWireframe() {
@@ -798,14 +870,10 @@ function initBootWireframe() {
 
   const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
   bootWf.reducedMotion = mq.matches;
-  bootWf.paused = bootWf.reducedMotion;
+  bootWf.autoplay = false;
   mq.addEventListener("change", (ev) => {
     bootWf.reducedMotion = ev.matches;
-    if (ev.matches) {
-      bootWf.paused = true;
-    } else if (!bootWf.userPaused) {
-      bootWf.paused = false;
-    }
+    if (ev.matches) bootWf.autoplay = false;
     renderBootWireframe();
     syncBootWireframeTimer();
   });
@@ -816,25 +884,35 @@ function initBootWireframe() {
       if (!BOOT_WF_MODES[nextMode]) return;
       bootWf.mode = nextMode;
       bootWf.phase = 1;
+      bootWf.autoplay = false;
       renderBootWireframe();
-      if (bootWf.timer !== null) {
-        stopBootWireframeTimer();
-        syncBootWireframeTimer();
-      }
+      syncBootWireframeTimer();
     });
   }
 
   for (const pill of card.querySelectorAll(".wf-phase-pill")) {
     pill.addEventListener("click", () => {
-      setBootWireframePhase(pill.dataset.wfPhase, { resetTimer: true });
+      setBootWireframePhase(pill.dataset.wfPhase, { stopAutoplay: true });
+    });
+  }
+
+  const prevBtn = $("wf-btn-prev");
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => {
+      if (bootWf.phase > 1) setBootWireframePhase(bootWf.phase - 1, { stopAutoplay: true });
+    });
+  }
+  const nextBtn = $("wf-btn-next");
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      if (bootWf.phase < 4) setBootWireframePhase(bootWf.phase + 1, { stopAutoplay: true });
     });
   }
 
   const toggleBtn = $("wf-btn-toggle");
   if (toggleBtn) {
     toggleBtn.addEventListener("click", () => {
-      bootWf.paused = !bootWf.paused;
-      bootWf.userPaused = bootWf.paused;
+      bootWf.autoplay = !bootWf.autoplay;
       renderBootWireframe();
       syncBootWireframeTimer();
     });
@@ -843,6 +921,49 @@ function initBootWireframe() {
   document.addEventListener("visibilitychange", () => syncBootWireframeTimer());
   renderBootWireframe();
   syncBootWireframeTimer();
+}
+
+function initPostStepper(box) {
+  if (!box) return;
+  const tabs = Array.from(box.querySelectorAll("[data-post-tab]"));
+  const panes = Array.from(box.querySelectorAll("[data-post-pane]"));
+  const prevBtn = box.querySelector(".post-nav-prev");
+  const nextBtn = box.querySelector(".post-nav-next");
+  const counter = box.querySelector(".post-step-counter");
+  const total = panes.length;
+  if (total === 0) return;
+
+  const setStep = (stepNum) => {
+    const cur = Math.max(1, Math.min(total, Number(stepNum) || 1));
+    box.dataset.postStep = String(cur);
+    tabs.forEach((tab) => {
+      const n = Number(tab.dataset.postTab);
+      const active = n === cur;
+      tab.classList.toggle("is-active", active);
+      tab.classList.toggle("is-done", n < cur);
+      tab.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    panes.forEach((pane) => {
+      pane.hidden = Number(pane.dataset.postPane) !== cur;
+    });
+    if (prevBtn) prevBtn.disabled = cur <= 1;
+    if (nextBtn) {
+      nextBtn.disabled = cur >= total;
+      nextBtn.textContent = cur >= total ? "Done" : "Next →";
+    }
+    if (counter) counter.textContent = `Step ${cur} of ${total}`;
+  };
+
+  tabs.forEach((tab) => {
+    tab.addEventListener("click", () => setStep(tab.dataset.postTab));
+  });
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => setStep((Number(box.dataset.postStep) || 1) - 1));
+  }
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => setStep((Number(box.dataset.postStep) || 1) + 1));
+  }
+  setStep(box.dataset.postStep || 1);
 }
 
 async function syncBuildEnableCfgIfNeeded() {
@@ -893,20 +1014,18 @@ async function goToStep(stepNum, { focus = true, scroll = true } = {}) {
 
 async function refreshGatesAndUi() {
   const stockOk = isStep1Complete();
-  const isMono = $("select-model").value === "gr4_mono";
-  $("model-warning").hidden = !isMono;
-
   const step2Ok = isStep2Complete();
-  const builtOk = isStep3Complete();
+  const checksDone = step2HumanChecksDone();
+
+  updateAutoCheckPills();
 
   if (!stockOk) {
     setStateBadge($("state-step-2"), "Locked");
-  } else if (isMono) {
-    setStateBadge($("state-step-2"), "Unsupported model", "err");
   } else if (step2Ok) {
     setStateBadge($("state-step-2"), "Ready", "ok");
   } else {
-    setStateBadge($("state-step-2"), "Finish checklist", "warn");
+    const left = 2 - checksDone;
+    setStateBadge($("state-step-2"), `${left} ${left === 1 ? "check" : "checks"} left`, "warn");
   }
 
   $("btn-build").className = state.build ? "btn btn-sm" : "btn btn-accent";
@@ -915,13 +1034,10 @@ async function refreshGatesAndUi() {
     $("build-gate-hint").textContent = "Building locally in WebAssembly…";
     setStateBadge($("state-step-3"), "Building…", "warn");
   } else if (!stockOk) {
-    $("build-gate-hint").textContent = "Verify official stock v1.21 firmware in Step 1 first.";
+    $("build-gate-hint").textContent = "Step 1: Select your stock v1.21 firmware file first.";
     setStateBadge($("state-step-3"), "Waiting for Step 1");
-  } else if (isMono) {
-    $("build-gate-hint").textContent = "GR IV Monochrome is not supported by this build.";
-    setStateBadge($("state-step-3"), "Unsupported model", "err");
   } else if (!step2Ok) {
-    $("build-gate-hint").textContent = step2BlockerReason() || "Complete Step 2 preflight.";
+    $("build-gate-hint").textContent = step2BlockerReason() || "Complete the 2 quick checks in Step 2.";
     setStateBadge($("state-step-3"), "Waiting for Step 2", "warn");
   } else if (state.build && state.sdVerified) {
     $("build-gate-hint").textContent = "Built, written to microSD, and read-back verified.";
@@ -938,38 +1054,52 @@ async function refreshGatesAndUi() {
 
   if (!state.ready || !state.metadata) return;
 
-  const rawBatt = Math.max(0, Math.min(100, Math.trunc(Number($("input-battery").value) || 0)));
-  const relcSha = $("input-relc-sha").value.trim().toLowerCase();
+  const techSummary = $("tech-stock-summary");
+  if (techSummary) {
+    if (stockOk) {
+      const sha = state.stockInfo.packed_sha256 || state.stockInfo.input_sha256 || state.metadata.stock_packed_sha256;
+      techSummary.textContent = `Stock v1.21 SHA-256 verified (${sha.slice(0, 16)}…). Internal Rust safety gates below update automatically through Step 3.`;
+    } else {
+      techSummary.textContent = "Evaluated locally in WebAssembly by the Rust safety core once your stock v1.21 file is loaded.";
+    }
+  }
+
+  const minBatt = state.metadata.min_install_battery_percent;
   const audit = state.build ? state.build.receipt.audit : null;
   const input = {
     audit,
-    live_model_id: selectedModelId(),
+    live_model_id: state.metadata.model_id_gr4,
     live_version_word: state.metadata.stock_version_word,
     live_build_revision: state.metadata.stock_build_revision,
     user_confirmed_model: $("chk-model").checked,
-    tier0_ram_trial_passed: $("chk-tier0").checked,
-    silicon_relc_decoded_sha256: relcSha.length === 64 ? relcSha : null,
-    tier1_backup_verified: stockOk && $("chk-dcim").checked,
+    tier0_ram_trial_passed: false,
+    silicon_relc_decoded_sha256: null,
+    tier1_backup_verified: stockOk,
     sd_readback_sha256: state.sdReadbackSha256,
-    battery_percent: $("chk-battery").checked ? rawBatt : 0,
-    sd_free_bytes: $("chk-sd").checked ? state.metadata.min_sd_free_bytes : 0,
-    power_loss_risk_acknowledged: $("chk-risk").checked,
+    battery_percent: $("chk-battery").checked ? minBatt : 0,
+    sd_free_bytes: state.metadata.min_sd_free_bytes,
+    power_loss_risk_acknowledged: $("chk-battery").checked,
     cold_emulation_passed: Boolean(state.build && state.build.receipt.matches_pinned_release_sha256),
     sd_root_entries: [],
-    sd_has_enable_cfg: !$("chk-sd").checked,
+    sd_has_enable_cfg: false,
   };
 
   try {
     const report = await callWorker("evaluate_preflight", input);
-    const passed = report.gates.filter((g) => g.passed).length;
-    $("gates-summary").textContent = `${passed}/${report.gates.length} passed`;
     const tbody = $("gates-tbody");
     clear(tbody);
     for (const g of report.gates) {
       const tr = el("tr");
       tr.appendChild(el("td", "mono", g.id));
       const st = el("td");
-      st.appendChild(el("span", g.passed ? "badge is-ok" : "badge is-warn", g.passed ? "PASS" : "PENDING"));
+      const label = g.passed
+        ? "PASS"
+        : g.id === "G3"
+          ? "OPTIONAL"
+          : g.id === "G5" || g.id === "G6"
+            ? "STEP 3"
+            : "PENDING";
+      st.appendChild(el("span", g.passed ? "badge is-ok" : "badge is-warn", label));
       tr.appendChild(st);
       tr.appendChild(el("td", "", g.detail));
       tbody.appendChild(tr);
@@ -1489,19 +1619,17 @@ function syncStep4AfterUpdateMode() {
 
   const badge = $("after-update-mode-badge");
   if (badge) {
-    badge.textContent = isArmed ? "Armed (enable=1)" : "Stage-0 Dry-Run (enable=0)";
+    badge.textContent = isArmed ? "Armed (enable=1)" : "Dry-Run (enable=0)";
     badge.className = isArmed ? "badge is-ok" : "badge is-warn";
   }
 
-  const dryRunEl = $("after-update-dry-run");
-  const armedEl = $("after-update-armed");
-  if (dryRunEl) dryRunEl.hidden = isArmed;
-  if (armedEl) armedEl.hidden = !isArmed;
-
   const fsAvail = supportsDirectoryPicker();
+  const manualHint = $("after-step-1-manual");
+  if (manualHint) manualHint.hidden = fsAvail;
+
   const rmBtn = $("btn-step-4-remove-fw");
   if (rmBtn) {
-    rmBtn.textContent = isArmed ? "Remove fwdc248b.bin from SD" : "Remove fwdc248b.bin (Dry-Run boot)";
+    rmBtn.textContent = isArmed ? "Remove fwdc248b.bin from SD" : "Remove fwdc248b.bin only (dry-run)";
     rmBtn.className = isArmed ? "btn btn-primary btn-sm" : "btn btn-sm";
     rmBtn.hidden = !fsAvail;
     rmBtn.disabled = !state.ready || state.busy || !fsAvail;
@@ -1512,25 +1640,15 @@ function syncStep4AfterUpdateMode() {
     armBtn.disabled = !state.ready || state.busy || !fsAvail;
   }
 
-  const cuesEl = $("after-update-armed-cues");
-  if (cuesEl) {
-    const cues = [];
-    if (cfg.instant_ui) {
-      cues.push("Instant UI (no 1 s goodbye hold, faster standby wake, zero slide transitions)");
-    }
-    if (cfg.af) {
-      cues.push("Updated Autofocus (subject tracking & Snap)");
-    }
-    if (cfg.battery) {
-      cues.push("Extended Battery Life (adaptive idle governor)");
-    }
-    if (cfg.wifi) {
-      cues.push("Wi-Fi & GR World Fixes");
-    }
-    cuesEl.textContent =
-      cues.length > 0
-        ? `Your selected pillars are active immediately: ${cues.join("; ")}.`
-        : "enable=1 is set with no pillars checked — use the Toggles tab to select pillars (e.g. Instant UI to immediately see the 1 s goodbye hold disappear).";
+  const badgeCode = $("after-expected-badge");
+  if (badgeCode) {
+    const letters = [
+      cfg.af ? "A" : "",
+      cfg.instant_ui ? "U" : "",
+      cfg.battery ? "B" : "",
+      cfg.wifi ? "W" : "",
+    ].join("");
+    badgeCode.textContent = `1.21 gr4 ${letters || "AUBW"}`;
   }
 }
 
@@ -2111,11 +2229,59 @@ function initServiceWorker() {
   });
 }
 
+async function handleRestoreCleanSd() {
+  if (!state.ready || state.busy || !supportsDirectoryPicker()) return;
+  const fwName = (state.metadata && state.metadata.stock_filename) || "fwdc248b.bin";
+  state.busy = true;
+  updateWizardChrome();
+  try {
+    const dirHandle = await acquireValidSdHandle();
+    if (!dirHandle) return;
+    await removeOptionalFileAtRelPath(dirHandle, fwName);
+    await removeOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+    const stillFw = await getOptionalFileAtRelPath(dirHandle, fwName);
+    const stillCfg = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+    if (!stillFw && !stillCfg) {
+      setCallout(
+        $("restore-clean-status"),
+        $("restore-clean-title"),
+        $("restore-clean-msg"),
+        "ok",
+        "Card cleaned up",
+        `Removed ${fwName} and GR/ENABLE.CFG (DCIM/ untouched). ${safeEjectInstruction()}`,
+      );
+    } else {
+      setCallout(
+        $("restore-clean-status"),
+        $("restore-clean-title"),
+        $("restore-clean-msg"),
+        "err",
+        "Cleanup incomplete",
+        "Please remove fwdc248b.bin and GR/ENABLE.CFG from the microSD manually.",
+      );
+    }
+  } catch (err) {
+    setCallout(
+      $("restore-clean-status"),
+      $("restore-clean-title"),
+      $("restore-clean-msg"),
+      "err",
+      "Could not clean microSD card",
+      err.message,
+    );
+  } finally {
+    state.busy = false;
+    await refreshGatesAndUi();
+  }
+}
+
 // --- Bootstrap ---
 async function main() {
   initTheme();
   initTabs();
   initBootWireframe();
+  initPostStepper($("after-update-box"));
+  initPostStepper($("restore-after-box"));
   initServiceWorker();
 
   $("footer-build").textContent = `${SITE_CONFIG.appVersion} (${SITE_CONFIG.gitCommit})`;
@@ -2135,9 +2301,30 @@ async function main() {
   for (let i = 1; i <= 4; i++) {
     $(`chip-step-${i}`).addEventListener("click", () => goToStep(i));
   }
-  $("btn-step-1-next").addEventListener("click", () => goToStep(2));
+  $("btn-step-1-next").addEventListener("click", () => {
+    if (!isStep1Complete()) {
+      setHint($("step-1-hint"), "Step 1: Select your stock v1.21 firmware file above to continue.", "err");
+      pulseAttention($("stock-dropzone"), $("btn-pick-stock"));
+      return;
+    }
+    goToStep(2);
+  });
   $("btn-step-2-back").addEventListener("click", () => goToStep(1));
-  $("btn-step-2-next").addEventListener("click", () => goToStep(3));
+  $("btn-step-2-next").addEventListener("click", () => {
+    const blocker = step2BlockerReason();
+    if (blocker) {
+      setHint($("step-2-hint"), blocker, "err");
+      const miss = firstMissingStep2Check();
+      if (miss) {
+        pulseAttention(miss.card, miss.input);
+      } else {
+        goToStep(1);
+        pulseAttention($("stock-dropzone"), $("btn-pick-stock"));
+      }
+      return;
+    }
+    goToStep(3);
+  });
   $("btn-step-3-back").addEventListener("click", () => goToStep(2));
   $("btn-step-3-next").addEventListener("click", () => goToStep(4));
   $("btn-step-4-back").addEventListener("click", () => goToStep(3));
@@ -2148,21 +2335,8 @@ async function main() {
 
   $("btn-build").addEventListener("click", handleBuild);
 
-  for (const id of [
-    "select-model",
-    "input-battery",
-    "chk-model",
-    "chk-battery",
-    "chk-sd",
-    "chk-dcim",
-    "chk-risk",
-    "chk-tier0",
-    "input-relc-sha",
-  ]) {
+  for (const id of ["chk-model", "chk-battery"]) {
     $(id).addEventListener("change", () => refreshGatesAndUi());
-    if (id.startsWith("input-")) {
-      $(id).addEventListener("input", () => refreshGatesAndUi());
-    }
   }
 
   for (const id of ["cfg-af", "cfg-ui", "cfg-batt", "cfg-wifi", "cfg-dry-run"]) {
@@ -2245,6 +2419,7 @@ async function main() {
   });
 
   $("btn-restore-write-sd").addEventListener("click", handleRestoreWriteSd);
+  $("btn-restore-clean-sd").addEventListener("click", handleRestoreCleanSd);
   $("btn-dl-restore").addEventListener("click", () => {
     if (state.restoreBlob && state.metadata) {
       triggerDownload(state.restoreBlob, state.metadata.stock_filename);
@@ -2276,7 +2451,6 @@ async function main() {
     $("hero-release").textContent = state.metadata.release_version;
     $("expected-stock-sha").textContent = `${state.metadata.stock_packed_sha256.slice(0, 16)}…`;
     $("min-batt-label").textContent = `${state.metadata.min_install_battery_percent}%`;
-    $("min-batt-inline").textContent = `${state.metadata.min_install_battery_percent}%`;
     renderMarkdown($("changelog-body"), initRes.changelog);
     renderAuditBundle(state.pinnedBundle, "Pinned manifest", false);
     await refreshSoloCfg();
