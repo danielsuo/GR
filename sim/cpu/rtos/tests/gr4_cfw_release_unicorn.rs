@@ -241,12 +241,13 @@ fn emulate_relc_hw_lzss(src: &[u8]) -> Result<Vec<u8>, String> {
                 "block {block_idx} output {blk_out} > {max_blk_out}"
             ));
         }
-        if block_idx == 0 && src.len() >= RELC_STOCK_MAX_BLOCK_OUT_LEN {
-            if blk_out != RELC_STOCK_MAX_BLOCK_OUT_LEN {
-                return Err(format!(
-                    "F7: block 0 output {blk_out} != {RELC_STOCK_MAX_BLOCK_OUT_LEN}"
-                ));
-            }
+        if block_idx == 0
+            && src.len() >= RELC_STOCK_MAX_BLOCK_OUT_LEN
+            && blk_out != RELC_STOCK_MAX_BLOCK_OUT_LEN
+        {
+            return Err(format!(
+                "F7: block 0 output {blk_out} != {RELC_STOCK_MAX_BLOCK_OUT_LEN}"
+            ));
         }
         block_idx += 1;
     }
