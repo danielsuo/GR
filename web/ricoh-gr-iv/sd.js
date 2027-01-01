@@ -137,13 +137,14 @@ export async function removeOptionalFileAtRelPath(rootHandle, relPath) {
     if (!next) return false;
     dir = next;
   }
+  let removed = false;
   for await (const [name, handle] of dir.entries()) {
     if (handle.kind === "file" && name.toLowerCase() === fileName.toLowerCase()) {
       await dir.removeEntry(name);
-      return true;
+      removed = true;
     }
   }
-  return false;
+  return removed;
 }
 
 /**

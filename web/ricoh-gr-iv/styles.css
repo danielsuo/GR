@@ -1289,6 +1289,12 @@ td.hash {
   border-color: var(--warn-border);
 }
 
+.badge.is-err {
+  color: var(--err);
+  background: var(--err-soft);
+  border-color: var(--err-border);
+}
+
 .badge.is-accent {
   color: var(--accent);
   background: var(--accent-soft);

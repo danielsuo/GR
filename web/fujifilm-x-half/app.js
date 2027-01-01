@@ -1210,7 +1210,7 @@ async function handlePrepareSdClick({ cleanExisting = false } = {}) {
         bytesLabel: "—",
         checkLabel: friendly.code || "Read-back error",
         ok: false,
-        statusLabel: "MISMATCH",
+        statusLabel: isDirty ? "BLOCKED" : "MISMATCH",
       },
     ]);
     showCallout("sd-prep-status", "err", friendly.title, friendly.body, { showActions: true });
@@ -1307,6 +1307,7 @@ async function handleReverifySdClick() {
 async function handleManualDownloadPrep() {
   if (!state.fwFile || !state.fwWitness) return;
   $("sd-tech-wrap").hidden = true;
+  $("sd-verify-wrap").hidden = true;
   state.stagedInstallBuild = null;
   state.stagedInstallReadback = null;
   updateChrome();
@@ -1385,6 +1386,18 @@ async function handleManualStagedReadback(file, { progressPrefix = "sd", statusI
     state.lastGate = "G6";
     state.lastGateOutcome = "pass";
     state.lastErrorCode = "NONE";
+    if (statusId === "sd-prep-status") {
+      renderXhalfSdVerifyRows([
+        {
+          file: stagedFilename,
+          bytesLabel: `${file.size.toLocaleString("en-US")} B`,
+          checkLabel: `SHA-256 ${res.readback.sha256_hex.slice(0, 16)}…`,
+          shaFull: res.readback.sha256_hex,
+          ok: true,
+          statusLabel: "VERIFIED",
+        },
+      ]);
+    }
     showCallout(
       statusId,
       "ok",
@@ -1401,6 +1414,15 @@ async function handleManualStagedReadback(file, { progressPrefix = "sd", statusI
     if (statusId === "sd-prep-status") {
       $("btn-prep-sd-clean").hidden = true;
       $("btn-sd-prep-help").hidden = false;
+      renderXhalfSdVerifyRows([
+        {
+          file: stagedFilename,
+          bytesLabel: "—",
+          checkLabel: friendly.code || "Read-back mismatch",
+          ok: false,
+          statusLabel: "MISMATCH",
+        },
+      ]);
     }
     showCallout(statusId, "err", friendly.title, friendly.body, {
       showActions: statusId === "sd-prep-status",

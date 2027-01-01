@@ -172,11 +172,13 @@ on clean shutdown by `shutdown.sh`, on normal boot by `boot_gate`, and on `restr
   single-panel wizard (`Back` / `Next →`): (1) select your official `fwdc248b.bin` or `gr4_v121.zip`
   (never modified — keep your original `v1.21` file for 1-step `MENU`+Power restore), (2) complete
   the safety preflight (`>= 80%` battery, confirm GR IV / HDF — not Monochrome) and configure
-  pillar toggles (Stage-0 `enable=0` by default), (3) build locally in WebAssembly and download
-  verified artifacts, and (4) follow the microSD install & rollback guide (with optional `G6`
-  read-back verification). Dedicated top-level tabs also cover standalone `GR/ENABLE.CFG` toggling,
-  one-step stock restore (with optional stock recovery ZIP export), partition/hunk audit, and the
-  stored changelog.
+  pillar toggles (Stage-0 `enable=0` by default), (3) build locally in WebAssembly, write
+  `fwdc248b.bin` + `GR/ENABLE.CFG` + `GR/README.txt` directly to your microSD card via
+  `showDirectoryPicker` (never touching `DCIM/`) with automatic post-write read-back SHA-256 and
+  `ENABLE.CFG` CRC-32 verification (plus a manual download + read-back fallback for Safari/Firefox),
+  and (4) safely eject and flash on-camera with the 3-layer rollback guide. Dedicated top-level
+  tabs also cover direct-SD `GR/ENABLE.CFG` toggling, one-step direct-SD stock restore (with
+  optional stock recovery ZIP export), partition/hunk audit, and the stored changelog.
 - **Native CLI (`cli/ricoh-gr-iv`):**
 
 ```bash

@@ -783,7 +783,102 @@ def main() -> None:
 
             cdp.eval_js("document.getElementById('btn-step-4-back').click()")
             assert_gr4_visible_step(3)
-            # Completed step-bar click jumps straight back to Step 1.
+
+            # Cross-tab P1 checks while state.build is active:
+            # (a) Toggles tab stale-handle recovery (simulate ejected SD handle throwing NotFoundError,
+            #     auto-clearing cached handle, re-opening showDirectoryPicker, and succeeding on fresh handle)
+            # (b) Cross-tab sdVerified invalidation when Toggles writes a different ENABLE.CFG (enable=0 vs armed enable=1)
+            cdp.eval_js("document.getElementById('tab-toggles').click()")
+            cdp.wait_js("!document.getElementById('panel-toggles').hidden", label="toggles tab (cross-tab)")
+            cdp.eval_js(
+                """
+                (() => {
+                  const origEntries = window.__goodSd.entries.bind(window.__goodSd);
+                  let tripped = false;
+                  window.__pickerCalls = 0;
+                  window.__goodSd.entries = async function* () {
+                    if (!tripped) {
+                      tripped = true;
+                      throw new DOMException('Handle ejected', 'NotFoundError');
+                    }
+                    yield* origEntries();
+                  };
+                  window.__freshSd = window.__makeMemDir('GR4_SD_REMOUNTED', {}, {
+                    DCIM: window.__makeMemDir('DCIM', {}, {
+                      '100RICOH': window.__makeMemDir('100RICOH', { 'R0000001.JPG': 'SENTINEL_JPEG_BYTES_GR4' }),
+                    }),
+                  });
+                  window.showDirectoryPicker = async () => {
+                    window.__pickerCalls += 1;
+                    return window.__freshSd;
+                  };
+                  const e = document.getElementById('solo-dry-run');
+                  e.checked = true;
+                  e.dispatchEvent(new Event('change', {bubbles: true}));
+                })()
+                """
+            )
+            cdp.wait_js("document.getElementById('solo-cfg-preview').textContent.includes('enable=0\\n')")
+            cdp.eval_js("document.getElementById('btn-solo-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('solo-sd-verify-wrap').hidden && document.getElementById('solo-verify-result').className.includes('is-ok')",
+                timeout=15,
+                label="stale-handle recovery in Toggles SD write",
+            )
+            assert cdp.eval_js("window.__pickerCalls") == 1, "Stale handle must trigger fresh showDirectoryPicker"
+            # Cross-tab invalidation: Step 3 (which was armed enable=1) MUST now have Next disabled!
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True, (
+                "Writing different ENABLE.CFG from Toggles must invalidate Step 3 sdVerified"
+            )
+            assert "Toggles tab" in cdp.eval_js("document.getElementById('sd-status-title').textContent")
+
+            # Re-verify Step 3 on freshSd so we can also test Restore cross-tab invalidation!
+            cdp.eval_js("document.getElementById('tab-patcher').click()")
+            cdp.wait_js("!document.getElementById('panel-patcher').hidden", label="back to patch")
+            cdp.eval_js("document.getElementById('btn-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('btn-step-3-next').disabled && document.getElementById('sd-status').className.includes('is-ok')",
+                timeout=30,
+                label="re-verify step 3 before restore cross-tab check",
+            )
+            # Now switch to Restore tab and write stock v1.21 -> must remove GR/ENABLE.CFG, preserve DCIM, AND invalidate Step 3!
+            cdp.eval_js("document.getElementById('tab-restore').click()")
+            cdp.wait_js("!document.getElementById('panel-restore').hidden", label="restore tab (cross-tab)")
+            cdp.eval_js("document.getElementById('btn-restore-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('restore-sd-status').hidden && document.getElementById('restore-sd-status').className.includes('is-ok')",
+                timeout=30,
+                label="restore direct SD write (cross-tab)",
+            )
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True, (
+                "Writing stock firmware from Restore tab must invalidate Step 3 sdVerified"
+            )
+            assert "Restore tab" in cdp.eval_js("document.getElementById('sd-status-title').textContent")
+            restore_cross = cdp.eval_js(
+                """
+                (() => {
+                  const sd = window.__freshSd;
+                  const fw = sd._files.get('fwdc248b.bin');
+                  const gr = sd._dirs.get('GR');
+                  const hasCfg = gr ? gr._files.has('ENABLE.CFG') : false;
+                  const dcim = sd._dirs.get('DCIM')?._dirs.get('100RICOH')?._files.get('R0000001.JPG');
+                  return {
+                    fwLen: fw ? fw.byteLength : -1,
+                    hasCfg,
+                    dcimText: dcim ? new TextDecoder().decode(dcim) : '',
+                    rows: Array.from(document.querySelectorAll('#restore-sd-verify-tbody tr')).map(tr => tr.textContent),
+                  };
+                })()
+                """
+            )
+            assert restore_cross["fwLen"] == STOCK_LEN, restore_cross
+            assert restore_cross["hasCfg"] is False, restore_cross
+            assert restore_cross["dcimText"] == "SENTINEL_JPEG_BYTES_GR4", restore_cross
+            assert any("VERIFIED STOCK" in r for r in restore_cross["rows"]) and any("ABSENT" in r for r in restore_cross["rows"])
+
+            # Return to Patch tab -> completed step-bar click jumps straight back to Step 1.
+            cdp.eval_js("document.getElementById('tab-patcher').click()")
+            cdp.wait_js("!document.getElementById('panel-patcher').hidden", label="patch tab for edge case 1")
             cdp.eval_js("document.getElementById('chip-step-1').click()")
             assert_gr4_visible_step(1)
             # Edge Case 1: re-uploading bogus file resets downstream build & locks Steps 2-4.
@@ -873,7 +968,7 @@ def main() -> None:
             restore_sd_check = cdp.eval_js(
                 """
                 (() => {
-                  const sd = window.__goodSd;
+                  const sd = window.__freshSd;
                   const fw = sd._files.get('fwdc248b.bin');
                   const gr = sd._dirs.get('GR');
                   const hasCfg = gr ? gr._files.has('ENABLE.CFG') : false;

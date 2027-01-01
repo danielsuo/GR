@@ -142,6 +142,7 @@ function bindDropzone(zone, input, pickBtn, onFile) {
   });
   input.addEventListener("change", () => {
     const file = input.files && input.files[0];
+    input.value = "";
     if (file) onFile(file);
   });
 }
@@ -617,6 +618,8 @@ function updateWizardChrome() {
   // Toggles & Restore tab SD buttons
   const fsAvail = supportsDirectoryPicker();
   $("btn-solo-write-sd").disabled = !state.ready || state.busy || !state.soloCfg || !fsAvail;
+  $("btn-solo-change-sd").hidden = !state.sdDirHandle || !fsAvail;
+  $("btn-solo-change-sd").disabled = !state.ready || state.busy || !state.soloCfg || !fsAvail;
   const canRestore = Boolean(state.restoreBlob || step1Ok);
   $("btn-restore-write-sd").disabled = !state.ready || state.busy || !canRestore || !fsAvail;
   $("btn-dl-restore-zip").disabled = !state.ready || state.busy || !canRestore;
@@ -1130,6 +1133,7 @@ async function handleReverifySdCard() {
     await syncBuildEnableCfgIfNeeded();
     await verifySdCardFiles(state.sdDirHandle);
   } catch (err) {
+    state.sdDirHandle = null;
     state.sdVerified = false;
     state.sdReadbackSha256 = null;
     setCallout(
@@ -1138,7 +1142,7 @@ async function handleReverifySdCard() {
       $("sd-status-msg"),
       "err",
       "microSD re-verification failed",
-      err.message,
+      `${err.message} Click Select SD Card & Write to re-select your microSD card.`,
     );
   } finally {
     setSdProgress(false);
@@ -1244,30 +1248,36 @@ async function handleVerifyCfgFile(file) {
   }
 }
 
-async function handleSoloWriteSd() {
+async function handleSoloWriteSd({ forcePick = false } = {}) {
   if (!state.ready || state.busy || !state.soloCfg || !supportsDirectoryPicker()) return;
-  let dirHandle = state.sdDirHandle;
-  if (!dirHandle) {
-    try {
-      dirHandle = await pickSdDirectory("readwrite");
-    } catch (err) {
-      if (isUserPickerCancel(err)) return;
-      setCallout(
-        $("solo-verify-result"),
-        $("solo-verify-title"),
-        $("solo-verify-msg"),
-        "err",
-        "Could not open microSD card",
-        err.message,
-      );
-      return;
-    }
-  }
+  let dirHandle = forcePick ? null : state.sdDirHandle;
+  let usingCached = Boolean(dirHandle);
 
   state.busy = true;
   updateWizardChrome();
   try {
-    await assertSafeSdRoot(dirHandle);
+    if (dirHandle) {
+      try {
+        await assertSafeSdRoot(dirHandle);
+      } catch (cachedErr) {
+        // Cached handle went stale (e.g., SD card ejected & reinserted): clear and re-pick cleanly.
+        if (String(cachedErr?.message || "").includes("operating-system root")) {
+          throw cachedErr;
+        }
+        state.sdDirHandle = null;
+        dirHandle = null;
+        usingCached = false;
+      }
+    }
+    if (!dirHandle) {
+      try {
+        dirHandle = await pickSdDirectory("readwrite");
+      } catch (err) {
+        if (isUserPickerCancel(err)) return;
+        throw err;
+      }
+      await assertSafeSdRoot(dirHandle);
+    }
     state.sdDirHandle = dirHandle;
 
     const cfgBytes = textEncoder.encode(state.soloCfg.enable_cfg);
@@ -1277,8 +1287,13 @@ async function handleSoloWriteSd() {
       sha256OfBytes(readmeBytes),
     ]);
 
-    await writeBytesChunked(dirHandle, "GR/ENABLE.CFG", cfgBytes);
-    await writeBytesChunked(dirHandle, "GR/README.txt", readmeBytes);
+    try {
+      await writeBytesChunked(dirHandle, "GR/ENABLE.CFG", cfgBytes);
+      await writeBytesChunked(dirHandle, "GR/README.txt", readmeBytes);
+    } catch (writeErr) {
+      if (usingCached) state.sdDirHandle = null;
+      throw writeErr;
+    }
 
     const cfgFile = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
     const readmeFile = await getOptionalFileAtRelPath(dirHandle, "GR/README.txt");
@@ -1329,6 +1344,21 @@ async function handleSoloWriteSd() {
       });
     }
 
+    // Cross-tab consistency: if Step 3 holds a different ENABLE.CFG than what we just wrote,
+    // invalidate Step 3's sdVerified status so Step 3 never misreports stale Stage-0/armed state.
+    if (state.build && state.soloCfg.enable_cfg !== state.build.enableCfg) {
+      state.sdVerified = false;
+      state.sdReadbackSha256 = null;
+      setCallout(
+        $("sd-status"),
+        $("sd-status-title"),
+        $("sd-status-msg"),
+        "warn",
+        "GR/ENABLE.CFG updated from Toggles tab",
+        "The microSD card now holds a different GR/ENABLE.CFG than Step 2's toggles. Re-write & verify here if you want Step 3 synced to Step 2.",
+      );
+    }
+
     renderVerifyRows($("solo-sd-verify-tbody"), $("solo-sd-verify-wrap"), rows);
     if (allOk) {
       setCallout(
@@ -1360,7 +1390,7 @@ async function handleSoloWriteSd() {
     );
   } finally {
     state.busy = false;
-    updateWizardChrome();
+    await refreshGatesAndUi();
   }
 }
 
@@ -1448,6 +1478,20 @@ async function handleRestoreWriteSd() {
     await writeBytesChunked(dirHandle, fwName, bytes);
     const removedCfg = await removeOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
 
+    // Cross-tab consistency: writing stock firmware replaces patched fwdc248b.bin & removes GR/ENABLE.CFG.
+    if (state.build) {
+      state.sdVerified = false;
+      state.sdReadbackSha256 = null;
+      setCallout(
+        $("sd-status"),
+        $("sd-status-title"),
+        $("sd-status-msg"),
+        "warn",
+        "Stock v1.21 written from Restore tab",
+        "Your microSD card now holds unmodified stock v1.21 firmware. Click Select SD Card & Write if you want to stage v1.21-gr4.2 again.",
+      );
+    }
+
     // Read-back verify stock fwdc248b.bin AND confirm GR/ENABLE.CFG is absent (DCIM untouched).
     const fwFile = await getOptionalFileAtRelPath(dirHandle, fwName);
     const leftoverCfg = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
@@ -1510,7 +1554,7 @@ async function handleRestoreWriteSd() {
     );
   } finally {
     state.busy = false;
-    updateWizardChrome();
+    await refreshGatesAndUi();
   }
 }
 
@@ -1685,13 +1729,15 @@ async function main() {
   $("btn-pick-readback").addEventListener("click", () => $("input-readback-file").click());
   $("input-readback-file").addEventListener("change", () => {
     const f = $("input-readback-file").files && $("input-readback-file").files[0];
+    $("input-readback-file").value = "";
     if (f) handleReadbackFile(f);
   });
 
   for (const id of ["solo-af", "solo-ui", "solo-batt", "solo-wifi", "solo-dry-run"]) {
     $(id).addEventListener("change", () => refreshSoloCfg());
   }
-  $("btn-solo-write-sd").addEventListener("click", handleSoloWriteSd);
+  $("btn-solo-write-sd").addEventListener("click", () => handleSoloWriteSd({ forcePick: false }));
+  $("btn-solo-change-sd").addEventListener("click", () => handleSoloWriteSd({ forcePick: true }));
   $("btn-solo-dl-cfg").addEventListener("click", () => {
     if (state.soloCfg) {
       triggerDownload(new Blob([state.soloCfg.enable_cfg], { type: "text/plain;charset=utf-8" }), "ENABLE.CFG");
@@ -1705,6 +1751,7 @@ async function main() {
   $("btn-solo-verify-pick").addEventListener("click", () => $("input-verify-cfg").click());
   $("input-verify-cfg").addEventListener("change", () => {
     const f = $("input-verify-cfg").files && $("input-verify-cfg").files[0];
+    $("input-verify-cfg").value = "";
     if (f) handleVerifyCfgFile(f);
   });
 
