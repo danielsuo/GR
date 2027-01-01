@@ -294,7 +294,8 @@ struct CfwAfExtState {
   uint32_t p06_last_fv;            // +0x2C (latest real CDAF FV from P06)
   uint32_t p06_last_y;             // +0x30 (latest real CDAF Y from P06)
   uint32_t scan_start_fv;          // +0x34 (first non-zero FV at pass start; guards climbed peaks)
-  uint8_t reserved[8];             // +0x38..+0x40
+  uint8_t afc_settle_frames;       // +0x38 (post-latch frames seen; ratchets upward FV for 2 frames)
+  uint8_t reserved[7];             // +0x39..+0x40
 };
 static_assert(sizeof(CfwAfExtState) == 64, "CfwAfExtState must be 64 B");
 
