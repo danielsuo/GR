@@ -17,7 +17,7 @@
 //! 4. Literal `MainTask` `boot_mode` dispatch (`0x53aa_1ffc`) and
 //!    `BootUtility::DecideBootMode` (`0x53aa_46ac`, CPU mode `1` -> playback
 //!    `boot_mode = 1`).
-//! 5. Literal `boot_gate` (`BG-01` @ `0x53aa_3cac`) fail-closed matrix
+//! 5. Literal `boot_gate` (`BG-01` @ `0x53aa_3a54`, post-spawn) fail-closed matrix
 //!    (`boot_mode == 6` `MENU`+Power, `boot_mode == 1` `PLAY`+Power,
 //!    `boot_mode in 2..=10`, `menu_power` flag, `boot_reason in {8, 9}`,
 //!    missing / `enable=0` / bad-CRC `ENABLE.CFG`), followed by 100% stock
@@ -49,20 +49,23 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
     self as batt_hook, GR4_BATT_HUNKS, GR4_BATT_STATE_MAGIC, GR4_BATT_STATE_VA,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
-    self as gate_hook, cfw_diag_magic, BG_DIAG_CRC_FAIL, BG_DIAG_ENABLE_ZERO, BG_DIAG_MODEL_BLOCK,
-    BG_DIAG_NON_NORMAL_MODE, BG_DIAG_NO_PILLAR, BG_DIAG_STAT_FAIL, CFW_KILLSW_FAULT_VA,
-    CFW_KILLSW_FLAGS_VA, CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY,
-    GR4_ABOUT_VER_BADGE_HUNK, GR4_BOOT_GATE_HUNK, GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA,
-    GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA,
-    GR4_RW_WIPE_START_VA, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_RTOS_BASE_VA,
-    GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
+    self as gate_hook, cfw_diag_magic, cfw_enable_flags_from_mask, parse_enable_cfg_mask,
+    BG_DIAG_CRC_FAIL, BG_DIAG_ENABLE_ZERO, BG_DIAG_MODEL_BLOCK, BG_DIAG_NON_NORMAL_MODE,
+    BG_DIAG_NO_PILLAR, BG_DIAG_STAT_FAIL, CFW_KILLSW_FAULT_VA, CFW_KILLSW_FLAGS_VA,
+    CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY, GR4_ABOUT_VER_BADGE_HUNK,
+    GR4_BOOT_GATE_HUNK, GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA,
+    GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA,
+    GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_RTOS_BASE_VA, GR4_WIFI_STATE_VA,
+    STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
     STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER, STOCK_VA_BOOT_GATE_CONT,
     STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL, STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE,
     STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN, STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT,
     STOCK_VA_STORAGE_WAIT_MOUNT, STOCK_VA_TEXTVIEW_SET_TEXT,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_ui::{self as ui_hook, UiHunkKind, GR4_UI_HUNKS};
-use gr_fw_hooks::targets::ricoh_gr4_cfw_wifi::{self as wifi_hook, GR4_WIFI_HUNKS};
+use gr_fw_hooks::targets::ricoh_gr4_cfw_wifi::{
+    self as wifi_hook, GR4_WIFI_HUNKS, GR4_WIFI_STATE_MAGIC,
+};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
@@ -949,40 +952,8 @@ impl<'a> RtosEmu<'a> {
         }
     }
 
-    fn verify_all_63_hooks_stock_off(&mut self, label: &str) {
+    fn verify_60_pillar_hooks_stock_off(&mut self, label: &str) -> usize {
         let mut verified = 0usize;
-
-        // 1. BG-01 already executed & verified via run_boot_gate; verify direct
-        //    null-BootUtility bypass preserves r0, r4..r11, sp, lr, r12=sp.
-        {
-            let saved = self.seed_callee();
-            set_reg(&mut self.uc, RegisterARM::R0, 0);
-            set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
-            set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
-            self.set_bps(&[], false);
-            let stop = self.run_until(
-                GR4_BOOT_GATE_HUNK.va,
-                STOCK_VA_BOOT_GATE_CONT,
-                50_000,
-                |_, _| None,
-            );
-            assert_eq!(stop, STOCK_VA_BOOT_GATE_CONT, "{label}: BG-01");
-            assert_eq!(reg(&self.uc, RegisterARM::R0), 0);
-            assert_eq!(reg(&self.uc, RegisterARM::SP), STACK_TOP);
-            assert_eq!(reg(&self.uc, RegisterARM::R12), STACK_TOP);
-            assert_eq!(reg(&self.uc, RegisterARM::LR), RETURN_VA);
-            for (i, r) in CALLEE_REGS.iter().enumerate() {
-                assert_eq!(reg(&self.uc, *r), saved[i]);
-            }
-            verified += 1;
-        }
-
-        // 1b. BG-02: About This Device version badge (`0x531f_eaf4`).
-        {
-            let badge = self.run_about_ver_badge(&format!("{label}: BG-02"));
-            assert_eq!(badge, "1.21 gr4 OFF", "{label}: BG-02 after null-BU bypass");
-            verified += 1;
-        }
 
         // 2. AF: 23 BL hunks (P01..P23).
         for h in &GR4_CFW_AF_HUNKS {
@@ -1036,12 +1007,12 @@ impl<'a> RtosEmu<'a> {
                     set_reg(&mut self.uc, RegisterARM::R3, 0x333);
                     set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
                     set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
-                    self.set_bps(&[], false);
                     let cont = if h.id == "UI-T2-02" {
                         h.va + 8
                     } else {
                         h.va + 4
                     };
+                    self.set_bps(&[cont], false);
                     let stop = self.run_until(h.va, cont, 256, |_, _| None);
                     assert_eq!(stop, cont, "{label}: {}", h.id);
                     match h.id {
@@ -1085,6 +1056,45 @@ impl<'a> RtosEmu<'a> {
             verified += 1;
         }
 
+        verified
+    }
+
+    fn verify_all_63_hooks_stock_off(&mut self, label: &str) {
+        let mut verified = 0usize;
+
+        // 1. BG-01 already executed & verified via run_boot_gate; verify direct
+        //    null-BootUtility bypass preserves r0, r4..r11, sp, lr, r12=sp.
+        {
+            let saved = self.seed_callee();
+            set_reg(&mut self.uc, RegisterARM::R0, 0);
+            set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
+            set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
+            self.set_bps(&[], false);
+            let stop = self.run_until(
+                GR4_BOOT_GATE_HUNK.va,
+                STOCK_VA_BOOT_GATE_CONT,
+                50_000,
+                |_, _| None,
+            );
+            assert_eq!(stop, STOCK_VA_BOOT_GATE_CONT, "{label}: BG-01");
+            assert_eq!(reg(&self.uc, RegisterARM::R0), 0);
+            assert_eq!(reg(&self.uc, RegisterARM::SP), STACK_TOP);
+            assert_eq!(reg(&self.uc, RegisterARM::R12), STACK_TOP);
+            assert_eq!(reg(&self.uc, RegisterARM::LR), RETURN_VA);
+            for (i, r) in CALLEE_REGS.iter().enumerate() {
+                assert_eq!(reg(&self.uc, *r), saved[i]);
+            }
+            verified += 1;
+        }
+
+        // 1b. BG-02: About This Device version badge (`0x531f_eaf4`).
+        {
+            let badge = self.run_about_ver_badge(&format!("{label}: BG-02"));
+            assert_eq!(badge, "1.21 gr4 OFF", "{label}: BG-02 after null-BU bypass");
+            verified += 1;
+        }
+
+        verified += self.verify_60_pillar_hooks_stock_off(label);
         assert_eq!(verified, EXPECTED_RELEASE_V1_HUNK_COUNT, "{label}");
     }
 
@@ -1124,12 +1134,12 @@ impl<'a> RtosEmu<'a> {
                     set_reg(&mut self.uc, RegisterARM::R3, 0x333);
                     set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
                     set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
-                    self.set_bps(&[], false);
                     let cont = if h.id == "UI-T2-02" {
                         h.va + 8
                     } else {
                         h.va + 4
                     };
+                    self.set_bps(&[cont], false);
                     let stop = self.run_until(h.va, cont, 256, |_, _| None);
                     assert_eq!(stop, cont, "R1 unmapped-tail {}", h.id);
                     assert_eq!(reg(&self.uc, RegisterARM::SP), STACK_TOP, "SP {}", h.id);
@@ -1706,9 +1716,138 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         }
     }
 
+    // (i) Non-blocking post-spawn `BG-01` ordering & concurrent `CFW_KILLSW`
+    //     publication atomicity (`v1.21-gr4.4`):
+    //     1. Cold-binary proof on real `MainTask` (`0x53aa_2254..0x53aa_2398`):
+    //        SYS/lens (`0x535a_f270` @ `0x53aa_2258`), `APP` (`0x5318_3a70` @
+    //        `0x53aa_2298`), `FE` (`0x5360_84f4` @ `0x53aa_22b8`), `BE`
+    //        (`0x536b_73a8` @ `0x53aa_22d8`), sound preload (`0x53aa_31a0` @
+    //        `0x53aa_2310`), and boot-complete `EventFlag::Set` (`0x53aa_3a4c`
+    //        @ `0x53aa_2388`) ALL precede `BG-01`'s sole caller `0x53aa_2390`
+    //        (`bl 0x53aa_3a54`), which executes unconditionally before
+    //        `0x53aa_2394`'s retail-boot exit (`beq 0x53aa_2078`). Legacy
+    //        pre-spawn site `0x53aa_3cac` remains 100% stock (`mov r12, sp`).
+    //        Recovery/updater modes `{5, 6, 7, 8, 10}` never enter `0x53aa_2254`.
+    //     2. Concurrent `CFW_KILLSW` reader audit across all 60 pillar hooks +
+    //        `BG-02` during pre-arm (`0, 0, 0`), both mid-publish windows
+    //        (`magic="GR41", flags=0` and `magic=0, flags=full_armed` with
+    //        `G4IU`/`G4BT`/`G4WF` populated), and post-arm publication.
+    {
+        let bl_dst = |va: u32| -> u32 {
+            let w = rd32(&emu.uc, va);
+            assert_eq!(w >> 24, 0xeb, "expected unconditional BL at {va:#010x}");
+            decode_arm_bl_target(va, w.to_le_bytes())
+        };
+        assert_eq!(bl_dst(0x53aa_2258), 0x535a_f270, "SYS/lens spawn");
+        assert_eq!(bl_dst(0x53aa_2290), 0x53aa_3cac, "stock pre-spawn check");
+        assert_eq!(
+            rd32(&emu.uc, 0x53aa_3cac),
+            0xe1a0_c00d,
+            "legacy pre-spawn 0x53aa3cac must remain untouched stock mov r12, sp"
+        );
+        assert_eq!(bl_dst(0x53aa_2298), 0x5318_3a70, "APP (UI) spawn");
+        assert_eq!(bl_dst(0x53aa_22b8), 0x5360_84f4, "FE (LiveView/AF) spawn");
+        assert_eq!(bl_dst(0x53aa_22d8), 0x536b_73a8, "BE spawn");
+        assert_eq!(bl_dst(0x53aa_2310), 0x53aa_31a0, "sound preload");
+        assert_eq!(
+            bl_dst(0x53aa_2388),
+            0x53aa_3a4c,
+            "boot-complete EventFlag::Set"
+        );
+        assert_eq!(
+            bl_dst(STOCK_VA_BOOT_GATE_CALLER),
+            GR4_BOOT_GATE_HUNK.va,
+            "BG-01 must be called at post-spawn 0x53aa2390"
+        );
+        const {
+            assert!(STOCK_VA_BOOT_GATE_CALLER > 0x53aa_22d8);
+        }
+        assert_eq!(rd32(&emu.uc, 0x53aa_2394), 0xe350_0000, "cmp r0, #0");
+        assert_eq!(rd32(&emu.uc, 0x53aa_2398), 0x0aff_ff36, "beq 0x53aa2078");
+        // Verify Mode-5/6/7/8/10 jump table entries do not target normal boot 0x53aa2254.
+        for (mode, jt_va) in [
+            (5u8, 0x53aa_2010u32),
+            (6, 0x53aa_2014),
+            (7, 0x53aa_2018),
+            (8, 0x53aa_201c),
+            (10, 0x53aa_2024),
+        ] {
+            let arm = rd32(&emu.uc, jt_va);
+            assert!(
+                arm < 0x53aa_2254,
+                "recovery mode {mode} arm {arm:#010x} must stay outside normal boot"
+            );
+        }
+
+        // Verify 0x53aa_228c..0x53aa_2390 is strictly straight-line (no non-BL branches)
+        // and no branch in recovery arms 0x53aa_2028..0x53aa_2254 enters 0x53aa_2254..0x53aa_239c.
+        for va in (0x53aa_228cu32..0x53aa_2390).step_by(4) {
+            let w = rd32(&emu.uc, va);
+            if (w >> 28) != 0xf && (w & 0x0f00_0000) == 0x0a00_0000 {
+                panic!("unexpected non-BL branch at {va:#010x} ({w:#010x}) before BG-01");
+            }
+        }
+        for va in (0x53aa_2028u32..0x53aa_2254).step_by(4) {
+            let w = rd32(&emu.uc, va);
+            if (w >> 28) != 0xf && (w & 0x0e00_0000) == 0x0a00_0000 {
+                let imm = ((w & 0x00ff_ffff) as i32) << 8 >> 6;
+                let dst = (i64::from(va) + 8 + i64::from(imm)) as u32;
+                assert!(
+                    !(0x53aa_2254..0x53aa_239c).contains(&dst),
+                    "recovery arm branch {va:#010x} -> {dst:#010x} must not enter normal boot"
+                );
+            }
+        }
+
+        // Concurrent reader states while APP/FE/BE run in parallel with SD mount:
+        let full_armed_flags =
+            cfw_enable_flags_from_mask(parse_enable_cfg_mask(cfg_all_on.as_bytes()));
+        assert_ne!(full_armed_flags, 0);
+        // Pre-populate RTOS pillar states (G4IU/G4BT/G4WF) to prove NO reader
+        // touches or activates on them before BOTH magic=="GR41" AND flags!=0.
+        wr32(&mut emu.uc, GR4_UI_STATE_VA, GR4_UI_STATE_MAGIC);
+        wr32(&mut emu.uc, GR4_UI_STATE_VA + 4, 0x07ff);
+        wr32(&mut emu.uc, GR4_BATT_STATE_VA, GR4_BATT_STATE_MAGIC);
+        wr32(&mut emu.uc, GR4_BATT_STATE_VA + 4, 0x73ff);
+        wr32(&mut emu.uc, GR4_WIFI_STATE_VA, GR4_WIFI_STATE_MAGIC);
+        wr32(&mut emu.uc, GR4_WIFI_STATE_VA + 4, 0x0003);
+        for (tag, magic, flags, fault) in [
+            ("pre-arm-zero", 0u32, 0u32, 0u32),
+            ("mid-publish-magic-only", CFW_BOOT_MAGIC, 0, 0),
+            ("mid-publish-flags-only", 0, full_armed_flags, 0),
+        ] {
+            wr32(&mut emu.uc, CFW_KILLSW_MAGIC_VA, magic);
+            wr32(&mut emu.uc, CFW_KILLSW_FLAGS_VA, flags);
+            wr32(&mut emu.uc, CFW_KILLSW_FAULT_VA, fault);
+            assert_eq!(
+                emu.verify_60_pillar_hooks_stock_off(tag),
+                EXPECTED_RELEASE_V1_HUNK_COUNT - 2,
+                "{tag}: all 60 pillar hooks must stay 100% stock-off"
+            );
+            assert_eq!(
+                emu.run_about_ver_badge(tag),
+                "1.21 gr4 OFF",
+                "{tag}: BG-02 must report clean OFF with zero torn state"
+            );
+        }
+
+        // Now complete post-spawn BG-01 publication and verify atomic activation
+        // across all 4 pillars + G4LX (~flags complement) + BG-02 badge.
+        emu.run_boot_gate(0, false, 0, Some(cfg_all_on.as_bytes()));
+        assert_eq!(rd32(&emu.uc, CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
+        assert_eq!(rd32(&emu.uc, CFW_KILLSW_FLAGS_VA), full_armed_flags);
+        assert_eq!(rd32(&emu.uc, CFW_KILLSW_FAULT_VA), 0);
+        assert_eq!(rd32(&emu.uc, GR4_LINUX_IPC_VA), GR4_LINUX_IPC_MAGIC);
+        assert_eq!(rd32(&emu.uc, GR4_LINUX_IPC_FLAGS_VA), full_armed_flags);
+        assert_eq!(rd32(&emu.uc, GR4_LINUX_IPC_VA + 8), !full_armed_flags);
+        assert_eq!(rd32(&emu.uc, GR4_LINUX_IPC_VA + 0x0c), CFW_BOOT_MAGIC);
+        assert_eq!(emu.run_about_ver_badge("post-arm-all"), "1.21 gr4 AUBW");
+    }
+
     println!(
         "UC-REL-01 PASS: stock FwDecoder+RELC decoded {} B (0 diff, sha256={}), \
-         CRT auto-zero OK, boot_mode 0..10 + PLAY(1) + MENU+Power(6) OK, \
+         CRT auto-zero OK, post-spawn BG-01 @ 0x53aa3a54 + concurrent KILLSW OK, \
+         boot_mode 0..10 + PLAY(1) + MENU+Power(6) OK, \
          Mode-6 unmapped-tail OK, 62/62 hooks stock-OFF x3 (missing/enable=0/bad-CRC), \
          16/16 toggle subsets (368 AF + 32 UI + 16 BATT + 16 WIFI + 16 BG-02 badges) OK, \
          GetDspVersion 0x01150a0c + FwUpdate::CheckVersion stock-restore OK, \

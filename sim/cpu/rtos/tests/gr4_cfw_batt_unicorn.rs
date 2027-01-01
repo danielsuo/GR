@@ -4,7 +4,7 @@
 //! Ricoh GR IV (`KB636`, `v1.21`) Extended Battery Life ("Eco-Instant") `AP=6`
 //! RO code cave (`0x5445_0000`, 13 `A7RTOS` hunks: `10` T1 + `3` T2), the shared
 //! normal-boot `C:\GR\ENABLE.CFG` opt-in loader (`boot_gate` @ `0x5440_f000`,
-//! `BG-01` @ `0x53aa_3cac`), and Core 3 Linux `INITFS` transforms.
+//! `BG-01` @ `0x53aa_3a54`), and Core 3 Linux `INITFS` transforms.
 //!
 //! - Synthetic tests (`synthetic_*`) always run offline in CI with zero
 //!   firmware binaries.
@@ -3072,7 +3072,7 @@ fn uc_bt_00_real_v121_image_fences_crt_and_mmu() {
         }
     }
 
-    // Verify 0x53aa_2290 is the sole ARM32 B/BL caller of 0x53aa_3cac.
+    // Verify 0x53aa_2390 is the sole ARM32 B/BL caller of 0x53aa_3a54 (post-spawn).
     let mut callers = Vec::new();
     for (i, chunk) in stock_rtos.as_chunks::<4>().0.iter().enumerate() {
         let w = u32::from_le_bytes(*chunk);

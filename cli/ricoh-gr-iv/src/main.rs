@@ -1,5 +1,5 @@
 //! `ricoh-gr-iv` — clean-room, `#![forbid(unsafe_code)]` CLI for the Ricoh GR IV
-//! (`KB636`, `v1.21`) deterministic `v1.21-gr4.3` custom-firmware patcher.
+//! (`KB636`, `v1.21`) deterministic `v1.21-gr4.4` custom-firmware patcher.
 //!
 //! Shares the exact same `gr_fw::targets::ricoh_gr4_cfw::release_v1` core as
 //! `wasm/ricoh-gr-iv` (`https://libimg.github.io/camera/ricoh-gr-iv/`), so
@@ -111,11 +111,11 @@ impl ToggleArgs {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Inspect a firmware file (`fwdc248b.bin`, `gr4_v121.zip`, or backup `.zip`),
-    /// or print supported `v1.21-gr4.3` release metadata with `--list-supported`.
+    /// or print supported `v1.21-gr4.4` release metadata with `--list-supported`.
     Inspect {
         /// Firmware or ZIP file to inspect.
         file: Option<PathBuf>,
-        /// Print pinned `v1.21-gr4.3` release metadata without reading a file.
+        /// Print pinned `v1.21-gr4.4` release metadata without reading a file.
         #[arg(long)]
         list_supported: bool,
         /// Emit machine-readable JSON.
@@ -124,7 +124,7 @@ enum Command {
     },
 
     /// Verify stock `v1.21`, optionally emit a verified stock backup ZIP (unless
-    /// `--skip-backup` is passed), and deterministically build `v1.21-gr4.3`
+    /// `--skip-backup` is passed), and deterministically build `v1.21-gr4.4`
     /// (`fwdc248b.bin`, `GR/ENABLE.CFG`, `GR/README.txt`, JSON receipt, and
     /// `.patch.json`). Input-overwrite protection (`R6`) is always enforced.
     Build {
@@ -189,7 +189,7 @@ enum Command {
         json: bool,
     },
 
-    /// Export the inspectable zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.3.patch.json`
+    /// Export the inspectable zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.4.patch.json`
     /// manifest (offline from the pinned verified bundle, or rebuilt live from
     /// `--stock`).
     ExportPatch {

@@ -2,7 +2,7 @@
   "schema": "libimg.camera.patch-bundle/v1",
   "camera_slug": "ricoh-gr-iv",
   "camera_name": "Ricoh GR IV",
-  "release_version": "v1.21-gr4.3",
+  "release_version": "v1.21-gr4.4",
   "release_date": "2026-12-31",
   "zero_proprietary_bytes": true,
   "initfs_composition_order": [
@@ -17,10 +17,10 @@
   "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
   "stock_unpacked_len": 69638884,
   "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
-  "patched_packed_len": 41267884,
-  "patched_packed_sha256": "15c3c8b5613be0d35004d198197e899c400e1ae95e888a63e5038c3d2140f08f",
+  "patched_packed_len": 41267888,
+  "patched_packed_sha256": "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b",
   "patched_unpacked_len": 70799588,
-  "patched_unpacked_sha256": "c2ad936ab5bd2e091207578943a701b15c7c670bbfdc60e2d0bf3b2b414985fe",
+  "patched_unpacked_sha256": "7f7abcd8bbf36ea3f4bf2bf3dcde7a880426cbad89ae83c713cf8a53258944d3",
   "hunk_counts": {
     "core_boot_gate": 2,
     "autofocus": 23,
@@ -919,16 +919,16 @@
       "id": "BG-01",
       "pillar": "core",
       "tier": "core",
-      "va": 1403665580,
-      "rtos_offset": 11156652,
+      "va": 1403664980,
+      "rtos_offset": 11156052,
       "len": 4,
       "expected_stock_sha256": "1113e21301d2283cbb294a220e5b95bd1c1d20963cfd186715ae2df01645bda6",
-      "replacement_hex": "d3ac25ea",
-      "replacement_sha256": "6d32ea6d15d0ee7b4d26551b4fd600373f17022f89c995807f0eb3c7f1dcb32c",
+      "replacement_hex": "69ad25ea",
+      "replacement_sha256": "8c5c4942d594fdc0cd54614b115df6f621dbaee69f44ae5043bf019fc27668fb",
       "target_symbol": "gr4_boot_gate_entry",
       "target_va": 1413541888,
       "boot_mode6_reachable": false,
-      "summary": "Normal-boot post-SD-mount C:\\GR\\ENABLE.CFG opt-in loader (sole caller 0x53aa2290)"
+      "summary": "Non-blocking post-spawn normal-boot C:\\GR\\ENABLE.CFG opt-in loader (sole caller 0x53aa2390 after APP/FE/BE)"
     },
     {
       "id": "UI-T1-01a",
@@ -992,7 +992,7 @@
       "region": "RO_EXT",
       "va": 1413541888,
       "len": 2672,
-      "sha256": "2a0df65edc1d50321147c0ac7724c3c2445b5af011e0dbf4bc3e6f5f1f886ed4"
+      "sha256": "850950614748b0e62fa1c61926f897526ab42b943b0c1d3ee02d10eb70102839"
     },
     {
       "name": "af_ro_ext",
@@ -1591,25 +1591,25 @@
     }
   ],
   "audit": {
-    "patchset_label": "ricoh-gr-iv-v1.21-gr4.3",
+    "patchset_label": "ricoh-gr-iv-v1.21-gr4.4",
     "all_passed": true,
     "flash_stage_enabled": false,
     "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
     "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
-    "repacked_sha256": "15c3c8b5613be0d35004d198197e899c400e1ae95e888a63e5038c3d2140f08f",
-    "repacked_unpacked_sha256": "c2ad936ab5bd2e091207578943a701b15c7c670bbfdc60e2d0bf3b2b414985fe",
+    "repacked_sha256": "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b",
+    "repacked_unpacked_sha256": "7f7abcd8bbf36ea3f4bf2bf3dcde7a880426cbad89ae83c713cf8a53258944d3",
     "version_word": 18156044,
     "fw_type": 2,
-    "packed_len": 41267884,
-    "comp_len": 41267348,
+    "packed_len": 41267888,
+    "comp_len": 41267351,
     "uncomp_len": 70799588,
-    "pad_len": 0,
-    "outer_file_checksum": 1926396701,
+    "pad_len": 1,
+    "outer_file_checksum": 4055073095,
     "inner_tail_checksum": 3204834632,
     "cpu_checksum_be": 3143240080,
     "sric_checksum_le": 1836149261,
-    "image1_peak_bytes": 127927184,
-    "image1_free_bytes": 450231408,
+    "image1_peak_bytes": 127927188,
+    "image1_free_bytes": 450231404,
     "rtos_len": 21365760,
     "rtos_growth_bytes": 341504,
     "rtos_sectors": 41730,
@@ -1623,7 +1623,7 @@
     "initfs_inode_count": 916,
     "fenced_firmware_files_verified": 25,
     "relc_stats": {
-      "comp_len": 41267348,
+      "comp_len": 41267351,
       "uncomp_len": 70799588,
       "total_blocks": 2881,
       "comp_blocks": 1968,
@@ -1721,7 +1721,7 @@
         "stock_payload_len": 21024256,
         "diff_bytes": 353176,
         "sum32_le": 3401980585,
-        "sha256": "bf1983cc5528eff1ea1ca8c8ab183501646d1fa99af3fb296dd11d8e137acb74"
+        "sha256": "0e46d7cf2f8937774dae66a7cfe7f14f40a13a5056e009ffa2a0946efe2a2ce1"
       },
       {
         "kind": "LINUX",

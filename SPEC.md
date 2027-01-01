@@ -27,7 +27,7 @@ fw/hooks/            gr-fw-hooks         #![no_std] (+ std) vendor-agnostic AF h
                                          + fw/hooks/ricoh-gr-iv/ & freestanding ARMv7 C++17 cave builder (zero GPL dependency)
 fw/hil/ricoh-gr-iv/  gr-fw-hil-ricoh-gr4 Isolated zero-flash Ricoh GR IV v1.21 stock tether & volatile RAM daemon target
 cli/                 gr-cli              Multi-camera `gr` CLI (targets, inspect, profiles, verify, backup, stage-trial, ...)
-cli/ricoh-gr-iv/     ricoh-gr-iv-cli     Isolated Ricoh GR IV `ricoh-gr-iv` CLI (v1.21-gr4.3 build, verify, diff, changelog, ...)
+cli/ricoh-gr-iv/     ricoh-gr-iv-cli     Isolated Ricoh GR IV `ricoh-gr-iv` CLI (v1.21-gr4.4 build, verify, diff, changelog, ...)
 cli/fujifilm-x-half/ fujifilm-x-half-cli Isolated Fujifilm X half `fujifilm-x-half` CLI (probe, identify-fw, verify-fw, trial,
                                          backup, stage, install, revert-stage, raw2dng, changelog; confines vendored rusb/libusb)
 wasm/                gr-wasm             #![forbid(unsafe_code)] wasm-bindgen bridge (list_camera_targets, inspect_firmware_any,
@@ -62,7 +62,7 @@ data/ & docs/                            Dataset manifest/calibration metadata (
    filenames, or register offsets.
 2. **Per-vendor isolation inside `fw/` and `fw/hooks/`:** All Ricoh Type-2 LZSS container, tagged
    partition, stock backup, Stage A SD trial-pack, and `A7RTOS` extractor code lives strictly
-   inside `fw/src/targets/ricoh-gr/`, while the isolated Ricoh GR IV `v1.21-gr4.3` clean-room
+   inside `fw/src/targets/ricoh-gr/`, while the isolated Ricoh GR IV `v1.21-gr4.4` clean-room
    patcher (`CFW_FLASH_STAGE_ENABLED = false`) lives in `fw/src/targets/ricoh-gr-iv/` (see
    [`docs/ricoh-gr-iv.md`](docs/ricoh-gr-iv.md)). Panasonic Lumix `.bin`/`.lin` inspection lives
    in `fw/src/targets/panasonic-lumix/`; Fujifilm X `.DAT` inspection lives in
@@ -93,7 +93,7 @@ registered hardware in `CAMERA_TARGETS`:
     checksum verification, verified off-card stock backup `.zip`, reversible zero-flash Stage A SD
     trial pack, and safety-fenced in-RAM patch-manifest dry-run (`ricoh-gr-iii`, `ricoh-gr-iiix`,
     `ricoh-gr-iv`; legacy aliases `ricoh-gr3`/`ricoh-gr3x`/`ricoh-gr4` and `gr3`/`gr3x`/`gr4`
-    remain accepted). The Ricoh GR IV `v1.21-gr4.3` clean-room local patcher is isolated outside
+    remain accepted). The Ricoh GR IV `v1.21-gr4.4` clean-room local patcher is isolated outside
     the shared dispatcher in `fw/src/targets/ricoh-gr-iv/`, `cli/ricoh-gr-iv`,
     `wasm/ricoh-gr-iv`, and `web/ricoh-gr-iv/` (`FLASH_INSTALL_ENABLED = false`,
     `CFW_FLASH_STAGE_ENABLED = false`; see [`docs/ricoh-gr-iv.md`](docs/ricoh-gr-iv.md)).

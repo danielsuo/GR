@@ -74,7 +74,7 @@ pub const CAMERA_SLUG: &str = "ricoh-gr-iv";
 /// Human-readable camera display name.
 pub const CAMERA_DISPLAY_NAME: &str = "Ricoh GR IV";
 /// Release revision identifier.
-pub const RELEASE_VERSION: &str = "v1.21-gr4.3";
+pub const RELEASE_VERSION: &str = "v1.21-gr4.4";
 /// Release date (ISO-8601, Pacific calendar date).
 pub const RELEASE_DATE: &str = "2026-12-31";
 /// Canonical `INITFS` pillar composition order.
@@ -86,9 +86,9 @@ pub const BUILD_RECEIPT_SCHEMA: &str = "libimg.camera.build-receipt/v1";
 /// Schema identifier for the verified stock backup ZIP manifest.
 pub const BACKUP_MANIFEST_SCHEMA: &str = "libimg.camera.stock-backup/v1";
 /// Standard filename for the exported clean-room patch manifest.
-pub const PATCH_BUNDLE_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.3.patch.json";
+pub const PATCH_BUNDLE_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.4.patch.json";
 /// Standard filename for the JSON build receipt.
-pub const BUILD_RECEIPT_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.3.receipt.json";
+pub const BUILD_RECEIPT_FILENAME: &str = "ricoh-gr-iv-v1.21-gr4.4.receipt.json";
 /// Standard filename for the verified stock `v1.21` backup ZIP.
 pub const STOCK_BACKUP_ZIP_FILENAME: &str = "ricoh-gr-iv-v1.21-stock-backup.zip";
 /// Standard filename for the pinned clean-room AF artifact bundle.
@@ -129,8 +129,8 @@ pub const PINNED_AF_WEIGHTS_LEN: usize = 108_456;
 pub const PINNED_AF_WEIGHTS_SHA256: &str =
     "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754";
 
-/// Pinned clean-room `v1.21-gr4.3` AF artifact bundle digests
-/// (matches `artifacts/artifacts_meta.json`, built by `scripts/build_gr4_cfw_afpack.py`).
+/// Pinned clean-room AF artifact bundle digests (carried unchanged from `v1.21-gr4.3`,
+/// matches `artifacts/artifacts_meta.json`, built by `scripts/build_gr4_cfw_afpack.py`).
 pub const PINNED_AFPACK_LEN: usize = 676_007;
 pub const PINNED_AFPACK_SHA256: &str =
     "19e2e6602bf573e388658dea35e10b20aaf40d121a0e56b0b50af2a648fd2770";
@@ -146,19 +146,19 @@ pub const PINNED_AF_CAMD_LEN: usize = 976_420;
 pub const PINNED_AF_CAMD_SHA256: &str =
     "31384f9b62b6f68e8e9d94ba9c90a497c5a43530daafa81e2163dfb5ce9fd528";
 
-/// Pinned deterministic `v1.21-gr4.3` patched `fwdc248b.bin` size and digests.
-pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_267_884;
+/// Pinned deterministic `v1.21-gr4.4` patched `fwdc248b.bin` size and digests.
+pub const PINNED_RELEASE_V1_PATCHED_LEN: usize = 41_267_888;
 pub const PINNED_RELEASE_V1_PATCHED_SHA256: &str =
-    "15c3c8b5613be0d35004d198197e899c400e1ae95e888a63e5038c3d2140f08f";
+    "65ae1969f6ada7671404973577f181428022e7dd32d8566ee66034878b59734b";
 pub const PINNED_RELEASE_V1_UNPACKED_LEN: usize = 70_799_588;
 pub const PINNED_RELEASE_V1_UNPACKED_SHA256: &str =
-    "c2ad936ab5bd2e091207578943a701b15c7c670bbfdc60e2d0bf3b2b414985fe";
+    "7f7abcd8bbf36ea3f4bf2bf3dcde7a880426cbad89ae83c713cf8a53258944d3";
 
-/// Expected total disjoint 4-byte `A7RTOS` hook hunks in `v1.21-gr4.3`
+/// Expected total disjoint 4-byte `A7RTOS` hook hunks in `v1.21-gr4.4`
 /// (`2` boot_gate [BG-01 + BG-02 About version badge] + `23` AF + `22` UI + `11` BATT + `4` WIFI = `62`).
 pub const EXPECTED_RELEASE_V1_HUNK_COUNT: usize = 62;
 
-/// Expected number of clean-room `A7RTOS` cave blobs in `v1.21-gr4.3`
+/// Expected number of clean-room `A7RTOS` cave blobs in `v1.21-gr4.4`
 /// (`cave_b`, `cave_a`, `recovery_veneers`, `boot_gate`, `af_ro_ext`, `instant_ui`, `battery`, `wifi`).
 pub const EXPECTED_RELEASE_V1_CAVE_COUNT: usize = 8;
 
@@ -169,16 +169,16 @@ pub const AF_CAMD_LAUNCHER_SH: &str =
 /// Full versioned Markdown changelog from `changelogs/ricoh-gr-iv.md`.
 pub const RELEASE_CHANGELOG_MD: &str = include_str!("../../../../changelogs/ricoh-gr-iv.md");
 
-/// Pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.3.patch.json` manifest.
+/// Pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.4.patch.json` manifest.
 pub const PINNED_PATCH_BUNDLE_JSON: &str =
-    include_str!("artifacts/ricoh-gr-iv-v1.21-gr4.3.patch.json");
+    include_str!("artifacts/ricoh-gr-iv-v1.21-gr4.4.patch.json");
 
 /// Parses and verifies the embedded pinned [`CleanRoomPatchBundle`] without
 /// requiring a local copy of stock `fwdc248b.bin`.
 pub fn pinned_patch_bundle() -> Result<CleanRoomPatchBundle> {
     if PINNED_PATCH_BUNDLE_JSON.is_empty() {
         return Err(Gr4CfwError::PatchSetInvalid(
-            "pinned v1.21-gr4.3 patch bundle is not yet stamped".to_owned(),
+            "pinned v1.21-gr4.4 patch bundle is not yet stamped".to_owned(),
         ));
     }
     let bundle: CleanRoomPatchBundle = serde_json::from_str(PINNED_PATCH_BUNDLE_JSON)
@@ -190,7 +190,15 @@ pub fn pinned_patch_bundle() -> Result<CleanRoomPatchBundle> {
 /// Concise per-pillar changelog summary stamped into `GR/README.txt` and JSON
 /// build receipts.
 pub const RELEASE_CHANGELOG_SUMMARY: &str = "\
-Changelog summary — v1.21-gr4.3 (2026-12-31, real-hardware anti-hunting & status-badge release):
+Changelog summary — v1.21-gr4.4 (2026-12-31, non-blocking post-spawn boot_gate — 0 ms UI launch delay):
+- Non-blocking Post-Spawn Boot Gate (BG-01 @ 0x53aa3a54, sole caller 0x53aa2390):
+  relocated off the pre-spawn critical path (0x53aa3cac) to BootUtility::IsScriptEnabled
+  AFTER SYS/lens (0x535af270), APP/UI (0x53183a70), FE/LiveView/AF (0x536084f4),
+  BE (0x536b73a8), sound preload (0x53aa31a0), Phase 19/20, and boot-complete
+  EventFlag::Set (0x53aa3a4c) have all launched in parallel (0 ms added to UI
+  launch or cold boot). Strictly unreachable in recovery/updater modes {5,6,7,8,10};
+  tear-free single-writer atomic publication across all 6 CFW_KILLSW readers and
+  Core 3 G4LX.
 - Autofocus (af=1, 23 hunks + Core 3 af-camd): fixes 8 real-silicon bugs —
   zero-freeze P12/P13/P14 soft-stop clamping & reversal-settle (never drops
   CafProcess callbacks), real m_ardwContrastDataH/V CDAF FV offsets, wrong-
@@ -220,7 +228,7 @@ Changelog summary — v1.21-gr4.3 (2026-12-31, real-hardware anti-hunting & stat
   0-byte diff, 0/68 forbidden VA ranges touched, 0/25 lib/firmware/* touched,
   numeric version un-bumped at 1.21.10.12 (1-step stock v1.21 restore preserved),
   MENU->Setup->About This Device displays live '1.21 gr4 AUBW' / '1.21 F<8-hex>' / '1.21 gr4 OFF:<code>'
-  badge, bounded 1,000 ms SD mount wait when card present (0 ms when absent),
+  badge, bounded 1,000 ms SD mount wait in parallel with UI when card present (0 ms when absent),
   in-firmware hardware model-ID gate (0x027c GR IV / 0x028a HDF only; 0x0289
   Monochrome blocked), zero-write Stage-0 dry-run default (enable=0), Mode-6
   recovery independent of appended RTOS tail, stock-matched 32 KiB RELC block 0.";
@@ -915,7 +923,7 @@ pub fn collect_release_v1_hunks() -> (Vec<RtosHunk>, Vec<PatchHunkManifest>) {
     let mut hunks = Vec::with_capacity(EXPECTED_RELEASE_V1_HUNK_COUNT);
     let mut manifests = Vec::with_capacity(EXPECTED_RELEASE_V1_HUNK_COUNT);
 
-    // Shared boot_gate (2 hunks: BG-01 @ 0x53aa_3cac + BG-02 About version badge @ 0x531f_eaf4).
+    // Shared boot_gate (2 hunks: BG-01 @ 0x53aa_3a54 + BG-02 About version badge @ 0x531f_eaf4).
     for bg in &GR4_BOOT_GATE_HUNKS {
         hunks.push(RtosHunk {
             name: bg.id.to_owned(),
@@ -1483,7 +1491,7 @@ pub fn assemble_release_v1_patchset(
     let budget_max = (RTOS_RO_EXT_BUDGET_END_VA - RTOS_LOAD_VA) as usize;
     if layout.target_rtos_len > budget_max {
         return Err(Gr4CfwError::LimitExceeded {
-            component: "RTOS payload (v1.21-gr4.3 RO_EXT budget)",
+            component: "RTOS payload (v1.21-gr4.4 RO_EXT budget)",
             actual: layout.target_rtos_len,
             limit: budget_max,
         });

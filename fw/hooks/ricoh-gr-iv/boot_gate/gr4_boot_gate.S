@@ -1,17 +1,21 @@
 /*
  * Clean-room ARM32 (A32, soft-float, zero VFP/NEON, AP=6 RO, XN=0) shared
  * normal-boot C:\GR\ENABLE.CFG opt-in loader for Ricoh GR IV (KB636) v1.21
- * (v1.21-gr4.1).
+ * (v1.21-gr4.4).
  *
  * Base VA: GR4_BOOT_GATE_RO_EXT_VA = 0x5440f000 (reserved 0x1000 = 4,096 B;
  *          L1 MMU 0x544 = 0x5441c826, AP=6 RO, XN=0).
  *
- * Single hook site: 0x53aa3cac (stock: `mov r12, sp`, replaced with
- * `b gr4_boot_gate_entry`; replays `mov r12, sp; b 0x53aa3cb0` on exit).
- * Sole caller is 0x53aa2290 inside MainTask normal boot (0x53aa2254..0x53aa2400),
- * strictly after the boot_mode fork (0x53aa1ffc, excluding {5, 6, 7, 8, 10}),
- * after stock storage mount waits, and before APP (0x53183a70), FE (0x536084f4),
- * and BE (0x536b73a8) spawn.
+ * Single hook site: 0x53aa3a54 (BootUtility::IsScriptEnabled; stock:
+ * `mov r12, sp`, replaced with `b gr4_boot_gate_entry`; replays
+ * `mov r12, sp; b 0x53aa3a58` on exit). Sole caller in stock v1.21 is
+ * 0x53aa2390 inside MainTask normal boot (0x53aa2254..0x53aa2398), strictly
+ * downstream of the boot_mode fork (0x53aa1ffc, excluding {5, 6, 7, 8, 10}),
+ * strictly AFTER SYS/lens (0x535af270), APP/UI (0x53183a70), FE/LiveView/AF
+ * (0x536084f4), BE (0x536b73a8), sound preload (0x53aa31a0), Phase 19/20, and
+ * boot-complete EventFlag::Set (0x53aa3a4c) have all launched in parallel
+ * (0 ms added to UI launch), and strictly BEFORE 0x53aa2394's retail-boot exit
+ * branch to 0x53aa2078 + drive-cache clear (0x53aa3c7c).
  *
  * Execution sequence (fail-closed at every step; zero Stage-0 RAM wipes):
  *   1. If CFW_KILLSW (0x550584f4..0x55058500) or stale warm-reboot G4LX
@@ -147,8 +151,8 @@
     .section .text.gr4_boot_gate, "ax", %progbits
     .p2align 2
 
-/* Hook entry @ 0x53aa3cac: r0 = BootUtility*.
- * Preserves r0, r4-r11, sp, lr; sets r12 = sp and branches to 0x53aa3cb0.
+/* Hook entry @ 0x53aa3a54 (post-spawn BootUtility::IsScriptEnabled): r0 = BootUtility*.
+ * Preserves r0, r4-r11, sp, lr; sets r12 = sp and branches to 0x53aa3a58.
  */
     .global gr4_boot_gate_entry
     .type gr4_boot_gate_entry, %function
@@ -511,8 +515,8 @@ gr4_boot_gate_entry:
 .Lgate_exit:
     mov     r0, r4
     pop     {r4, r5, r6, r7, r8, r9, r10, lr}
-    mov     r12, sp                             /* replay stolen 0x53aa3cac */
-    b       stock_boot_gate_cont                /* 0x53aa3cb0 */
+    mov     r12, sp                             /* replay stolen 0x53aa3a54 */
+    b       stock_boot_gate_cont                /* 0x53aa3a58 */
 
 /* Helper: bg_zero_range(r0 = start, r1 = end), 16-byte aligned, start <= end.
  * Clobbers: r0, r2, r3, r12, CPSR. Preserves r1, r4-r11, lr.

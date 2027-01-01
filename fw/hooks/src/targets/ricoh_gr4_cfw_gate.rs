@@ -1,5 +1,5 @@
 //! Isolated Ricoh GR IV (`ricoh-gr-iv`, `KB636`, `v1.21`) shared normal-boot
-//! `C:\GR\ENABLE.CFG` opt-in loader (`boot_gate`, `v1.21-gr4.1`) `#![no_std]`
+//! `C:\GR\ENABLE.CFG` opt-in loader (`boot_gate`, `v1.21-gr4.4`) `#![no_std]`
 //! patch descriptor, canonical cross-pillar kill-switch/IPC ABI constants, and
 //! reproducible `AP=6` RO ARM32 code cave (`0x5440_f000..0x5441_0000`).
 //!
@@ -7,16 +7,20 @@
 //! Unicorn/GPL dependencies: only the clean-room ARM32 loader built from
 //! `fw/hooks/ricoh-gr-iv/boot_gate/gr4_boot_gate.S` (pinned by exact SHA-256 in
 //! `scripts/check_clean.py` and verified by `scripts/verify_gr4_cfw_batt.sh`)
-//! and a single 4-byte `A7RTOS` hook guard at `0x53aa_3cac`.
+//! and two 4-byte `A7RTOS` hook guards (`BG-01` @ `0x53aa_3a54`, `BG-02` @ `0x531f_eaf4`).
 //!
 //! ## Hook placement & recovery-cone isolation
 //!
-//! `0x53aa_3cac` (`mov r12, sp` -> `b gr4_boot_gate_entry`, replaying
-//! `mov r12, sp; b 0x53aa_3cb0` on exit) has a single caller in `v1.21`:
-//! `0x53aa_2290` inside `MainTask` normal boot (`0x53aa_2254..0x53aa_2400`),
-//! strictly downstream of the `boot_mode` dispatch at `0x53aa_1ffc` (which
-//! excludes `{5, 6, 7, 8, 10}`), after stock storage mount waits, and before
-//! `APP` (`0x5318_3a70`), `FE` (`0x5360_84f4`), and `BE` (`0x536b_73a8`) spawn.
+//! `0x53aa_3a54` (`BootUtility::IsScriptEnabled`, stock `mov r12, sp` ->
+//! `b gr4_boot_gate_entry`, replaying `mov r12, sp; b 0x53aa_3a58` on exit)
+//! has a single caller in `v1.21`: `0x53aa_2390` inside `MainTask` normal boot
+//! (`0x53aa_2254..0x53aa_2398`), strictly downstream of the `boot_mode`
+//! dispatch at `0x53aa_1ffc` (which excludes `{5, 6, 7, 8, 10}`), strictly
+//! AFTER `SYS`/lens (`0x535a_f270`), `APP`/UI (`0x5318_3a70`), `FE`/LiveView/AF
+//! (`0x5360_84f4`), `BE` (`0x536b_73a8`), sound preload (`0x53aa_31a0`), Phase
+//! 19/20, and boot-complete `EventFlag::Set` (`0x53aa_3a4c`) have all launched
+//! in parallel (0 ms UI launch delay), and strictly BEFORE `0x53aa_2394`'s
+//! retail-boot exit branch to `0x53aa_2078` + drive-cache clear (`0x53aa_3c7c`).
 //!
 //! ## Fail-closed arming sequence
 //!
@@ -222,14 +226,15 @@ pub const STOCK_VA_IS_MENU_POWER: u32 = 0x5391_1478;
 pub const STOCK_VA_BOOT_MODE_FORK: u32 = 0x53aa_1ffc;
 /// Stock `MainTask` normal-boot entry VA.
 pub const STOCK_VA_NORMAL_BOOT: u32 = 0x53aa_2254;
-/// Sole caller of `0x53aa_3cac` inside `MainTask` normal boot.
-pub const STOCK_VA_BOOT_GATE_CALLER: u32 = 0x53aa_2290;
+/// Sole caller of `0x53aa_3a54` (`BootUtility::IsScriptEnabled`) inside `MainTask`
+/// normal boot (strictly post-spawn after `APP`/`FE`/`BE` and boot-complete EventFlag).
+pub const STOCK_VA_BOOT_GATE_CALLER: u32 = 0x53aa_2390;
 /// Stock `BootUtility::WaitToMountExternalDrive(BootUtility*)`.
 pub const STOCK_VA_WAIT_SD_MOUNT: u32 = 0x53aa_3a14;
 /// Stock `StorageMgr::WaitToMount(mgr, drive_idx, timeout_ms)`.
 pub const STOCK_VA_STORAGE_WAIT_MOUNT: u32 = 0x53ab_39e4;
-/// Stock continuation instruction immediately after the `0x53aa_3cac` hook.
-pub const STOCK_VA_BOOT_GATE_CONT: u32 = 0x53aa_3cb0;
+/// Stock continuation instruction immediately after the `0x53aa_3a54` hook.
+pub const STOCK_VA_BOOT_GATE_CONT: u32 = 0x53aa_3a58;
 /// Stock `SystemControl::IsSdPresent(SystemControl*)`.
 pub const STOCK_VA_IS_SD_PRESENT: u32 = 0x53ab_6088;
 /// Stock `FileSystem` vtable VA (`m_fileSystem` = `[[boot_util+0x3c]+0x38]`).
@@ -280,7 +285,7 @@ pub const GR4_BOOT_GATE_RO_EXT_MAX: u32 = 0x1000;
 pub const GR4_BOOT_GATE_RO_EXT_END_VA: u32 = GR4_BOOT_GATE_RO_EXT_VA + GR4_BOOT_GATE_RO_EXT_MAX;
 /// Pinned SHA-256 of [`GR4_BOOT_GATE_CAVE_BYTES`].
 pub const GR4_BOOT_GATE_CAVE_SHA256: &str =
-    "2a0df65edc1d50321147c0ac7724c3c2445b5af011e0dbf4bc3e6f5f1f886ed4";
+    "850950614748b0e62fa1c61926f897526ab42b943b0c1d3ee02d10eb70102839";
 
 /// Exported symbol VAs inside `gr4_boot_gate.elf`.
 pub const SYM_GR4_BOOT_GATE_ENTRY: u32 = 0x5440_f000;
@@ -394,15 +399,15 @@ impl GateRtosHunk {
 /// The normal-boot `A7RTOS` hook hunk installing `gr4_boot_gate_entry`.
 pub const GR4_BOOT_GATE_HUNK: GateRtosHunk = GateRtosHunk {
     id: "BG-01",
-    va: 0x53aa_3cac,
+    va: 0x53aa_3a54,
     expected_stock: [0x0d, 0xc0, 0xa0, 0xe1],
     expected_stock_sha256: "1113e21301d2283cbb294a220e5b95bd1c1d20963cfd186715ae2df01645bda6",
-    replacement: [0xd3, 0xac, 0x25, 0xea],
+    replacement: [0x69, 0xad, 0x25, 0xea],
     target_symbol: "gr4_boot_gate_entry",
     target_va: SYM_GR4_BOOT_GATE_ENTRY,
     is_branch_link: false,
     boot_mode6_reachable: false,
-    summary: "Normal-boot post-SD-mount C:\\GR\\ENABLE.CFG opt-in loader (sole caller 0x53aa2290)",
+    summary: "Non-blocking post-spawn normal-boot C:\\GR\\ENABLE.CFG opt-in loader (sole caller 0x53aa2390 after APP/FE/BE)",
 };
 
 /// Display-only `MENU -> Setup -> About This Device` version-badge hook inside
@@ -663,7 +668,7 @@ pub const GR4_BOOT_GATE_CAVE_BYTES: [u8; 2672] = [
     0xf4, 0x04, 0x08, 0xe3, 0x05, 0x05, 0x45, 0xe3, 0x00, 0x24, 0x03, 0xe3,
     0x52, 0x27, 0x44, 0xe3, 0x01, 0x10, 0x82, 0xe1, 0x00, 0x10, 0x80, 0xe5,
     0x4f, 0xf0, 0x7f, 0xf5, 0x04, 0x00, 0xa0, 0xe1, 0xf0, 0x47, 0xbd, 0xe8,
-    0x0d, 0xc0, 0xa0, 0xe1, 0x0c, 0x52, 0xda, 0xea, 0x00, 0x20, 0xa0, 0xe3,
+    0x0d, 0xc0, 0xa0, 0xe1, 0x76, 0x51, 0xda, 0xea, 0x00, 0x20, 0xa0, 0xe3,
     0x00, 0x30, 0xa0, 0xe3, 0x00, 0xc0, 0xa0, 0xe3, 0x01, 0x00, 0x50, 0xe1,
     0x1e, 0xff, 0x2f, 0x21, 0x0c, 0x10, 0xa0, 0xe8, 0x04, 0x20, 0x80, 0xe4,
     0xfa, 0xff, 0xff, 0xea, 0x00, 0x00, 0x52, 0xe3, 0x01, 0x00, 0xa0, 0x03,
@@ -1121,11 +1126,12 @@ mod tests {
         assert!(GR4_BOOT_GATE_HUNKS[0].va < GR4_BOOT_GATE_HUNKS[1].va);
         const {
             assert!(GR4_BOOT_GATE_HUNK.va >= STOCK_VA_NORMAL_BOOT);
+            assert!(STOCK_VA_BOOT_GATE_CALLER > 0x53aa_22d8);
             assert!(!GR4_BOOT_GATE_HUNK.boot_mode6_reachable);
             assert!(!GR4_ABOUT_VER_BADGE_HUNK.boot_mode6_reachable);
             assert!(CFW_DIAG_PREFIX | BG_DIAG_MAX < CFW_BOOT_MAGIC);
         }
-        assert_eq!(GR4_BOOT_GATE_HUNK.full_offset(), 0x0001_7d28 + 0x00aa_3cac);
+        assert_eq!(GR4_BOOT_GATE_HUNK.full_offset(), 0x0001_7d28 + 0x00aa_3a54);
         assert_eq!(
             GR4_ABOUT_VER_BADGE_HUNK.full_offset(),
             0x0001_7d28 + 0x001f_eaf4

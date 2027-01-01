@@ -97,7 +97,7 @@ PINNED_CLEAN_ROOM_HEX_ARRAYS = {
         ("GR4_BATT_CAVE_BYTES", 916, "4244fd38ac73e6f22b048b70e54b1ba702c117d0856437e1655c8bb2c6bc3bf0"),
     ),
     "fw/hooks/src/targets/ricoh_gr4_cfw_gate.rs": (
-        ("GR4_BOOT_GATE_CAVE_BYTES", 2672, "2a0df65edc1d50321147c0ac7724c3c2445b5af011e0dbf4bc3e6f5f1f886ed4"),
+        ("GR4_BOOT_GATE_CAVE_BYTES", 2672, "850950614748b0e62fa1c61926f897526ab42b943b0c1d3ee02d10eb70102839"),
         ("GR4_RECOVERY_VENEERS_BYTES", 576, "c7c3985f6627403576b1b5e7e867a437943fe36452588f6510ec544e2f74c2a0"),
     ),
     "fw/hooks/src/targets/ricoh_gr4_cfw_ui.rs": (

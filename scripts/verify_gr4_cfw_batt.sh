@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Deterministic verification gate for the Ricoh GR IV v1.21 Eco-Instant battery
 # cave (0x54450000, 11 A7RTOS hunks + INITFS transforms) and shared normal-boot
-# C:\GR\ENABLE.CFG boot_gate loader (0x5440f000, BG-01 @ 0x53aa3cac).
+# C:\GR\ENABLE.CFG boot_gate loader (0x5440f000, BG-01 @ 0x53aa3a54).
 #
 # Usage:
 #   ./scripts/verify_gr4_cfw_batt.sh [--require-fw]
@@ -42,7 +42,7 @@ NM="$(find_tool llvm-nm)"
 EXPECTED_BATT_LEN=916
 EXPECTED_BATT_SHA="4244fd38ac73e6f22b048b70e54b1ba702c117d0856437e1655c8bb2c6bc3bf0"
 EXPECTED_GATE_LEN=2672
-EXPECTED_GATE_SHA="2a0df65edc1d50321147c0ac7724c3c2445b5af011e0dbf4bc3e6f5f1f886ed4"
+EXPECTED_GATE_SHA="850950614748b0e62fa1c61926f897526ab42b943b0c1d3ee02d10eb70102839"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT

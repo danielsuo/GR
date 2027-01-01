@@ -7,9 +7,9 @@ Clean-room multi-camera firmware tooling, tethered testing, and whole-system aut
   `.bin`/`.lin`, Fujifilm X `.DAT`, and Fujifilm X half `.DAT` reports) plus Ricoh GR III/IIIx/IV
   pinned verification, checked stock backups, reversible Stage A SD trial packs, and safety-fenced
   in-RAM patch-manifest dry-runs.
-- **Ricoh GR IV (`v1.21-gr4.3`):** [https://libimg.github.io/camera/ricoh-gr-iv/](https://libimg.github.io/camera/ricoh-gr-iv/) —
+- **Ricoh GR IV (`v1.21-gr4.4`):** [https://libimg.github.io/camera/ricoh-gr-iv/](https://libimg.github.io/camera/ricoh-gr-iv/) —
   standalone, 100% client-side WebAssembly PWA for Ricoh GR IV (`KB636`, incl. HDF; Monochrome
-  excluded & blocked in firmware; `v1.21` → `v1.21-gr4.3`, pre-hardware release) unified 4-pillar
+  excluded & blocked in firmware; `v1.21` → `v1.21-gr4.4`, pre-hardware release) unified 4-pillar
   clean-room custom firmware (Updated Autofocus, Instant UI On, Extended Battery Life, Wi-Fi & GR
   World Fixes) with Stage-0 `enable=0` default, opt-in `C:\GR\ENABLE.CFG` kill-switch, `11/13`
   partitions untouched, `0/25` `lib/firmware/*` regulatory files touched, and one-step stock `v1.21`
@@ -39,7 +39,7 @@ this repository. The shared `gr`/`gr-wasm` dispatcher, Ricoh GR III/IIIx/IV, Pan
 Fujifilm X targets keep persistent flash writes unconditionally disabled
 (`FLASH_INSTALL_ENABLED = false`, `flash_write_allowed = false`). Both clean-room local
 custom-firmware patchers are strictly isolated behind exact stock SHA-256 verification and
-`I1`–`I6` / `G1`–`G8` gates: Ricoh GR IV `v1.21-gr4.3` in
+`I1`–`I6` / `G1`–`G8` gates: Ricoh GR IV `v1.21-gr4.4` in
 `fw/src/targets/ricoh-gr-iv/`, `cli/ricoh-gr-iv` (`ricoh-gr-iv`), and `wasm/ricoh-gr-iv`
 (`web/ricoh-gr-iv/`, `CFW_FLASH_STAGE_ENABLED = false`), and Fujifilm X half `v2.0.0-x.5.2`
 `DRAM CODE`-only in `fw/src/targets/fujifilm-x-half/`, `cli/fujifilm-x-half` (`fujifilm-x-half`),
@@ -54,7 +54,7 @@ Run `cargo run -p gr-cli -- targets` (or `--json`) to inspect the live catalog (
 |---|---|---|---|---|---|---|
 | `ricoh-gr-iii` | `ricoh-gr3`, `gr3`, `kb588` | Ricoh | Fixed-lens body (GR III, 18.3 mm f/2.8, pinned `v2.21`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, AF sim | Never |
 | `ricoh-gr-iiix` | `ricoh-gr3x`, `gr3x`, `kb609` | Ricoh | Fixed-lens body (GR IIIx, 26.1 mm f/2.8, pinned `v1.71`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, AF sim | Never |
-| `ricoh-gr-iv` | `ricoh-gr4`, `gr4`, `kb636` | Ricoh | Fixed-lens body (GR IV, 18.3 mm f/2.8, pinned `v1.21`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, stock tether HIL, AF sim; isolated `v1.21-gr4.3` local patcher (`ricoh-gr-iv/`) | Never in `gr`; isolated patcher (`CFW_FLASH_STAGE_ENABLED = false`) |
+| `ricoh-gr-iv` | `ricoh-gr4`, `gr4`, `kb636` | Ricoh | Fixed-lens body (GR IV, 18.3 mm f/2.8, pinned `v1.21`) | `container_verify_and_ram_trial` | Inspect, pinned verify, stock backup, reversible SD trial, in-RAM patch dry-run, stock tether HIL, AF sim; isolated `v1.21-gr4.4` local patcher (`ricoh-gr-iv/`) | Never in `gr`; isolated patcher (`CFW_FLASH_STAGE_ENABLED = false`) |
 | `panasonic-gm1` | `gm1`, `dmc-gm1` | Panasonic Lumix | Interchangeable MFT body (DMC-GM1, 16 MP, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (`UPD\0`/`panasonic\0` header, IEEE CRC-32, crypto/hash mode, section count, ECDSA-signed status, zero keys); `af/hil` `panasonic_gm1_12_32` profile + trait-based `cam.cgi` protocol adapter | Never |
 | `panasonic-gm5` | `gm5`, `dmc-gm5` | Panasonic Lumix | Interchangeable MFT body (DMC-GM5, 16 MP, EVF, 240 fps CDAF) | `container_inspect_read_only` | Read-only `.bin` inspect (`UPD\0`/`panasonic\0` header, IEEE CRC-32, crypto/hash mode, section count, ECDSA-signed status, zero keys); `af/hil` `panasonic_gm5_12_32` profile + trait-based `cam.cgi` protocol adapter | Never |
 | `panasonic-h-fs12032` | `h-fs12032`, `lumix-12-32` | Panasonic Lumix | Interchangeable MFT lens (12–32 mm f/3.5–5.6 ASPH. MEGA O.I.S.) | `container_inspect_read_only` | Read-only `.lin` inspect (32-B `PL` header/trailer, `sum_all_u32_le == 0`, device ID `0x1020`, load addr, payload size, version); `af/hil` 32-zone MFT lens safety table (`1,570–3,797` steps, `0.20/0.30 m` MFD) | Never |
@@ -91,7 +91,7 @@ JavaScript override:
   the SD/microSD card and power-cycling leaves every body and lens running unmodified stock
   firmware. `DCIM/` photos are never touched. (Persistent X half `v2.0.0-x.5.2` installs are
   performed only via `fujifilm-x-half` / `web/fujifilm-x-half/` with mandatory backup and R1/R2/R3
-  return to stock; Ricoh GR IV `v1.21-gr4.3` builds live solely in `ricoh-gr-iv` /
+  return to stock; Ricoh GR IV `v1.21-gr4.4` builds live solely in `ricoh-gr-iv` /
   `web/ricoh-gr-iv/` with `CFW_FLASH_STAGE_ENABLED = false` and 3-layer kill-switch/restore.)
 
 ## Workspace Layout
@@ -105,7 +105,7 @@ JavaScript override:
 - **`fw/hooks/` (`gr-fw-hooks`)** — `#![forbid(unsafe_code)]` camera-agnostic `#![no_std]` AF hook,
   code-cave layout, actuator safety envelope, and volatile shared-RAM mailbox/seqlock/CRC-32
   telemetry contract (`contract.rs`), isolated Ricoh targets (`targets::{ricoh_gr3,ricoh_gr4}`),
-  clean-room GR IV `v1.21-gr4.3` cave/shim sources under `fw/hooks/ricoh-gr-iv/`, and `std`-gated
+  clean-room GR IV `v1.21-gr4.4` cave/shim sources under `fw/hooks/ricoh-gr-iv/`, and `std`-gated
   freestanding ARMv7 C++17 cave builder (zero GPL dependency).
 - **`fw/hil/ricoh-gr-iv/` (`gr-fw-hil-ricoh-gr4`)** — Isolated zero-flash Ricoh GR IV stock-tether
   and volatile RAM-daemon HIL target implementing `gr-af-hil` transports.
@@ -114,7 +114,7 @@ JavaScript override:
   `patch-dry-run`, `build-flash`, `restore-stage`, `clean-sd`) backed 100% by `gr-fw` and
   `gr-af-core`.
 - **`cli/ricoh-gr-iv/` (`ricoh-gr-iv-cli`, binary `ricoh-gr-iv`)** — Isolated Ricoh GR IV
-  (`KB636`, `v1.21-gr4.3`) deterministic patcher, verifier, `ENABLE.CFG` generator, changelog,
+  (`KB636`, `v1.21-gr4.4`) deterministic patcher, verifier, `ENABLE.CFG` generator, changelog,
   and stock-restore CLI over `gr_fw::targets::ricoh_gr4_cfw`.
 - **`cli/fujifilm-x-half/` (`fujifilm-x-half-cli`, binary `fujifilm-x-half`)** — Isolated Fujifilm
   X half (`X-HF1`) native CLI (`probe`, `identify-fw`, `verify-fw`, `trial`, `backup`, `stage`,
@@ -152,7 +152,7 @@ JavaScript override:
   [`SPEC.md`](SPEC.md) (architecture, safety & evaluation spec),
   [`docs/adding_a_camera.md`](docs/adding_a_camera.md) (new vendor/body/lens onboarding guide &
   Apotelyt naming convention), [`docs/ricoh-gr-iv.md`](docs/ricoh-gr-iv.md) (Ricoh GR IV
-  `v1.21-gr4.3` reference), [`docs/fujifilm-x-half.md`](docs/fujifilm-x-half.md) (Fujifilm X half
+  `v1.21-gr4.4` reference), [`docs/fujifilm-x-half.md`](docs/fujifilm-x-half.md) (Fujifilm X half
   `x.5` specification,
   `I1`–`I6`/`G1`–`G8` safety proof, and DNG 1.4 pipeline), and
   [`docs/harnessed_functions.md`](docs/harnessed_functions.md) (Ricoh GR family RTOS & cave
@@ -187,7 +187,7 @@ cargo run --release -p gr-cli -- patch-dry-run gr3_v221.zip --fence-self-test
 cargo run --release -p gr-cli -- restore-stage gr-backup-gr3-v2.21.zip --sd /path/to/card
 cargo run --release -p gr-cli -- clean-sd /path/to/card
 
-# Ricoh GR IV (v1.21-gr4.3) isolated clean-room patcher CLI
+# Ricoh GR IV (v1.21-gr4.4) isolated clean-room patcher CLI
 cargo run --release -p ricoh-gr-iv-cli -- inspect --list-supported
 cargo run --release -p ricoh-gr-iv-cli -- changelog --summary
 

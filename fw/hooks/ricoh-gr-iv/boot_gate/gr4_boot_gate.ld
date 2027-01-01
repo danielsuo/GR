@@ -13,7 +13,7 @@ PROVIDE(CAVE_BASE = 0x5440f000);
 
 PROVIDE(stock_get_boot_reason    = 0x53911450);
 PROVIDE(stock_is_menu_power      = 0x53911478);
-PROVIDE(stock_boot_gate_cont     = 0x53aa3cb0);
+PROVIDE(stock_boot_gate_cont     = 0x53aa3a58);
 PROVIDE(stock_storage_wait_mount = 0x53ab39e4);
 PROVIDE(stock_is_sd_present      = 0x53ab6088);
 PROVIDE(stock_file_info_vtbl     = 0x53fd3b40);

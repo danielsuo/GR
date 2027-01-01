@@ -11,10 +11,10 @@
     <meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
-      content="Patch your official Ricoh GR IV v1.21 firmware locally in WebAssembly to v1.21-gr4.3: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Zero uploads, Stage-0 dry-run default, one-step stock v1.21 restore."
+      content="Patch your official Ricoh GR IV v1.21 firmware locally in WebAssembly to v1.21-gr4.4: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Zero uploads, Stage-0 dry-run default, one-step stock v1.21 restore."
     />
     <meta name="referrer" content="no-referrer" />
-    <title>Ricoh GR IV — v1.21-gr4.3 Local Firmware Patcher</title>
+    <title>Ricoh GR IV — v1.21-gr4.4 Local Firmware Patcher</title>
     <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
     <link rel="apple-touch-icon" href="./icons/icon-180.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -27,7 +27,7 @@
       <div class="header-inner">
         <div class="brand">
           <a class="brand-mark" href="../">GR<span class="brand-dot">.</span></a>
-          <span class="brand-tagline">Ricoh GR IV · <span id="hdr-version">v1.21-gr4.3</span></span>
+          <span class="brand-tagline">Ricoh GR IV · <span id="hdr-version">v1.21-gr4.4</span></span>
         </div>
         <div class="header-controls">
           <span id="wasm-pill" class="status-pill" aria-live="polite">
@@ -55,7 +55,7 @@
         </p>
         <p class="hero-meta">
           GR IV &amp; HDF only (Monochrome blocked) · <code>v1.21</code> →
-          <code id="hero-release">v1.21-gr4.3</code> · 11/13 partitions &amp; 25/25 radio files untouched · Byte-identical to CLI
+          <code id="hero-release">v1.21-gr4.4</code> · 11/13 partitions &amp; 25/25 radio files untouched · Byte-identical to CLI
         </p>
       </section>
 
@@ -66,7 +66,7 @@
           <span>Defaults to Stage-0 dry-run (<code>enable=0</code>) · Keep DB-120 ≥ 80%</span>
         </summary>
         <div class="notice-bar-body">
-          <code>v1.21-gr4.3</code> is verified against stock <code>v1.21</code> by lossless
+          <code>v1.21-gr4.4</code> is verified against stock <code>v1.21</code> by lossless
           round-trip, stock decoder-driver emulation against a strict Type-2 LZSS hardware-envelope
           model, and ARM/Linux cold emulation. On-camera silicon decompression (<code>G3</code>) and
           physical-camera testing remain pending, and battery gains are
@@ -385,7 +385,7 @@
 
             <div id="build-cta-row" class="btn-row">
               <button id="btn-build" class="btn btn-accent" type="button" disabled>
-                Build v1.21-gr4.3 in WebAssembly
+                Build v1.21-gr4.4 in WebAssembly
               </button>
               <span id="build-gate-hint" class="muted-note">Ready — runs 100% locally in a Web Worker.</span>
             </div>
@@ -479,14 +479,14 @@
                     </div>
                     <div class="download-row">
                       <div class="download-meta">
-                        <div class="download-name">ricoh-gr-iv-v1.21-gr4.3.receipt.json</div>
+                        <div class="download-name">ricoh-gr-iv-v1.21-gr4.4.receipt.json</div>
                         <div class="download-hint">Deterministic build receipt with SHA-256s, toggles, and <code>I1</code>–<code>I6</code> audit.</div>
                       </div>
                       <button id="btn-dl-receipt" class="btn btn-sm" type="button">Download</button>
                     </div>
                     <div class="download-row">
                       <div class="download-meta">
-                        <div class="download-name">ricoh-gr-iv-v1.21-gr4.3.patch.json</div>
+                        <div class="download-name">ricoh-gr-iv-v1.21-gr4.4.patch.json</div>
                         <div class="download-hint">Inspectable clean-room patch manifest (0 proprietary Ricoh bytes).</div>
                       </div>
                       <button id="btn-dl-patch" class="btn btn-sm" type="button">Download</button>
@@ -956,7 +956,7 @@
               <span id="solo-cfg-state" class="section-state is-ok">CRC-32 signed</span>
             </div>
             <p class="section-copy">
-              Already running <code>v1.21-gr4.3</code>? Toggle your pillars below and click
+              Already running <code>v1.21-gr4.4</code>? Toggle your pillars below and click
               <strong>Write GR/ENABLE.CFG to SD &amp; Verify</strong> — zero manual file editing and no re-flash
               required. Any corrupted config automatically fails closed to 100% stock <code>v1.21</code>.
             </p>
@@ -1034,7 +1034,7 @@
               <span class="section-state is-ok">Version un-bumped</span>
             </div>
             <p class="section-copy">
-              <code>v1.21-gr4.3</code> keeps the numeric firmware version at
+              <code>v1.21-gr4.4</code> keeps the numeric firmware version at
               <code>1.21.10.12</code> and leaves the entire boot and updater path untouched (with
               in-stock-span recovery veneers for all mode-6-reachable hooks), so you can return to
               stock at any time without special tools.
@@ -1191,7 +1191,7 @@
 
             <div class="btn-row">
               <button id="btn-audit-dl-patch" class="btn btn-sm" type="button" disabled>
-                Download ricoh-gr-iv-v1.21-gr4.3.patch.json
+                Download ricoh-gr-iv-v1.21-gr4.4.patch.json
               </button>
             </div>
           </div>
@@ -1223,7 +1223,7 @@
         <p>
           <strong>Local-only privacy.</strong> Zero uploads, cookies, analytics, or third-party
           requests (enforced by <code>connect-src 'self'</code>). Build
-          <code id="footer-build">v1.21-gr4.3</code>.
+          <code id="footer-build">v1.21-gr4.4</code>.
         </p>
         <div class="footer-links">
           <a href="../">All camera tools</a>
