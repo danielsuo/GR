@@ -8,25 +8,32 @@ and verifies:
   2. `/camera/ricoh-gr-iv/` loads WASM + `.afpack` + `.q7` with 0 console/JS/CSP
      errors, 0 failed network requests, 0 third-party requests, and 0 PWA
      `Page.getInstallabilityErrors`.
-  3. Wrong/bogus file is rejected cleanly; `btn-build` stays locked.
-  4. Real 38.9 MB `fwdc248b.bin` verifies locally as stock `v1.21` (`bf4d6c35...`).
-  5. Mandatory stock backup gate: even with all safety checkboxes checked,
-     `btn-build` remains disabled until `btn-save-backup` downloads a verified
-     stock backup ZIP; GR IV Monochrome and battery < min also block `btn-build`.
+  3. Wrong/bogus file is rejected cleanly; `btn-step-1-next` stays locked.
+  4. Real 38.9 MB `fwdc248b.bin` verifies locally as stock `v1.21` (`bf4d6c35...`)
+     with ZERO mandatory stock-backup-ZIP step/blocker (`btn-save-backup` absent).
+  5. Single-step wizard transitions: strictly ONE step panel visible at a time
+     (`visible_steps == 1`), `1 -> Next -> 2 -> Next -> 3 -> Next -> 4`, `Back`,
+     step-bar click, focus management, disabled-`Next` gating (Monochrome,
+     battery < 80%, incomplete checklist), Stage-0 `enable=0` default, dynamic
+     `ENABLE.CFG` refresh on Step 2 edit without rebuilding, and re-upload reset.
   6. Clicking `btn-build` runs the Web Worker WASM patcher, measures wall time,
      downloads `fwdc248b.bin`, `ENABLE.CFG`, `README.txt`, receipt JSON, and
      `.patch.json`, and asserts `SHA256(browser_patched) == SHA256(cli_patched)`.
   7. Standalone "Update Toggles Only" tab generates valid CRC-32 `ENABLE.CFG`
      across all 16 `(af, instant_ui, battery, wifi)` subsets + Stage-0 dry-run,
      and verifies a valid vs corrupted `ENABLE.CFG` upload.
-  8. "Kill-Switch & 1-Step Stock Restore" tab accepts the downloaded stock
-     backup ZIP and downloads byte-identical stock `fwdc248b.bin` (`bf4d6c35...`).
+  8. "Restore Stock" tab verifies stock `v1.21`, downloads byte-identical stock
+     `fwdc248b.bin` (`bf4d6c35...`), and tests optional stock recovery ZIP export.
   9. "Audit & Partition Diff" tab shows 11/13 fenced, 0/25 regulatory files
-     touched, 63 hunks, 6 invariants, 25 firmware rows.
- 10. "Changelog" tab renders `v1.21-gr4.1` with exact pinned SHA-256 and zero
+     touched, 61 hunks, 6 invariants, 25 firmware rows.
+ 10. "Changelog" tab renders `v1.21-gr4.2` with exact pinned SHA-256 and zero
      `PENDING_AF_STAMP`.
  11. Light/dark theme toggle parity and zero horizontal overflow at both
-     desktop (`1440x900`) and mobile (`390x844`), saving optional screenshots.
+     desktop (`1280x800`) and mobile (`390x844`), saving optional screenshots.
+ 12. Fujifilm X half `/camera/fujifilm-x-half/` single-step wizard check
+     (strictly 1 visible step panel, zero stacked below-wizard sections,
+     tabbed Tools & Restore / Changelog, and full `1 -> Next -> 2 -> Back -> 1
+     -> Next -> 2 -> Next -> 3` transitions when `--fuji-stock` is provided).
 """
 
 import argparse
@@ -269,6 +276,7 @@ def main() -> None:
     ap.add_argument("--stock", required=True, type=Path)
     ap.add_argument("--expected-patched-sha256", required=True)
     ap.add_argument("--expected-patched-len", required=True, type=int)
+    ap.add_argument("--fuji-stock", type=Path)
     ap.add_argument("--screenshots-dir", type=Path)
     args = ap.parse_args()
 
@@ -347,8 +355,31 @@ def main() -> None:
             )
             cdp.call(
                 "Emulation.setDeviceMetricsOverride",
-                {"width": 1440, "height": 900, "deviceScaleFactor": 1, "mobile": False},
+                {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False},
             )
+
+            def assert_gr4_visible_step(expected_step: int) -> None:
+                info = cdp.eval_js(
+                    """
+                    (() => {
+                      const steps = [1, 2, 3, 4].map(i => ({
+                        i,
+                        visible: !document.getElementById('step-' + i).hidden,
+                        ariaCurrent: document.getElementById('chip-step-' + i).getAttribute('aria-current'),
+                      }));
+                      return {
+                        visibleIds: steps.filter(s => s.visible).map(s => s.i),
+                        currentIds: steps.filter(s => s.ariaCurrent === 'step').map(s => s.i),
+                      };
+                    })()
+                    """
+                )
+                assert info["visibleIds"] == [expected_step], (
+                    f"expected strictly step {expected_step} visible, got {info}"
+                )
+                assert info["currentIds"] == [expected_step], (
+                    f"expected aria-current='step' on chip {expected_step}, got {info}"
+                )
 
             # 1. Root landing page links to ./ricoh-gr-iv/ and ./fujifilm-x-half/.
             cdp.call("Page.navigate", {"url": f"{origin}/camera/"})
@@ -385,20 +416,41 @@ def main() -> None:
 
             if args.screenshots_dir:
                 args.screenshots_dir.mkdir(parents=True, exist_ok=True)
-                cdp.screenshot(args.screenshots_dir / "desktop_light_initial.png")
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step1.png")
 
-            # 3. Wrong file rejected.
+            # Verify strictly single-step wizard & zero redundant mandatory stock backup step.
+            assert_gr4_visible_step(1)
+            assert cdp.eval_js("document.getElementById('btn-save-backup') === null") is True, (
+                "mandatory stock backup button must be removed from Patch flow"
+            )
+            assert cdp.eval_js("document.getElementById('btn-step-1-next').disabled") is True
+            assert cdp.eval_js("document.getElementById('chip-step-2').disabled") is True
+
+            # 3. Wrong file rejected; Step 1 Next stays locked.
             cdp.set_file("#input-stock-file", bogus)
             cdp.wait_js("!document.getElementById('stock-result').hidden", label="bogus result")
-            assert cdp.eval_js("document.getElementById('btn-save-backup').disabled") is True
-            assert cdp.eval_js("document.getElementById('btn-build').disabled") is True
+            assert_gr4_visible_step(1)
+            assert cdp.eval_js("document.getElementById('btn-step-1-next').disabled") is True
+            assert cdp.eval_js("document.getElementById('chip-step-2').disabled") is True
 
-            # 4. Drop real 38.9 MB fwdc248b.bin.
+            # 4. Drop real 38.9 MB fwdc248b.bin -> Step 1 Next enables immediately with ZERO backup download!
             cdp.set_file("#input-stock-file", args.stock.resolve())
-            cdp.wait_js("!document.getElementById('btn-save-backup').disabled", timeout=30, label="stock verified")
-            assert cdp.eval_js("document.getElementById('btn-build').disabled") is True
+            cdp.wait_js("!document.getElementById('btn-step-1-next').disabled", timeout=30, label="stock verified")
+            assert_gr4_visible_step(1)
 
-            # 5. Check all safety boxes FIRST -> build MUST still be locked until backup downloaded!
+            # 5. Click Next -> Step 2 (Preflight & Configure Pillars).
+            cdp.eval_js("document.getElementById('btn-step-1-next').click()")
+            assert_gr4_visible_step(2)
+            assert cdp.eval_js("document.activeElement?.id") == "heading-step-2"
+            # F6: Stage-0 dry-run checkbox MUST be checked by default.
+            assert cdp.eval_js("document.getElementById('cfg-dry-run').checked") is True, (
+                "F6: #cfg-dry-run must default to checked (Stage-0 enable=0)"
+            )
+            # Step 2 Next disabled until checklist complete.
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is True
+            assert cdp.eval_js("document.getElementById('step-2-hint').textContent.length > 0") is True
+
+            # Check all safety boxes -> Step 2 Next unlocks immediately (NO mandatory backup ZIP!).
             cdp.eval_js(
                 """
                 (() => {
@@ -412,38 +464,13 @@ def main() -> None:
                 })()
                 """
             )
-            time.sleep(0.1)
-            assert cdp.eval_js("document.getElementById('btn-build').disabled") is True, (
-                "btn-build must remain disabled before mandatory stock backup download"
-            )
+            cdp.wait_js("!document.getElementById('btn-step-2-next').disabled", timeout=10, label="step 2 unlocked")
 
-            ev_idx = len(cdp.events)
-            cdp.eval_js("document.getElementById('btn-save-backup').click()")
-            backup_zip, backup_name = wait_cdp_download(cdp, dl_dir, ev_idx, timeout=30)
-            assert backup_name == "ricoh-gr-iv-v1.21-stock-backup.zip", backup_name
-            # R7: honest "download dispatched" status + saved-backup-ZIP re-open & SHA-256 verification.
-            cdp.wait_js(
-                "document.getElementById('backup-result-title').textContent.includes('download dispatched')",
-                timeout=10,
-                label="R7 download dispatched status",
-            )
-            cdp.set_file("#input-verify-backup", backup_zip)
-            cdp.wait_js(
-                "document.getElementById('backup-result-title').textContent.includes('verified on disk')",
-                timeout=15,
-                label="R7 backup ZIP verified on disk",
-            )
-            cdp.wait_js("!document.getElementById('btn-build').disabled", timeout=15, label="build unlocked")
-            # F6: Stage-0 dry-run checkbox MUST be checked by default on initial page load.
-            assert cdp.eval_js("document.getElementById('cfg-dry-run').checked") is True, (
-                "F6: #cfg-dry-run must default to checked (Stage-0 enable=0)"
-            )
-
-            # Monochrome & low battery must re-lock btn-build.
+            # Monochrome & low battery must re-lock Step 2 Next.
             cdp.eval_js(
                 "{ const s=document.getElementById('select-model'); s.value='gr4_mono'; s.dispatchEvent(new Event('change',{bubbles:true})); }"
             )
-            assert cdp.eval_js("document.getElementById('btn-build').disabled") is True
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is True
             assert cdp.eval_js("!document.getElementById('model-warning').hidden") is True
             cdp.eval_js(
                 "{ const s=document.getElementById('select-model'); s.value='gr4'; s.dispatchEvent(new Event('change',{bubbles:true})); }"
@@ -451,18 +478,32 @@ def main() -> None:
             cdp.eval_js(
                 "{ const b=document.getElementById('input-battery'); b.value='40'; b.dispatchEvent(new Event('input',{bubbles:true})); }"
             )
-            assert cdp.eval_js("document.getElementById('btn-build').disabled") is True
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is True
             cdp.eval_js(
                 "{ const b=document.getElementById('input-battery'); b.value='85'; b.dispatchEvent(new Event('input',{bubbles:true})); }"
             )
-            assert cdp.eval_js("document.getElementById('btn-build').disabled") is False
+            assert cdp.eval_js("document.getElementById('btn-step-2-next').disabled") is False
 
-            # 6. Build v1.21-gr4.1 in browser WebAssembly Web Worker!
+            if args.screenshots_dir:
+                time.sleep(0.1)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step2.png")
+
+            # Test Back -> Step 1 -> Next -> Step 2 -> Next -> Step 3.
+            cdp.eval_js("document.getElementById('btn-step-2-back').click()")
+            assert_gr4_visible_step(1)
+            cdp.eval_js("document.getElementById('btn-step-1-next').click()")
+            assert_gr4_visible_step(2)
+            cdp.eval_js("document.getElementById('btn-step-2-next').click()")
+            assert_gr4_visible_step(3)
+            assert cdp.eval_js("document.activeElement?.id") == "heading-step-3"
+            assert cdp.eval_js("document.getElementById('btn-build').disabled") is False
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True
+
+            # 6. Build v1.21-gr4.2 in browser WebAssembly Web Worker!
             t0 = time.monotonic()
             cdp.eval_js("document.getElementById('btn-build').click()")
-            # Verify main thread stays responsive during build while polling.
             cdp.wait_js(
-                "!document.getElementById('step-4-ready').hidden || !document.getElementById('build-error').hidden",
+                "!document.getElementById('step-3-ready').hidden || !document.getElementById('build-error').hidden",
                 timeout=90,
                 label="WASM build finish",
             )
@@ -472,9 +513,191 @@ def main() -> None:
                 raise AssertionError(
                     "WASM build failed: " + str(cdp.eval_js("document.getElementById('build-error-msg').textContent"))
                 )
+            assert_gr4_visible_step(3)
+            # Step 3 Next -> MUST stay locked until SD card write + read-back SHA-256 verification passes!
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True, (
+                "Step 3 Next must stay disabled until SD write + read-back verification succeeds"
+            )
             ui_sha = cdp.eval_js("document.getElementById('out-patched-sha').textContent.trim()")
             assert ui_sha == args.expected_patched_sha256, f"UI SHA {ui_sha} != {args.expected_patched_sha256}"
             size_time_txt = cdp.eval_js("document.getElementById('out-size-time').textContent.trim()")
+
+            # Install in-memory FileSystemDirectoryHandle mock helper for GR IV direct SD write + fault injection.
+            cdp.eval_js(
+                """
+                (() => {
+                  function makeMemDir(name, initFiles = {}, initDirs = {}, opts = {}) {
+                    const files = new Map();
+                    const dirs = new Map();
+                    for (const [k, v] of Object.entries(initFiles)) {
+                      files.set(k, v instanceof Uint8Array ? v : new TextEncoder().encode(String(v)));
+                    }
+                    for (const [k, v] of Object.entries(initDirs)) {
+                      dirs.set(k, v);
+                    }
+                    const dir = {
+                      kind: 'directory',
+                      name,
+                      _files: files,
+                      _dirs: dirs,
+                      async *entries() {
+                        for (const [k, d] of dirs.entries()) yield [k, d];
+                        for (const [k] of files.entries()) {
+                          yield [k, await dir.getFileHandle(k, { create: false })];
+                        }
+                      },
+                      async getDirectoryHandle(seg, { create = false } = {}) {
+                        if (dirs.has(seg)) return dirs.get(seg);
+                        if (!create) throw new DOMException('Not found', 'NotFoundError');
+                        const sub = makeMemDir(seg, {}, {}, opts);
+                        dirs.set(seg, sub);
+                        return sub;
+                      },
+                      async getFileHandle(fn, { create = false } = {}) {
+                        if (!files.has(fn)) {
+                          if (!create) throw new DOMException('Not found', 'NotFoundError');
+                          files.set(fn, new Uint8Array(0));
+                        }
+                        return {
+                          kind: 'file',
+                          name: fn,
+                          async createWritable() {
+                            const chunks = [];
+                            return {
+                              async write(chunk) {
+                                const u = chunk instanceof Uint8Array ? new Uint8Array(chunk) : new Uint8Array(await chunk.arrayBuffer());
+                                chunks.push(u);
+                              },
+                              async close() {
+                                const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+                                const out = new Uint8Array(total);
+                                let off = 0;
+                                for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+                                files.set(fn, out);
+                              },
+                              async abort() {},
+                            };
+                          },
+                          async getFile() {
+                            let bytes = files.get(fn) || new Uint8Array(0);
+                            if (opts.corruptFile && fn.toLowerCase() === opts.corruptFile.toLowerCase() && bytes.byteLength > 16) {
+                              bytes = new Uint8Array(bytes);
+                              bytes[16] ^= 0xff;
+                            }
+                            return new File([bytes], fn, { type: 'application/octet-stream' });
+                          },
+                        };
+                      },
+                      async removeEntry(entryName) {
+                        files.delete(entryName);
+                        dirs.delete(entryName);
+                      },
+                    };
+                    return dir;
+                  }
+                  window.__makeMemDir = makeMemDir;
+                })()
+                """
+            )
+
+            # 6a. Fault-injection test: flipped byte on read-back MUST fail verification and keep Next -> disabled!
+            cdp.eval_js(
+                """
+                window.__corruptSd = window.__makeMemDir('SD_CORRUPT', {}, {}, { corruptFile: 'fwdc248b.bin' });
+                window.showDirectoryPicker = async () => window.__corruptSd;
+                document.getElementById('btn-write-sd').click();
+                """
+            )
+            cdp.wait_js(
+                "!document.getElementById('sd-status').hidden && document.getElementById('sd-status').className.includes('is-err')",
+                timeout=30,
+                label="corrupt-write fault detection",
+            )
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True, (
+                "Corrupt SD read-back MUST keep Step 3 Next disabled!"
+            )
+            assert "MISMATCH" in cdp.eval_js("document.getElementById('sd-verify-tbody').textContent")
+
+            # 6b. System-root refusal test: OS root markers (bin/ + etc/) refused without writing.
+            cdp.eval_js(
+                """
+                window.__sysRoot = window.__makeMemDir('ROOT', {}, {
+                  bin: window.__makeMemDir('bin'),
+                  etc: window.__makeMemDir('etc'),
+                });
+                window.showDirectoryPicker = async () => window.__sysRoot;
+                document.getElementById('btn-write-sd').click();
+                """
+            )
+            cdp.wait_js(
+                "document.getElementById('sd-status-msg').textContent.includes('operating-system root')",
+                timeout=10,
+                label="system root refusal",
+            )
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True
+
+            # 6c. Happy-path Direct SD Write + Automatic Post-Write Read-Back SHA-256 Verification!
+            # Seed DCIM/100RICOH/R0000001.JPG sentinel to prove DCIM/ is never touched.
+            cdp.eval_js(
+                """
+                window.__goodSd = window.__makeMemDir('GR4_SD', {}, {
+                  DCIM: window.__makeMemDir('DCIM', {}, {
+                    '100RICOH': window.__makeMemDir('100RICOH', { 'R0000001.JPG': 'SENTINEL_JPEG_BYTES_GR4' }),
+                  }),
+                });
+                window.showDirectoryPicker = async () => window.__goodSd;
+                document.getElementById('btn-write-sd').click();
+                """
+            )
+            cdp.wait_js(
+                "!document.getElementById('sd-status').hidden && document.getElementById('sd-status').className.includes('is-ok')",
+                timeout=30,
+                label="direct SD write + auto read-back verify",
+            )
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is False, (
+                "Step 3 Next must unlock after all 3 SD files verify byte-for-byte"
+            )
+            sd_check = cdp.eval_js(
+                """
+                (() => {
+                  const sd = window.__goodSd;
+                  const fw = sd._files.get('fwdc248b.bin');
+                  const gr = sd._dirs.get('GR');
+                  const cfg = gr && gr._files.get('ENABLE.CFG');
+                  const rd = gr && gr._files.get('README.txt');
+                  const dcim = sd._dirs.get('DCIM')?._dirs.get('100RICOH')?._files.get('R0000001.JPG');
+                  const rows = Array.from(document.querySelectorAll('#sd-verify-tbody tr')).map(tr => tr.textContent);
+                  return {
+                    fwLen: fw ? fw.byteLength : -1,
+                    cfgText: cfg ? new TextDecoder().decode(cfg) : '',
+                    readmeText: rd ? new TextDecoder().decode(rd) : '',
+                    dcimText: dcim ? new TextDecoder().decode(dcim) : '',
+                    rows,
+                  };
+                })()
+                """
+            )
+            assert sd_check["fwLen"] == args.expected_patched_len, sd_check
+            assert sd_check["dcimText"] == "SENTINEL_JPEG_BYTES_GR4", f"DCIM sentinel damaged: {sd_check}"
+            assert len(sd_check["rows"]) == 3 and all("VERIFIED" in r for r in sd_check["rows"]), sd_check["rows"]
+            cfg_sd_kv = verify_enable_cfg_crc(sd_check["cfgText"])
+            assert cfg_sd_kv["enable"] == "0", f"SD ENABLE.CFG must default to enable=0: {cfg_sd_kv}"
+            assert "STAGE-0 DISARMED DRY-RUN (enable=0" in sd_check["readmeText"]
+
+            # Test Re-verify SD Card button on happy-path handle too.
+            cdp.eval_js("document.getElementById('btn-reverify-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('btn-step-3-next').disabled && document.getElementById('sd-status').className.includes('is-ok')",
+                timeout=20,
+                label="re-verify SD card",
+            )
+
+            if args.screenshots_dir:
+                time.sleep(0.1)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step3.png")
+
+            # Also verify manual-download fallback buttons produce byte-identical CLI artifacts.
+            cdp.eval_js("document.getElementById('manual-dl-disclosure').open = true")
 
             def click_dl(btn_id: str, expected_name: str | None = None) -> Path:
                 idx = len(cdp.events)
@@ -499,7 +722,9 @@ def main() -> None:
             )
             cfg_kv = verify_enable_cfg_crc(dl_cfg.read_text("ascii"))
             assert cfg_kv["enable"] == "0", f"F6: default browser build must emit enable=0, got {cfg_kv}"
-            assert args.expected_patched_sha256 in dl_readme.read_text("utf-8")
+            readme_txt = dl_readme.read_text("utf-8")
+            assert args.expected_patched_sha256 in readme_txt
+            assert "STAGE-0 DISARMED DRY-RUN (enable=0" in readme_txt, readme_txt
             rec = json.loads(dl_receipt.read_text("utf-8"))
             assert rec["patched_packed_sha256"] == args.expected_patched_sha256
             assert rec["matches_pinned_release_sha256"] is True
@@ -507,10 +732,70 @@ def main() -> None:
             assert pb["zero_proprietary_bytes"] is True
             assert len(pb["rtos_hunks"]) == 61
 
+            # Edge Case 2: Back -> change pillar toggles / dry-run -> Next -> Step 3 updates ENABLE.CFG dynamically
+            # AND re-locks Next until the updated ENABLE.CFG is written & verified to SD!
+            cdp.eval_js("document.getElementById('btn-step-3-back').click()")
+            assert_gr4_visible_step(2)
+            cdp.eval_js(
+                """
+                (() => {
+                  const set = (id, v) => {
+                    const e = document.getElementById(id);
+                    e.checked = v;
+                    e.dispatchEvent(new Event('change', {bubbles: true}));
+                  };
+                  set('cfg-dry-run', false);
+                  set('cfg-wifi', false);
+                })()
+                """
+            )
+            cdp.eval_js("document.getElementById('btn-step-2-next').click()")
+            assert_gr4_visible_step(3)
+            cdp.wait_js(
+                "document.getElementById('out-cfg-mode').textContent.includes('Armed (enable=1)')",
+                timeout=10,
+                label="dynamic ENABLE.CFG refresh",
+            )
+            assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True, (
+                "Changing toggles after SD write must require re-writing & verifying SD"
+            )
+            dl_cfg_armed = click_dl("btn-dl-cfg", "ENABLE.CFG")
+            armed_kv = verify_enable_cfg_crc(dl_cfg_armed.read_text("ascii"))
+            assert (armed_kv["enable"], armed_kv["wifi"]) == ("1", "0"), f"dynamic cfg mismatch: {armed_kv}"
+            dl_readme_armed = click_dl("btn-dl-readme", "README.txt")
+            assert "Mode: ARMED (enable=1)" in dl_readme_armed.read_text("utf-8")
+
+            # Re-write updated ENABLE.CFG to SD and verify Next unlocks cleanly.
+            cdp.eval_js("document.getElementById('btn-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('btn-step-3-next').disabled && document.getElementById('sd-status').className.includes('is-ok')",
+                timeout=30,
+                label="re-write SD after toggle change",
+            )
+
+            # Click Next -> Step 4 (Flash on Camera & Rollback) + Back/chip-bar jump.
+            cdp.eval_js("document.getElementById('btn-step-3-next').click()")
+            assert_gr4_visible_step(4)
+            assert cdp.eval_js("document.activeElement?.id") == "heading-step-4"
             if args.screenshots_dir:
-                cdp.eval_js("document.getElementById('step-4').scrollIntoView({block:'center'})")
                 time.sleep(0.1)
-                cdp.screenshot(args.screenshots_dir / "desktop_light_built.png")
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step4.png")
+
+            cdp.eval_js("document.getElementById('btn-step-4-back').click()")
+            assert_gr4_visible_step(3)
+            # Completed step-bar click jumps straight back to Step 1.
+            cdp.eval_js("document.getElementById('chip-step-1').click()")
+            assert_gr4_visible_step(1)
+            # Edge Case 1: re-uploading bogus file resets downstream build & locks Steps 2-4.
+            cdp.set_file("#input-stock-file", bogus)
+            cdp.wait_js("document.getElementById('btn-step-1-next').disabled", timeout=10, label="re-upload reset")
+            assert cdp.eval_js("document.getElementById('chip-step-2').disabled") is True
+            assert cdp.eval_js("document.getElementById('chip-step-3').disabled") is True
+            assert cdp.eval_js("document.getElementById('chip-step-4').disabled") is True
+            assert cdp.eval_js("document.getElementById('step-3-ready').hidden") is True
+            # Restore valid stock file on Step 1 so theme/mobile screenshots show a crisp active state.
+            cdp.set_file("#input-stock-file", args.stock.resolve())
+            cdp.wait_js("!document.getElementById('btn-step-1-next').disabled", timeout=30, label="re-verify stock")
 
             # 7. Standalone Update Toggles Only tab: all 16 subsets + dry-run + verify upload.
             cdp.eval_js("document.getElementById('tab-toggles').click()")
@@ -566,14 +851,51 @@ def main() -> None:
                 label="verify cfg bad",
             )
 
-            # 8. One-step Stock Restore tab using the downloaded stock backup ZIP.
+            # Direct SD write on Toggles tab (reuses connected SD handle, verifies SHA-256 + CRC-32).
+            cdp.eval_js("document.getElementById('btn-solo-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('solo-sd-verify-wrap').hidden && document.getElementById('solo-verify-result').className.includes('is-ok')",
+                timeout=15,
+                label="toggles direct SD write + verify",
+            )
+
+            # 8. One-step Stock Restore tab (direct SD write + remove ENABLE.CFG + DCIM untouched + optional ZIP).
             cdp.eval_js("document.getElementById('tab-restore').click()")
             cdp.wait_js("!document.getElementById('panel-restore').hidden", label="restore tab")
-            cdp.set_file("#input-restore-file", backup_zip)
+            cdp.set_file("#input-restore-file", args.stock.resolve())
             cdp.wait_js("!document.getElementById('btn-dl-restore').disabled", timeout=30, label="restore ready")
+            cdp.eval_js("document.getElementById('btn-restore-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('restore-sd-status').hidden && document.getElementById('restore-sd-status').className.includes('is-ok')",
+                timeout=30,
+                label="restore direct SD write + verify",
+            )
+            restore_sd_check = cdp.eval_js(
+                """
+                (() => {
+                  const sd = window.__goodSd;
+                  const fw = sd._files.get('fwdc248b.bin');
+                  const gr = sd._dirs.get('GR');
+                  const hasCfg = gr ? gr._files.has('ENABLE.CFG') : false;
+                  const dcim = sd._dirs.get('DCIM')?._dirs.get('100RICOH')?._files.get('R0000001.JPG');
+                  return {
+                    fwLen: fw ? fw.byteLength : -1,
+                    hasCfg,
+                    dcimText: dcim ? new TextDecoder().decode(dcim) : '',
+                    rows: Array.from(document.querySelectorAll('#restore-sd-verify-tbody tr')).map(tr => tr.textContent),
+                  };
+                })()
+                """
+            )
+            assert restore_sd_check["fwLen"] == STOCK_LEN, restore_sd_check
+            assert restore_sd_check["hasCfg"] is False, f"Restore must remove GR/ENABLE.CFG: {restore_sd_check}"
+            assert restore_sd_check["dcimText"] == "SENTINEL_JPEG_BYTES_GR4", restore_sd_check
+            assert any("VERIFIED STOCK" in r for r in restore_sd_check["rows"]) and any("ABSENT" in r for r in restore_sd_check["rows"])
             dl_restored = click_dl("btn-dl-restore")
             assert dl_restored.stat().st_size == STOCK_LEN
             assert sha256_file(dl_restored) == STOCK_SHA256
+            backup_zip = click_dl("btn-dl-restore-zip", "ricoh-gr-iv-v1.21-stock-backup.zip")
+            assert backup_zip.stat().st_size > STOCK_LEN
 
             # 9. Audit & Partition Diff tab.
             cdp.eval_js("document.getElementById('tab-audit').click()")
@@ -600,17 +922,17 @@ def main() -> None:
             assert "v1.21-gr4.2" in cl_txt and args.expected_patched_sha256 in cl_txt
             assert "PENDING_AF_STAMP" not in cl_txt
 
-            # 11. Theme toggle + desktop/mobile zero horizontal overflow.
+            # 11. Theme toggle + desktop (1280x800) & mobile (390x844) zero horizontal overflow.
             cdp.eval_js("document.getElementById('tab-patcher').click(); window.scrollTo(0, 0);")
             t_before = cdp.eval_js("document.documentElement.getAttribute('data-theme')")
             cdp.eval_js("document.getElementById('btn-theme').click()")
             t_after = cdp.eval_js("document.documentElement.getAttribute('data-theme')")
             assert t_before != t_after, f"theme did not toggle: {t_before}"
             if args.screenshots_dir:
-                time.sleep(0.25)
-                cdp.screenshot(args.screenshots_dir / "desktop_dark.png")
+                time.sleep(0.2)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_dark_step1.png")
 
-            for w, h, mob in ((1440, 900, False), (390, 844, True)):
+            for w, h, mob in ((1280, 800, False), (390, 844, True)):
                 cdp.call(
                     "Emulation.setDeviceMetricsOverride",
                     {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": mob},
@@ -624,8 +946,176 @@ def main() -> None:
                     assert ov["sw"] <= ov["cw"] + 1, f"horizontal overflow at {w}x{h} {tab_id}: {ov}"
             if args.screenshots_dir:
                 cdp.eval_js("document.getElementById('tab-patcher').click(); document.getElementById('btn-theme').click(); window.scrollTo(0,0);")
-                time.sleep(0.25)
-                cdp.screenshot(args.screenshots_dir / "mobile_light.png")
+                time.sleep(0.2)
+                cdp.screenshot(args.screenshots_dir / "gr4_mobile_light_step1.png")
+                cdp.eval_js("document.getElementById('btn-step-1-next').click(); window.scrollTo(0,0);")
+                time.sleep(0.2)
+                cdp.screenshot(args.screenshots_dir / "gr4_mobile_light_step2.png")
+
+            # 12. Fujifilm X half single-step wizard + tabbed Tools/Changelog verification.
+            cdp.call(
+                "Emulation.setDeviceMetricsOverride",
+                {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False},
+            )
+            cdp.call("Page.navigate", {"url": f"{origin}/camera/fujifilm-x-half/"})
+            cdp.wait_js(
+                "document.documentElement.dataset.x5Ready === '1'",
+                timeout=30,
+                label="X half WASM ready",
+            )
+            xhalf_inst = cdp.call("Page.getInstallabilityErrors")
+            assert xhalf_inst.get("installabilityErrors", []) == [], f"X half PWA errors: {xhalf_inst}"
+
+            def assert_xhalf_visible_step(expected_step: str) -> None:
+                info = cdp.eval_js(
+                    """
+                    (() => {
+                      const steps = ['prepare','install','ready'].map(s => ({
+                        s,
+                        visible: !document.getElementById('panel-' + s).hidden,
+                        ariaCurrent: document.getElementById('tab-' + s).getAttribute('aria-current'),
+                      }));
+                      return {
+                        visibleIds: steps.filter(x => x.visible).map(x => x.s),
+                        currentIds: steps.filter(x => x.ariaCurrent === 'step').map(x => x.s),
+                        toolsHidden: document.getElementById('view-panel-tools').hidden,
+                        changelogHidden: document.getElementById('view-panel-changelog').hidden,
+                      };
+                    })()
+                    """
+                )
+                assert info["visibleIds"] == [expected_step], f"X half visible steps: {info}"
+                assert info["currentIds"] == [expected_step], f"X half aria-current: {info}"
+                assert info["toolsHidden"] is True and info["changelogHidden"] is True, (
+                    f"X half secondary views must not stack below Setup wizard: {info}"
+                )
+
+            assert_xhalf_visible_step("prepare")
+            assert cdp.eval_js("document.getElementById('btn-step-prepare-next').disabled") is True
+            if args.screenshots_dir:
+                time.sleep(0.15)
+                cdp.screenshot(args.screenshots_dir / "xhalf_desktop_light_step1.png")
+
+            xhalf_steps_tested = "step1-gated"
+            if args.fuji_stock and args.fuji_stock.is_file():
+                cdp.set_file("#input-fw-file", args.fuji_stock.resolve())
+                cdp.wait_js(
+                    "!document.getElementById('btn-prep-sd').disabled",
+                    timeout=45,
+                    label="X half Ver. 2.00 verified",
+                )
+                # Next -> MUST remain disabled until SD card write + read-back SHA-256 verification completes!
+                assert cdp.eval_js("document.getElementById('btn-step-prepare-next').disabled") is True, (
+                    "X half Step 1 Next must stay disabled until SD write + read-back SHA-256 passes"
+                )
+                # Use native Chromium OPFS (real structured-cloneable FileSystemDirectoryHandle!) as showDirectoryPicker,
+                # seeding a DCIM sentinel to confirm photos are untouched!
+                cdp.eval_js(
+                    """
+                    (async () => {
+                      const root = await navigator.storage.getDirectory();
+                      for await (const [n] of root.entries()) {
+                        await root.removeEntry(n, { recursive: true });
+                      }
+                      const dcim = await root.getDirectoryHandle('DCIM', { create: true });
+                      const sub = await dcim.getDirectoryHandle('100_FUJI', { create: true });
+                      const f = await sub.getFileHandle('DSCF0001.JPG', { create: true });
+                      const w = await f.createWritable();
+                      await w.write(new TextEncoder().encode('SENTINEL_FUJI_JPG'));
+                      await w.close();
+                      window.showDirectoryPicker = async () => root;
+                    })()
+                    """
+                )
+                cdp.eval_js("document.getElementById('btn-prep-sd').click()")
+                cdp.wait_js(
+                    "!document.getElementById('btn-step-prepare-next').disabled",
+                    timeout=120,
+                    label="X half direct SD write + auto G6 read-back SHA-256",
+                )
+                xhalf_sd = cdp.eval_js(
+                    """
+                    (async () => {
+                      const root = await navigator.storage.getDirectory();
+                      const dcim = await root.getDirectoryHandle('DCIM');
+                      const sub = await dcim.getDirectoryHandle('100_FUJI');
+                      const f = await sub.getFileHandle('DSCF0001.JPG');
+                      const dcimText = await (await f.getFile()).text();
+                      const rows = Array.from(document.querySelectorAll('#sd-verify-tbody tr')).map(tr => tr.textContent);
+                      return { dcimText, rows };
+                    })()
+                    """
+                )
+                assert xhalf_sd["dcimText"] == "SENTINEL_FUJI_JPG", xhalf_sd
+                assert len(xhalf_sd["rows"]) == 3 and all("VERIFIED" in r for r in xhalf_sd["rows"]), xhalf_sd["rows"]
+                if args.screenshots_dir:
+                    time.sleep(0.15)
+                    cdp.screenshot(args.screenshots_dir / "xhalf_desktop_light_step1_verified.png")
+
+                cdp.eval_js("document.getElementById('btn-step-prepare-next').click()")
+                assert_xhalf_visible_step("install")
+                assert cdp.eval_js("document.activeElement?.id") == "heading-install"
+                if args.screenshots_dir:
+                    time.sleep(0.15)
+                    cdp.screenshot(args.screenshots_dir / "xhalf_desktop_light_step2.png")
+                cdp.eval_js("document.getElementById('btn-step-install-back').click()")
+                assert_xhalf_visible_step("prepare")
+                cdp.eval_js("document.getElementById('btn-step-prepare-next').click()")
+                assert_xhalf_visible_step("install")
+                cdp.eval_js("document.getElementById('btn-step-install-next').click()")
+                assert_xhalf_visible_step("ready")
+                assert cdp.eval_js("document.activeElement?.id") == "heading-ready"
+                cdp.eval_js("document.getElementById('btn-step-ready-back').click()")
+                assert_xhalf_visible_step("install")
+
+                # X half corrupt-write fault injection: flip 1 byte of FPUPDATE.DAT in OPFS -> Re-verify MUST fail & re-lock Next!
+                cdp.eval_js("document.getElementById('btn-step-install-back').click()")
+                assert_xhalf_visible_step("prepare")
+                cdp.eval_js(
+                    """
+                    (async () => {
+                      const root = await navigator.storage.getDirectory();
+                      const fh = await root.getFileHandle('FPUPDATE.DAT');
+                      const w = await fh.createWritable({ keepExistingData: true });
+                      await w.seek(32);
+                      await w.write(new Uint8Array([0xAA]));
+                      await w.close();
+                    })()
+                    """
+                )
+                cdp.eval_js("document.getElementById('btn-reverify-sd').click()")
+                cdp.wait_js(
+                    "document.getElementById('sd-prep-status').className.includes('callout-err')",
+                    timeout=60,
+                    label="X half corrupt-write detection",
+                )
+                assert cdp.eval_js("document.getElementById('btn-step-prepare-next').disabled") is True, (
+                    "X half corrupt read-back MUST re-lock Step 1 Next!"
+                )
+                assert "MISMATCH" in cdp.eval_js("document.getElementById('sd-verify-tbody').textContent")
+                # Clean up OPFS after test.
+                cdp.eval_js(
+                    "(async () => { const r = await navigator.storage.getDirectory(); for await (const [n] of r.entries()) await r.removeEntry(n, {recursive:true}); })()"
+                )
+                xhalf_steps_tested = "sd-verify+corrupt-fault+1->2->1->2->3->2"
+
+            # Verify X half Tools & Restore and Changelog tabs + desktop/mobile zero overflow.
+            for w, h, mob in ((1280, 800, False), (390, 844, True)):
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": w, "height": h, "deviceScaleFactor": 1, "mobile": mob},
+                )
+                for vtab in ("view-tab-setup", "view-tab-tools", "view-tab-changelog"):
+                    cdp.eval_js(f"document.getElementById('{vtab}').click()")
+                    time.sleep(0.05)
+                    ov = cdp.eval_js(
+                        "({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})"
+                    )
+                    assert ov["sw"] <= ov["cw"] + 1, f"X half overflow at {w}x{h} {vtab}: {ov}"
+            if args.screenshots_dir:
+                cdp.eval_js("document.getElementById('view-tab-setup').click(); window.scrollTo(0,0);")
+                time.sleep(0.15)
+                cdp.screenshot(args.screenshots_dir / "xhalf_mobile_light.png")
 
             # Drain events & audit 0 console errors, 0 JS exceptions, 0 CSP, 0 3P, 0 failed network.
             console_errs, js_excs, log_errs, bad_net, third_party = [], [], [], [], []
@@ -660,9 +1150,9 @@ def main() -> None:
             print(
                 f"WEB E2E PASS: browser_sha256={browser_sha} ({dl_fw.stat().st_size:,} B, "
                 f"matches CLI), wall={build_s:.2f}s ({size_time_txt}), "
-                f"backup_zip={backup_zip.stat().st_size:,} B, restore_sha256={STOCK_SHA256[:12]}..., "
-                f"16/16 ENABLE.CFG CRCs + dry-run, audit={counts['parts']}p/{counts['inv']}i/{counts['hunks']}h/{counts['fw']}fw, "
-                f"PWA installability=0, overflow=0 (1440x900 & 390x844), "
+                f"optional_restore_zip={backup_zip.stat().st_size:,} B, restore_sha256={STOCK_SHA256[:12]}..., "
+                f"16/16 ENABLE.CFG CRCs + dry-run + dynamic-refresh, audit={counts['parts']}p/{counts['inv']}i/{counts['hunks']}h/{counts['fw']}fw, "
+                f"xhalf={xhalf_steps_tested}, PWA installability=0, overflow=0 (1280x800 & 390x844), "
                 f"console=0 js=0 csp=0 net=0 3p=0"
             )
         finally:

@@ -11,7 +11,7 @@
     <meta name="theme-color" content="#141311" media="(prefers-color-scheme: dark)" />
     <meta
       name="description"
-      content="Patch your official Ricoh GR IV v1.21 firmware locally in WebAssembly to v1.21-gr4.2: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Zero uploads, mandatory stock backup, reversible anytime."
+      content="Patch your official Ricoh GR IV v1.21 firmware locally in WebAssembly to v1.21-gr4.2: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Zero uploads, Stage-0 dry-run default, one-step stock v1.21 restore."
     />
     <meta name="referrer" content="no-referrer" />
     <title>Ricoh GR IV — v1.21-gr4.2 Local Firmware Patcher</title>
@@ -51,20 +51,21 @@
         <h1>Ricoh GR IV custom firmware</h1>
         <p class="hero-lead">
           Updated autofocus, instant UI on, extended battery life, and Wi&#8209;Fi &amp; GR&nbsp;World
-          fixes — built from your own official <code>v1.21</code> firmware 100% locally in
-          WebAssembly. Nothing is uploaded, and removing the microSD card boots straight back to
-          stock.
+          fixes — built 100% locally in WebAssembly from your official <code>v1.21</code> file.
         </p>
         <p class="hero-meta">
-          GR IV &amp; GR IV HDF (Monochrome excluded &amp; blocked in firmware) · Base <code>v1.21</code> (1.21.10.12) →
-          <code id="hero-release">v1.21-gr4.2</code> · 11/13 partitions untouched · 0/25 regulatory
-          files touched · Byte-identical to <code>ricoh-gr-iv</code> CLI
+          GR IV &amp; HDF only (Monochrome blocked) · <code>v1.21</code> →
+          <code id="hero-release">v1.21-gr4.2</code> · 11/13 partitions &amp; 25/25 radio files untouched · Byte-identical to CLI
         </p>
       </section>
 
-      <div class="callout is-warn callout-top" role="note">
-        <p class="callout-title">Pre-hardware clean-room release — defaults to Stage-0 dry-run (<code>enable=0</code>)</p>
-        <p>
+      <details class="notice-bar is-warn" role="note">
+        <summary>
+          <span class="notice-bar-title">Pre-hardware clean-room release</span>
+          <span class="notice-bar-sep" aria-hidden="true">·</span>
+          <span>Defaults to Stage-0 dry-run (<code>enable=0</code>) · Keep DB-120 ≥ 80%</span>
+        </summary>
+        <div class="notice-bar-body">
           <code>v1.21-gr4.2</code> is verified against stock <code>v1.21</code> by lossless
           round-trip, stock decoder-driver emulation against a strict Type-2 LZSS hardware-envelope
           model, and ARM/Linux cold emulation. On-camera silicon decompression (<code>G3</code>) and
@@ -74,8 +75,8 @@
           the microSD card during flashing. <code>GR/ENABLE.CFG</code> defaults to
           <code>enable=0</code> (Stage-0 stock dry-run) so your first boot stays 100% stock until
           you explicitly opt in.
-        </p>
-      </div>
+        </div>
+      </details>
 
       <nav class="view-nav" role="tablist" aria-label="Patcher sections">
         <button
@@ -87,7 +88,7 @@
           aria-controls="panel-patcher"
           data-view="patcher"
         >
-          Patcher
+          Patch
         </button>
         <button
           id="tab-toggles"
@@ -98,7 +99,7 @@
           aria-controls="panel-toggles"
           data-view="toggles"
         >
-          Update Toggles
+          Toggles
         </button>
         <button
           id="tab-restore"
@@ -109,7 +110,7 @@
           aria-controls="panel-restore"
           data-view="restore"
         >
-          Restore Stock
+          Restore
         </button>
         <button
           id="tab-audit"
@@ -120,7 +121,7 @@
           aria-controls="panel-audit"
           data-view="audit"
         >
-          Audit &amp; Diff
+          Audit
         </button>
         <button
           id="tab-changelog"
@@ -136,49 +137,79 @@
       </nav>
 
       <!-- ================================================================== -->
-      <!-- TAB 1: 4-STEP GUIDED PATCHER                                       -->
+      <!-- TAB 1: 4-STEP SINGLE-PANEL GUIDED PATCHER                          -->
       <!-- ================================================================== -->
       <section id="panel-patcher" role="tabpanel" aria-labelledby="tab-patcher">
-        <ol class="step-rail" aria-label="Patching steps">
-          <li>
-            <a id="chip-step-1" class="step-chip is-active" href="#step-1">
-              <span class="step-num">01</span><span>Verify stock</span>
-            </a>
-          </li>
-          <li>
-            <a id="chip-step-2" class="step-chip" href="#step-2">
-              <span class="step-num">02</span><span>Backup &amp; check</span>
-            </a>
-          </li>
-          <li>
-            <a id="chip-step-3" class="step-chip" href="#step-3">
-              <span class="step-num">03</span><span>Choose &amp; build</span>
-            </a>
-          </li>
-          <li>
-            <a id="chip-step-4" class="step-chip" href="#step-4">
-              <span class="step-num">04</span><span>Download</span>
-            </a>
-          </li>
-        </ol>
+        <nav class="wizard-nav" aria-label="Patching steps">
+          <ol class="step-rail">
+            <li>
+              <button
+                id="chip-step-1"
+                class="step-chip is-active"
+                type="button"
+                data-step="1"
+                aria-current="step"
+                aria-controls="step-1"
+              >
+                <span class="step-num">01</span><span class="step-label">Stock Firmware</span>
+              </button>
+            </li>
+            <li>
+              <button
+                id="chip-step-2"
+                class="step-chip"
+                type="button"
+                data-step="2"
+                aria-controls="step-2"
+                disabled
+              >
+                <span class="step-num">02</span><span class="step-label">Preflight &amp; Pillars</span>
+              </button>
+            </li>
+            <li>
+              <button
+                id="chip-step-3"
+                class="step-chip"
+                type="button"
+                data-step="3"
+                aria-controls="step-3"
+                disabled
+              >
+                <span class="step-num">03</span><span class="step-label">Build &amp; Write SD</span>
+              </button>
+            </li>
+            <li>
+              <button
+                id="chip-step-4"
+                class="step-chip"
+                type="button"
+                data-step="4"
+                aria-controls="step-4"
+                disabled
+              >
+                <span class="step-num">04</span><span class="step-label">Flash on Camera</span>
+              </button>
+            </li>
+          </ol>
+        </nav>
 
-        <div class="sheet">
-          <!-- Step 1 -->
-          <div id="step-1" class="sheet-section">
+        <div class="sheet wizard-sheet">
+          <!-- Step 1: Select Stock Firmware -->
+          <div id="step-1" class="sheet-section wizard-step" data-step-panel="1">
             <div class="section-head">
-              <h2><span class="section-kicker">01</span>Drop official GR IV v1.21 firmware</h2>
+              <h2 id="heading-step-1" tabindex="-1"><span class="section-kicker">01</span>Select official GR IV v1.21 firmware</h2>
               <span id="state-step-1" class="section-state">Not loaded</span>
             </div>
             <p class="section-copy">
-              Select your official Ricoh GR IV <code>v1.21</code> <code>fwdc248b.bin</code> (or
-              <code>gr4_v121.zip</code>) downloaded from
+              Choose your official Ricoh GR IV <code>v1.21</code> <code>fwdc248b.bin</code> (or
+              <code>gr4_v121.zip</code>) from
               <a
                 id="link-ricoh-support"
                 href="https://www.ricoh-imaging.co.jp/english/support/digital/gr4_s.html"
                 target="_blank"
                 rel="noopener noreferrer"
                 >Ricoh Support</a
-              >. Its SHA-256 is verified locally inside a Web Worker; other cameras and wrong
+              >. Its SHA-256 is checked locally inside a Web Worker; other cameras and wrong
               versions are rejected.
             </p>
             <div id="stock-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Choose official Ricoh GR IV v1.21 firmware file">
@@ -189,38 +220,29 @@
               <button id="btn-pick-stock" class="btn btn-sm" type="button">Choose file</button>
               <input id="input-stock-file" class="sr-only" type="file" accept=".bin,.zip,application/octet-stream,application/zip" />
             </div>
+            <p class="muted-note">
+              Your original file is never modified — keep that <code>v1.21</code> file safely stored for 1-step <code>MENU</code> + Power stock restore anytime.
+            </p>
             <div id="stock-result" class="callout" hidden aria-live="polite">
               <p id="stock-result-title" class="callout-title"></p>
               <p id="stock-result-msg"></p>
               <dl id="stock-result-kv" class="kv-list" hidden></dl>
             </div>
+
+            <div class="wizard-footer">
+              <span class="wizard-footer-left" aria-hidden="true"></span>
+              <span id="step-1-hint" class="wizard-hint" aria-live="polite">Select official stock v1.21 firmware to continue.</span>
+              <button id="btn-step-1-next" class="btn btn-primary" type="button" disabled>
+                Next →
+              </button>
+            </div>
           </div>
 
-          <!-- Step 2 -->
-          <div id="step-2" class="sheet-section">
+          <!-- Step 2: Preflight & Configure Pillars -->
+          <div id="step-2" class="sheet-section wizard-step" data-step-panel="2" hidden>
             <div class="section-head">
-              <h2><span class="section-kicker">02</span>Save mandatory backup &amp; safety checklist</h2>
-              <span id="state-step-2" class="section-state">Locked</span>
-            </div>
-            <p class="section-copy">
-              Before building, download a round-trip-verified backup ZIP of the official stock
-              <code>v1.21</code> updater image (<code>fwdc248b.bin</code>,
-              <code>SHA256SUMS.txt</code>, and restore instructions — distinct from a raw camera
-              NAND dump), optionally re-open the saved ZIP from disk to verify its SHA-256, and
-              complete the safety checklist.
-            </p>
-            <div class="btn-row">
-              <button id="btn-save-backup" class="btn btn-primary" type="button" disabled>
-                Download verified stock v1.21 backup ZIP
-              </button>
-              <button id="btn-verify-backup" class="btn" type="button" disabled>
-                Verify saved backup ZIP
-              </button>
-              <input id="input-verify-backup" class="sr-only" type="file" accept=".zip,application/zip" />
-            </div>
-            <div id="backup-result" class="callout" hidden aria-live="polite">
-              <p id="backup-result-title" class="callout-title"></p>
-              <p id="backup-result-msg"></p>
+              <h2 id="heading-step-2" tabindex="-1"><span class="section-kicker">02</span>Preflight &amp; configure pillars</h2>
+              <span id="state-step-2" class="section-state">Finish checklist</span>
             </div>
 
             <div class="field-row">
@@ -233,7 +255,7 @@
                 </select>
               </label>
               <label class="field" for="input-battery">
-                <span>DB-120 battery level (%) — gate G7 requires ≥ 80%</span>
+                <span>DB-120 battery (%) — gate G7 requires ≥ <strong id="min-batt-inline">80%</strong></span>
                 <input id="input-battery" type="number" min="0" max="100" value="90" />
               </label>
             </div>
@@ -245,26 +267,68 @@
               </p>
             </div>
 
-            <div class="checklist">
+            <div class="checklist checklist-compact">
               <label class="check-item">
                 <input id="chk-model" type="checkbox" />
-                <span>I confirmed my camera is a Ricoh GR IV or GR IV HDF running firmware <code>v1.21</code> (not Monochrome).</span>
+                <span>My camera is a Ricoh GR IV or GR IV HDF on <code>v1.21</code> (not Monochrome).</span>
               </label>
               <label class="check-item">
                 <input id="chk-battery" type="checkbox" />
-                <span>My DB-120 battery is charged to at least <strong id="min-batt-label">80%</strong> (required by safety gate G7).</span>
+                <span>DB-120 battery is charged to at least <strong id="min-batt-label">80%</strong> (gate G7).</span>
               </label>
               <label class="check-item">
                 <input id="chk-sd" type="checkbox" />
-                <span>I have a formatted removable microSD card with at least <strong>512 MiB</strong> free and no stale <code>KB636*.BIN</code>, <code>FWBYPASS</code>, or <code>GR/ENABLE.CFG</code> during initial flash.</span>
+                <span>Formatted removable microSD has ≥ <strong>512 MiB</strong> free and no stale <code>KB636*.BIN</code> or <code>FWBYPASS</code> files on the root.</span>
               </label>
               <label class="check-item">
                 <input id="chk-dcim" type="checkbox" />
-                <span>My <code>DCIM/</code> photos and saved stock <code>v1.21</code> backup ZIP are stored safely off the camera.</span>
+                <span>My <code>DCIM/</code> photos are backed up off-camera and I kept my original stock <code>v1.21</code> file for 1-step <code>MENU</code> + Power restore.</span>
               </label>
               <label class="check-item">
                 <input id="chk-risk" type="checkbox" />
-                <span>I understand this is unofficial, pre-hardware firmware, will not remove power or the card during flashing, and will test a Stage-0 stock boot first.</span>
+                <span>I understand this is unofficial pre-hardware firmware, will not remove power/card mid-flash, and will verify a Stage-0 stock boot first.</span>
+              </label>
+            </div>
+
+            <div class="subhead-row">
+              <h3>Feature toggles (<code>GR/ENABLE.CFG</code>)</h3>
+              <span class="muted-inline">Same deterministic <code>fwdc248b.bin</code>; toggles switch anytime without re-flashing.</span>
+            </div>
+            <div class="toggle-grid toggle-grid-compact">
+              <label class="toggle-card">
+                <input id="cfg-af" type="checkbox" checked />
+                <span>
+                  <span class="toggle-title">Updated Autofocus</span>
+                  <span class="toggle-desc">Hybrid PDAF confidence gating, Q16 controller, 3-regime tracker, Core 3 PersonHead-Nano, fast Snap &amp; thermal fence.</span>
+                </span>
+              </label>
+              <label class="toggle-card">
+                <input id="cfg-ui" type="checkbox" checked />
+                <span>
+                  <span class="toggle-title">Instant UI On</span>
+                  <span class="toggle-desc">Early shooting HUD, ~133 ms faster standby wake, skips 1,000 ms goodbye hold, zero slide animations.</span>
+                </span>
+              </label>
+              <label class="toggle-card">
+                <input id="cfg-batt" type="checkbox" checked />
+                <span>
+                  <span class="toggle-title">Extended Battery Life</span>
+                  <span class="toggle-desc">MonPS &amp; sleep-tilt fixes, 10 s sleep cap with deep-sleep demote, lazy Wi-Fi/webapid (datasheet estimates).</span>
+                </span>
+              </label>
+              <label class="toggle-card">
+                <input id="cfg-wifi" type="checkbox" checked />
+                <span>
+                  <span class="toggle-title">Wi-Fi &amp; GR World Fixes</span>
+                  <span class="toggle-desc">16 camera-side fixes: reliable SoftAP join, WPA2/WPA3, 99-IP DHCP, TCP keepalive/no-delay (0/25 reg files touched).</span>
+                </span>
+              </label>
+              <label class="toggle-card toggle-card-full">
+                <input id="cfg-dry-run" type="checkbox" checked />
+                <span>
+                  <span class="toggle-title">Stage-0 Stock Dry-Run (<code>enable=0</code> — default)</span>
+                  <span class="toggle-desc">Recommended for first boot: keeps all 61 hooks 100% stock (0 state writes). Uncheck to emit <code>enable=1</code> now, or switch later in Update Toggles.</span>
+                </span>
               </label>
             </div>
 
@@ -274,9 +338,7 @@
                 <p class="muted-note">
                   Evaluated directly by the Rust safety core. Gate <code>G3</code> stays pending
                   unless you enter a matching on-camera Tier-0 <code>SYS_relc</code> SHA-256; gate
-                  <code>G6</code> verifies after building (and can be re-checked against a copied
-                  microSD file in Step 4). Automated SD-root firmware staging remains off pending
-                  on-camera validation.
+                  <code>G6</code> verifies automatically on SD read-back in Step 3.
                 </p>
                 <div class="field-row">
                   <label class="field" for="input-relc-sha">
@@ -298,62 +360,34 @@
                 </div>
               </div>
             </details>
+
+            <div class="wizard-footer">
+              <button id="btn-step-2-back" class="btn" type="button">← Back</button>
+              <span id="step-2-hint" class="wizard-hint" aria-live="polite">Complete all 5 safety confirmations to continue.</span>
+              <button id="btn-step-2-next" class="btn btn-primary" type="button" disabled>
+                Next →
+              </button>
+            </div>
           </div>
 
-          <!-- Step 3 -->
-          <div id="step-3" class="sheet-section">
+          <!-- Step 3: Build, Write & Verify SD Card -->
+          <div id="step-3" class="sheet-section wizard-step" data-step-panel="3" hidden>
             <div class="section-head">
-              <h2><span class="section-kicker">03</span>Choose features &amp; build locally</h2>
-              <span id="state-step-3" class="section-state">Waiting for Step 2</span>
+              <h2 id="heading-step-3" tabindex="-1"><span class="section-kicker">03</span>Build &amp; write to microSD</h2>
+              <span id="state-step-3" class="section-state">Ready to build</span>
             </div>
             <p class="section-copy">
-              The patched <code>fwdc248b.bin</code> is always the same deterministic 4-pillar build;
-              your toggles live in <code>GR/ENABLE.CFG</code> so you can switch any feature on or
-              off later without re-flashing.
+              Patches RTOS &amp; INITFS locally in WebAssembly, audits <code>I1</code>–<code>I6</code>,
+              writes <code>fwdc248b.bin</code>, <code>GR/ENABLE.CFG</code>, and <code>GR/README.txt</code>
+              directly to your microSD card (never touching <code>DCIM/</code>), and automatically
+              reads back every file to verify SHA-256 before unlocking <strong>Next →</strong>.
             </p>
-            <div class="toggle-grid">
-              <label class="toggle-card">
-                <input id="cfg-af" type="checkbox" checked />
-                <span>
-                  <span class="toggle-title">Updated Autofocus</span>
-                  <span class="toggle-desc">Hybrid PDAF confidence gating, Q16 controller, 3-regime subject tracker, Core 3 PersonHead-Nano (sleeps when idle), fast Snap, and mandatory lens/thermal fence.</span>
-                </span>
-              </label>
-              <label class="toggle-card">
-                <input id="cfg-ui" type="checkbox" checked />
-                <span>
-                  <span class="toggle-title">Instant UI On</span>
-                  <span class="toggle-desc">Early shooting HUD, ~133 ms faster standby wake, skips 1,000 ms normal goodbye hold (error warnings &amp; flush intact), zero slide animations, snappier inputs.</span>
-                </span>
-              </label>
-              <label class="toggle-card">
-                <input id="cfg-batt" type="checkbox" checked />
-                <span>
-                  <span class="toggle-title">Extended Battery Life</span>
-                  <span class="toggle-desc">Fixes hand-tremor MonPS &amp; sleep-tilt bugs, 10 s sleep cap with deep-sleep demote, lazy Wi-Fi/webapid. Gains are datasheet estimates pending on-camera measurement.</span>
-                </span>
-              </label>
-              <label class="toggle-card">
-                <input id="cfg-wifi" type="checkbox" checked />
-                <span>
-                  <span class="toggle-title">Wi-Fi &amp; GR World Fixes</span>
-                  <span class="toggle-desc">16 camera-side fixes for stock GR World: reliable SoftAP join, WPA2/WPA3 &amp; 99-IP DHCP, TCP keepalive/no-delay, no mid-handoff sleep. 0/25 regulatory files touched.</span>
-                </span>
-              </label>
-              <label class="toggle-card toggle-card-full">
-                <input id="cfg-dry-run" type="checkbox" checked />
-                <span>
-                  <span class="toggle-title">First-Boot Stock Dry-Run (<code>enable=0</code> — default)</span>
-                  <span class="toggle-desc">Checked by default for your first boot: keeps all 61 hooks 100% stock (0 state writes) while verifying the flashed image boots normally. Uncheck only when ready to arm selected pillars, or switch to <code>enable=1</code> anytime in Update Toggles.</span>
-                </span>
-              </label>
-            </div>
 
-            <div class="btn-row">
+            <div id="build-cta-row" class="btn-row">
               <button id="btn-build" class="btn btn-accent" type="button" disabled>
                 Build v1.21-gr4.2 in WebAssembly
               </button>
-              <span id="build-gate-hint" class="muted-note">Complete Step 1 and Step 2 to unlock building.</span>
+              <span id="build-gate-hint" class="muted-note">Ready — runs 100% locally in a Web Worker.</span>
             </div>
 
             <div id="build-progress" class="progress-box" hidden aria-live="polite">
@@ -365,82 +399,175 @@
               <p class="callout-title">Build failed</p>
               <p id="build-error-msg"></p>
             </div>
+
+            <div id="step-3-ready" hidden>
+              <div class="build-compact-bar">
+                <div class="build-compact-meta">
+                  <span class="badge is-ok">Built</span>
+                  <span id="out-size-time" class="mono"></span>
+                  <span class="muted-inline">· SHA-256 <code id="out-patched-sha" class="mono"></code></span>
+                </div>
+                <div class="build-compact-sub">
+                  <span id="out-cfg-mode" class="muted-inline"></span>
+                  <span id="out-pinned-match" class="sr-only"></span>
+                  <span id="build-summary-line" class="sr-only"></span>
+                </div>
+              </div>
+
+              <div id="sd-write-card" class="sd-write-card">
+                <div class="sd-write-head">
+                  <div>
+                    <h3 class="sd-write-title">Write to microSD &amp; auto-verify (G6)</h3>
+                    <p id="sd-write-sub" class="muted-note">
+                      Writes <code>fwdc248b.bin</code>, <code>GR/ENABLE.CFG</code>, and <code>GR/README.txt</code>, flushes, then re-opens every file to verify full SHA-256 + CRC-32. Your <code>DCIM/</code> folder is never touched.
+                    </p>
+                  </div>
+                </div>
+                <div class="btn-row">
+                  <button id="btn-write-sd" class="btn btn-primary" type="button">
+                    Select SD Card &amp; Write
+                  </button>
+                  <button id="btn-reverify-sd" class="btn" type="button" hidden>
+                    Re-verify SD Card
+                  </button>
+                </div>
+
+                <div id="sd-progress" class="progress-box" hidden aria-live="polite">
+                  <progress id="sd-progress-bar" max="100" value="0" aria-label="SD card write and verification progress"></progress>
+                  <p id="sd-progress-text" class="progress-label">Writing…</p>
+                </div>
+
+                <div id="sd-status" class="callout" hidden aria-live="polite">
+                  <p id="sd-status-title" class="callout-title"></p>
+                  <p id="sd-status-msg"></p>
+                </div>
+
+                <div id="sd-verify-wrap" class="table-wrap sd-verify-table" hidden>
+                  <table>
+                    <thead>
+                      <tr><th>File</th><th>Bytes</th><th>Read-back SHA-256</th><th>Status</th></tr>
+                    </thead>
+                    <tbody id="sd-verify-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <details id="manual-dl-disclosure" class="disclosure">
+                <summary>Or download files manually (Safari / Firefox / manual copy)</summary>
+                <div class="disclosure-body">
+                  <div class="download-grid">
+                    <div class="download-row">
+                      <div class="download-meta">
+                        <div class="download-name">fwdc248b.bin</div>
+                        <div class="download-hint">Copy to the <strong>root</strong> of your removable microSD card and flash via <code>MENU</code> + Power.</div>
+                      </div>
+                      <button id="btn-dl-fw" class="btn btn-primary btn-sm" type="button">Download</button>
+                    </div>
+                    <div class="download-row">
+                      <div class="download-meta">
+                        <div class="download-name">GR/ENABLE.CFG</div>
+                        <div class="download-hint">Copy into <code>GR/</code> on your microSD card (defaults to Stage-0 <code>enable=0</code>).</div>
+                      </div>
+                      <button id="btn-dl-cfg" class="btn btn-sm" type="button">Download</button>
+                    </div>
+                    <div class="download-row">
+                      <div class="download-meta">
+                        <div class="download-name">GR/README.txt</div>
+                        <div class="download-hint">Companion notes, active mode summary, and 3-layer recovery steps for <code>GR/</code>.</div>
+                      </div>
+                      <button id="btn-dl-readme" class="btn btn-sm" type="button">Download</button>
+                    </div>
+                    <div class="download-row">
+                      <div class="download-meta">
+                        <div class="download-name">ricoh-gr-iv-v1.21-gr4.2.receipt.json</div>
+                        <div class="download-hint">Deterministic build receipt with SHA-256s, toggles, and <code>I1</code>–<code>I6</code> audit.</div>
+                      </div>
+                      <button id="btn-dl-receipt" class="btn btn-sm" type="button">Download</button>
+                    </div>
+                    <div class="download-row">
+                      <div class="download-meta">
+                        <div class="download-name">ricoh-gr-iv-v1.21-gr4.2.patch.json</div>
+                        <div class="download-hint">Inspectable clean-room patch manifest (0 proprietary Ricoh bytes).</div>
+                      </div>
+                      <button id="btn-dl-patch" class="btn btn-sm" type="button">Download</button>
+                    </div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="btn-pick-readback" class="btn btn-sm" type="button">Verify copied microSD fwdc248b.bin (SHA-256)</button>
+                    <input id="input-readback-file" class="sr-only" type="file" accept=".bin,application/octet-stream" />
+                    <span id="readback-status" class="muted-note" aria-live="polite"></span>
+                  </div>
+                </div>
+              </details>
+
+              <details class="disclosure">
+                <summary>Audit &amp; partition summary (11/13 fenced · 0/25 regulatory · 6/6 invariants)</summary>
+                <div class="disclosure-body">
+                  <p id="step-3-audit-detail" class="muted-note">
+                    Only <code>RTOS</code> and <code>INITFS</code> change; all other 11 partitions and all 25 <code>lib/firmware/*</code> regulatory files are byte-identical to stock <code>v1.21</code>.
+                  </p>
+                  <div class="btn-row">
+                    <button id="btn-open-full-audit" class="btn btn-sm" type="button">Open full Audit &amp; Diff tab</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+
+            <div class="wizard-footer">
+              <button id="btn-step-3-back" class="btn" type="button">← Back</button>
+              <span id="step-3-hint" class="wizard-hint" aria-live="polite">Build locally in WebAssembly, then write and verify your microSD card.</span>
+              <button id="btn-step-3-next" class="btn btn-primary" type="button" disabled>
+                Next →
+              </button>
+            </div>
           </div>
 
-          <!-- Step 4 -->
-          <div id="step-4" class="sheet-section">
+          <!-- Step 4: Flash on Camera & Rollback -->
+          <div id="step-4" class="sheet-section wizard-step" data-step-panel="4" hidden>
             <div class="section-head">
-              <h2><span class="section-kicker">04</span>Download &amp; flash</h2>
-              <span id="state-step-4" class="section-state">Not built</span>
+              <h2 id="heading-step-4" tabindex="-1"><span class="section-kicker">04</span>Flash on camera &amp; rollback</h2>
+              <span id="state-step-4" class="section-state is-ok">SD verified</span>
             </div>
-            <p id="step-4-empty" class="section-copy">
-              Once your local build passes decode-back and all six <code>I1</code>–<code>I6</code>
-              safety invariants, your verified downloads appear here.
+            <p class="section-copy">
+              Your microSD card is written and read-back verified. Safely eject it from your computer,
+              flash on-camera, verify a clean Stage-0 stock boot, then remove <code>fwdc248b.bin</code>.
             </p>
-            <div id="step-4-ready" hidden>
-              <div class="callout is-ok callout-top">
-                <p class="callout-title">Verified deterministic build ready</p>
-                <p id="build-summary-line"></p>
-                <dl class="kv-list">
-                  <dt>Patched SHA-256</dt>
-                  <dd id="out-patched-sha" class="mono"></dd>
-                  <dt>Pinned match</dt>
-                  <dd id="out-pinned-match"></dd>
-                  <dt>Size / build time</dt>
-                  <dd id="out-size-time"></dd>
-                </dl>
-              </div>
 
-              <div class="download-grid">
-                <div class="download-row">
-                  <div class="download-meta">
-                    <div class="download-name">fwdc248b.bin</div>
-                    <div class="download-hint">Copy to the <strong>root</strong> of your removable microSD card and flash via <code>MENU</code> + Power.</div>
-                  </div>
-                  <button id="btn-dl-fw" class="btn btn-primary btn-sm" type="button">Download</button>
-                </div>
-                <div class="download-row">
-                  <div class="download-meta">
-                    <div class="download-name">GR/ENABLE.CFG</div>
-                    <div class="download-hint">Copy into the <code>GR/</code> folder on your microSD card (after your Stage-0 first boot).</div>
-                  </div>
-                  <button id="btn-dl-cfg" class="btn btn-sm" type="button">Download</button>
-                </div>
-                <div class="download-row">
-                  <div class="download-meta">
-                    <div class="download-name">GR/README.txt</div>
-                    <div class="download-hint">Companion notes, changelog summary, and 3-layer recovery steps for <code>GR/</code>.</div>
-                  </div>
-                  <button id="btn-dl-readme" class="btn btn-sm" type="button">Download</button>
-                </div>
-                <div class="download-row">
-                  <div class="download-meta">
-                    <div class="download-name">ricoh-gr-iv-v1.21-gr4.2.receipt.json</div>
-                    <div class="download-hint">Deterministic build receipt with SHA-256s, toggles, changelog summary, and <code>I1</code>–<code>I6</code> audit.</div>
-                  </div>
-                  <button id="btn-dl-receipt" class="btn btn-sm" type="button">Download</button>
-                </div>
-                <div class="download-row">
-                  <div class="download-meta">
-                    <div class="download-name">ricoh-gr-iv-v1.21-gr4.2.patch.json</div>
-                    <div class="download-hint">Optional inspectable clean-room patch manifest (0 proprietary Ricoh bytes).</div>
-                  </div>
-                  <button id="btn-dl-patch" class="btn btn-sm" type="button">Download</button>
-                </div>
-              </div>
+            <div id="step-4-eject-callout" class="callout is-ok">
+              <p class="callout-title">Safely eject your microSD card first</p>
+              <p id="step-4-eject-msg">Always Eject / Safely Remove your microSD card in your system's file manager before removing it.</p>
+            </div>
 
-              <ol class="steps-ol">
-                <li>Copy only <code>fwdc248b.bin</code> to the root of your formatted removable microSD card (leave <code>GR/ENABLE.CFG</code> off for the initial flash).</li>
-                <li>Optional: click <strong>Verify copied file</strong> below to read back <code>fwdc248b.bin</code> from your microSD card and confirm gate <code>G6</code>.</li>
-                <li>Insert the card with DB-120 ≥ 80%, power on while holding <code>MENU</code> + Power, and confirm the update. Do not power off or eject the card.</li>
-                <li>Boot normally once to verify 100% stock operation, then delete <code>fwdc248b.bin</code> from the card root and place <code>ENABLE.CFG</code> + <code>README.txt</code> inside <code>GR/</code> (never internal memory).</li>
-              </ol>
+            <ol class="steps-ol">
+              <li>Insert the verified microSD card into your GR IV / GR IV HDF with DB-120 ≥ 80%, power on while holding <code>MENU</code> + Power, and confirm the update. Do not power off or eject the card while flashing.</li>
+              <li>Power on normally once to verify a clean Stage-0 stock boot (<code>GR/ENABLE.CFG</code> defaults to <code>enable=0</code> so all 61 hooks remain 100% stock until you arm them).</li>
+              <li>Delete <code>fwdc248b.bin</code> from the microSD root so the camera does not prompt to re-flash if you hold <code>MENU</code> + Power later. Use the <strong>Toggles</strong> tab anytime to arm or switch pillars directly on your SD card.</li>
+            </ol>
 
-              <div class="btn-row">
-                <button id="btn-pick-readback" class="btn btn-sm" type="button">Verify copied microSD file (G6)</button>
-                <input id="input-readback-file" class="sr-only" type="file" accept=".bin,application/octet-stream" />
-                <span id="readback-status" class="muted-note"></span>
-              </div>
+            <div class="subhead-row">
+              <h3>Three-layer rollback (version un-bumped at <code>1.21.10.12</code>)</h3>
+            </div>
+            <ol class="layer-list layer-list-compact">
+              <li class="layer-card">
+                <h3>Layer 1 — Instant stock boot</h3>
+                <p>Eject the microSD card, delete <code>GR/ENABLE.CFG</code>, or keep <code>enable=0</code>. All 61 hooks stay 100% stock immediately.</p>
+              </li>
+              <li class="layer-card">
+                <h3>Layer 2 — Button bypass</h3>
+                <p>Hold <code>PLAY</code> + Power (or <code>MENU</code> + Power with no <code>fwdc248b.bin</code>) to boot stock for that session.</p>
+              </li>
+              <li class="layer-card">
+                <h3>Layer 3 — One-step stock <code>v1.21</code> restore</h3>
+                <p>Use the <strong>Restore</strong> tab to write unmodified stock <code>v1.21</code> <code>fwdc248b.bin</code> to your microSD card and boot holding <code>MENU</code> + Power (DB-120 ≥ 80%).</p>
+              </li>
+            </ol>
+
+            <div class="wizard-footer">
+              <button id="btn-step-4-back" class="btn" type="button">← Back</button>
+              <span id="step-4-hint" class="wizard-hint">Switch pillars anytime later without re-flashing.</span>
+              <button id="btn-step-4-toggles" class="btn btn-primary" type="button">
+                Update Toggles →
+              </button>
             </div>
           </div>
         </div>
@@ -501,7 +628,8 @@
             <pre id="solo-cfg-preview" aria-label="Generated ENABLE.CFG preview"></pre>
             <p class="muted-note">SHA-256: <span id="solo-cfg-sha" class="mono"></span></p>
             <div class="btn-row">
-              <button id="btn-solo-dl-cfg" class="btn btn-primary" type="button">Download ENABLE.CFG</button>
+              <button id="btn-solo-write-sd" class="btn btn-primary" type="button">Write GR/ENABLE.CFG to SD &amp; Verify</button>
+              <button id="btn-solo-dl-cfg" class="btn" type="button">Download ENABLE.CFG</button>
               <button id="btn-solo-dl-readme" class="btn" type="button">Download README.txt</button>
               <button id="btn-solo-verify-pick" class="btn" type="button">Check existing ENABLE.CFG</button>
               <input id="input-verify-cfg" class="sr-only" type="file" accept=".cfg,.CFG,text/plain" />
@@ -509,6 +637,14 @@
             <div id="solo-verify-result" class="callout" hidden aria-live="polite">
               <p id="solo-verify-title" class="callout-title"></p>
               <p id="solo-verify-msg"></p>
+            </div>
+            <div id="solo-sd-verify-wrap" class="table-wrap sd-verify-table" hidden>
+              <table>
+                <thead>
+                  <tr><th>File</th><th>Bytes</th><th>Read-back SHA-256</th><th>Status</th></tr>
+                </thead>
+                <tbody id="solo-sd-verify-tbody"></tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -561,9 +697,27 @@
               <p id="restore-result-msg"></p>
             </div>
             <div class="btn-row">
-              <button id="btn-dl-restore" class="btn btn-primary" type="button" disabled>
+              <button id="btn-restore-write-sd" class="btn btn-primary" type="button" disabled>
+                Select SD Card &amp; Write Stock v1.21
+              </button>
+              <button id="btn-dl-restore" class="btn" type="button" disabled>
                 Download verified stock fwdc248b.bin
               </button>
+              <button id="btn-dl-restore-zip" class="btn" type="button" disabled>
+                Export stock recovery ZIP (optional)
+              </button>
+            </div>
+            <div id="restore-sd-status" class="callout" hidden aria-live="polite">
+              <p id="restore-sd-title" class="callout-title"></p>
+              <p id="restore-sd-msg"></p>
+            </div>
+            <div id="restore-sd-verify-wrap" class="table-wrap sd-verify-table" hidden>
+              <table>
+                <thead>
+                  <tr><th>File</th><th>Bytes</th><th>Read-back SHA-256</th><th>Status</th></tr>
+                </thead>
+                <tbody id="restore-sd-verify-tbody"></tbody>
+              </table>
             </div>
           </div>
         </div>
@@ -589,7 +743,7 @@
                 <div class="stat-label">Regulatory files touched</div>
               </div>
               <div class="stat-card">
-                <div id="stat-hunks" class="stat-val">63</div>
+                <div id="stat-hunks" class="stat-val">61</div>
                 <div class="stat-label">Disjoint 4-byte hooks</div>
               </div>
               <div class="stat-card">

@@ -1,6 +1,6 @@
 // Dedicated Web Worker hosting `ricoh-gr-iv-wasm` so SHA-256 verification,
-// stock backup ZIP creation, RELC LZSS + SquashFS 4.0 LZ4 patching, and
-// I1-I6 auditing never block the main UI thread. Zero uploads; fetches only
+// optional stock recovery ZIP creation, RELC LZSS + SquashFS 4.0 LZ4 patching,
+// and I1-I6 auditing never block the main UI thread. Zero uploads; fetches only
 // same-origin precached clean-room AF artifacts.
 
 import init, {
@@ -22,7 +22,7 @@ import { SITE_CONFIG } from "./config.js";
 let initPromise = null;
 let stockBytes = null;
 let stockAccepted = false;
-let backupVerifiedSha = null;
+let restoreBytes = null;
 let afpackBytes = null;
 let weightsBytes = null;
 
@@ -91,7 +91,6 @@ self.addEventListener("message", async (event) => {
         const bytes = new Uint8Array(payload.buffer);
         postProgress(id, "inspect", "Checking SHA-256 and container header locally…");
         const info = JSON.parse(inspect_firmware_json(bytes));
-        backupVerifiedSha = null;
         if (info.accepted_as_stock) {
           stockBytes = bytes;
           stockAccepted = true;
@@ -106,23 +105,22 @@ self.addEventListener("message", async (event) => {
       case "clear_stock": {
         stockBytes = null;
         stockAccepted = false;
-        backupVerifiedSha = null;
         self.postMessage({ id, type: "ok", result: true });
         break;
       }
 
-      case "create_backup": {
-        if (!stockAccepted || !stockBytes) {
-          throw new Error("Load and verify official stock Ricoh GR IV v1.21 firmware first.");
+      case "create_restore_backup": {
+        const src = restoreBytes || (stockAccepted ? stockBytes : null);
+        if (!src) {
+          throw new Error("Load and verify an official stock Ricoh GR IV v1.21 file first.");
         }
-        postProgress(id, "backup", "Verifying all 13 stock partitions and building backup ZIP…");
-        const handle = create_stock_backup(stockBytes);
+        postProgress(id, "backup", "Verifying all 13 stock partitions and packing optional recovery ZIP…");
+        const handle = create_stock_backup(src);
         try {
           const filename = handle.filename();
           const zipSha256 = handle.zip_sha256();
           const stockPackedSha256 = handle.stock_packed_sha256();
           const out = handle.take_bytes();
-          backupVerifiedSha = stockPackedSha256;
           self.postMessage(
             {
               id,
@@ -143,31 +141,9 @@ self.addEventListener("message", async (event) => {
         break;
       }
 
-      case "verify_saved_backup": {
-        const bytes = new Uint8Array(payload.buffer);
-        const zipSha256 = compute_sha256_hex(bytes);
-        const info = JSON.parse(inspect_firmware_json(bytes));
-        self.postMessage({
-          id,
-          type: "ok",
-          result: {
-            zipSha256,
-            byteLen: bytes.byteLength,
-            acceptedAsStock: Boolean(info.accepted_as_stock),
-            kind: info.kind,
-            packedSha256: info.packed_sha256,
-            message: info.message,
-          },
-        });
-        break;
-      }
-
       case "build_release": {
         if (!stockAccepted || !stockBytes) {
           throw new Error("Load and verify official stock Ricoh GR IV v1.21 firmware first.");
-        }
-        if (!backupVerifiedSha || payload.backupDownloaded !== true) {
-          throw new Error("Save and verify your mandatory stock v1.21 backup before building.");
         }
         postProgress(id, "artifacts", "Loading pinned clean-room autofocus bundle…");
         await ensureAfArtifacts();
@@ -182,7 +158,6 @@ self.addEventListener("message", async (event) => {
           afpackBytes,
           weightsBytes,
           JSON.stringify(payload.enableConfig),
-          true,
         );
         const elapsedMs = Math.round(performance.now() - t0);
         try {
@@ -257,9 +232,16 @@ self.addEventListener("message", async (event) => {
       }
 
       case "verify_restore": {
-        const bytes = new Uint8Array(payload.buffer);
+        const bytes =
+          payload && payload.buffer
+            ? new Uint8Array(payload.buffer)
+            : restoreBytes || (stockAccepted ? stockBytes : null);
+        if (!bytes) {
+          throw new Error("Load and verify an official stock Ricoh GR IV v1.21 file first.");
+        }
         postProgress(id, "restore", "Verifying official stock v1.21 checksums and all 13 partitions…");
         const out = extract_verified_stock_restore(bytes);
+        restoreBytes = new Uint8Array(out);
         const sha256 = compute_sha256_hex(out);
         self.postMessage(
           {

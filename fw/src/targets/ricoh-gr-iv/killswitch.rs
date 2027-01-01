@@ -654,6 +654,24 @@ pub struct EnableSdStagePlan {
 
 fn render_readme(cfg: &EnableConfig) -> String {
     let eff = cfg.effective();
+    let mode_section = if eff.enable {
+        "Mode: ARMED (enable=1)\n\
+         First-boot recommendation:\n\
+         - Flash patched fwdc248b.bin first with NO GR/ENABLE.CFG on the card to\n\
+           confirm a 100% stock v1.21 boot before arming custom pillars.\n\
+         - Delete fwdc248b.bin from the card root, then copy this GR/ENABLE.CFG\n\
+           and GR/README.txt into C:\\GR\\ to arm your selected pillars.\n\
+         - Change toggles anytime by regenerating GR/ENABLE.CFG — no re-flash."
+    } else {
+        "Mode: STAGE-0 DISARMED DRY-RUN (enable=0 — default)\n\
+         - This default GR/ENABLE.CFG has enable=0, so all custom pillars remain\n\
+           OFF and the camera boots 100% stock v1.21 even with this file present.\n\
+         - After verifying your first boot, regenerate GR/ENABLE.CFG with\n\
+           enable=1 (via the browser patcher's Update Toggles tab or\n\
+           `ricoh-gr-iv enable-cfg --enable true ...`) to arm selected pillars.\n\
+         - Do not hand-edit ENABLE.CFG without recomputing crc32=; any CRC\n\
+           mismatch fails closed to 100% stock v1.21."
+    };
     format!(
         "Ricoh GR IV {ver} Opt-In Configuration (C:\\GR\\ENABLE.CFG)\n\
          ================================================================\n\
@@ -665,12 +683,7 @@ fn render_readme(cfg: &EnableConfig) -> String {
          Pinned patched {ver} SHA-256: {patched_sha}\n\
          Effective state: enable={} af={} instant_ui={} battery={} wifi={}\n\
          \n\
-         First-boot recommendation:\n\
-         - Flash patched fwdc248b.bin with NO GR/ENABLE.CFG on the card (or\n\
-           enable=0 Stage-0 dry-run) to confirm 100% stock v1.21 boot first.\n\
-         - Delete fwdc248b.bin from the card root, then copy GR/ENABLE.CFG\n\
-           and GR/README.txt into C:\\GR\\ to enable your chosen pillars.\n\
-         - Change toggles anytime by replacing GR/ENABLE.CFG — no re-flash.\n\
+         {mode_section}\n\
          \n\
          Safety & 3-layer stock recovery:\n\
          - This file belongs ONLY on the removable microSD card (C:\\GR\\).\n\
@@ -694,6 +707,7 @@ fn render_readme(cfg: &EnableConfig) -> String {
         bit_char(eff.instant_ui),
         bit_char(eff.battery),
         bit_char(eff.wifi),
+        mode_section = mode_section,
         ver = super::release_v1::RELEASE_VERSION,
         date = super::release_v1::RELEASE_DATE,
         stock_sha = super::constants::STOCK_V121_PACKED_SHA256,

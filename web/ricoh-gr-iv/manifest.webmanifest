@@ -1,7 +1,7 @@
 {
   "name": "Ricoh GR IV — v1.21-gr4.2 Local Firmware Patcher",
   "short_name": "GR IV",
-  "description": "Clean-room, 100% local WebAssembly patcher for Ricoh GR IV v1.21: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. Reversible anytime.",
+  "description": "Clean-room, 100% local WebAssembly patcher for Ricoh GR IV v1.21: updated autofocus, instant UI on, extended battery life, and Wi-Fi & GR World fixes. One-step stock v1.21 restore.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

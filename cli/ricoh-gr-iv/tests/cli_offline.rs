@@ -254,6 +254,28 @@ fn f6_stage0_default_and_r6_same_dir_overlap_rejection() {
         def_text.contains("enable=0\n"),
         "F6: default ENABLE.CFG must emit enable=0, got:\n{def_text}"
     );
+    let def_readme = fs::read_to_string(def_dir.join("README.txt")).expect("read default README.txt");
+    assert!(
+        def_readme.contains("STAGE-0 DISARMED DRY-RUN (enable=0"),
+        "default README.txt must clearly state Stage-0 disarmed state, got:\n{def_readme}"
+    );
+    assert!(
+        def_readme.contains("enable=1"),
+        "default README.txt must explain how to arm with enable=1"
+    );
+
+    let armed_dir = td.path().join("armed_cfg");
+    let armed_out = bin()
+        .args(["enable-cfg", "--enable", "true", "--out-dir"])
+        .arg(&armed_dir)
+        .output()
+        .expect("armed enable-cfg");
+    assert!(armed_out.status.success());
+    let armed_readme = fs::read_to_string(armed_dir.join("README.txt")).expect("read armed README.txt");
+    assert!(
+        armed_readme.contains("Mode: ARMED (enable=1)"),
+        "armed README.txt must report ARMED mode, got:\n{armed_readme}"
+    );
     let def_ver = bin()
         .args(["verify", "--enable-cfg"])
         .arg(def_dir.join("ENABLE.CFG"))
@@ -261,27 +283,60 @@ fn f6_stage0_default_and_r6_same_dir_overlap_rejection() {
         .expect("verify default cfg");
     assert!(def_ver.status.success());
 
-    // R6: `build --input /d/fwdc248b.bin --out-dir /d` MUST fail closed before
+    // R6: `build --stock /d/fwdc248b.bin --out-dir /d` MUST fail closed with
+    // exit code 1 (not clap parse exit 2) and explicit overlap error before
     // touching the input file (even on non-stock input, path-safety check fires).
     let shared_dir = td.path().join("shared");
     fs::create_dir_all(&shared_dir).expect("mkdir shared");
     let inp = shared_dir.join("fwdc248b.bin");
     fs::write(&inp, b"sentinel-stock-bytes").expect("write inp");
     let ov = bin()
-        .args(["build", "--input"])
+        .args(["build", "--stock"])
         .arg(&inp)
         .arg("--out-dir")
         .arg(&shared_dir)
         .output()
         .expect("build overlap");
+    assert_eq!(
+        ov.status.code(),
+        Some(1),
+        "R6: build must exit 1 on same-file overlap, stderr: {}",
+        String::from_utf8_lossy(&ov.stderr)
+    );
+    let ov_err = String::from_utf8_lossy(&ov.stderr);
     assert!(
-        !ov.status.success(),
-        "R6: build must reject same-file input/output overlap"
+        ov_err.contains("refusing overlapping paths"),
+        "R6: expected overlap error message, got: {ov_err}"
     );
     assert_eq!(
         fs::read(&inp).expect("read inp"),
         b"sentinel-stock-bytes",
         "R6: input file must remain untouched"
+    );
+
+    // R6 with --skip-backup: overlap protection remains 100% enforced.
+    let ov_skip = bin()
+        .args(["build", "--skip-backup", "--stock"])
+        .arg(&inp)
+        .arg("--out-dir")
+        .arg(&shared_dir)
+        .output()
+        .expect("build --skip-backup overlap");
+    assert_eq!(
+        ov_skip.status.code(),
+        Some(1),
+        "R6: build --skip-backup must still exit 1 on overlap, stderr: {}",
+        String::from_utf8_lossy(&ov_skip.stderr)
+    );
+    let ov_skip_err = String::from_utf8_lossy(&ov_skip.stderr);
+    assert!(
+        ov_skip_err.contains("refusing overlapping paths"),
+        "R6: expected overlap error with --skip-backup, got: {ov_skip_err}"
+    );
+    assert_eq!(
+        fs::read(&inp).expect("read inp"),
+        b"sentinel-stock-bytes",
+        "R6: input file must remain untouched under --skip-backup"
     );
 
     // R6: `restore-stock --stock /sd/fwdc248b.bin --sd /sd` MUST reject same-file overlap.
@@ -292,9 +347,16 @@ fn f6_stage0_default_and_r6_same_dir_overlap_rejection() {
         .arg(&shared_dir)
         .output()
         .expect("restore overlap");
+    assert_eq!(
+        rs.status.code(),
+        Some(1),
+        "R6: restore-stock must exit 1 on same-file overlap, stderr: {}",
+        String::from_utf8_lossy(&rs.stderr)
+    );
+    let rs_err = String::from_utf8_lossy(&rs.stderr);
     assert!(
-        !rs.status.success(),
-        "R6: restore-stock must reject same-file overlap"
+        rs_err.contains("refusing overlapping paths"),
+        "R6: expected restore-stock overlap error, got: {rs_err}"
     );
     assert_eq!(fs::read(&inp).expect("read inp"), b"sentinel-stock-bytes");
 }

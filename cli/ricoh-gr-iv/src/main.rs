@@ -1,11 +1,11 @@
 //! `ricoh-gr-iv` — clean-room, `#![forbid(unsafe_code)]` CLI for the Ricoh GR IV
-//! (`KB636`, `v1.21`) deterministic `v1.21-gr4.1` custom-firmware patcher.
+//! (`KB636`, `v1.21`) deterministic `v1.21-gr4.2` custom-firmware patcher.
 //!
 //! Shares the exact same `gr_fw::targets::ricoh_gr4_cfw::release_v1` core as
 //! `wasm/ricoh-gr-iv` (`https://libimg.github.io/camera/ricoh-gr-iv/`), so
 //! native and in-browser builds produce byte-for-byte identical SHA-256 output.
-//! Contains zero proprietary Ricoh firmware bytes and never bypasses mandatory
-//! stock `v1.21` verification, backup creation, or `I1`–`I6` safety checks.
+//! Contains zero proprietary Ricoh firmware bytes and never bypasses stock
+//! `v1.21` verification, input-overwrite protection (`R6`), or `I1`–`I6` safety checks.
 
 #![forbid(unsafe_code)]
 
@@ -111,11 +111,11 @@ impl ToggleArgs {
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Inspect a firmware file (`fwdc248b.bin`, `gr4_v121.zip`, or backup `.zip`),
-    /// or print supported `v1.21-gr4.1` release metadata with `--list-supported`.
+    /// or print supported `v1.21-gr4.2` release metadata with `--list-supported`.
     Inspect {
         /// Firmware or ZIP file to inspect.
         file: Option<PathBuf>,
-        /// Print pinned `v1.21-gr4.1` release metadata without reading a file.
+        /// Print pinned `v1.21-gr4.2` release metadata without reading a file.
         #[arg(long)]
         list_supported: bool,
         /// Emit machine-readable JSON.
@@ -123,9 +123,10 @@ enum Command {
         json: bool,
     },
 
-    /// Verify stock `v1.21`, save a mandatory verified stock backup ZIP, and
-    /// deterministically build `v1.21-gr4.1` (`fwdc248b.bin`, `GR/ENABLE.CFG`,
-    /// `GR/README.txt`, JSON receipt, and `.patch.json`).
+    /// Verify stock `v1.21`, optionally emit a verified stock backup ZIP (unless
+    /// `--skip-backup` is passed), and deterministically build `v1.21-gr4.2`
+    /// (`fwdc248b.bin`, `GR/ENABLE.CFG`, `GR/README.txt`, JSON receipt, and
+    /// `.patch.json`). Input-overwrite protection (`R6`) is always enforced.
     Build {
         /// Official stock `fwdc248b.bin`, `gr4_v121.zip`, or verified backup `.zip`.
         #[arg(long)]
@@ -133,10 +134,14 @@ enum Command {
         /// Output directory for built artifacts (created if missing).
         #[arg(long)]
         out_dir: PathBuf,
-        /// Optional explicit path for the mandatory verified stock backup ZIP
-        /// (defaults to `<out-dir>/ricoh-gr-iv-v1.21-stock-backup.zip`).
+        /// Optional explicit path for the verified stock backup ZIP
+        /// (defaults to `<out-dir>/ricoh-gr-iv-v1.21-stock-backup.zip` unless `--skip-backup`).
         #[arg(long)]
         backup_out: Option<PathBuf>,
+        /// Skip writing the redundant stock backup ZIP (your `--stock` input is
+        /// still verified and never modified; `R6` overlap protection stays active).
+        #[arg(long, default_value_t = false, conflicts_with = "backup_out")]
+        skip_backup: bool,
         #[command(flatten)]
         toggles: ToggleArgs,
         #[command(flatten)]
@@ -184,7 +189,7 @@ enum Command {
         json: bool,
     },
 
-    /// Export the inspectable zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.1.patch.json`
+    /// Export the inspectable zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.2.patch.json`
     /// manifest (offline from the pinned verified bundle, or rebuilt live from
     /// `--stock`).
     ExportPatch {
@@ -492,8 +497,10 @@ fn print_json<T: Serialize + ?Sized>(val: &T) -> Result<()> {
 struct BuildCliSummary {
     release_version: String,
     stock_sha256: String,
-    backup_zip_path: String,
-    backup_zip_sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_zip_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_zip_sha256: Option<String>,
     patched_path: String,
     patched_len: usize,
     patched_sha256: String,
@@ -592,6 +599,7 @@ fn run() -> Result<()> {
             stock,
             out_dir,
             backup_out,
+            skip_backup,
             toggles,
             artifacts,
             json,
@@ -601,24 +609,34 @@ fn run() -> Result<()> {
             let readme_path = out_dir.join("GR").join("README.txt");
             let receipt_path = out_dir.join(BUILD_RECEIPT_FILENAME);
             let patch_bundle_path = out_dir.join(PATCH_BUNDLE_FILENAME);
-            let backup_path = backup_out.unwrap_or_else(|| {
-                out_dir.join(gr_fw::targets::ricoh_gr4_cfw::release_v1::STOCK_BACKUP_ZIP_FILENAME)
-            });
+            let backup_path = if skip_backup {
+                None
+            } else {
+                Some(backup_out.unwrap_or_else(|| {
+                    out_dir.join(gr_fw::targets::ricoh_gr4_cfw::release_v1::STOCK_BACKUP_ZIP_FILENAME)
+                }))
+            };
 
             // R6: Reject input/output/backup path or (dev, ino) overlap and refuse
             // overwriting any existing unmodified stock v1.21 fwdc248b.bin BEFORE writing.
             ensure_no_overlap("--stock", &stock, "patched fwdc248b.bin", &patched_path)?;
-            ensure_no_overlap("--stock", &stock, "backup ZIP", &backup_path)?;
             ensure_no_overlap("--stock", &stock, "receipt", &receipt_path)?;
             ensure_no_overlap("--stock", &stock, "patch bundle", &patch_bundle_path)?;
-            ensure_no_overlap("backup ZIP", &backup_path, "patched fwdc248b.bin", &patched_path)?;
+            if let Some(ref bp) = backup_path {
+                ensure_no_overlap("--stock", &stock, "backup ZIP", bp)?;
+                ensure_no_overlap("backup ZIP", bp, "patched fwdc248b.bin", &patched_path)?;
+            }
             refuse_overwrite_existing_stock(&patched_path)?;
 
             let stock_input = read_bounded(&stock, MAX_INPUT_BYTES)?;
-            // Mandatory verified stock v1.21 backup written & read-back-verified BEFORE patching.
-            let backup = build_stock_backup_zip(&stock_input)
-                .context("verify stock v1.21 and create mandatory backup ZIP")?;
-            let backup_zip_sha256 = write_synced_verified(&backup_path, &backup.bytes)?;
+            let (backup_zip_path, backup_zip_sha256) = if let Some(ref bp) = backup_path {
+                let backup = build_stock_backup_zip(&stock_input)
+                    .context("verify stock v1.21 and create verified stock backup ZIP")?;
+                let sha = write_synced_verified(bp, &backup.bytes)?;
+                (Some(bp.display().to_string()), Some(sha))
+            } else {
+                (None, None)
+            };
 
             let af = load_af_bundle(&artifacts)?;
             let cfg = toggles.to_config();
@@ -638,7 +656,7 @@ fn run() -> Result<()> {
             let summary = BuildCliSummary {
                 release_version: built.receipt.release_version,
                 stock_sha256: STOCK_V121_PACKED_SHA256.to_owned(),
-                backup_zip_path: backup_path.display().to_string(),
+                backup_zip_path,
                 backup_zip_sha256,
                 patched_path: patched_path.display().to_string(),
                 patched_len: built.packed.len(),
@@ -663,10 +681,13 @@ fn run() -> Result<()> {
                     summary.fenced_firmware_files_verified
                 );
                 println!("  Models:       {MONOCHROME_EXCLUSION_NOTICE}");
-                println!(
-                    "  Backup ZIP:   {} (sha256 {})",
-                    summary.backup_zip_path, summary.backup_zip_sha256
-                );
+                if let (Some(bp), Some(bsha)) =
+                    (&summary.backup_zip_path, &summary.backup_zip_sha256)
+                {
+                    println!("  Backup ZIP:   {bp} (sha256 {bsha})");
+                } else {
+                    println!("  Backup ZIP:   skipped (--skip-backup; keep your original stock v1.21 file for 1-step restore)");
+                }
                 println!(
                     "  Patched BIN:  {} ({} B, sha256 {})",
                     summary.patched_path, summary.patched_len, summary.patched_sha256

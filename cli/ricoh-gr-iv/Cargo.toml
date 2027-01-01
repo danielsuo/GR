@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "Clean-room deterministic patcher, verifier, ENABLE.CFG generator, and stock restore CLI for Ricoh GR IV v1.21 (v1.21-gr4.1)"
+description = "Clean-room deterministic patcher, verifier, ENABLE.CFG generator, and stock restore CLI for Ricoh GR IV v1.21 (v1.21-gr4.2)"
 
 [[bin]]
 name = "ricoh-gr-iv"

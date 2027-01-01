@@ -76,6 +76,11 @@ cmp -s "${SAME_DIR}/fwdc248b.bin" "${STOCK_FW}"
 # F6: default `build` (without --enable) MUST emit Stage-0 enable=0.
 "${CLI}" build --stock "${STOCK_FW}" --out-dir "${OUT_DIR}"
 grep -q '^enable=0$' "${OUT_DIR}/GR/ENABLE.CFG"
+# --skip-backup emits byte-identical fwdc248b.bin without redundant stock backup ZIP.
+SKIP_OUT_DIR="${TMP_DIR}/cli_skip_out"
+"${CLI}" build --skip-backup --stock "${STOCK_FW}" --out-dir "${SKIP_OUT_DIR}"
+cmp -s "${OUT_DIR}/fwdc248b.bin" "${SKIP_OUT_DIR}/fwdc248b.bin"
+[[ ! -e "${SKIP_OUT_DIR}/ricoh-gr-iv-v1.21-stock-backup.zip" ]]
 "${CLI}" verify --stock "${STOCK_FW}" --patched "${OUT_DIR}/fwdc248b.bin"
 "${CLI}" verify --patch-bundle "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.2.patch.json"
 "${CLI}" verify --enable-cfg "${OUT_DIR}/GR/ENABLE.CFG"

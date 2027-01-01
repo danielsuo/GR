@@ -1,25 +1,36 @@
-// Main-thread UI controller for the Ricoh GR IV v1.21-gr4.1 WebAssembly patcher.
+// Main-thread UI controller for the Ricoh GR IV v1.21-gr4.2 WebAssembly patcher.
 // All cryptographic, firmware, and safety-gate logic runs inside `./worker.js`
 // (`ricoh-gr-iv-wasm`). Zero innerHTML, zero inline styles, zero uploads.
 
 import { SITE_CONFIG } from "./config.js";
+import {
+  assertSafeSdRoot,
+  getOptionalFileAtRelPath,
+  isUserPickerCancel,
+  pickSdDirectory,
+  removeOptionalFileAtRelPath,
+  safeEjectInstruction,
+  supportsDirectoryPicker,
+  writeBytesChunked,
+} from "./sd.js";
 
 const $ = (id) => document.getElementById(id);
+const textEncoder = new TextEncoder();
 
 const state = {
   ready: false,
   busy: false,
+  currentStep: 1,
   metadata: null,
   stockInfo: null,
-  backupDownloaded: false,
-  backupVerifiedOnDisk: false,
-  backupVerifyFailed: false,
-  backupZipSha256: null,
   build: null,
+  sdDirHandle: null,
+  sdVerified: false,
   sdReadbackSha256: null,
   pinnedBundle: null,
   pinnedBundleJson: null,
   soloCfg: null,
+  restoreBytes: null,
   restoreBlob: null,
   restoreSha256: null,
   waitingSw: null,
@@ -433,7 +444,7 @@ function renderAuditBundle(bundle, sourceLabel, isLive) {
   $("btn-audit-dl-patch").disabled = false;
 }
 
-// --- Checklist, step rail & G1-G8 evaluation ---
+// --- Checklist, single-step wizard navigation & G1-G8 evaluation ---
 function selectedModelId() {
   if (!state.metadata) return null;
   const v = $("select-model").value;
@@ -442,51 +453,240 @@ function selectedModelId() {
   return state.metadata.model_id_gr4_monochrome;
 }
 
-function isStep2Complete() {
-  if (!state.metadata) return false;
-  const stockOk = Boolean(state.stockInfo && state.stockInfo.accepted_as_stock);
-  const isMono = $("select-model").value === "gr4_mono";
-  const batt = Number($("input-battery").value);
-  const battOk = Number.isFinite(batt) && batt >= state.metadata.min_install_battery_percent && batt <= 100;
-  return (
-    stockOk &&
-    state.backupDownloaded &&
-    !state.backupVerifyFailed &&
-    !isMono &&
-    battOk &&
-    $("chk-model").checked &&
-    $("chk-battery").checked &&
-    $("chk-sd").checked &&
-    $("chk-dcim").checked &&
-    $("chk-risk").checked
-  );
+function isStep1Complete() {
+  return Boolean(state.stockInfo && state.stockInfo.accepted_as_stock);
 }
 
-function setChip(id, mode) {
-  const node = $(id);
-  node.className = mode ? `step-chip is-${mode}` : "step-chip";
+function step2BlockerReason() {
+  if (!state.metadata || !isStep1Complete()) {
+    return "Verify official stock v1.21 firmware in Step 1 first.";
+  }
+  if ($("select-model").value === "gr4_mono") {
+    return "GR IV Monochrome is not supported by this build.";
+  }
+  const batt = Number($("input-battery").value);
+  const minBatt = state.metadata.min_install_battery_percent;
+  if (!Number.isFinite(batt) || batt < minBatt || batt > 100) {
+    return `DB-120 battery must be between ${minBatt}% and 100% (gate G7).`;
+  }
+  const missing = ["chk-model", "chk-battery", "chk-sd", "chk-dcim", "chk-risk"].filter(
+    (id) => !$(id).checked,
+  ).length;
+  if (missing > 0) {
+    return `Complete ${missing === 1 ? "the remaining safety confirmation" : `all ${missing} remaining safety confirmations`} to continue.`;
+  }
+  return null;
+}
+
+function isStep2Complete() {
+  return step2BlockerReason() === null;
+}
+
+function isStep3Complete() {
+  return Boolean(state.build && state.sdVerified);
+}
+
+function canReachStep(stepNum) {
+  if (stepNum === 1) return true;
+  if (stepNum === 2) return isStep1Complete();
+  if (stepNum === 3) return isStep1Complete() && isStep2Complete();
+  if (stepNum === 4) return isStep1Complete() && isStep2Complete() && isStep3Complete();
+  return false;
+}
+
+function setHint(node, text, tone = "") {
+  node.textContent = text;
+  node.className = tone ? `wizard-hint is-${tone}` : "wizard-hint";
+}
+
+function renderVerifyRows(tbody, wrap, rows) {
+  clear(tbody);
+  for (const r of rows) {
+    const tr = el("tr");
+    tr.appendChild(el("td", "mono", r.file));
+    tr.appendChild(el("td", "mono", r.bytesLabel));
+    const shaCell = el("td", "mono", r.shaShort);
+    if (r.shaFull) shaCell.title = r.shaFull;
+    tr.appendChild(shaCell);
+    const stCell = el("td");
+    stCell.appendChild(
+      el("span", r.ok ? "badge is-ok" : "badge is-err", r.statusLabel || (r.ok ? "VERIFIED" : "MISMATCH")),
+    );
+    tr.appendChild(stCell);
+    tbody.appendChild(tr);
+  }
+  wrap.hidden = rows.length === 0;
+}
+
+async function sha256OfBytes(bytes) {
+  const copy = new Uint8Array(bytes);
+  const res = await callWorker("sha256", { buffer: copy.buffer }, [copy.buffer]);
+  return res;
+}
+
+async function sha256OfFile(file) {
+  const buffer = await file.arrayBuffer();
+  const res = await callWorker("sha256", { buffer }, [buffer]);
+  return res;
+}
+
+function formatCfgMode(cfg) {
+  if (!cfg.enable) {
+    return "Stage-0 stock dry-run (enable=0 — all 61 hooks off, 100% stock boot)";
+  }
+  const on = [];
+  if (cfg.af) on.push("af");
+  if (cfg.instant_ui) on.push("instant_ui");
+  if (cfg.battery) on.push("battery");
+  if (cfg.wifi) on.push("wifi");
+  return `Armed (enable=1) · ${on.length ? on.join(", ") : "no pillars selected"}`;
+}
+
+function updateWizardChrome() {
+  const step1Ok = isStep1Complete();
+  const step2Ok = isStep2Complete();
+  const step3Ok = isStep3Complete();
+
+  // Clamp current step backward if prerequisites were invalidated (e.g. re-uploading bogus file).
+  if (!canReachStep(state.currentStep)) {
+    if (canReachStep(3)) state.currentStep = 3;
+    else if (canReachStep(2)) state.currentStep = 2;
+    else state.currentStep = 1;
+  }
+
+  for (let i = 1; i <= 4; i++) {
+    const panel = $(`step-${i}`);
+    const chip = $(`chip-step-${i}`);
+    const isCurrent = state.currentStep === i;
+    const isDone =
+      (i === 1 && step1Ok) ||
+      (i === 2 && step2Ok) ||
+      (i === 3 && step3Ok);
+
+    panel.hidden = !isCurrent;
+    chip.disabled = state.busy || !canReachStep(i);
+    if (isCurrent) {
+      chip.setAttribute("aria-current", "step");
+    } else {
+      chip.removeAttribute("aria-current");
+    }
+    const cls = ["step-chip"];
+    if (isCurrent) cls.push("is-active");
+    else if (isDone) cls.push("is-done");
+    chip.className = cls.join(" ");
+  }
+
+  // Step 1 footer
+  $("btn-step-1-next").disabled = !state.ready || state.busy || !step1Ok;
+  if (step1Ok) {
+    setHint($("step-1-hint"), "Official GR IV v1.21 verified — ready for Step 2.", "ok");
+  } else if (state.stockInfo && !state.stockInfo.accepted_as_stock) {
+    setHint($("step-1-hint"), "Selected file was rejected. Choose official GR IV v1.21 firmware.", "err");
+  } else {
+    setHint($("step-1-hint"), "Select official stock v1.21 firmware to continue.");
+  }
+
+  // Step 2 footer
+  const step2Blocker = step2BlockerReason();
+  $("btn-step-2-back").disabled = state.busy;
+  $("btn-step-2-next").disabled = !state.ready || state.busy || Boolean(step2Blocker);
+  if (!step2Blocker) {
+    setHint($("step-2-hint"), "Preflight and toggles ready — continue to build.", "ok");
+  } else {
+    setHint($("step-2-hint"), step2Blocker, $("select-model").value === "gr4_mono" ? "err" : "");
+  }
+
+  // Step 3 footer
+  $("btn-step-3-back").disabled = state.busy;
+  $("btn-step-3-next").disabled = !state.ready || state.busy || !step3Ok;
+  $("btn-write-sd").disabled = !state.ready || state.busy || !state.build || !supportsDirectoryPicker();
+  $("btn-reverify-sd").hidden = !state.build || !state.sdDirHandle;
+  $("btn-reverify-sd").disabled = !state.ready || state.busy || !state.build || !state.sdDirHandle;
+  if (step3Ok) {
+    setHint($("step-3-hint"), "microSD written and verified byte-for-byte — ready to flash.", "ok");
+  } else if (state.build) {
+    setHint($("step-3-hint"), "Write and verify your microSD card above to unlock Next →.");
+  } else {
+    setHint($("step-3-hint"), "Build locally in WebAssembly, then write and verify your microSD card.");
+  }
+
+  // Step 4 footer
+  $("btn-step-4-back").disabled = state.busy;
+  $("btn-step-4-toggles").disabled = state.busy;
+
+  // Toggles & Restore tab SD buttons
+  const fsAvail = supportsDirectoryPicker();
+  $("btn-solo-write-sd").disabled = !state.ready || state.busy || !state.soloCfg || !fsAvail;
+  const canRestore = Boolean(state.restoreBlob || step1Ok);
+  $("btn-restore-write-sd").disabled = !state.ready || state.busy || !canRestore || !fsAvail;
+  $("btn-dl-restore-zip").disabled = !state.ready || state.busy || !canRestore;
+}
+
+async function syncBuildEnableCfgIfNeeded() {
+  if (!state.ready || !state.build) return;
+  const cfg = readWizardConfig();
+  const key = JSON.stringify(cfg);
+  if (state.build.configKey === key) return;
+  const bundle = await callWorker("generate_enable_cfg", cfg);
+  state.build.enableCfg = bundle.enable_cfg;
+  state.build.readme = bundle.readme;
+  state.build.configKey = key;
+  $("out-cfg-mode").textContent = formatCfgMode(cfg);
+  if (state.sdVerified) {
+    state.sdVerified = false;
+    setCallout(
+      $("sd-status"),
+      $("sd-status-title"),
+      $("sd-status-msg"),
+      "warn",
+      "Feature toggles changed — re-write microSD card",
+      "Your Step 2 toggles changed after the last SD write. Click Select SD Card & Write to write and verify the updated GR/ENABLE.CFG.",
+    );
+    updateWizardChrome();
+  }
+}
+
+async function goToStep(stepNum, { focus = true, scroll = true } = {}) {
+  if (state.busy || !canReachStep(stepNum)) return;
+  state.currentStep = stepNum;
+  updateWizardChrome();
+  if (stepNum === 3 && state.build) {
+    await syncBuildEnableCfgIfNeeded();
+  }
+  if (scroll) {
+    const nav = document.querySelector(".wizard-nav");
+    if (nav) {
+      const rect = nav.getBoundingClientRect();
+      if (rect.top < 0 || rect.top > 120) {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    }
+  }
+  if (focus) {
+    const heading = $(`heading-step-${stepNum}`);
+    if (heading) heading.focus({ preventScroll: true });
+  }
 }
 
 async function refreshGatesAndUi() {
-  const stockOk = Boolean(state.stockInfo && state.stockInfo.accepted_as_stock);
+  const stockOk = isStep1Complete();
   const isMono = $("select-model").value === "gr4_mono";
   $("model-warning").hidden = !isMono;
-  $("btn-save-backup").disabled = !state.ready || !stockOk || state.busy;
-  $("btn-verify-backup").disabled = !state.ready || !state.backupDownloaded || state.busy;
 
   const step2Ok = isStep2Complete();
-  const builtOk = Boolean(state.build);
+  const builtOk = isStep3Complete();
 
   if (!stockOk) {
     setStateBadge($("state-step-2"), "Locked");
+  } else if (isMono) {
+    setStateBadge($("state-step-2"), "Unsupported model", "err");
   } else if (step2Ok) {
     setStateBadge($("state-step-2"), "Ready", "ok");
-  } else if (state.backupDownloaded) {
-    setStateBadge($("state-step-2"), "Finish checklist", "warn");
   } else {
-    setStateBadge($("state-step-2"), "Backup required", "warn");
+    setStateBadge($("state-step-2"), "Finish checklist", "warn");
   }
 
+  $("btn-build").className = state.build ? "btn btn-sm" : "btn btn-accent";
   $("btn-build").disabled = !state.ready || !step2Ok || state.busy;
   if (state.busy && !$("build-progress").hidden) {
     $("build-gate-hint").textContent = "Building locally in WebAssembly…";
@@ -494,27 +694,24 @@ async function refreshGatesAndUi() {
   } else if (!stockOk) {
     $("build-gate-hint").textContent = "Verify official stock v1.21 firmware in Step 1 first.";
     setStateBadge($("state-step-3"), "Waiting for Step 1");
-  } else if (!state.backupDownloaded) {
-    $("build-gate-hint").textContent = "Download your verified stock v1.21 backup ZIP in Step 2 to unlock.";
-    setStateBadge($("state-step-3"), "Backup required", "warn");
   } else if (isMono) {
     $("build-gate-hint").textContent = "GR IV Monochrome is not supported by this build.";
     setStateBadge($("state-step-3"), "Unsupported model", "err");
   } else if (!step2Ok) {
-    $("build-gate-hint").textContent = "Complete every safety checklist item (battery ≥ 80%) in Step 2.";
+    $("build-gate-hint").textContent = step2BlockerReason() || "Complete Step 2 preflight.";
     setStateBadge($("state-step-3"), "Waiting for Step 2", "warn");
-  } else if (builtOk) {
-    $("build-gate-hint").textContent = "Built and verified. You can rebuild anytime or download below.";
-    setStateBadge($("state-step-3"), "Built", "ok");
+  } else if (state.build && state.sdVerified) {
+    $("build-gate-hint").textContent = "Built, written to microSD, and read-back verified.";
+    setStateBadge($("state-step-3"), "SD Verified", "ok");
+  } else if (state.build) {
+    $("build-gate-hint").textContent = "Built locally — select your microSD card below to write and auto-verify.";
+    setStateBadge($("state-step-3"), "Write to SD", "warn");
   } else {
     $("build-gate-hint").textContent = "Ready — runs 100% locally in a Web Worker.";
     setStateBadge($("state-step-3"), "Ready to build", "ok");
   }
 
-  setChip("chip-step-1", stockOk ? "done" : "active");
-  setChip("chip-step-2", step2Ok ? "done" : stockOk ? "active" : "");
-  setChip("chip-step-3", builtOk ? "done" : step2Ok ? "active" : "");
-  setChip("chip-step-4", builtOk ? "done" : "");
+  updateWizardChrome();
 
   if (!state.ready || !state.metadata) return;
 
@@ -529,7 +726,7 @@ async function refreshGatesAndUi() {
     user_confirmed_model: $("chk-model").checked,
     tier0_ram_trial_passed: $("chk-tier0").checked,
     silicon_relc_decoded_sha256: relcSha.length === 64 ? relcSha : null,
-    tier1_backup_verified: state.backupVerifiedOnDisk && $("chk-dcim").checked,
+    tier1_backup_verified: stockOk && $("chk-dcim").checked,
     sd_readback_sha256: state.sdReadbackSha256,
     battery_percent: $("chk-battery").checked ? rawBatt : 0,
     sd_free_bytes: $("chk-sd").checked ? state.metadata.min_sd_free_bytes : 0,
@@ -564,17 +761,15 @@ async function handleStockFile(file) {
   if (!state.ready || state.busy) return;
   state.busy = true;
   state.stockInfo = null;
-  state.backupDownloaded = false;
-  state.backupVerifiedOnDisk = false;
-  state.backupZipSha256 = null;
   state.build = null;
+  state.sdVerified = false;
   state.sdReadbackSha256 = null;
-  $("backup-result").hidden = true;
   $("build-error").hidden = true;
-  $("step-4-ready").hidden = true;
-  $("step-4-empty").hidden = false;
+  $("step-3-ready").hidden = true;
+  $("sd-status").hidden = true;
+  $("sd-verify-wrap").hidden = true;
   $("readback-status").textContent = "";
-  setStateBadge($("state-step-4"), "Not built");
+  $("btn-build").textContent = `Build ${state.metadata ? state.metadata.release_version : "v1.21-gr4.2"} in WebAssembly`;
   setStateBadge($("state-step-1"), "Checking…", "warn");
   await refreshGatesAndUi();
 
@@ -634,94 +829,6 @@ async function handleStockFile(file) {
   }
 }
 
-// --- Step 2: Mandatory verified stock backup ---
-async function handleSaveBackup() {
-  if (!state.ready || state.busy) return;
-  state.busy = true;
-  $("btn-save-backup").textContent = "Verifying & packing backup…";
-  await refreshGatesAndUi();
-  try {
-    const res = await callWorker("create_backup");
-    const blob = new Blob([res.buffer], { type: "application/zip" });
-    triggerDownload(blob, res.filename);
-    state.backupDownloaded = true;
-    state.backupVerifiedOnDisk = false;
-    state.backupVerifyFailed = false;
-    state.backupZipSha256 = res.zipSha256;
-    setCallout(
-      $("backup-result"),
-      $("backup-result-title"),
-      $("backup-result-msg"),
-      "warn",
-      "Backup download dispatched — re-open saved ZIP to verify on disk",
-      `Download dispatched for ${res.filename} (${fmtInt(res.byteLen)} bytes, official stock v1.21 installer image — distinct from a raw camera NAND dump). Expected ZIP SHA-256: ${res.zipSha256}. Click “Verify saved backup ZIP” after saving to confirm disk integrity.`,
-    );
-  } catch (err) {
-    setCallout(
-      $("backup-result"),
-      $("backup-result-title"),
-      $("backup-result-msg"),
-      "err",
-      "Backup failed",
-      err.message,
-    );
-  } finally {
-    $("btn-save-backup").textContent = "Download verified stock v1.21 backup ZIP";
-    state.busy = false;
-    await refreshGatesAndUi();
-  }
-}
-
-async function handleVerifyBackupFile(file) {
-  if (!state.ready || state.busy || !state.backupZipSha256) return;
-  state.busy = true;
-  $("btn-verify-backup").textContent = "Verifying saved ZIP…";
-  await refreshGatesAndUi();
-  try {
-    const buffer = await file.arrayBuffer();
-    const res = await callWorker("verify_saved_backup", { buffer }, [buffer]);
-    if (res.zipSha256 === state.backupZipSha256 && res.acceptedAsStock) {
-      state.backupVerifiedOnDisk = true;
-      state.backupVerifyFailed = false;
-      setCallout(
-        $("backup-result"),
-        $("backup-result-title"),
-        $("backup-result-msg"),
-        "ok",
-        "Saved stock v1.21 backup ZIP verified on disk",
-        `${file.name} (${fmtInt(res.byteLen)} bytes) matches expected ZIP SHA-256 ${res.zipSha256} and contains unmodified stock v1.21 fwdc248b.bin (distinct from device NAND).`,
-      );
-    } else {
-      state.backupVerifiedOnDisk = false;
-      state.backupVerifyFailed = true;
-      setCallout(
-        $("backup-result"),
-        $("backup-result-title"),
-        $("backup-result-msg"),
-        "err",
-        "Saved backup ZIP verification failed",
-        `Expected ZIP SHA-256 ${state.backupZipSha256}, got ${res.zipSha256} (${res.message}). Re-download and re-verify before flashing.`,
-      );
-    }
-  } catch (err) {
-    state.backupVerifiedOnDisk = false;
-    state.backupVerifyFailed = true;
-    setCallout(
-      $("backup-result"),
-      $("backup-result-title"),
-      $("backup-result-msg"),
-      "err",
-      "Could not verify saved backup ZIP",
-      err.message,
-    );
-  } finally {
-    $("btn-verify-backup").textContent = "Verify saved backup ZIP";
-    $("input-verify-backup").value = "";
-    state.busy = false;
-    await refreshGatesAndUi();
-  }
-}
-
 // --- Step 3: Build ---
 function readWizardConfig() {
   return {
@@ -743,12 +850,10 @@ async function handleBuild() {
   await refreshGatesAndUi();
 
   try {
+    const cfg = readWizardConfig();
     const res = await callWorker(
       "build_release",
-      {
-        enableConfig: readWizardConfig(),
-        backupDownloaded: state.backupDownloaded,
-      },
+      { enableConfig: cfg },
       [],
       (_stage, detail) => {
         $("build-progress-text").textContent = detail;
@@ -759,8 +864,10 @@ async function handleBuild() {
     if (res.bufferReadbackSha256 !== receipt.patched_packed_sha256) {
       throw new Error("In-memory output buffer SHA-256 did not match audit receipt.");
     }
+    const packedBytes = new Uint8Array(res.buffer);
     state.build = {
-      packedBlob: new Blob([res.buffer], { type: "application/octet-stream" }),
+      packedBytes,
+      packedBlob: new Blob([packedBytes], { type: "application/octet-stream" }),
       packedLen: res.packedLen,
       elapsedMs: res.elapsedMs,
       receipt,
@@ -769,8 +876,12 @@ async function handleBuild() {
       patchBundleJson: res.patchBundleJson,
       enableCfg: res.enableCfg,
       readme: res.readme,
+      configKey: JSON.stringify(cfg),
     };
+    state.sdVerified = false;
     state.sdReadbackSha256 = null;
+    $("sd-status").hidden = true;
+    $("sd-verify-wrap").hidden = true;
     $("readback-status").textContent = "";
 
     $("build-summary-line").textContent =
@@ -780,9 +891,9 @@ async function handleBuild() {
       ? `Exact match with pinned ${receipt.release_version}`
       : "Mismatch";
     $("out-size-time").textContent = `${fmtInt(res.packedLen)} bytes · ${(res.elapsedMs / 1000).toFixed(2)} s in WASM`;
-    $("step-4-empty").hidden = true;
-    $("step-4-ready").hidden = false;
-    setStateBadge($("state-step-4"), "Ready", "ok");
+    $("out-cfg-mode").textContent = formatCfgMode(cfg);
+    $("step-3-ready").hidden = false;
+    $("btn-build").textContent = `Rebuild ${receipt.release_version}`;
     renderAuditBundle(patchBundle, "Live build verified", true);
   } catch (err) {
     $("build-error").hidden = false;
@@ -795,21 +906,295 @@ async function handleBuild() {
   }
 }
 
+function setSdProgress(visible, pct = 0, label = "") {
+  $("sd-progress").hidden = !visible;
+  if (visible) {
+    $("sd-progress-bar").value = Math.max(0, Math.min(100, Math.round(pct)));
+    $("sd-progress-text").textContent = label;
+  }
+}
+
+async function verifySdCardFiles(dirHandle) {
+  const fwName = state.metadata.stock_filename;
+  const expectedFwSha = state.build.receipt.patched_packed_sha256;
+  const expectedFwLen = state.build.packedLen;
+  const expectedCfgBytes = textEncoder.encode(state.build.enableCfg);
+  const expectedReadmeBytes = textEncoder.encode(state.build.readme);
+  const [expectedCfgDigest, expectedReadmeDigest] = await Promise.all([
+    sha256OfBytes(expectedCfgBytes),
+    sha256OfBytes(expectedReadmeBytes),
+  ]);
+
+  const rows = [];
+  const failures = [];
+  let verifiedFwSha = null;
+
+  // 1. fwdc248b.bin — re-open fresh from SD handle, verify exact byte length + SHA-256.
+  setSdProgress(true, 80, `Verifying ${fwName} read-back SHA-256…`);
+  const fwFile = await getOptionalFileAtRelPath(dirHandle, fwName);
+  if (!fwFile) {
+    rows.push({
+      file: fwName,
+      bytesLabel: "missing",
+      shaShort: "—",
+      ok: false,
+      statusLabel: "MISSING",
+    });
+    failures.push(`${fwName} missing after write`);
+  } else {
+    const rb = await sha256OfFile(fwFile);
+    const ok = rb.byteLen === expectedFwLen && rb.sha256 === expectedFwSha;
+    rows.push({
+      file: fwName,
+      bytesLabel: fmtInt(rb.byteLen),
+      shaShort: `${rb.sha256.slice(0, 16)}…`,
+      shaFull: rb.sha256,
+      ok,
+      statusLabel: ok ? "VERIFIED" : "MISMATCH",
+    });
+    if (ok) {
+      verifiedFwSha = rb.sha256;
+    } else {
+      failures.push(
+        `${fwName} read-back mismatch (got ${fmtInt(rb.byteLen)} B, ${rb.sha256.slice(0, 12)}…; expected ${fmtInt(expectedFwLen)} B, ${expectedFwSha.slice(0, 12)}…)`,
+      );
+    }
+  }
+
+  // 2. GR/ENABLE.CFG — verify exact byte length, SHA-256, AND WASM CRC-32 signature.
+  setSdProgress(true, 92, "Verifying GR/ENABLE.CFG read-back SHA-256 & CRC-32…");
+  const cfgFile = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+  if (!cfgFile) {
+    rows.push({
+      file: "GR/ENABLE.CFG",
+      bytesLabel: "missing",
+      shaShort: "—",
+      ok: false,
+      statusLabel: "MISSING",
+    });
+    failures.push("GR/ENABLE.CFG missing after write");
+  } else {
+    const cfgBuf = await cfgFile.arrayBuffer();
+    const cfgCopy1 = new Uint8Array(cfgBuf).slice();
+    const cfgCopy2 = new Uint8Array(cfgBuf).slice();
+    const rb = await callWorker("sha256", { buffer: cfgCopy1.buffer }, [cfgCopy1.buffer]);
+    let crcOk = false;
+    try {
+      await callWorker("verify_enable_cfg", { buffer: cfgCopy2.buffer }, [cfgCopy2.buffer]);
+      crcOk = true;
+    } catch {
+      crcOk = false;
+    }
+    const ok =
+      rb.byteLen === expectedCfgBytes.byteLength &&
+      rb.sha256 === expectedCfgDigest.sha256 &&
+      crcOk;
+    rows.push({
+      file: "GR/ENABLE.CFG",
+      bytesLabel: fmtInt(rb.byteLen),
+      shaShort: `${rb.sha256.slice(0, 16)}…`,
+      shaFull: rb.sha256,
+      ok,
+      statusLabel: ok ? "VERIFIED (CRC-32)" : "MISMATCH",
+    });
+    if (!ok) {
+      failures.push(`GR/ENABLE.CFG read-back ${crcOk ? "SHA-256/length mismatch" : "CRC-32 failed"}`);
+    }
+  }
+
+  // 3. GR/README.txt — verify exact byte length + SHA-256.
+  setSdProgress(true, 97, "Verifying GR/README.txt read-back SHA-256…");
+  const readmeFile = await getOptionalFileAtRelPath(dirHandle, "GR/README.txt");
+  if (!readmeFile) {
+    rows.push({
+      file: "GR/README.txt",
+      bytesLabel: "missing",
+      shaShort: "—",
+      ok: false,
+      statusLabel: "MISSING",
+    });
+    failures.push("GR/README.txt missing after write");
+  } else {
+    const rb = await sha256OfFile(readmeFile);
+    const ok =
+      rb.byteLen === expectedReadmeBytes.byteLength &&
+      rb.sha256 === expectedReadmeDigest.sha256;
+    rows.push({
+      file: "GR/README.txt",
+      bytesLabel: fmtInt(rb.byteLen),
+      shaShort: `${rb.sha256.slice(0, 16)}…`,
+      shaFull: rb.sha256,
+      ok,
+      statusLabel: ok ? "VERIFIED" : "MISMATCH",
+    });
+    if (!ok) {
+      failures.push("GR/README.txt read-back mismatch");
+    }
+  }
+
+  renderVerifyRows($("sd-verify-tbody"), $("sd-verify-wrap"), rows);
+
+  if (failures.length === 0 && verifiedFwSha) {
+    state.sdVerified = true;
+    state.sdReadbackSha256 = verifiedFwSha;
+    const eject = safeEjectInstruction();
+    $("step-4-eject-msg").textContent = eject;
+    setCallout(
+      $("sd-status"),
+      $("sd-status-title"),
+      $("sd-status-msg"),
+      "ok",
+      "microSD card written and verified byte-for-byte",
+      `All 3 files matched exact byte length, SHA-256, and ENABLE.CFG CRC-32. ${eject}`,
+    );
+  } else {
+    state.sdVerified = false;
+    state.sdReadbackSha256 = null;
+    setCallout(
+      $("sd-status"),
+      $("sd-status-title"),
+      $("sd-status-msg"),
+      "err",
+      "microSD verification failed — do not flash this card",
+      `${failures.join("; ")}. Retry writing to a healthy removable microSD card.`,
+    );
+  }
+}
+
+async function handleWriteSdCard() {
+  if (!state.ready || state.busy || !state.build || !supportsDirectoryPicker()) return;
+  let dirHandle = null;
+  try {
+    dirHandle = await pickSdDirectory("readwrite");
+  } catch (err) {
+    if (isUserPickerCancel(err)) return;
+    setCallout(
+      $("sd-status"),
+      $("sd-status-title"),
+      $("sd-status-msg"),
+      "err",
+      "Could not open microSD card",
+      err.message,
+    );
+    return;
+  }
+
+  state.busy = true;
+  state.sdVerified = false;
+  state.sdReadbackSha256 = null;
+  await refreshGatesAndUi();
+
+  try {
+    setSdProgress(true, 4, "Checking selected folder…");
+    await assertSafeSdRoot(dirHandle);
+    await syncBuildEnableCfgIfNeeded();
+    state.sdDirHandle = dirHandle;
+
+    const fwName = state.metadata.stock_filename;
+    setSdProgress(true, 8, `Writing ${fwName} (${fmtInt(state.build.packedLen)} bytes)…`);
+    await writeBytesChunked(dirHandle, fwName, state.build.packedBytes, 2 * 1024 * 1024, (done, total) => {
+      const frac = total > 0 ? done / total : 1;
+      setSdProgress(true, 8 + frac * 62, `Writing ${fwName} (${Math.round(frac * 100)}%)…`);
+    });
+
+    setSdProgress(true, 72, "Writing GR/ENABLE.CFG…");
+    await writeBytesChunked(dirHandle, "GR/ENABLE.CFG", textEncoder.encode(state.build.enableCfg));
+
+    setSdProgress(true, 76, "Writing GR/README.txt…");
+    await writeBytesChunked(dirHandle, "GR/README.txt", textEncoder.encode(state.build.readme));
+
+    await verifySdCardFiles(dirHandle);
+  } catch (err) {
+    state.sdVerified = false;
+    state.sdReadbackSha256 = null;
+    setCallout(
+      $("sd-status"),
+      $("sd-status-title"),
+      $("sd-status-msg"),
+      "err",
+      "microSD write failed",
+      err.message,
+    );
+  } finally {
+    setSdProgress(false);
+    state.busy = false;
+    await refreshGatesAndUi();
+  }
+}
+
+async function handleReverifySdCard() {
+  if (!state.ready || state.busy || !state.build || !state.sdDirHandle) return;
+  state.busy = true;
+  await refreshGatesAndUi();
+  try {
+    await syncBuildEnableCfgIfNeeded();
+    await verifySdCardFiles(state.sdDirHandle);
+  } catch (err) {
+    state.sdVerified = false;
+    state.sdReadbackSha256 = null;
+    setCallout(
+      $("sd-status"),
+      $("sd-status-title"),
+      $("sd-status-msg"),
+      "err",
+      "microSD re-verification failed",
+      err.message,
+    );
+  } finally {
+    setSdProgress(false);
+    state.busy = false;
+    await refreshGatesAndUi();
+  }
+}
+
 async function handleReadbackFile(file) {
   if (!state.ready || !state.build) return;
   $("readback-status").textContent = "Hashing copied file…";
   try {
-    const buffer = await file.arrayBuffer();
-    const res = await callWorker("sha256", { buffer }, [buffer]);
-    state.sdReadbackSha256 = res.sha256;
-    if (res.sha256 === state.build.receipt.patched_packed_sha256) {
+    const res = await sha256OfFile(file);
+    const expectedSha = state.build.receipt.patched_packed_sha256;
+    const expectedLen = state.build.packedLen;
+    const ok = res.byteLen === expectedLen && res.sha256 === expectedSha;
+    renderVerifyRows($("sd-verify-tbody"), $("sd-verify-wrap"), [
+      {
+        file: file.name || state.metadata.stock_filename,
+        bytesLabel: fmtInt(res.byteLen),
+        shaShort: `${res.sha256.slice(0, 16)}…`,
+        shaFull: res.sha256,
+        ok,
+        statusLabel: ok ? "VERIFIED" : "MISMATCH",
+      },
+    ]);
+    if (ok) {
+      state.sdVerified = true;
+      state.sdReadbackSha256 = res.sha256;
       $("readback-status").textContent = `G6 PASS — exact match (${res.sha256.slice(0, 16)}…)`;
+      setCallout(
+        $("sd-status"),
+        $("sd-status-title"),
+        $("sd-status-msg"),
+        "ok",
+        "Copied microSD fwdc248b.bin verified byte-for-byte",
+        `${fmtInt(res.byteLen)} bytes · SHA-256 ${res.sha256.slice(0, 16)}… matches your build. ${safeEjectInstruction()}`,
+      );
     } else {
+      state.sdVerified = false;
+      state.sdReadbackSha256 = null;
       $("readback-status").textContent = `MISMATCH — got ${res.sha256.slice(0, 16)}…, do not flash!`;
+      setCallout(
+        $("sd-status"),
+        $("sd-status-title"),
+        $("sd-status-msg"),
+        "err",
+        "Copied microSD file failed SHA-256 verification — do not flash",
+        `Expected ${fmtInt(expectedLen)} bytes (${expectedSha.slice(0, 16)}…), got ${fmtInt(res.byteLen)} bytes (${res.sha256.slice(0, 16)}…).`,
+      );
     }
     await refreshGatesAndUi();
   } catch (err) {
+    state.sdVerified = false;
     $("readback-status").textContent = `Read-back error: ${err.message}`;
+    await refreshGatesAndUi();
   }
 }
 
@@ -859,18 +1244,143 @@ async function handleVerifyCfgFile(file) {
   }
 }
 
+async function handleSoloWriteSd() {
+  if (!state.ready || state.busy || !state.soloCfg || !supportsDirectoryPicker()) return;
+  let dirHandle = state.sdDirHandle;
+  if (!dirHandle) {
+    try {
+      dirHandle = await pickSdDirectory("readwrite");
+    } catch (err) {
+      if (isUserPickerCancel(err)) return;
+      setCallout(
+        $("solo-verify-result"),
+        $("solo-verify-title"),
+        $("solo-verify-msg"),
+        "err",
+        "Could not open microSD card",
+        err.message,
+      );
+      return;
+    }
+  }
+
+  state.busy = true;
+  updateWizardChrome();
+  try {
+    await assertSafeSdRoot(dirHandle);
+    state.sdDirHandle = dirHandle;
+
+    const cfgBytes = textEncoder.encode(state.soloCfg.enable_cfg);
+    const readmeBytes = textEncoder.encode(state.soloCfg.readme);
+    const [expectedCfg, expectedReadme] = await Promise.all([
+      sha256OfBytes(cfgBytes),
+      sha256OfBytes(readmeBytes),
+    ]);
+
+    await writeBytesChunked(dirHandle, "GR/ENABLE.CFG", cfgBytes);
+    await writeBytesChunked(dirHandle, "GR/README.txt", readmeBytes);
+
+    const cfgFile = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+    const readmeFile = await getOptionalFileAtRelPath(dirHandle, "GR/README.txt");
+    const rows = [];
+    let allOk = true;
+
+    if (!cfgFile) {
+      allOk = false;
+      rows.push({ file: "GR/ENABLE.CFG", bytesLabel: "missing", shaShort: "—", ok: false, statusLabel: "MISSING" });
+    } else {
+      const buf = await cfgFile.arrayBuffer();
+      const c1 = new Uint8Array(buf).slice();
+      const c2 = new Uint8Array(buf).slice();
+      const rb = await callWorker("sha256", { buffer: c1.buffer }, [c1.buffer]);
+      let crcOk = false;
+      try {
+        await callWorker("verify_enable_cfg", { buffer: c2.buffer }, [c2.buffer]);
+        crcOk = true;
+      } catch {
+        crcOk = false;
+      }
+      const ok = rb.byteLen === cfgBytes.byteLength && rb.sha256 === expectedCfg.sha256 && crcOk;
+      if (!ok) allOk = false;
+      rows.push({
+        file: "GR/ENABLE.CFG",
+        bytesLabel: fmtInt(rb.byteLen),
+        shaShort: `${rb.sha256.slice(0, 16)}…`,
+        shaFull: rb.sha256,
+        ok,
+        statusLabel: ok ? "VERIFIED (CRC-32)" : "MISMATCH",
+      });
+    }
+
+    if (!readmeFile) {
+      allOk = false;
+      rows.push({ file: "GR/README.txt", bytesLabel: "missing", shaShort: "—", ok: false, statusLabel: "MISSING" });
+    } else {
+      const rb = await sha256OfFile(readmeFile);
+      const ok = rb.byteLen === readmeBytes.byteLength && rb.sha256 === expectedReadme.sha256;
+      if (!ok) allOk = false;
+      rows.push({
+        file: "GR/README.txt",
+        bytesLabel: fmtInt(rb.byteLen),
+        shaShort: `${rb.sha256.slice(0, 16)}…`,
+        shaFull: rb.sha256,
+        ok,
+        statusLabel: ok ? "VERIFIED" : "MISMATCH",
+      });
+    }
+
+    renderVerifyRows($("solo-sd-verify-tbody"), $("solo-sd-verify-wrap"), rows);
+    if (allOk) {
+      setCallout(
+        $("solo-verify-result"),
+        $("solo-verify-title"),
+        $("solo-verify-msg"),
+        "ok",
+        "GR/ENABLE.CFG written to microSD and verified (SHA-256 + CRC-32)",
+        safeEjectInstruction(),
+      );
+    } else {
+      setCallout(
+        $("solo-verify-result"),
+        $("solo-verify-title"),
+        $("solo-verify-msg"),
+        "err",
+        "GR/ENABLE.CFG read-back verification failed",
+        "One or more files read back differently than written. Retry on a healthy microSD card.",
+      );
+    }
+  } catch (err) {
+    setCallout(
+      $("solo-verify-result"),
+      $("solo-verify-title"),
+      $("solo-verify-msg"),
+      "err",
+      "Could not write GR/ENABLE.CFG to microSD",
+      err.message,
+    );
+  } finally {
+    state.busy = false;
+    updateWizardChrome();
+  }
+}
+
 // --- Tab 3: One-step stock restore ---
 async function handleRestoreFile(file) {
   if (!state.ready || state.busy) return;
   state.busy = true;
+  state.restoreBytes = null;
   state.restoreBlob = null;
   state.restoreSha256 = null;
   $("btn-dl-restore").disabled = true;
+  $("restore-sd-status").hidden = true;
+  $("restore-sd-verify-wrap").hidden = true;
   setStateBadge($("state-restore"), "Verifying…", "warn");
   try {
     const buffer = await file.arrayBuffer();
     const res = await callWorker("verify_restore", { buffer }, [buffer]);
-    state.restoreBlob = new Blob([res.buffer], { type: "application/octet-stream" });
+    const outBytes = new Uint8Array(res.buffer);
+    state.restoreBytes = outBytes;
+    state.restoreBlob = new Blob([outBytes], { type: "application/octet-stream" });
     state.restoreSha256 = res.sha256;
     $("btn-dl-restore").disabled = false;
     setStateBadge($("state-restore"), "Verified stock", "ok");
@@ -880,7 +1390,7 @@ async function handleRestoreFile(file) {
       $("restore-result-msg"),
       "ok",
       "Official stock v1.21 verified for restore",
-      `fwdc248b.bin (${fmtInt(res.byteLen)} bytes) · SHA-256: ${res.sha256}. Copy to microSD root, remove GR/ENABLE.CFG, and boot holding MENU + Power.`,
+      `fwdc248b.bin (${fmtInt(res.byteLen)} bytes) · SHA-256: ${res.sha256}. Click Select SD Card & Write Stock v1.21 below, or download manually.`,
     );
   } catch (err) {
     setStateBadge($("state-restore"), "Rejected", "err");
@@ -894,6 +1404,147 @@ async function handleRestoreFile(file) {
     );
   } finally {
     state.busy = false;
+    updateWizardChrome();
+  }
+}
+
+async function handleRestoreWriteSd() {
+  if (!state.ready || state.busy || !supportsDirectoryPicker()) return;
+  if (!state.restoreBytes && !isStep1Complete()) return;
+
+  let dirHandle = null;
+  try {
+    dirHandle = await pickSdDirectory("readwrite");
+  } catch (err) {
+    if (isUserPickerCancel(err)) return;
+    setCallout(
+      $("restore-sd-status"),
+      $("restore-sd-title"),
+      $("restore-sd-msg"),
+      "err",
+      "Could not open microSD card",
+      err.message,
+    );
+    return;
+  }
+
+  state.busy = true;
+  updateWizardChrome();
+  try {
+    await assertSafeSdRoot(dirHandle);
+    let bytes = state.restoreBytes;
+    let expectedSha = state.restoreSha256;
+    if (!bytes) {
+      const res = await callWorker("verify_restore");
+      bytes = new Uint8Array(res.buffer);
+      expectedSha = res.sha256;
+      state.restoreBytes = bytes;
+      state.restoreBlob = new Blob([bytes], { type: "application/octet-stream" });
+      state.restoreSha256 = expectedSha;
+      $("btn-dl-restore").disabled = false;
+    }
+
+    const fwName = state.metadata.stock_filename;
+    await writeBytesChunked(dirHandle, fwName, bytes);
+    const removedCfg = await removeOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+
+    // Read-back verify stock fwdc248b.bin AND confirm GR/ENABLE.CFG is absent (DCIM untouched).
+    const fwFile = await getOptionalFileAtRelPath(dirHandle, fwName);
+    const leftoverCfg = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+    const rows = [];
+    let fwOk = false;
+
+    if (!fwFile) {
+      rows.push({ file: fwName, bytesLabel: "missing", shaShort: "—", ok: false, statusLabel: "MISSING" });
+    } else {
+      const rb = await sha256OfFile(fwFile);
+      fwOk = rb.byteLen === bytes.byteLength && rb.sha256 === expectedSha;
+      rows.push({
+        file: fwName,
+        bytesLabel: fmtInt(rb.byteLen),
+        shaShort: `${rb.sha256.slice(0, 16)}…`,
+        shaFull: rb.sha256,
+        ok: fwOk,
+        statusLabel: fwOk ? "VERIFIED STOCK" : "MISMATCH",
+      });
+    }
+
+    const cfgAbsent = leftoverCfg === null;
+    rows.push({
+      file: "GR/ENABLE.CFG",
+      bytesLabel: cfgAbsent ? "0 (absent)" : fmtInt(leftoverCfg.size),
+      shaShort: removedCfg ? "removed" : "not present",
+      ok: cfgAbsent,
+      statusLabel: cfgAbsent ? "ABSENT" : "STILL PRESENT",
+    });
+
+    renderVerifyRows($("restore-sd-verify-tbody"), $("restore-sd-verify-wrap"), rows);
+
+    if (fwOk && cfgAbsent) {
+      setCallout(
+        $("restore-sd-status"),
+        $("restore-sd-title"),
+        $("restore-sd-msg"),
+        "ok",
+        "Stock v1.21 written to microSD and verified byte-for-byte",
+        `DCIM/ untouched · GR/ENABLE.CFG absent. ${safeEjectInstruction()} Hold MENU + Power with DB-120 ≥ 80% to restore stock v1.21.`,
+      );
+    } else {
+      setCallout(
+        $("restore-sd-status"),
+        $("restore-sd-title"),
+        $("restore-sd-msg"),
+        "err",
+        "Stock restore SD verification failed — do not flash",
+        "Read-back SHA-256 or GR/ENABLE.CFG removal check failed. Retry on a healthy microSD card.",
+      );
+    }
+  } catch (err) {
+    setCallout(
+      $("restore-sd-status"),
+      $("restore-sd-title"),
+      $("restore-sd-msg"),
+      "err",
+      "Could not write stock v1.21 to microSD",
+      err.message,
+    );
+  } finally {
+    state.busy = false;
+    updateWizardChrome();
+  }
+}
+
+async function handleExportRestoreZip() {
+  if (!state.ready || state.busy) return;
+  if (!state.restoreBlob && !isStep1Complete()) return;
+  state.busy = true;
+  $("btn-dl-restore-zip").textContent = "Packing recovery ZIP…";
+  updateWizardChrome();
+  try {
+    const res = await callWorker("create_restore_backup");
+    const blob = new Blob([res.buffer], { type: "application/zip" });
+    triggerDownload(blob, res.filename);
+    setCallout(
+      $("restore-result"),
+      $("restore-result-title"),
+      $("restore-result-msg"),
+      "ok",
+      "Optional stock v1.21 recovery ZIP exported",
+      `${res.filename} (${fmtInt(res.byteLen)} bytes) · ZIP SHA-256: ${res.zipSha256}. Contains unmodified stock fwdc248b.bin, SHA256SUMS.txt, and restore notes.`,
+    );
+  } catch (err) {
+    setCallout(
+      $("restore-result"),
+      $("restore-result-title"),
+      $("restore-result-msg"),
+      "err",
+      "Could not export recovery ZIP",
+      err.message,
+    );
+  } finally {
+    $("btn-dl-restore-zip").textContent = "Export stock recovery ZIP (optional)";
+    state.busy = false;
+    updateWizardChrome();
   }
 }
 
@@ -950,7 +1601,18 @@ async function main() {
     handleRestoreFile,
   );
 
-  $("btn-save-backup").addEventListener("click", handleSaveBackup);
+  for (let i = 1; i <= 4; i++) {
+    $(`chip-step-${i}`).addEventListener("click", () => goToStep(i));
+  }
+  $("btn-step-1-next").addEventListener("click", () => goToStep(2));
+  $("btn-step-2-back").addEventListener("click", () => goToStep(1));
+  $("btn-step-2-next").addEventListener("click", () => goToStep(3));
+  $("btn-step-3-back").addEventListener("click", () => goToStep(2));
+  $("btn-step-3-next").addEventListener("click", () => goToStep(4));
+  $("btn-step-4-back").addEventListener("click", () => goToStep(3));
+  $("btn-step-4-toggles").addEventListener("click", () => selectView("toggles", true));
+  $("btn-open-full-audit").addEventListener("click", () => selectView("audit", true));
+
   $("btn-build").addEventListener("click", handleBuild);
 
   for (const id of [
@@ -970,16 +1632,27 @@ async function main() {
     }
   }
 
+  for (const id of ["cfg-af", "cfg-ui", "cfg-batt", "cfg-wifi", "cfg-dry-run"]) {
+    $(id).addEventListener("change", () => {
+      syncBuildEnableCfgIfNeeded();
+    });
+  }
+
+  $("btn-write-sd").addEventListener("click", handleWriteSdCard);
+  $("btn-reverify-sd").addEventListener("click", handleReverifySdCard);
+
   $("btn-dl-fw").addEventListener("click", () => {
     if (state.build) triggerDownload(state.build.packedBlob, state.metadata.stock_filename);
   });
-  $("btn-dl-cfg").addEventListener("click", () => {
+  $("btn-dl-cfg").addEventListener("click", async () => {
     if (state.build) {
+      await syncBuildEnableCfgIfNeeded();
       triggerDownload(new Blob([state.build.enableCfg], { type: "text/plain;charset=utf-8" }), "ENABLE.CFG");
     }
   });
-  $("btn-dl-readme").addEventListener("click", () => {
+  $("btn-dl-readme").addEventListener("click", async () => {
     if (state.build) {
+      await syncBuildEnableCfgIfNeeded();
       triggerDownload(new Blob([state.build.readme], { type: "text/plain;charset=utf-8" }), "README.txt");
     }
   });
@@ -1014,15 +1687,11 @@ async function main() {
     const f = $("input-readback-file").files && $("input-readback-file").files[0];
     if (f) handleReadbackFile(f);
   });
-  $("btn-verify-backup").addEventListener("click", () => $("input-verify-backup").click());
-  $("input-verify-backup").addEventListener("change", () => {
-    const f = $("input-verify-backup").files && $("input-verify-backup").files[0];
-    if (f) handleVerifyBackupFile(f);
-  });
 
   for (const id of ["solo-af", "solo-ui", "solo-batt", "solo-wifi", "solo-dry-run"]) {
     $(id).addEventListener("change", () => refreshSoloCfg());
   }
+  $("btn-solo-write-sd").addEventListener("click", handleSoloWriteSd);
   $("btn-solo-dl-cfg").addEventListener("click", () => {
     if (state.soloCfg) {
       triggerDownload(new Blob([state.soloCfg.enable_cfg], { type: "text/plain;charset=utf-8" }), "ENABLE.CFG");
@@ -1039,11 +1708,20 @@ async function main() {
     if (f) handleVerifyCfgFile(f);
   });
 
+  $("btn-restore-write-sd").addEventListener("click", handleRestoreWriteSd);
   $("btn-dl-restore").addEventListener("click", () => {
     if (state.restoreBlob && state.metadata) {
       triggerDownload(state.restoreBlob, state.metadata.stock_filename);
     }
   });
+  $("btn-dl-restore-zip").addEventListener("click", handleExportRestoreZip);
+
+  if (!supportsDirectoryPicker()) {
+    $("sd-write-sub").textContent =
+      "Direct SD writing requires Chrome, Edge, or Brave. Use manual download and microSD SHA-256 verification below.";
+    $("manual-dl-disclosure").open = true;
+  }
+  $("step-4-eject-msg").textContent = safeEjectInstruction();
 
   window.addEventListener("online", () => {
     if (state.ready) setWasmPill("Local WASM ready", false);
@@ -1062,6 +1740,7 @@ async function main() {
     $("hero-release").textContent = state.metadata.release_version;
     $("expected-stock-sha").textContent = `${state.metadata.stock_packed_sha256.slice(0, 16)}…`;
     $("min-batt-label").textContent = `${state.metadata.min_install_battery_percent}%`;
+    $("min-batt-inline").textContent = `${state.metadata.min_install_battery_percent}%`;
     renderMarkdown($("changelog-body"), initRes.changelog);
     renderAuditBundle(state.pinnedBundle, "Pinned manifest", false);
     await refreshSoloCfg();

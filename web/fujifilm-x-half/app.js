@@ -35,6 +35,7 @@ import {
 } from "./sd.js";
 import { CameraUsbController } from "./usb.js";
 
+const VIEWS = ["setup", "tools", "changelog"];
 const STEPS = ["prepare", "install", "ready"];
 const DRAWERS = ["trial", "convert", "restore", "recovery"];
 
@@ -106,6 +107,7 @@ const state = {
   webusbAvailable: false,
   fsAccessAvailable: false,
 
+  currentView: "setup",
   currentStep: "prepare",
   activeDrawer: null,
   selectedMode: "none",
@@ -124,6 +126,7 @@ const state = {
   unsupportedReport: null,
   unsupportedDiag: null,
   sdPrepared: false,
+  sdDirHandle: null,
   pendingDirtySdHandle: null,
   pendingDirtyTrialSdHandle: null,
   stagedInstallBuild: null,
@@ -471,14 +474,43 @@ function updateChrome() {
   const hasRaw = Boolean(state.tier0Receipt);
   const step1Done = hasFw && sdVerified;
 
-  // 3-step rail ticks
+  // 3-step rail ticks & gating
   $("tab-prepare").classList.toggle("is-done", step1Done);
   $("num-prepare").textContent = step1Done ? "✓" : "01";
 
+  $("tab-install").disabled = !step1Done;
   $("tab-install").classList.toggle("is-done", state.installCompleted);
   $("num-install").textContent = state.installCompleted ? "✓" : "02";
 
+  $("tab-ready").disabled = !step1Done;
   $("tab-ready").classList.toggle("is-done", state.installCompleted);
+
+  // Step 1 -> Step 2 bottom footer Next button & 1-line inline status hint
+  const prepNextBtn = $("btn-step-prepare-next");
+  const prepHint = $("prepare-next-hint");
+  if (prepNextBtn) prepNextBtn.disabled = !step1Done;
+  if (prepHint) {
+    if (step1Done) {
+      prepHint.textContent = "Firmware and SD card read-back verified — ready for Step 2.";
+      prepHint.className = "step-next-hint is-ok";
+    } else if (hasFw) {
+      prepHint.textContent = "Ver. 2.00 verified — select your SD card above to write and auto-verify.";
+      prepHint.className = "step-next-hint";
+    } else {
+      prepHint.textContent = "Verify official Ver. 2.00 FPUPDATE.DAT to continue.";
+      prepHint.className = "step-next-hint";
+    }
+  }
+  const installHint = $("install-next-hint");
+  if (installHint) {
+    if (state.installCompleted) {
+      installHint.textContent = "Install unlocked — continue to shooting guide.";
+      installHint.className = "step-next-hint is-ok";
+    } else {
+      installHint.textContent = "Back up per-camera calibration and unlock above, or review Step 3.";
+      installHint.className = "step-next-hint";
+    }
+  }
 
   // Step 1 section states & buttons
   const fwState = $("fw-step-state");
@@ -498,6 +530,8 @@ function updateChrome() {
   }
 
   $("btn-prep-sd").disabled = !hasFw;
+  $("btn-reverify-sd").hidden = !hasFw || !state.sdDirHandle || !state.stagedInstallBuild;
+  $("btn-reverify-sd").disabled = !hasFw || !state.sdDirHandle || !state.stagedInstallBuild;
   $("btn-download-prep").disabled = !hasFw;
   $("btn-verify-staged-fw").hidden = !state.stagedInstallBuild || sdVerified;
 
@@ -628,14 +662,49 @@ function updateChrome() {
     state.isWindows || state.webusbAvailable || state.activeDrawer === "convert";
 }
 
-function selectStep(step, { updateHash = true } = {}) {
+function selectView(view, { updateHash = true } = {}) {
+  const target = VIEWS.includes(view) ? view : "setup";
+  state.currentView = target;
+  for (const v of VIEWS) {
+    const active = v === target;
+    $(`view-tab-${v}`)?.setAttribute("aria-selected", active ? "true" : "false");
+    const panel = $(`view-panel-${v}`);
+    if (panel) panel.hidden = !active;
+  }
+  if (updateHash) {
+    const nextHash =
+      target === "setup"
+        ? state.currentStep === "prepare"
+          ? ""
+          : `#${state.currentStep}`
+        : `#${target}`;
+    const nextUrl = `${window.location.pathname}${window.location.search}${nextHash}`;
+    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) {
+      history.replaceState(null, "", nextUrl);
+    }
+  }
+  updateChrome();
+}
+
+function selectStep(step, { updateHash = true, focus = false } = {}) {
+  if (step === "changelog" || step === "tools") {
+    selectView(step, { updateHash });
+    return;
+  }
   if (DRAWERS.includes(step)) {
     openDrawer(step, { scroll: true, updateHash });
     return;
   }
   const alias = step === "backup" ? "install" : step;
   const target = STEPS.includes(alias) ? alias : "prepare";
+  if (target !== "prepare" && !(state.fwWitness && isSdStagedAndVerified())) {
+    state.currentStep = "prepare";
+    selectView("setup", { updateHash: false });
+    updateChrome();
+    return;
+  }
   state.currentStep = target;
+  selectView("setup", { updateHash: false });
 
   for (const s of STEPS) {
     const tab = $(`tab-${s}`);
@@ -657,10 +726,21 @@ function selectStep(step, { updateHash = true } = {}) {
     }
   }
   updateChrome();
+  if (focus) {
+    const nav = document.querySelector(".step-nav");
+    if (nav) {
+      const rect = nav.getBoundingClientRect();
+      if (rect.top < 0 || rect.top > 120) {
+        window.scrollTo({ top: 0, behavior: "instant" });
+      }
+    }
+    $(`heading-${target}`)?.focus({ preventScroll: true });
+  }
 }
 
 function openDrawer(name, { scroll = true, updateHash = true } = {}) {
   if (!DRAWERS.includes(name)) return;
+  selectView("tools", { updateHash: false });
   for (const d of DRAWERS) {
     const el = $(`drawer-${d}`);
     if (el) el.open = d === name;
@@ -863,6 +943,7 @@ async function handleFirmwareFileSelected(file) {
   $("fw-result-unsupported").hidden = true;
   $("fw-result-err").hidden = true;
   $("sd-prep-status").hidden = true;
+  $("sd-verify-wrap").hidden = true;
   $("sd-tech-wrap").hidden = true;
 
   state.fwFile = null;
@@ -872,6 +953,7 @@ async function handleFirmwareFileSelected(file) {
   state.unsupportedReport = null;
   state.unsupportedDiag = null;
   state.sdPrepared = false;
+  state.sdDirHandle = null;
   state.pendingDirtySdHandle = null;
   state.stagedInstallBuild = null;
   state.stagedInstallReadback = null;
@@ -1015,6 +1097,31 @@ async function stageHelpersAndPatchedFirmware(dirHandle, progressPrefix, { clean
   });
 }
 
+function renderXhalfSdVerifyRows(rows) {
+  const wrap = $("sd-verify-wrap");
+  const tbody = $("sd-verify-tbody");
+  if (!wrap || !tbody) return;
+  while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+  for (const r of rows) {
+    const tr = document.createElement("tr");
+    const tdFile = document.createElement("td");
+    tdFile.textContent = r.file;
+    const tdBytes = document.createElement("td");
+    tdBytes.textContent = r.bytesLabel;
+    const tdCheck = document.createElement("td");
+    tdCheck.textContent = r.checkLabel;
+    if (r.shaFull) tdCheck.title = r.shaFull;
+    const tdStatus = document.createElement("td");
+    const badge = document.createElement("span");
+    badge.className = r.ok ? "sd-verify-badge is-ok" : "sd-verify-badge is-err";
+    badge.textContent = r.statusLabel || (r.ok ? "VERIFIED" : "MISMATCH");
+    tdStatus.appendChild(badge);
+    tr.append(tdFile, tdBytes, tdCheck, tdStatus);
+    tbody.appendChild(tr);
+  }
+  wrap.hidden = rows.length === 0;
+}
+
 async function handlePrepareSdClick({ cleanExisting = false } = {}) {
   if (!state.fwFile || !state.fwWitness) return;
   if (!state.fsAccessAvailable) {
@@ -1023,6 +1130,7 @@ async function handlePrepareSdClick({ cleanExisting = false } = {}) {
   }
 
   $("sd-tech-wrap").hidden = true;
+  $("sd-verify-wrap").hidden = true;
   let dirHandle = null;
   try {
     dirHandle =
@@ -1035,6 +1143,8 @@ async function handlePrepareSdClick({ cleanExisting = false } = {}) {
     setProgress("sd", false);
 
     const stagedFilename = state.constants.fpupdate_filename;
+    const assets = await state.worker.call("get_sd_prep_assets");
+    state.sdDirHandle = dirHandle;
     state.pendingDirtySdHandle = null;
     state.sdPrepared = true;
     state.stagedInstallBuild = res.build;
@@ -1046,6 +1156,30 @@ async function handlePrepareSdClick({ cleanExisting = false } = {}) {
 
     $("btn-prep-sd-clean").hidden = true;
     $("btn-sd-prep-help").hidden = true;
+    renderXhalfSdVerifyRows([
+      {
+        file: state.constants.enable_test_filename,
+        bytesLabel: `${assets.enableTestBytes.byteLength.toLocaleString("en-US")} B`,
+        checkLabel: "Exact byte match",
+        ok: true,
+        statusLabel: "VERIFIED",
+      },
+      {
+        file: state.constants.dump_mtd_rel_path,
+        bytesLabel: `${assets.dumpMtdBytes.byteLength.toLocaleString("en-US")} B`,
+        checkLabel: "Exact byte match",
+        ok: true,
+        statusLabel: "VERIFIED",
+      },
+      {
+        file: stagedFilename,
+        bytesLabel: `${res.build.output_size.toLocaleString("en-US")} B`,
+        checkLabel: `SHA-256 ${res.readback.sha256_hex.slice(0, 16)}…`,
+        shaFull: res.readback.sha256_hex,
+        ok: true,
+        statusLabel: "VERIFIED",
+      },
+    ]);
     $("sd-tech").textContent = [
       `Staged files:      ${state.constants.enable_test_filename}, ${state.constants.dump_mtd_rel_path}, ${stagedFilename}`,
       `Firmware size:     ${res.build.output_size.toLocaleString("en-US")} bytes`,
@@ -1057,7 +1191,7 @@ async function handlePrepareSdClick({ cleanExisting = false } = {}) {
     showCallout(
       "sd-prep-status",
       "ok",
-      "SD card prepared and verified byte-for-byte",
+      "SD card written and verified byte-for-byte",
       `${safeEjectInstruction(state.env.os_family)} Continue to Step 2.`,
       { showActions: false },
     );
@@ -1069,6 +1203,101 @@ async function handlePrepareSdClick({ cleanExisting = false } = {}) {
     const isDirty = friendly.code === "E_SD_DIRTY_ROOT";
     state.pendingDirtySdHandle = isDirty ? dirHandle : null;
     $("btn-prep-sd-clean").hidden = !isDirty;
+    $("btn-sd-prep-help").hidden = false;
+    renderXhalfSdVerifyRows([
+      {
+        file: state.constants.fpupdate_filename,
+        bytesLabel: "—",
+        checkLabel: friendly.code || "Read-back error",
+        ok: false,
+        statusLabel: "MISMATCH",
+      },
+    ]);
+    showCallout("sd-prep-status", "err", friendly.title, friendly.body, { showActions: true });
+    updateChrome();
+  }
+}
+
+async function handleReverifySdClick() {
+  if (!state.fwFile || !state.fwWitness || !state.sdDirHandle || !state.stagedInstallBuild) return;
+  const dirHandle = state.sdDirHandle;
+  const stagedFilename = state.constants.fpupdate_filename;
+  try {
+    setProgress("sd", true, 0.05, "Re-reading SD card helpers…");
+    const assets = await state.worker.call("get_sd_prep_assets");
+    const enableFile = await getOptionalFileAtRelPath(dirHandle, assets.enableTestFilename);
+    const dumpFile = await getOptionalFileAtRelPath(dirHandle, assets.dumpMtdRelPath);
+    const fwFile = await getOptionalFileAtRelPath(dirHandle, stagedFilename);
+    if (!enableFile || !dumpFile || !fwFile) {
+      throw new Error("One or more staged files are missing from the selected SD card.");
+    }
+    const enableRb = new Uint8Array(await enableFile.arrayBuffer());
+    const dumpRb = new Uint8Array(await dumpFile.arrayBuffer());
+    await state.worker.call("verify_sd_prep_readback", {
+      enableTestBytes: enableRb,
+      dumpMtdBytes: dumpRb,
+    });
+    const res = await state.worker.call(
+      "verify_brn_readback",
+      {
+        file: fwFile,
+        expectedSha256Hex: state.stagedInstallBuild.output_brn_sha256_hex,
+      },
+      (fraction, label) => setProgress("sd", true, 0.1 + 0.9 * fraction, label),
+    );
+    setProgress("sd", false);
+    state.sdPrepared = true;
+    state.stagedInstallReadback = res.readback;
+    state.lastGate = "G6";
+    state.lastGateOutcome = "pass";
+    state.lastErrorCode = "NONE";
+    renderXhalfSdVerifyRows([
+      {
+        file: assets.enableTestFilename,
+        bytesLabel: `${enableRb.byteLength.toLocaleString("en-US")} B`,
+        checkLabel: "Exact byte match",
+        ok: true,
+        statusLabel: "VERIFIED",
+      },
+      {
+        file: assets.dumpMtdRelPath,
+        bytesLabel: `${dumpRb.byteLength.toLocaleString("en-US")} B`,
+        checkLabel: "Exact byte match",
+        ok: true,
+        statusLabel: "VERIFIED",
+      },
+      {
+        file: stagedFilename,
+        bytesLabel: `${fwFile.size.toLocaleString("en-US")} B`,
+        checkLabel: `SHA-256 ${res.readback.sha256_hex.slice(0, 16)}…`,
+        shaFull: res.readback.sha256_hex,
+        ok: true,
+        statusLabel: "VERIFIED",
+      },
+    ]);
+    showCallout(
+      "sd-prep-status",
+      "ok",
+      "SD card re-verified byte-for-byte",
+      `${safeEjectInstruction(state.env.os_family)} Continue to Step 2.`,
+      { showActions: false },
+    );
+    updateChrome();
+  } catch (err) {
+    setProgress("sd", false);
+    state.sdPrepared = false;
+    state.stagedInstallReadback = null;
+    const friendly = recordError(err);
+    renderXhalfSdVerifyRows([
+      {
+        file: stagedFilename,
+        bytesLabel: "—",
+        checkLabel: friendly.code || "Read-back mismatch",
+        ok: false,
+        statusLabel: "MISMATCH",
+      },
+    ]);
+    $("btn-prep-sd-clean").hidden = true;
     $("btn-sd-prep-help").hidden = false;
     showCallout("sd-prep-status", "err", friendly.title, friendly.body, { showActions: true });
     updateChrome();
@@ -2730,12 +2959,22 @@ function closeHelpDialog() {
 // Event wiring & startup
 // =============================================================================
 function bindUiEvents() {
+  // Top-level mode tabs
+  for (const v of VIEWS) {
+    $(`view-tab-${v}`)?.addEventListener("click", () => selectView(v));
+  }
+  $("link-changelog")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    selectView("changelog");
+  });
+  $("btn-step-ready-tools")?.addEventListener("click", () => selectView("tools"));
+
   // 3-step rail & continuation buttons
   for (const s of STEPS) {
-    $(`tab-${s}`).addEventListener("click", () => selectStep(s));
+    $(`tab-${s}`).addEventListener("click", () => selectStep(s, { focus: true }));
   }
   for (const btn of document.querySelectorAll("[data-goto]")) {
-    btn.addEventListener("click", () => selectStep(btn.getAttribute("data-goto")));
+    btn.addEventListener("click", () => selectStep(btn.getAttribute("data-goto"), { focus: true }));
   }
 
   // Quiet single-open accordion behavior for secondary tool drawers
@@ -2787,6 +3026,7 @@ function bindUiEvents() {
   });
 
   $("btn-prep-sd").addEventListener("click", () => handlePrepareSdClick({ cleanExisting: false }));
+  $("btn-reverify-sd").addEventListener("click", () => handleReverifySdClick());
   $("btn-prep-sd-clean").addEventListener("click", () =>
     handlePrepareSdClick({ cleanExisting: true }),
   );
@@ -3025,8 +3265,8 @@ function bindUiEvents() {
 
   window.addEventListener("hashchange", () => {
     const h = window.location.hash.replace(/^#/, "");
-    if (h === "changelog") {
-      $("changelog")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    if (h === "changelog" || h === "tools" || h === "setup") {
+      selectView(h, { updateHash: false });
     } else if (h) {
       selectStep(h, { updateHash: false });
     }
@@ -3295,9 +3535,9 @@ async function boot() {
     renderCalibrationBar();
 
     const initialHash = window.location.hash.replace(/^#/, "");
-    if (initialHash === "changelog") {
+    if (initialHash === "changelog" || initialHash === "tools") {
       selectStep("prepare", { updateHash: false });
-      $("changelog")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      selectView(initialHash, { updateHash: false });
     } else if (DRAWERS.includes(initialHash)) {
       selectStep("prepare", { updateHash: false });
       openDrawer(initialHash, { scroll: true, updateHash: false });

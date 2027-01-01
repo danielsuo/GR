@@ -268,7 +268,7 @@ async function verifyExactReadbackFile(
   }
 }
 
-// 2. Streaming Path 2B unified v2.0.0-x.5.1 (V1) builder + immediate Gate G6 SD read-back verification.
+// 2. Streaming Path 2B unified v2.0.0-x.5.2 (V1) builder + immediate Gate G6 SD read-back verification.
 async function handleStagePatchedBrn(id, { file, targetFileHandle }) {
   const c = await ensureReady();
   const patcher = new WasmBrnPatcher(false);

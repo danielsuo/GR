@@ -2,11 +2,11 @@
 //! `wasm-bindgen` bridge over [`gr_fw::targets::ricoh_gr4_cfw`] executed inside
 //! the dedicated Web Worker (`web/ricoh-gr-iv/worker.js`).
 //!
-//! All firmware verification, stock `v1.21` backup ZIP generation, unified
-//! 4-pillar `v1.21-gr4.1` patching, `I1`–`I6` auditing, `G1`–`G8` preflight
-//! evaluation, `GR/ENABLE.CFG` CRC-32 encoding/parsing, `.patch.json`
+//! All firmware verification, optional stock `v1.21` recovery ZIP export,
+//! unified 4-pillar `v1.21-gr4.2` patching, `I1`–`I6` auditing, `G1`–`G8`
+//! preflight evaluation, `GR/ENABLE.CFG` CRC-32 encoding/parsing, `.patch.json`
 //! verification, and one-step stock restore verification execute 100% locally
-//! in WebAssembly with zero uploads and zero `--force` / `--skip-backup` bypass.
+//! in WebAssembly with zero uploads.
 
 #![forbid(unsafe_code)]
 
@@ -34,7 +34,7 @@ fn to_js_json_pretty<T: Serialize + ?Sized>(val: &T) -> Result<String, JsError> 
     Ok(s)
 }
 
-/// Returns authoritative `v1.21-gr4.1` release metadata as JSON so `web/`
+/// Returns authoritative `v1.21-gr4.2` release metadata as JSON so `web/`
 /// duplicates zero protocol constants or raw 32-bit addresses.
 #[wasm_bindgen]
 pub fn release_metadata_json() -> Result<String, JsError> {
@@ -47,7 +47,7 @@ pub fn changelog_markdown() -> String {
     RELEASE_CHANGELOG_MD.to_owned()
 }
 
-/// Returns the verified pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.1.patch.json`
+/// Returns the verified pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.2.patch.json`
 /// manifest for offline audit inspection before dropping firmware.
 #[wasm_bindgen]
 pub fn pinned_patch_bundle_json() -> Result<String, JsError> {
@@ -185,7 +185,7 @@ pub fn verify_patch_bundle_json(bundle_json: &str) -> Result<String, JsError> {
     to_js_json(&bundle.audit)
 }
 
-/// Handle holding a completed, audited `v1.21-gr4.1` build in WASM memory.
+/// Handle holding a completed, audited `v1.21-gr4.2` build in WASM memory.
 #[wasm_bindgen]
 pub struct WasmReleaseBuild {
     packed: Vec<u8>,
@@ -222,22 +222,16 @@ impl WasmReleaseBuild {
     }
 }
 
-/// Builds, decode-back-verifies, and `I1`–`I6`-audits `v1.21-gr4.1` locally.
-/// Requires `backup_verified == true` (enforcing the mandatory verified stock
-/// `v1.21` backup gate at the WASM boundary as well as in the UI).
+/// Builds, decode-back-verifies, and `I1`–`I6`-audits `v1.21-gr4.2` locally.
+/// Verifies `stock_input` against the pinned official stock `v1.21` SHA-256
+/// without requiring a redundant re-download of the user's own stock file.
 #[wasm_bindgen]
 pub fn build_release(
     stock_input: &[u8],
     afpack_bytes: &[u8],
     weights_bytes: &[u8],
     enable_cfg_json: &str,
-    backup_verified: bool,
 ) -> Result<WasmReleaseBuild, JsError> {
-    if !backup_verified {
-        return Err(JsError::new(
-            "mandatory verified stock v1.21 backup must be saved before building",
-        ));
-    }
     let cfg: EnableConfig = serde_json::from_str(enable_cfg_json)
         .map_err(|e| JsError::new(&format!("invalid EnableConfig JSON: {e}")))?;
     let af = AfReleaseBundle::from_afpack_and_weights(afpack_bytes, weights_bytes)

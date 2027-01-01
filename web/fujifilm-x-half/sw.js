@@ -9,7 +9,7 @@
 // 3. Never caches firmware, photos, or cross-origin requests.
 
 const CACHE_PREFIX = "fujifilm-x-half-pwa-";
-const CACHE_NAME = "fujifilm-x-half-pwa-v2.0.0-x.5.2";
+const CACHE_NAME = "fujifilm-x-half-pwa-v2.0.0-x.5.2-wizard2";
 
 const PRECACHE_ASSETS = [
   "./",

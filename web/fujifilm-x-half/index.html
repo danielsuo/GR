@@ -10,7 +10,7 @@
     <meta name="theme-color" content="#faf9f7" />
     <meta
       name="description"
-      content="Native in-camera DNG RAW for the X half — backed up, verified, and installed locally in three steps. Reversible anytime."
+      content="Native in-camera DNG RAW for the X half — backed up, verified, and installed locally in three steps. One-step stock Ver. 2.00 restore (pre-hardware)."
     />
     <meta name="referrer" content="no-referrer" />
     <title>x.5 — RAW for Fujifilm X half</title>
@@ -60,7 +60,7 @@
         <h1>RAW for Fujifilm X&nbsp;half</h1>
         <p class="hero-lead">
           Native in-camera DNG RAW for the X&nbsp;half — backed up, verified, and installed locally
-          in three steps. Reversible anytime.
+          in three steps. One-step stock Ver. 2.00 restore (pre-hardware).
         </p>
         <p class="hero-meta">
           <span id="hero-supported-fw">X half Ver. 2.00</span> · Chrome or Edge on macOS, Linux,
@@ -161,6 +161,47 @@
         </div>
       </div>
 
+      <!-- Top-level mode tabs so Tools/Restore and Changelog never stack below Setup -->
+      <nav class="view-nav" role="tablist" aria-label="x.5 sections">
+        <button
+          id="view-tab-setup"
+          class="view-tab"
+          type="button"
+          role="tab"
+          aria-selected="true"
+          aria-controls="view-panel-setup"
+          data-view="setup"
+        >
+          Setup
+        </button>
+        <button
+          id="view-tab-tools"
+          class="view-tab"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="view-panel-tools"
+          data-view="tools"
+        >
+          Tools &amp; Restore
+        </button>
+        <button
+          id="view-tab-changelog"
+          class="view-tab"
+          type="button"
+          role="tab"
+          aria-selected="false"
+          aria-controls="view-panel-changelog"
+          data-view="changelog"
+        >
+          Changelog
+        </button>
+      </nav>
+
+      <!-- ====================================================================== -->
+      <!-- VIEW 1 — THREE-STEP SINGLE-PANEL SETUP WIZARD                          -->
+      <!-- ====================================================================== -->
+      <div id="view-panel-setup" role="tabpanel" aria-labelledby="view-tab-setup">
       <!-- Three-step happy-path rail -->
       <nav class="step-nav" aria-label="Setup steps">
         <ol class="step-list">
@@ -184,6 +225,7 @@
               type="button"
               data-step="install"
               aria-controls="panel-install"
+              disabled
             >
               <span id="num-install" class="step-num">02</span>
               <span class="step-title">Back Up &amp; Install</span>
@@ -196,6 +238,7 @@
               type="button"
               data-step="ready"
               aria-controls="panel-ready"
+              disabled
             >
               <span id="num-ready" class="step-num">03</span>
               <span class="step-title">You're Ready</span>
@@ -212,7 +255,7 @@
           <!-- 1. Official FPUPDATE.DAT drop & instant registry match -->
           <div class="sheet-section">
             <div class="section-head">
-              <h2 id="heading-prepare">Verify official firmware</h2>
+              <h2 id="heading-prepare" tabindex="-1">Verify official firmware</h2>
               <span id="fw-step-state" class="section-state">Ver. 2.00</span>
             </div>
             <p class="section-copy">
@@ -321,7 +364,10 @@
 
             <div class="btn-row">
               <button id="btn-prep-sd" class="btn btn-primary" type="button" disabled>
-                Select SD card…
+                Select SD Card &amp; Write
+              </button>
+              <button id="btn-reverify-sd" class="btn" type="button" hidden>
+                Re-verify SD Card
               </button>
               <button id="btn-verify-staged-fw" class="btn" type="button" hidden>
                 Verify FPUPDATE.DAT on SD card…
@@ -350,6 +396,14 @@
             <div id="sd-prep-status" class="callout" role="status" hidden>
               <p class="callout-title" id="sd-prep-status-title"></p>
               <p id="sd-prep-status-body"></p>
+              <div id="sd-verify-wrap" class="sd-verify-table" hidden>
+                <table>
+                  <thead>
+                    <tr><th>File</th><th>Bytes</th><th>Read-back check</th><th>Status</th></tr>
+                  </thead>
+                  <tbody id="sd-verify-tbody"></tbody>
+                </table>
+              </div>
               <div id="sd-prep-status-actions" class="callout-actions" hidden>
                 <button id="btn-prep-sd-clean" class="btn btn-sm btn-primary" type="button" hidden>
                   Replace existing update file &amp; prepare
@@ -366,9 +420,11 @@
           </div>
         </div>
 
-        <div class="step-next step-next-end">
-          <button class="btn" type="button" data-goto="install">
-            Next: Back Up &amp; Install →
+        <div class="step-next">
+          <span class="step-next-spacer" aria-hidden="true"></span>
+          <span id="prepare-next-hint" class="step-next-hint" aria-live="polite">Verify official Ver. 2.00 FPUPDATE.DAT to continue.</span>
+          <button id="btn-step-prepare-next" class="btn btn-primary" type="button" data-goto="install" disabled>
+            Next →
           </button>
         </div>
       </section>
@@ -381,7 +437,7 @@
           <!-- Stage A: Service Mode SVG + Mandatory Camera Backup -->
           <div class="sheet-section">
             <div class="section-head">
-              <h2 id="heading-install">Back up your camera</h2>
+              <h2 id="heading-install" tabindex="-1">Back up your camera</h2>
               <span id="backup-step-state" class="section-state">Required</span>
             </div>
             <p class="section-copy">
@@ -812,7 +868,9 @@
               opening <strong>MENU → FIRMWARE</strong> first (stock <code>cmd&gt;</code> exposes
               <code>dcachewb</code> only, no I-cache invalidate). Anytime after install, creating
               <code>XHALF.OFF</code> at SD root (<code>D:\XHALF.OFF</code>) disables all hooks and
-              reverts to stock 3-row <code>L/M/S</code> JPEG-only behavior without re-flashing.
+              reverts to stock 3-row <code>L/M/S</code> JPEG-only behavior without re-flashing
+              (cached once per boot — power-cycle the camera after adding or removing
+              <code>XHALF.OFF</code> or swapping SD cards).
               Restore factory firmware needs no USB cable (statically verified pre-hardware).
             </p>
 
@@ -872,8 +930,9 @@
         </div>
 
         <div class="step-next">
-          <button class="btn" type="button" data-goto="prepare">← Prepare</button>
-          <button class="btn" type="button" data-goto="ready">Next: You're Ready →</button>
+          <button id="btn-step-install-back" class="btn" type="button" data-goto="prepare">← Back</button>
+          <span id="install-next-hint" class="step-next-hint" aria-live="polite">Back up per-camera calibration and unlock above, or review Step 3.</span>
+          <button id="btn-step-install-next" class="btn btn-primary" type="button" data-goto="ready">Next →</button>
         </div>
       </section>
 
@@ -884,7 +943,7 @@
         <div class="sheet">
           <div class="sheet-section">
             <div class="section-head">
-              <h2 id="heading-ready">Shooting with x.5</h2>
+              <h2 id="heading-ready" tabindex="-1">Shooting with x.5</h2>
               <span id="ready-mode-tag" class="section-state">v2.0.0-x.5.2 · Native DNG</span>
             </div>
 
@@ -1182,14 +1241,18 @@
         </div>
 
         <div class="step-next">
-          <button class="btn" type="button" data-goto="install">← Back Up &amp; Install</button>
+          <button id="btn-step-ready-back" class="btn" type="button" data-goto="install">← Back</button>
+          <span class="step-next-hint">Need offline RAW→DNG, RAM trial, or stock restore?</span>
+          <button id="btn-step-ready-tools" class="btn btn-primary" type="button">Tools &amp; Restore →</button>
         </div>
       </section>
+      </div>
 
       <!-- ====================================================================== -->
-      <!-- QUIET SECONDARY TOOLS (OPTIONAL / RECOVERY / OFFLINE CONVERTER)        -->
+      <!-- VIEW 2 — SECONDARY TOOLS (TRIAL / CONVERTER / RESTORE / RECOVERY)      -->
       <!-- ====================================================================== -->
-      <section id="optional-tools" class="quiet-section" aria-labelledby="heading-optional">
+      <div id="view-panel-tools" role="tabpanel" aria-labelledby="view-tab-tools" hidden>
+      <section id="optional-tools" class="quiet-section quiet-section-tab" aria-labelledby="heading-optional">
         <div class="quiet-header">
           <h2 id="heading-optional" class="eyebrow">Optional tools</h2>
         </div>
@@ -1524,11 +1587,13 @@
           </details>
         </div>
       </section>
+      </div>
 
       <!-- ====================================================================== -->
-      <!-- STORED VERSIONED CHANGELOG (changelogs/fujifilm-x-half.md)             -->
+      <!-- VIEW 3 — STORED VERSIONED CHANGELOG (changelogs/fujifilm-x-half.md)    -->
       <!-- ====================================================================== -->
-      <section id="changelog" class="quiet-section" aria-labelledby="heading-changelog">
+      <div id="view-panel-changelog" role="tabpanel" aria-labelledby="view-tab-changelog" hidden>
+      <section id="changelog" class="quiet-section quiet-section-tab" aria-labelledby="heading-changelog">
         <div class="quiet-header">
           <h2 id="heading-changelog" class="eyebrow">Changelog</h2>
           <a
@@ -1572,6 +1637,7 @@
           <li><span>Windows support</span></li>
         </ul>
       </section>
+      </div>
     </main>
 
     <!-- Understated, complete legal, warranty & local-privacy disclaimers -->
@@ -1605,7 +1671,7 @@
         </div>
         <div class="footer-links">
           <a id="link-footer-all-cameras" href="../">All cameras</a>
-          <a id="link-footer-ricoh-gr-iv" href="../ricoh-gr-iv/">GR IV (v1.21-gr4.1)</a>
+          <a id="link-footer-ricoh-gr-iv" href="../ricoh-gr-iv/">GR IV (v1.21-gr4.2)</a>
           <a id="link-footer-af-lab" href="../af-lab/">Autofocus Lab</a>
           <button id="btn-footer-help" class="link-btn" type="button">Feedback</button>
           <a

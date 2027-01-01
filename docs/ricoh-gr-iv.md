@@ -19,12 +19,13 @@ and patched 100% locally in WebAssembly or via the native CLI to the exact same 
 
 > **Pre-hardware status:** `v1.21-gr4.2` is verified by lossless round-trip, `I1`–`I6` safety audit,
 > stock `FwDecoder`/`Relc::Decode` ARM32 emulation (strict `RELC` Type-2 LZSS MMIO model),
-> independent `unsquashfs 4.7.5` audit, unified 4-pillar Unicorn ARM32 (including Mode-6 recovery
-> with the appended `RTOS` tail unmapped) and QEMU ARMv7 emulation (`af-camd` `strace` +
-> `libgr4_wifi_sock.so` + real-rootfs-PATH launcher), and byte-exact browser-WASM vs. native-CLI
-> SHA-256 parity. On-camera Tier-0 silicon `SYS_relc` validation (`G3`) and physical-camera
-> battery/latency measurements remain pending; both CLI and browser PWA default to Stage-0
-> (`enable=0`) on first boot.
+> independent `unsquashfs 4.7.5` audit, unified 4-pillar Unicorn ARM32 (testing all `22`
+> Mode-6-reachable sites through `20` in-stock-span recovery veneers with the appended `RTOS` tail
+> `[0x5440d000, 0x55000000)` unmapped, separately from the mapped `61`-hook disarmed off-path and
+> `16`-subset tests) and QEMU ARMv7 emulation (`af-camd` `strace` + `libgr4_wifi_sock.so` +
+> real-rootfs-PATH launcher), and byte-exact browser-WASM vs. native-CLI SHA-256 parity. On-camera
+> Tier-0 silicon `SYS_relc` validation (`G3`) and physical-camera battery/latency measurements
+> remain pending; both CLI and browser PWA default to Stage-0 (`enable=0`) on first boot.
 
 ## 1. Architecture & Isolation
 
@@ -118,7 +119,9 @@ the complete 13-partition diff table live in
   updater/recovery cone, PMIC/power/thermal, lens/shutter/IBIS, storage/FS flush, or
   version/drive-format tables; all `22` Mode-6-reachable hunks (`9` UI + `10` BATT + `3` WIFI)
   route through `20` in-stock-span veneers at `0x53003db0..0x53003ff0` without ever touching the
-  appended `RTOS` tail (`>= 0x5440ce00`).
+  appended `RTOS` tail (`>= 0x5440ce00`, verified in Unicorn with `[0x5440d000, 0x55000000)`
+  unmapped; the remaining `39` non-Mode-6 hunks are exercised in the mapped `61`-hook disarmed
+  off-path test).
 - **Container & `RELC` envelope:** All 4 additive-zero checksums verified non-sentinel,
   `comp_len < uncomp_len`, stock-matched `32,768`-byte first `RELC` block, `raw_0x8000_count == 0`,
   zero `ext == 0x00` tokens, and `INITFS` strictly within the `31 MiB` `slram0` cap.
@@ -126,8 +129,10 @@ the complete 13-partition diff table live in
   stock updater's `new >= cur` check accepts official stock `v1.21` directly. Both
   `FLASH_INSTALL_ENABLED = false` (shared `ricoh_gr`) and `CFW_FLASH_STAGE_ENABLED = false`
   (automated SD-root custom firmware staging) remain hard-disabled pending on-camera Tier-0
-  `SYS_relc` validation. Mandatory stock backup creation precedes every build, with zero `--force`
-  or `--skip-backup` bypass, Stage-0 (`enable=0`) default, and same-dir stock-overlap rejection.
+  `SYS_relc` validation. Stock `v1.21` SHA-256 verification, Stage-0 (`enable=0`) default, and
+  same-dir stock-overlap rejection (`R6`) are always enforced (with zero `--force` bypass; CLI
+  `build` emits a verified stock backup ZIP by default or accepts `--skip-backup` since `--stock`
+  is never modified).
 
 ## 4. Three-Layer Kill-Switch, Single-Bank Caveats & One-Step Stock `v1.21` Restore
 
@@ -163,12 +168,15 @@ on clean shutdown by `shutdown.sh`, on normal boot by `boot_gate`, and on `restr
 
 ## 5. Clean-Room Patcher & CLI Workflow
 
-- **Browser PWA:** Open <https://libimg.github.io/camera/ricoh-gr-iv/>, drop your official
-  `fwdc248b.bin` or `gr4_v121.zip`, download the mandatory verified
-  `ricoh-gr-iv-v1.21-stock-backup.zip`, complete the safety checklist (`>= 80%` battery, confirm
-  GR IV / HDF — not Monochrome), build locally in WebAssembly (Stage-0 `enable=0` by default), and
-  verify the output SHA-256 and `I1`–`I6` audit. Dedicated tabs also cover standalone
-  `GR/ENABLE.CFG` toggling, one-step stock restore, partition/hunk audit, and the stored changelog.
+- **Browser PWA:** Open <https://libimg.github.io/camera/ricoh-gr-iv/> and follow the 4-step
+  single-panel wizard (`Back` / `Next →`): (1) select your official `fwdc248b.bin` or `gr4_v121.zip`
+  (never modified — keep your original `v1.21` file for 1-step `MENU`+Power restore), (2) complete
+  the safety preflight (`>= 80%` battery, confirm GR IV / HDF — not Monochrome) and configure
+  pillar toggles (Stage-0 `enable=0` by default), (3) build locally in WebAssembly and download
+  verified artifacts, and (4) follow the microSD install & rollback guide (with optional `G6`
+  read-back verification). Dedicated top-level tabs also cover standalone `GR/ENABLE.CFG` toggling,
+  one-step stock restore (with optional stock recovery ZIP export), partition/hunk audit, and the
+  stored changelog.
 - **Native CLI (`cli/ricoh-gr-iv`):**
 
 ```bash
@@ -178,14 +186,16 @@ cargo run --release -p ricoh-gr-iv-cli -- changelog --summary
 cargo run --release -p ricoh-gr-iv-cli -- export-patch --out ricoh-gr-iv-v1.21-gr4.2.patch.json
 cargo run --release -p ricoh-gr-iv-cli -- verify --patch-bundle ricoh-gr-iv-v1.21-gr4.2.patch.json
 
-# Verify stock v1.21, save mandatory backup ZIP, and build (Stage-0 enable=0 by default; pass --enable true to arm)
+# Verify stock v1.21 and build (Stage-0 enable=0 by default; pass --enable true to arm;
+# emits a verified stock backup ZIP by default, or pass --skip-backup to skip redundant ZIP copy)
 cargo run --release -p ricoh-gr-iv-cli -- build --stock path/to/fwdc248b.bin --out-dir ./out
+cargo run --release -p ricoh-gr-iv-cli -- build --skip-backup --stock path/to/fwdc248b.bin --out-dir ./out-fast
 cargo run --release -p ricoh-gr-iv-cli -- verify --stock path/to/fwdc248b.bin --patched ./out/fwdc248b.bin
 cargo run --release -p ricoh-gr-iv-cli -- diff --stock path/to/fwdc248b.bin --patched ./out/fwdc248b.bin
 
 # Stage/update GR/ENABLE.CFG toggles only, or prepare one-step stock v1.21 restore (DCIM/ untouched)
 cargo run --release -p ricoh-gr-iv-cli -- stage-sd --sd /path/to/card --af true --instant-ui true --battery true --wifi true
-cargo run --release -p ricoh-gr-iv-cli -- restore-stock --stock ./out/ricoh-gr-iv-v1.21-stock-backup.zip --sd /path/to/card
+cargo run --release -p ricoh-gr-iv-cli -- restore-stock --stock path/to/fwdc248b.bin --sd /path/to/card
 ```
 
 For full end-to-end deterministic verification (reproducible `.afpack` rebuild, CLI, Unicorn ARM32,

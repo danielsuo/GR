@@ -158,6 +158,7 @@ GR4_STATIC_FILES=(
   styles.css
   config.js
   app.js
+  sd.js
   worker.js
   sw.js
   manifest.webmanifest

@@ -1,7 +1,7 @@
 {
   "name": "x.5 — RAW for Fujifilm X half",
   "short_name": "x.5",
-  "description": "Native in-camera DNG RAW for the X half — backed up, verified, and installed locally in three steps. Reversible anytime.",
+  "description": "Native in-camera DNG RAW for the X half — backed up, verified, and installed locally in three steps. One-step stock Ver. 2.00 restore (pre-hardware).",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

@@ -217,7 +217,7 @@ pub fn protocol_constants_json() -> Result<String, JsError> {
     to_js_json(&dto)
 }
 
-/// Serialize the built-in [`FirmwareRegistry`] (`Ver.2.00` -> `v2.0.0-x.5.1`).
+/// Serialize the built-in [`FirmwareRegistry`] (`Ver.2.00` -> `v2.0.0-x.5.2`).
 #[wasm_bindgen]
 pub fn firmware_registry_json() -> Result<String, JsError> {
     to_js_json(FirmwareRegistry::builtin().entries())
@@ -448,7 +448,7 @@ struct PatchedBrnReceiptView {
     modified_byte_count: usize,
 }
 
-/// Constant-memory streaming Path 2B unified `v2.0.0-x.5.1` (`V1`) `.brn` builder (`165,794,154` B, `G1`/`G5`/`I1`/`I4`).
+/// Constant-memory streaming Path 2B unified `v2.0.0-x.5.2` (`V1`) `.brn` builder (`165,794,154` B, `G1`/`G5`/`I1`/`I4`).
 #[wasm_bindgen]
 pub struct WasmBrnPatcher {
     inner: Option<StreamingBrnPatcher>,
@@ -456,7 +456,7 @@ pub struct WasmBrnPatcher {
 
 #[wasm_bindgen]
 impl WasmBrnPatcher {
-    /// Create a Path 2B streaming patcher for canonical unified `v2.0.0-x.5.1` (`PatchProfile::v1()`).
+    /// Create a Path 2B streaming patcher for canonical unified `v2.0.0-x.5.2` (`PatchProfile::v1()`).
     #[wasm_bindgen(constructor)]
     pub fn new(bump_subversion: bool) -> Result<Self, JsError> {
         let profile = PatchProfile::v1().with_version_bump(bump_subversion);
