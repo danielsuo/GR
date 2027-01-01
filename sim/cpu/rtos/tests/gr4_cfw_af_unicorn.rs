@@ -31,7 +31,7 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_af::{
     GR4_CFW_AF_HUNKS, GR4_RTOS_CONTAINER_OFFSET, GR4_RTOS_LOAD_BASE, GR4_RTOS_STOCK_SIZE,
 };
 use sha2::{Digest, Sha256};
-use unicorn_engine::unicorn_const::{Arch, Mode, Prot, SECOND_SCALE};
+use unicorn_engine::unicorn_const::{Arch, Mode, Prot};
 use unicorn_engine::{ArmCpuModel, RegisterARM, Unicorn};
 
 const HALT_VA: u32 = 0x5000_0000;
@@ -523,20 +523,18 @@ fn call_fn(uc: &mut Unicorn<'_, ()>, entry: u32, args: &[u32]) -> u32 {
         cpsr |= 1 << 5;
     }
     uc.reg_write(RegisterARM::CPSR, cpsr).unwrap();
-    uc.emu_start(
-        u64::from(entry),
-        u64::from(HALT_VA),
-        15 * SECOND_SCALE,
-        20_000_000,
-    )
-    .unwrap_or_else(|e| {
-        let pc = uc.reg_read(RegisterARM::PC).unwrap();
-        let lr = uc.reg_read(RegisterARM::LR).unwrap();
-        let cur_sp = uc.reg_read(RegisterARM::SP).unwrap();
-        panic!(
+    // Use timeout = 0 (instruction-count bound only): Unicorn 2.1.5's
+    // init_get_clock() resets process-global `use_rt_clock = 0` on concurrent
+    // Unicorn::new(), racing with _timeout_fn() and triggering false stops.
+    uc.emu_start(u64::from(entry), u64::from(HALT_VA), 0, 20_000_000)
+        .unwrap_or_else(|e| {
+            let pc = uc.reg_read(RegisterARM::PC).unwrap();
+            let lr = uc.reg_read(RegisterARM::LR).unwrap();
+            let cur_sp = uc.reg_read(RegisterARM::SP).unwrap();
+            panic!(
             "emu_start({entry:#010x}) failed: {e:?} pc={pc:#010x} lr={lr:#010x} sp={cur_sp:#010x}"
         );
-    });
+        });
     assert_eq!(
         uc.reg_read(RegisterARM::PC).unwrap() as u32,
         HALT_VA,
@@ -688,7 +686,7 @@ fn u01_killswitch_off_and_fault_bypass_all_23_hooks() {
             wr_u32(&mut uc, STACK_TOP_VA + (i as u32) * 4, want_args[4 + i]);
         }
         uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
-        uc.emu_start(u64::from(h.va), u64::from(h.va + 4), SECOND_SCALE, 100)
+        uc.emu_start(u64::from(h.va), u64::from(h.va + 4), 0, 100)
             .unwrap();
         let b = st.borrow();
         // 1 (BL) + 5 (trampoline bypass) + 1 (stock `bx lr`) = 7 insns exact!
@@ -769,7 +767,7 @@ fn u01_killswitch_off_and_fault_bypass_all_23_hooks() {
                 wr_u32(&mut uc, STACK_TOP_VA + (i as u32) * 4, want_args[4 + i]);
             }
             uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
-            uc.emu_start(u64::from(h.va), u64::from(h.va + 4), SECOND_SCALE, 100)
+            uc.emu_start(u64::from(h.va), u64::from(h.va + 4), 0, 100)
                 .unwrap();
             let b = st.borrow();
             assert_eq!(b.calls.len(), 1, "{} ({label})", h.id);
@@ -2224,12 +2222,7 @@ fn u07_ro_write_fault_and_u08_optional_h2_h9() {
         uc.reg_write(RegisterARM::R1, 0x1234).unwrap();
         uc.reg_write(RegisterARM::LR, u64::from(HALT_VA)).unwrap();
         uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
-        let res = uc.emu_start(
-            u64::from(HALT_VA + 0x200),
-            u64::from(HALT_VA),
-            SECOND_SCALE,
-            10,
-        );
+        let res = uc.emu_start(u64::from(HALT_VA + 0x200), u64::from(HALT_VA), 0, 10);
         assert!(res.is_err(), "expected write-fault on {target:#010x}");
     }
 
@@ -2456,7 +2449,7 @@ fn real_v121_u01_to_u07_cold_emulation() {
     wr_u32(&mut uc, CFW_KILLSW_FAULT_VA, 0xdead_beef);
     uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
     uc.reg_write(RegisterARM::FPEXC, 0).unwrap();
-    uc.emu_start(0x5300_038c, 0x5300_03a8, 5 * SECOND_SCALE, 1_000_000)
+    uc.emu_start(0x5300_038c, 0x5300_03a8, 0, 1_000_000)
         .unwrap();
     assert_eq!(rd_u32(&uc, CFW_KILLSW_MAGIC_VA), 0);
     assert_eq!(rd_u32(&uc, CFW_KILLSW_FLAGS_VA), 0);
@@ -2686,8 +2679,7 @@ fn real_v121_u01_to_u07_cold_emulation() {
     // Step literal 0x538E_8CFC..0x538E_8D18 (7 insns): 1 -> 0 falls into template init!
     uc.reg_write(RegisterARM::R6, u64::from(tself)).unwrap();
     uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
-    uc.emu_start(0x538e_8cfc, 0x538e_8d18, SECOND_SCALE, 7)
-        .unwrap();
+    uc.emu_start(0x538e_8cfc, 0x538e_8d18, 0, 7).unwrap();
     assert_eq!(uc.reg_read(RegisterARM::PC).unwrap(), 0x538e_8d18);
     assert_eq!(rd_u32(&uc, tself + 0x34), 0);
 
@@ -2738,8 +2730,7 @@ fn real_v121_u01_to_u07_cold_emulation() {
     uc.reg_write(RegisterARM::SP, u64::from(oaf_fp - 0x40))
         .unwrap();
     uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
-    uc.emu_start(0x5363_3fc0, 0x5363_3f8c, SECOND_SCALE, 100_000)
-        .unwrap();
+    uc.emu_start(0x5363_3fc0, 0x5363_3f8c, 0, 100_000).unwrap();
     assert_eq!(uc.reg_read(RegisterARM::PC).unwrap(), 0x5363_3f8c);
     assert_eq!(rd_u8(&uc, oaf + 0x45), 1);
     assert_eq!(rd_u8(&uc, oaf + 0xa4), 2);
@@ -2781,8 +2772,7 @@ fn real_v121_u01_to_u07_cold_emulation() {
         uc.reg_write(RegisterARM::SP, u64::from(STACK_TOP_VA - 0x40))
             .unwrap();
         uc.reg_write(RegisterARM::CPSR, 0x1d3).unwrap();
-        uc.emu_start(0x50b0_0cdc, 0x50b0_0d10, SECOND_SCALE, 32)
-            .unwrap();
+        uc.emu_start(0x50b0_0cdc, 0x50b0_0d10, 0, 32).unwrap();
         assert_eq!(uc.reg_read(RegisterARM::R0).unwrap(), 0x1000);
         assert_eq!(uc.reg_read(RegisterARM::R1).unwrap(), 41_472);
         assert_eq!(uc.reg_read(RegisterARM::R2).unwrap(), 0x5300_0000);
