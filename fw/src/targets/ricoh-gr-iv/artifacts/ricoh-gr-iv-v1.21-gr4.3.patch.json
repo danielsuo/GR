@@ -2,7 +2,7 @@
   "schema": "libimg.camera.patch-bundle/v1",
   "camera_slug": "ricoh-gr-iv",
   "camera_name": "Ricoh GR IV",
-  "release_version": "v1.21-gr4.2",
+  "release_version": "v1.21-gr4.3",
   "release_date": "2026-12-31",
   "zero_proprietary_bytes": true,
   "initfs_composition_order": [
@@ -17,17 +17,17 @@
   "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
   "stock_unpacked_len": 69638884,
   "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
-  "patched_packed_len": 41264508,
-  "patched_packed_sha256": "93b30c44be1cf649bbfa3fadcab8103206e2dae820992aba608a04bc265c79e4",
+  "patched_packed_len": 41267884,
+  "patched_packed_sha256": "15c3c8b5613be0d35004d198197e899c400e1ae95e888a63e5038c3d2140f08f",
   "patched_unpacked_len": 70799588,
-  "patched_unpacked_sha256": "ebee928ea6b2862d8aa655c26f50a2fd14c0eb25eb47b282934a68a5f479910b",
+  "patched_unpacked_sha256": "c2ad936ab5bd2e091207578943a701b15c7c670bbfdc60e2d0bf3b2b414985fe",
   "hunk_counts": {
-    "core_boot_gate": 1,
+    "core_boot_gate": 2,
     "autofocus": 23,
     "instant_ui": 22,
     "battery": 11,
     "wifi": 4,
-    "total": 61
+    "total": 62
   },
   "rtos_hunks": [
     {
@@ -104,6 +104,21 @@
       "target_va": 1413743664,
       "boot_mode6_reachable": false,
       "summary": "QuickViewController clamp hold timer > 250 ms to 250 ms"
+    },
+    {
+      "id": "BG-02",
+      "pillar": "core",
+      "tier": "core",
+      "va": 1394600692,
+      "rtos_offset": 2091764,
+      "len": 4,
+      "expected_stock_sha256": "89cfec74c6b5b2237c66fc2c3c8969370229fabaeadfd8fb30dccd39dc57c54a",
+      "replacement_hex": "5b4348eb",
+      "replacement_sha256": "a48192ba73c64b9928659a19729960c82b715de4012370857a544daa3a03b2df",
+      "target_symbol": "bg_about_ver_set_text",
+      "target_va": 1413544040,
+      "boot_mode6_reachable": false,
+      "summary": "Display-only MENU->Setup->About This Device version/status badge (1.21 gr4 AUBW / OFF:reason; sole caller 0x531fecec)"
     },
     {
       "id": "UI-T1-04",
@@ -976,8 +991,8 @@
       "pillar": "core",
       "region": "RO_EXT",
       "va": 1413541888,
-      "len": 2100,
-      "sha256": "86064e1ae88269175aae819d9b5e4231918de3d006f9376b10660a4c621774e8"
+      "len": 2672,
+      "sha256": "2a0df65edc1d50321147c0ac7724c3c2445b5af011e0dbf4bc3e6f5f1f886ed4"
     },
     {
       "name": "af_ro_ext",
@@ -985,7 +1000,7 @@
       "region": "RO_EXT",
       "va": 1413545984,
       "len": 196608,
-      "sha256": "aa6faeae75833b72d4ffe058c5f51b07927123bbf3ecd864a2ae9d44d6c6a95b"
+      "sha256": "1220e51ec330fefff38684d89e3812e5d20691524b450402bd5936091fe7e23a"
     },
     {
       "name": "instant_ui",
@@ -1042,8 +1057,8 @@
       "stock_source_path": null,
       "stock_len": null,
       "stock_sha256": null,
-      "output_len": 975716,
-      "output_sha256": "cdf12c4ec89afa0a95f8713898b16e8bb08b8db16b798c2e9db1ce571edd5fc6",
+      "output_len": 976420,
+      "output_sha256": "31384f9b62b6f68e8e9d94ba9c90a497c5a43530daafa81e2163dfb5ce9fd528",
       "elf_patch_sites": []
     },
     {
@@ -1073,8 +1088,8 @@
       "stock_source_path": null,
       "stock_len": null,
       "stock_sha256": null,
-      "output_len": 1934,
-      "output_sha256": "abbc930ef1b77732d831b9523c13f47ffd5dec83127e2315089385e9cac7c2bb",
+      "output_len": 2525,
+      "output_sha256": "abd4ff6c8a100fdb32083eb888e001f46b808e9e69e4e44332b34e28859f9629",
       "elf_patch_sites": []
     },
     {
@@ -1441,8 +1456,8 @@
   ],
   "af_artifacts": {
     "afpack_filename": "ricoh-gr-iv-v1.21-gr4.1.afpack",
-    "afpack_len": 675704,
-    "afpack_sha256": "a9b67c1455772aa2782917747d2b4d5cf8b7ed8970b2d774eee26f538aaf3647",
+    "afpack_len": 676007,
+    "afpack_sha256": "19e2e6602bf573e388658dea35e10b20aaf40d121a0e56b0b50af2a648fd2770",
     "weights_filename": "person_head_nano_v1.q7",
     "weights_len": 108456,
     "weights_sha256": "ac8aaf2a651fbbc3c14522e64a8090656e46408de1f3b36d5504875f4d9d4754",
@@ -1460,12 +1475,12 @@
       {
         "name": "af_ro_ext",
         "raw_len": 196608,
-        "raw_sha256": "aa6faeae75833b72d4ffe058c5f51b07927123bbf3ecd864a2ae9d44d6c6a95b"
+        "raw_sha256": "1220e51ec330fefff38684d89e3812e5d20691524b450402bd5936091fe7e23a"
       },
       {
         "name": "af-camd",
-        "raw_len": 975716,
-        "raw_sha256": "cdf12c4ec89afa0a95f8713898b16e8bb08b8db16b798c2e9db1ce571edd5fc6"
+        "raw_len": 976420,
+        "raw_sha256": "31384f9b62b6f68e8e9d94ba9c90a497c5a43530daafa81e2163dfb5ce9fd528"
       }
     ]
   },
@@ -1576,55 +1591,55 @@
     }
   ],
   "audit": {
-    "patchset_label": "ricoh-gr-iv-v1.21-gr4.2",
+    "patchset_label": "ricoh-gr-iv-v1.21-gr4.3",
     "all_passed": true,
     "flash_stage_enabled": false,
     "stock_packed_sha256": "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99",
     "stock_unpacked_sha256": "38352e38a626e14f599cb3df740b115b515a05a3c6bf45de55fb70b06bdd0bdf",
-    "repacked_sha256": "93b30c44be1cf649bbfa3fadcab8103206e2dae820992aba608a04bc265c79e4",
-    "repacked_unpacked_sha256": "ebee928ea6b2862d8aa655c26f50a2fd14c0eb25eb47b282934a68a5f479910b",
+    "repacked_sha256": "15c3c8b5613be0d35004d198197e899c400e1ae95e888a63e5038c3d2140f08f",
+    "repacked_unpacked_sha256": "c2ad936ab5bd2e091207578943a701b15c7c670bbfdc60e2d0bf3b2b414985fe",
     "version_word": 18156044,
     "fw_type": 2,
-    "packed_len": 41264508,
-    "comp_len": 41263971,
+    "packed_len": 41267884,
+    "comp_len": 41267348,
     "uncomp_len": 70799588,
-    "pad_len": 1,
-    "outer_file_checksum": 3768945755,
-    "inner_tail_checksum": 3216750134,
+    "pad_len": 0,
+    "outer_file_checksum": 1926396701,
+    "inner_tail_checksum": 3204834632,
     "cpu_checksum_be": 3143240080,
     "sric_checksum_le": 1836149261,
-    "image1_peak_bytes": 127923808,
-    "image1_free_bytes": 450234784,
+    "image1_peak_bytes": 127927184,
+    "image1_free_bytes": 450231408,
     "rtos_len": 21365760,
     "rtos_growth_bytes": 341504,
     "rtos_sectors": 41730,
-    "rtos_changed_bytes": 155559,
+    "rtos_changed_bytes": 158239,
     "rtos_l1_mmu_sections_verified": 21,
     "initfs_len": 22794240,
     "initfs_sectors": 44520,
-    "initfs_bytes_used": 22791021,
-    "initfs_bytes_used_sha256": "17562451abd65119ac844eb4bba71797026e1836f2dd814fd1d92abebcd17e7c",
+    "initfs_bytes_used": 22791522,
+    "initfs_bytes_used_sha256": "0e5030380878ba5c180f5d218d0da304bcaf6835be523f38605a211134b8519e",
     "initfs_slram0_free_bytes": 9711616,
     "initfs_inode_count": 916,
     "fenced_firmware_files_verified": 25,
     "relc_stats": {
-      "comp_len": 41263971,
+      "comp_len": 41267348,
       "uncomp_len": 70799588,
       "total_blocks": 2881,
       "comp_blocks": 1968,
       "raw_blocks": 913,
       "raw_0x8000_count": 0,
       "max_raw_len": 24576,
-      "max_comp_in_len": 24560,
+      "max_comp_in_len": 24567,
       "max_comp_out_len": 32768,
       "max_dist": 8191,
       "max_match_len": 24576,
       "ext_zero_count": 0,
-      "ext_ff_count": 46282,
+      "ext_ff_count": 46268,
       "missing_eob_count": 0,
       "nonzero_trailing_flag_bits": 0,
-      "cross_block_matches": 214606,
-      "overlapping_matches": 83489
+      "cross_block_matches": 214453,
+      "overlapping_matches": 83502
     },
     "dsp_walk": {
       "real_headers_visited": 13,
@@ -1704,9 +1719,9 @@
         "header_offset": 97560,
         "payload_len": 21365760,
         "stock_payload_len": 21024256,
-        "diff_bytes": 353173,
-        "sum32_le": 1223443783,
-        "sha256": "f1326107afbbbb07444505b1e7e6b2ba099aba8cdce3279ffc3fb065fb40b866"
+        "diff_bytes": 353176,
+        "sum32_le": 3401980585,
+        "sha256": "bf1983cc5528eff1ea1ca8c8ab183501646d1fa99af3fb296dd11d8e137acb74"
       },
       {
         "kind": "LINUX",
@@ -1724,9 +1739,9 @@
         "header_offset": 27244856,
         "payload_len": 22794240,
         "stock_payload_len": 21975040,
-        "diff_bytes": 22452452,
-        "sum32_le": 2203494564,
-        "sha256": "5de30e201aef66771b5bcbaa00734daab2380e452d8a2d8b533acea44da774d8"
+        "diff_bytes": 22451881,
+        "sum32_le": 36873264,
+        "sha256": "de9194071dea00e60eab5a85f42e371163bb019471645790ffc1e3940ab58c31"
       },
       {
         "kind": "SRIC",

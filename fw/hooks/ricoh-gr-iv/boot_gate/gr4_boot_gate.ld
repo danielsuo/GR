@@ -17,6 +17,7 @@ PROVIDE(stock_boot_gate_cont     = 0x53aa3cb0);
 PROVIDE(stock_storage_wait_mount = 0x53ab39e4);
 PROVIDE(stock_is_sd_present      = 0x53ab6088);
 PROVIDE(stock_file_info_vtbl     = 0x53fd3b40);
+PROVIDE(stock_textview_set_text  = 0x53590db8);
 
 SECTIONS {
   . = CAVE_BASE;

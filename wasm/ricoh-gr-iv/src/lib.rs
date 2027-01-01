@@ -3,7 +3,7 @@
 //! the dedicated Web Worker (`web/ricoh-gr-iv/worker.js`).
 //!
 //! All firmware verification, optional stock `v1.21` recovery ZIP export,
-//! unified 4-pillar `v1.21-gr4.2` patching, `I1`–`I6` auditing, `G1`–`G8`
+//! unified 4-pillar `v1.21-gr4.3` patching, `I1`–`I6` auditing, `G1`–`G8`
 //! preflight evaluation, `GR/ENABLE.CFG` CRC-32 encoding/parsing, `.patch.json`
 //! verification, and one-step stock restore verification execute 100% locally
 //! in WebAssembly with zero uploads.
@@ -34,7 +34,7 @@ fn to_js_json_pretty<T: Serialize + ?Sized>(val: &T) -> Result<String, JsError> 
     Ok(s)
 }
 
-/// Returns authoritative `v1.21-gr4.2` release metadata as JSON so `web/`
+/// Returns authoritative `v1.21-gr4.3` release metadata as JSON so `web/`
 /// duplicates zero protocol constants or raw 32-bit addresses.
 #[wasm_bindgen]
 pub fn release_metadata_json() -> Result<String, JsError> {
@@ -47,7 +47,7 @@ pub fn changelog_markdown() -> String {
     RELEASE_CHANGELOG_MD.to_owned()
 }
 
-/// Returns the verified pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.2.patch.json`
+/// Returns the verified pinned zero-Ricoh-byte `ricoh-gr-iv-v1.21-gr4.3.patch.json`
 /// manifest for offline audit inspection before dropping firmware.
 #[wasm_bindgen]
 pub fn pinned_patch_bundle_json() -> Result<String, JsError> {
@@ -185,7 +185,7 @@ pub fn verify_patch_bundle_json(bundle_json: &str) -> Result<String, JsError> {
     to_js_json(&bundle.audit)
 }
 
-/// Handle holding a completed, audited `v1.21-gr4.2` build in WASM memory.
+/// Handle holding a completed, audited `v1.21-gr4.3` build in WASM memory.
 #[wasm_bindgen]
 pub struct WasmReleaseBuild {
     packed: Vec<u8>,
@@ -222,7 +222,7 @@ impl WasmReleaseBuild {
     }
 }
 
-/// Builds, decode-back-verifies, and `I1`–`I6`-audits `v1.21-gr4.2` locally.
+/// Builds, decode-back-verifies, and `I1`–`I6`-audits `v1.21-gr4.3` locally.
 /// Verifies `stock_input` against the pinned official stock `v1.21` SHA-256
 /// without requiring a redundant re-download of the user's own stock file.
 #[wasm_bindgen]
@@ -256,7 +256,7 @@ mod tests {
         let meta_json = release_metadata_json().expect("metadata json");
         let meta: serde_json::Value = serde_json::from_str(&meta_json).expect("parse meta");
         assert_eq!(meta["camera_slug"], "ricoh-gr-iv");
-        assert_eq!(meta["release_version"], "v1.21-gr4.2");
+        assert_eq!(meta["release_version"], "v1.21-gr4.3");
         assert_eq!(meta["shared_flash_install_enabled"], false);
         assert_eq!(meta["fenced_partitions_count"], 11);
         assert_eq!(meta["fenced_firmware_count"], 25);
@@ -280,6 +280,6 @@ mod tests {
         let dry_json = generate_enable_cfg_json(false, true, true, true, true).expect("dry");
         let dry: serde_json::Value = serde_json::from_str(&dry_json).expect("parse dry");
         assert_eq!(dry["rtos_enable_flags"], 0);
-        assert!(changelog_markdown().contains("v1.21-gr4.2"));
+        assert!(changelog_markdown().contains("v1.21-gr4.3"));
     }
 }

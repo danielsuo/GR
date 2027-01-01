@@ -25,8 +25,8 @@ and verifies:
   8. "Restore Stock" tab verifies stock `v1.21`, downloads byte-identical stock
      `fwdc248b.bin` (`bf4d6c35...`), and tests optional stock recovery ZIP export.
   9. "Audit & Partition Diff" tab shows 11/13 fenced, 0/25 regulatory files
-     touched, 61 hunks, 6 invariants, 25 firmware rows.
- 10. "Changelog" tab renders `v1.21-gr4.2` with exact pinned SHA-256 and zero
+     touched, 62 hunks, 6 invariants, 25 firmware rows.
+ 10. "Changelog" tab renders `v1.21-gr4.3` with exact pinned SHA-256 and zero
      `PENDING_AF_STAMP`.
  11. Light/dark theme toggle parity and zero horizontal overflow at both
      desktop (`1280x800`) and mobile (`390x844`), saving optional screenshots.
@@ -499,7 +499,7 @@ def main() -> None:
             assert cdp.eval_js("document.getElementById('btn-build').disabled") is False
             assert cdp.eval_js("document.getElementById('btn-step-3-next').disabled") is True
 
-            # 6. Build v1.21-gr4.2 in browser WebAssembly Web Worker!
+            # 6. Build v1.21-gr4.3 in browser WebAssembly Web Worker!
             t0 = time.monotonic()
             cdp.eval_js("document.getElementById('btn-build').click()")
             cdp.wait_js(
@@ -710,8 +710,8 @@ def main() -> None:
             dl_fw = click_dl("btn-dl-fw", "fwdc248b.bin")
             dl_cfg = click_dl("btn-dl-cfg", "ENABLE.CFG")
             dl_readme = click_dl("btn-dl-readme", "README.txt")
-            dl_receipt = click_dl("btn-dl-receipt", "ricoh-gr-iv-v1.21-gr4.2.receipt.json")
-            dl_patch = click_dl("btn-dl-patch", "ricoh-gr-iv-v1.21-gr4.2.patch.json")
+            dl_receipt = click_dl("btn-dl-receipt", "ricoh-gr-iv-v1.21-gr4.3.receipt.json")
+            dl_patch = click_dl("btn-dl-patch", "ricoh-gr-iv-v1.21-gr4.3.patch.json")
 
             assert dl_fw.stat().st_size == args.expected_patched_len, (
                 f"browser fw len {dl_fw.stat().st_size} != {args.expected_patched_len}"
@@ -730,7 +730,7 @@ def main() -> None:
             assert rec["matches_pinned_release_sha256"] is True
             pb = json.loads(dl_patch.read_text("utf-8"))
             assert pb["zero_proprietary_bytes"] is True
-            assert len(pb["rtos_hunks"]) == 61
+            assert len(pb["rtos_hunks"]) == 62
 
             # Edge Case 2: Back -> change pillar toggles / dry-run -> Next -> Step 3 updates ENABLE.CFG dynamically
             # AND re-locks Next until the updated ENABLE.CFG is written & verified to SD!
@@ -1215,14 +1215,14 @@ def main() -> None:
                 })
                 """
             )
-            assert counts["parts"] == 13 and counts["inv"] == 6 and counts["hunks"] == 61 and counts["fw"] == 25, counts
+            assert counts["parts"] == 13 and counts["inv"] == 6 and counts["hunks"] == 62 and counts["fw"] == 25, counts
             assert "11/13" in counts["fenced"].replace(" ", "") and "0/25" in counts["reg"].replace(" ", ""), counts
 
             # 10. Changelog tab.
             cdp.eval_js("document.getElementById('tab-changelog').click()")
             cdp.wait_js("!document.getElementById('panel-changelog').hidden", label="changelog tab")
             cl_txt = cdp.eval_js("document.getElementById('changelog-body').textContent")
-            assert "v1.21-gr4.2" in cl_txt and args.expected_patched_sha256 in cl_txt
+            assert "v1.21-gr4.3" in cl_txt and args.expected_patched_sha256 in cl_txt
             assert "PENDING_AF_STAMP" not in cl_txt
 
             # 11. Theme toggle + desktop (1280x800) & mobile (390x844) zero horizontal overflow.

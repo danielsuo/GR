@@ -23,12 +23,12 @@ fn inspect_list_supported_and_rejects_non_stock() {
     );
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
     assert_eq!(v["camera_slug"], "ricoh-gr-iv");
-    assert_eq!(v["release_version"], "v1.21-gr4.2");
+    assert_eq!(v["release_version"], "v1.21-gr4.3");
     assert_eq!(
         v["stock_packed_sha256"],
         "bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"
     );
-    assert_eq!(v["expected_hunk_count"], 61);
+    assert_eq!(v["expected_hunk_count"], 62);
     assert_eq!(v["expected_cave_count"], 8);
     assert_eq!(v["cfw_flash_stage_enabled"], false);
     let patched_sha = v["patched_packed_sha256"].as_str().expect("patched sha");
@@ -61,7 +61,7 @@ fn changelog_and_export_verify_patch_bundle_offline() {
     assert!(cl.status.success());
     let v: serde_json::Value = serde_json::from_slice(&cl.stdout).expect("json");
     let md = v["markdown"].as_str().expect("markdown");
-    assert!(md.contains("v1.21-gr4.2"));
+    assert!(md.contains("v1.21-gr4.3"));
     assert!(md.contains("bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"));
     assert!(!md.contains("PENDING_AF_STAMP"));
     assert!(md.contains("11/13"));
@@ -73,10 +73,10 @@ fn changelog_and_export_verify_patch_bundle_offline() {
         .expect("changelog --summary");
     assert!(sum.status.success());
     let sum_s = String::from_utf8(sum.stdout).expect("utf8");
-    assert!(sum_s.contains("v1.21-gr4.2"));
+    assert!(sum_s.contains("v1.21-gr4.3"));
 
     let td = tempfile::tempdir().expect("tempdir");
-    let patch_path = td.path().join("ricoh-gr-iv-v1.21-gr4.2.patch.json");
+    let patch_path = td.path().join("ricoh-gr-iv-v1.21-gr4.3.patch.json");
     let exp = bin()
         .args(["export-patch", "--out"])
         .arg(&patch_path)
@@ -92,7 +92,7 @@ fn changelog_and_export_verify_patch_bundle_offline() {
     assert!(!raw.contains("expected_stock_hex"));
     let pv: serde_json::Value = serde_json::from_str(&raw).expect("patch json");
     assert_eq!(pv["zero_proprietary_bytes"], true);
-    assert_eq!(pv["rtos_hunks"].as_array().expect("hunks").len(), 61);
+    assert_eq!(pv["rtos_hunks"].as_array().expect("hunks").len(), 62);
     assert_eq!(pv["rtos_caves"].as_array().expect("caves").len(), 8);
     assert_eq!(
         pv["fenced_firmware_files"].as_array().expect("fw").len(),
@@ -157,7 +157,7 @@ fn enable_cfg_all_16_subsets_stage_sd_and_restore_rejects_bad_stock() {
         );
         let cfg_path = dir.join("ENABLE.CFG");
         let readme = fs::read_to_string(dir.join("README.txt")).expect("readme");
-        assert!(readme.contains("v1.21-gr4.2"));
+        assert!(readme.contains("v1.21-gr4.3"));
         assert!(readme.contains("bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99"));
 
         let ver = bin()

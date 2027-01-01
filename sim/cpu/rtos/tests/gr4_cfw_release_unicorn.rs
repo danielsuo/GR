@@ -49,15 +49,17 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
     self as batt_hook, GR4_BATT_HUNKS, GR4_BATT_STATE_MAGIC, GR4_BATT_STATE_VA,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
-    self as gate_hook, CFW_KILLSW_FAULT_VA, CFW_KILLSW_FLAGS_VA, CFW_KILLSW_MAGIC_VA,
-    ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY, GR4_BOOT_GATE_HUNK, GR4_IPC_WIPE_END_VA,
-    GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA,
-    GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA,
-    GR4_V121_RTOS_BASE_VA, GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA,
-    STOCK_MENU_POWER_FLAG_MAGIC, STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER,
-    STOCK_VA_BOOT_GATE_CONT, STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL,
-    STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE, STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN,
-    STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT, STOCK_VA_STORAGE_WAIT_MOUNT,
+    self as gate_hook, cfw_diag_magic, BG_DIAG_CRC_FAIL, BG_DIAG_ENABLE_ZERO, BG_DIAG_MODEL_BLOCK,
+    BG_DIAG_NON_NORMAL_MODE, BG_DIAG_NO_PILLAR, BG_DIAG_STAT_FAIL, CFW_KILLSW_FAULT_VA,
+    CFW_KILLSW_FLAGS_VA, CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH, FS_OPEN_MODE_RDONLY,
+    GR4_ABOUT_VER_BADGE_HUNK, GR4_BOOT_GATE_HUNK, GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA,
+    GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA, GR4_RW_WIPE_END_VA,
+    GR4_RW_WIPE_START_VA, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_RTOS_BASE_VA,
+    GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
+    STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER, STOCK_VA_BOOT_GATE_CONT,
+    STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL, STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE,
+    STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN, STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT,
+    STOCK_VA_STORAGE_WAIT_MOUNT, STOCK_VA_TEXTVIEW_SET_TEXT,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_ui::{self as ui_hook, UiHunkKind, GR4_UI_HUNKS};
 use gr_fw_hooks::targets::ricoh_gr4_cfw_wifi::{self as wifi_hook, GR4_WIFI_HUNKS};
@@ -799,8 +801,82 @@ impl<'a> RtosEmu<'a> {
         );
     }
 
-    fn assert_disarmed(&self, label: &str) {
-        assert_eq!(rd32(&self.uc, CFW_KILLSW_MAGIC_VA), 0, "{label}: magic");
+    fn run_about_ver_badge(&mut self, label: &str) -> String {
+        let widget = OBJ_BASE + 0x5800;
+        let stock_str = OBJ_BASE + 0x5840;
+        self.uc
+            .mem_write(u64::from(stock_str), b"Ver.1.21\0")
+            .expect("write stock ver");
+        self.uc
+            .mem_write(u64::from(STACK_TOP - 64), &[0xee; 64])
+            .expect("poison stack");
+        let saved = self.seed_callee();
+        set_reg(&mut self.uc, RegisterARM::R0, widget);
+        set_reg(&mut self.uc, RegisterARM::R1, stock_str);
+        set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
+        set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
+        self.set_bps(&[STOCK_VA_TEXTVIEW_SET_TEXT], false);
+
+        let mut captured: Option<String> = None;
+        let stop = self.run_until(
+            GR4_ABOUT_VER_BADGE_HUNK.va,
+            GR4_ABOUT_VER_BADGE_HUNK.va + 4,
+            2_000,
+            |u, bp| {
+                assert_eq!(bp, STOCK_VA_TEXTVIEW_SET_TEXT, "{label}: BG-02 target");
+                assert_eq!(reg(u, RegisterARM::R0), widget, "{label}: BG-02 widget");
+                let sp_buf = reg(u, RegisterARM::R1);
+                assert!(
+                    (STACK_TOP - 64..STACK_TOP).contains(&sp_buf),
+                    "{label}: BG-02 stack buf {sp_buf:#x}"
+                );
+                let mut raw = [0u8; 32];
+                u.mem_read(u64::from(sp_buf), &mut raw).expect("read badge");
+                let nul = raw.iter().position(|&b| b == 0).expect("NUL-terminated");
+                assert!(nul <= 15, "{label}: badge len {nul}");
+                captured = Some(String::from_utf8(raw[..nul].to_vec()).expect("utf8"));
+                set_reg(u, RegisterARM::R0, 0x0000_0055);
+                Some(reg(u, RegisterARM::LR))
+            },
+        );
+        assert_eq!(stop, GR4_ABOUT_VER_BADGE_HUNK.va + 4, "{label}: BG-02 ret");
+        assert_eq!(
+            reg(&self.uc, RegisterARM::R0),
+            0x0000_0055,
+            "{label}: BG-02 r0"
+        );
+        assert_eq!(
+            reg(&self.uc, RegisterARM::SP),
+            STACK_TOP,
+            "{label}: BG-02 sp"
+        );
+        for (i, r) in CALLEE_REGS.iter().enumerate() {
+            assert_eq!(reg(&self.uc, *r), saved[i], "{label}: BG-02 callee {r:?}");
+        }
+        let mut wiped = [0u8; 32];
+        self.uc
+            .mem_read(u64::from(STACK_TOP - 48), &mut wiped)
+            .expect("read wiped");
+        assert!(wiped.iter().all(|&b| b == 0), "{label}: BG-02 stack wipe");
+        captured.expect("TextView::SetText called")
+    }
+
+    fn assert_disarmed(&mut self, expected_diag: u32, expected_badge: &str, label: &str) {
+        let want_magic = if expected_diag == 0 {
+            0
+        } else {
+            cfw_diag_magic(expected_diag)
+        };
+        assert_eq!(
+            rd32(&self.uc, CFW_KILLSW_MAGIC_VA),
+            want_magic,
+            "{label}: diag magic"
+        );
+        assert_ne!(
+            rd32(&self.uc, CFW_KILLSW_MAGIC_VA),
+            CFW_BOOT_MAGIC,
+            "{label}: must not arm"
+        );
         assert_eq!(rd32(&self.uc, CFW_KILLSW_FLAGS_VA), 0, "{label}: flags");
         assert_eq!(rd32(&self.uc, CFW_KILLSW_FAULT_VA), 0, "{label}: fault");
         assert_eq!(rd32(&self.uc, GR4_LINUX_IPC_VA), 0, "{label}: G4LX magic");
@@ -825,6 +901,11 @@ impl<'a> RtosEmu<'a> {
             rd32(&self.uc, GR4_WIFI_STATE_VA),
             0x5a5a_5a5a,
             "{label}: F1 Stage-0 must not wipe 0x50ac_1040"
+        );
+        assert_eq!(
+            self.run_about_ver_badge(label),
+            expected_badge,
+            "{label}: About This Device version badge"
         );
     }
 
@@ -893,6 +974,13 @@ impl<'a> RtosEmu<'a> {
             for (i, r) in CALLEE_REGS.iter().enumerate() {
                 assert_eq!(reg(&self.uc, *r), saved[i]);
             }
+            verified += 1;
+        }
+
+        // 1b. BG-02: About This Device version badge (`0x531f_eaf4`).
+        {
+            let badge = self.run_about_ver_badge(&format!("{label}: BG-02"));
+            assert_eq!(badge, "1.21 gr4 OFF", "{label}: BG-02 after null-BU bypass");
             verified += 1;
         }
 
@@ -1219,7 +1307,7 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         );
     }
 
-    // (d) & (e) Fail-closed boot_gate matrix + all 61/61 hooks 100% stock.
+    // (d) & (e) Fail-closed boot_gate matrix + all 62/62 hooks 100% stock.
     let cfg_all_on = encode_enable_cfg(&EnableConfig {
         enable: true,
         af: true,
@@ -1238,13 +1326,25 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
 
     for mode in 1u8..=10 {
         emu.run_boot_gate(mode, false, 0, Some(cfg_all_on.as_bytes()));
-        emu.assert_disarmed(&format!("boot_mode={mode}"));
+        emu.assert_disarmed(
+            BG_DIAG_NON_NORMAL_MODE,
+            "1.21 gr4 OFF:PL",
+            &format!("boot_mode={mode}"),
+        );
     }
     emu.run_boot_gate(0, true, 0, Some(cfg_all_on.as_bytes()));
-    emu.assert_disarmed("MENU+Power flag");
+    emu.assert_disarmed(
+        BG_DIAG_NON_NORMAL_MODE,
+        "1.21 gr4 OFF:PL",
+        "MENU+Power flag",
+    );
     for reason in [8u8, 9u8] {
         emu.run_boot_gate(0, false, reason, Some(cfg_all_on.as_bytes()));
-        emu.assert_disarmed(&format!("boot_reason={reason}"));
+        emu.assert_disarmed(
+            BG_DIAG_NON_NORMAL_MODE,
+            "1.21 gr4 OFF:PL",
+            &format!("boot_reason={reason}"),
+        );
     }
     // GR4-02/F5: Monochrome (0x0289), unknown (0x0000), and NULL SystemConfig* fail closed.
     for (lbl, mid) in [
@@ -1253,28 +1353,44 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         ("model=NULL", None),
     ] {
         emu.run_boot_gate_with_model(0, false, 0, mid, Some(cfg_all_on.as_bytes()));
-        emu.assert_disarmed(lbl);
+        emu.assert_disarmed(BG_DIAG_MODEL_BLOCK, "1.21 gr4 OFF:MD", lbl);
     }
     // GR IV HDF (0x028a) is explicitly allowed.
     emu.run_boot_gate_with_model(0, false, 0, Some(0x028a), Some(cfg_all_on.as_bytes()));
     assert_eq!(rd32(&emu.uc, CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
     assert_ne!(rd32(&emu.uc, CFW_KILLSW_FLAGS_VA), 0);
+    assert_eq!(emu.run_about_ver_badge("HDF armed"), "1.21 gr4 AUBW");
 
-    for (label, file) in [
-        ("missing ENABLE.CFG", None),
-        ("enable=0 dry-run", Some(cfg_dry.as_bytes())),
-        ("bad-CRC ENABLE.CFG", Some(cfg_bad_crc.as_bytes())),
+    for (label, file, exp_diag, exp_badge) in [
+        (
+            "missing ENABLE.CFG",
+            None,
+            BG_DIAG_STAT_FAIL,
+            "1.21 gr4 OFF:CF",
+        ),
+        (
+            "enable=0 dry-run",
+            Some(cfg_dry.as_bytes()),
+            BG_DIAG_ENABLE_ZERO,
+            "1.21 gr4 OFF:0",
+        ),
+        (
+            "bad-CRC ENABLE.CFG",
+            Some(cfg_bad_crc.as_bytes()),
+            BG_DIAG_CRC_FAIL,
+            "1.21 gr4 OFF:CR",
+        ),
     ] {
         emu.run_boot_gate(0, false, 0, file);
-        emu.assert_disarmed(label);
+        emu.assert_disarmed(exp_diag, exp_badge, label);
         emu.verify_all_63_hooks_stock_off(label);
     }
 
-    // R1: Full 61-hunk Mode-6 recovery proof with ENTIRE appended tail
+    // R1: Full 62-hunk Mode-6 recovery proof with ENTIRE appended tail
     // `[0x5440_d000, 0x5500_0000)` UNMAPPED + literal stock `BOOT`
     // `0x50b0_0cdc..0x50b0_0d10` dynamic sector-load emulation for final RTOS length.
     assert!(
-        patched_rtos.len() <= 0x0148_0000 && patched_rtos.len() % 512 == 0,
+        patched_rtos.len() <= 0x0148_0000 && patched_rtos.len().is_multiple_of(512),
         "RTOS length {:#x} must be 512-B sector-aligned and within 20.5 MiB BOOT envelope",
         patched_rtos.len()
     );
@@ -1347,23 +1463,37 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         emu.run_boot_gate(0, false, 0, Some(encoded.as_bytes()));
 
         if !cfg.is_any_active() {
-            emu.assert_disarmed("m=0 (enable=1, 0 pillars)");
+            emu.assert_disarmed(
+                BG_DIAG_NO_PILLAR,
+                "1.21 gr4 OFF:0",
+                "m=0 (enable=1, 0 pillars)",
+            );
             continue;
         }
 
         let mut want_flags = CFW_FLAG_MASTER_ARMED;
+        let mut want_badge = String::from("1.21 gr4 ");
         if cfg.af {
             want_flags |= CFW_FLAG_AF_DEFAULT;
+            want_badge.push('A');
         }
         if cfg.instant_ui {
             want_flags |= CFW_FLAG_INSTANT_UI_DEFAULT;
+            want_badge.push('U');
         }
         if cfg.battery {
             want_flags |= CFW_FLAG_BATTERY_DEFAULT;
+            want_badge.push('B');
         }
         if cfg.wifi {
             want_flags |= CFW_FLAG_WIFI_DEFAULT;
+            want_badge.push('W');
         }
+        assert_eq!(
+            emu.run_about_ver_badge(&format!("m={mask} badge")),
+            want_badge,
+            "m={mask} About badge"
+        );
         assert_eq!(
             rd32(&emu.uc, CFW_KILLSW_MAGIC_VA),
             CFW_BOOT_MAGIC,
@@ -1513,11 +1643,75 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
     assert!(rc.contains("gr4_load_iw612.sh"), "BATT marker in rc.local");
     assert!(rc.contains("gr4_wifi_lib.sh"), "WIFI marker in rc.local");
 
+    // (h) Stock numeric DSP version & 1-step stock v1.21 restore compatibility:
+    //     BG-02 leaves `GetDspVersion` (`0x53aa_1c74`) untouched at `0x0115_0a0c`
+    //     (`1.21.10.12`), so `FwUpdate::CheckVersion` (`0x5385_9240`) STILL accepts
+    //     stock `v1.21` `fwdc248b.bin` (and rejects downgrades like `v1.20`).
+    {
+        emu.set_bps(&[], false);
+        set_reg(&mut emu.uc, RegisterARM::SP, STACK_TOP);
+        set_reg(&mut emu.uc, RegisterARM::LR, RETURN_VA);
+        assert_eq!(
+            emu.run_until(0x53aa_1c74, RETURN_VA, 32, |_, _| None),
+            RETURN_VA
+        );
+        let dsp_ver = reg(&emu.uc, RegisterARM::R0);
+        assert_eq!(
+            dsp_ver, 0x0115_0a0c,
+            "GetDspVersion must stay 1.21.10.12 so stock v1.21 restore works"
+        );
+
+        let fwu = OBJ_BASE + 0x7000;
+        let sys_obj = OBJ_BASE + 0x7200;
+        wr32(&mut emu.uc, fwu + 0x08, sys_obj);
+        wr32(&mut emu.uc, fwu + 0x2c, OBJ_BASE + 0x7300);
+        wr32(&mut emu.uc, fwu + 0x40, 2); // fw_type = 2 (standard fwdc248b.bin)
+        wr32(&mut emu.uc, fwu + 0x4c, 1); // non-null
+        wr8(&mut emu.uc, fwu + 0x52, 0);
+        // Stack canary pointer at 0x5438_dc74 (in RO data) -> ensure mapped & readable.
+        for (cand_dsp_hi, cand_dsp_lo, expect_accept, tag) in [
+            (0x0115u16, 0x0a0cu16, 1u32, "stock v1.21 restore accepted"),
+            (0x0114u16, 0x0a0cu16, 0u32, "downgrade v1.20 rejected"),
+        ] {
+            emu.set_bps(&[0x5385_cae4, 0x5377_b9b4, 0x5377_b9f8], false);
+            set_reg(&mut emu.uc, RegisterARM::R0, fwu);
+            set_reg(&mut emu.uc, RegisterARM::SP, STACK_TOP);
+            set_reg(&mut emu.uc, RegisterARM::LR, RETURN_VA);
+            let stop = emu.run_until(0x5385_9240, RETURN_VA, 2_000, |u, bp| {
+                match bp {
+                    0x5385_cae4 => {
+                        let p_dsp_hi = reg(u, RegisterARM::R2);
+                        let p_dsp_lo = reg(u, RegisterARM::R3);
+                        let sp = reg(u, RegisterARM::SP);
+                        let p_cpu_hi = rd32(u, sp);
+                        let p_cpu_lo = rd32(u, sp + 4);
+                        u.mem_write(u64::from(p_dsp_hi), &cand_dsp_hi.to_le_bytes())
+                            .unwrap();
+                        u.mem_write(u64::from(p_dsp_lo), &cand_dsp_lo.to_le_bytes())
+                            .unwrap();
+                        u.mem_write(u64::from(p_cpu_hi), &0x0115u16.to_le_bytes())
+                            .unwrap();
+                        u.mem_write(u64::from(p_cpu_lo), &0x0000u16.to_le_bytes())
+                            .unwrap();
+                        set_reg(u, RegisterARM::R0, 1);
+                    }
+                    0x5377_b9b4 => set_reg(u, RegisterARM::R0, dsp_ver),
+                    0x5377_b9f8 => set_reg(u, RegisterARM::R0, 0x0115_0000),
+                    _ => unreachable!(),
+                }
+                Some(reg(u, RegisterARM::LR))
+            });
+            assert_eq!(stop, RETURN_VA, "{tag}");
+            assert_eq!(reg(&emu.uc, RegisterARM::R0), expect_accept, "{tag}");
+        }
+    }
+
     println!(
         "UC-REL-01 PASS: stock FwDecoder+RELC decoded {} B (0 diff, sha256={}), \
          CRT auto-zero OK, boot_mode 0..10 + PLAY(1) + MENU+Power(6) OK, \
-         Mode-6 unmapped-tail OK, 61/61 hooks stock-OFF x3 (missing/enable=0/bad-CRC), \
-         16/16 toggle subsets (368 AF + 32 UI + 16 BATT + 16 WIFI) OK, \
+         Mode-6 unmapped-tail OK, 62/62 hooks stock-OFF x3 (missing/enable=0/bad-CRC), \
+         16/16 toggle subsets (368 AF + 32 UI + 16 BATT + 16 WIFI + 16 BG-02 badges) OK, \
+         GetDspVersion 0x01150a0c + FwUpdate::CheckVersion stock-restore OK, \
          INITFS {} overlays + 25/25 lib/firmware/* OK",
         uc_decoded.len(),
         &PINNED_RELEASE_V1_UNPACKED_SHA256[..12],

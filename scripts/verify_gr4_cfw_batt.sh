@@ -41,8 +41,8 @@ NM="$(find_tool llvm-nm)"
 
 EXPECTED_BATT_LEN=916
 EXPECTED_BATT_SHA="4244fd38ac73e6f22b048b70e54b1ba702c117d0856437e1655c8bb2c6bc3bf0"
-EXPECTED_GATE_LEN=2100
-EXPECTED_GATE_SHA="86064e1ae88269175aae819d9b5e4231918de3d006f9376b10660a4c621774e8"
+EXPECTED_GATE_LEN=2672
+EXPECTED_GATE_SHA="2a0df65edc1d50321147c0ac7724c3c2445b5af011e0dbf4bc3e6f5f1f886ed4"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT
@@ -135,13 +135,15 @@ expected = (
     b"instant_ui="
     b"battery="
     b"wifi="
-    b"crc32=\x00\x00\x00"
+    b"crc32="
+    b"1.21 gr4 "
+    b"SDMTCFSZOPRDCR0\x000\x00MDPL"
 )
 tail = data[len(data) - len(expected):]
 assert tail == expected, f"unexpected boot_gate tail: {tail!r}"
 for bad in (b"I:\\", b"H:\\", b"DCIM"):
     assert bad not in data
-print(f"    TAIL OK (boot_gate): {len(tail)} B exact ASCII + 3 zero-pad bytes")
+print(f"    TAIL OK (boot_gate): {len(tail)} B exact ASCII + diag table (4-B aligned)")
 PY
 
 cd "${REPO_ROOT}"

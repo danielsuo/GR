@@ -25,9 +25,10 @@
  *      hardware body model ID *(u32*)(*(u32*)0x553a2558 + 4) in {0x027c (GR IV),
  *      0x028a (GR IV HDF)} (blocks 0x0289 GR IV Monochrome, NULL, and unknown),
  *      and microSD physically inserted via 0x53ab6088([boot_util+0x18]) == 1.
- *      If cached-SD async-mount flag [boot_util+0x7a] != 0, poll non-blocking
- *      0x53ab39e4([boot_util+0x1c], drive=1, timeout_ms=0) (zero 5,000 ms stall)
- *      and require return != 0.
+ *      If cached-SD async-mount flag [boot_util+0x7a] != 0, wait up to a bounded
+ *      1,000 ms via 0x53ab39e4([boot_util+0x1c], drive=1, timeout_ms=1000) ONLY
+ *      after physical SD presence is confirmed (0 ms when no card is inserted —
+ *      zero 5,000 ms no-card stall) and require return != 0.
  *   3. Allocate a bounded 1,120-B stack frame on MainTask's 8 KiB stack (zeroed
  *      before use and wiped back to zero before returning; zero writes to
  *      0x58fe2800!) and read ONLY "C:\\GR\\ENABLE.CFG" (never I:\, H:\, or DCIM/)
@@ -38,7 +39,9 @@
  *        - Read (vtable+0x28 = 0x537cdf98) into the pre-zeroed stack buffer.
  *        - Close (vtable+0x24 = 0x537cf568) UNCONDITIONALLY before parsing.
  *   4. Strictly parse <= 1024 B printable ASCII + IEEE CRC-32, immediately wipe
- *      and pop the stack frame, and exit with zero DRAM writes unless
+ *      and pop the stack frame, and on any refusal record only the disarmed
+ *      diagnostic sentinel (0x47523400 | diag != "GR41") in CFW_KILLSW_MAGIC_VA
+ *      (0x550584f4) with zero writes to 0x58fe* / 0x50ac1010..0x50ac1060 unless
  *      enable == 1 AND at least one pillar bit is enabled.
  *   5. ONLY when arming (enable == 1 + valid CRC + >=1 pillar), zero
  *      0x58fe0000..0x58fe3000 & 0x50ac0000..0x50ac1060, populate pillar states
@@ -54,12 +57,35 @@
     .arm
 
     .equ CFW_KILLSW_VA,          0x550584f4
-    .equ CFW_BOOT_MAGIC,         0x47523431   /* "GR41" */
+    .equ CFW_BOOT_MAGIC,         0x47523431   /* "GR41" (armed only) */
+    .equ CFW_DIAG_PREFIX,        0x47523400   /* "GR4\0" | diag (1..11, never 0x31) */
     .equ CFW_FLAG_MASTER,        0x80000000   /* b31 */
     .equ CFW_FLAG_AF_DEFAULT,    0x00007fff   /* b00..b14 incl. b11 fence */
     .equ CFW_FLAG_UI_DEFAULT,    0x00300000   /* b20 T1 | b21 T2 */
     .equ CFW_FLAG_BATT_DEFAULT,  0x03000000   /* b24 T1 | b25 T2 */
     .equ CFW_FLAG_WIFI_DEFAULT,  0x0c000000   /* b26 T1 | b27 T2 */
+
+    /* Disarmed boot_gate diagnostic codes stored in CFW_KILLSW_VA[7:0] with
+     * upper 24 bits CFW_DIAG_PREFIX (0x47523400) while flags=0 and fault=0.
+     * Strictly disjoint from CFW_BOOT_MAGIC low byte 0x31 ('1').
+     */
+    .equ BG_DIAG_NO_CARD,         1           /* OFF:SD - no microSD inserted */
+    .equ BG_DIAG_MOUNT_WAIT_FAIL, 2           /* OFF:MT - cached-SD mount wait failed */
+    .equ BG_DIAG_STAT_FAIL,       3           /* OFF:CF - missing C:\GR\ENABLE.CFG */
+    .equ BG_DIAG_ATTR_OR_SIZE,    4           /* OFF:SZ - bad attr or size */
+    .equ BG_DIAG_OPEN_FAIL,       5           /* OFF:OP - FileSystem::Open failed */
+    .equ BG_DIAG_READ_FAIL,       6           /* OFF:RD - FileSystem::Read failed */
+    .equ BG_DIAG_CRC_FAIL,        7           /* OFF:CR - parse or IEEE CRC-32 failed */
+    .equ BG_DIAG_ENABLE_ZERO,     8           /* OFF:0  - valid cfg with enable=0 */
+    .equ BG_DIAG_NO_PILLAR,       9           /* OFF:0  - enable=1 with 0 pillars */
+    .equ BG_DIAG_MODEL_BLOCK,    10           /* OFF:MD - Monochrome/unknown/NULL model */
+    .equ BG_DIAG_NON_NORMAL_MODE,11           /* OFF:PL - PLAY+Power / non-normal mode */
+    .equ BG_DIAG_MAX,            11
+
+    /* Bounded async-mount wait (1,000 ms) ONLY when physical SD card is present
+     * and [boot_util+0x7a] != 0 (0 ms when no card is inserted; <1 ms if mounted).
+     */
+    .equ BG_SD_MOUNT_WAIT_MS,    1000
 
     .equ RW_WIPE_START_VA,       0x58fe0000
     .equ RW_WIPE_END_VA,         0x58fe3000
@@ -116,6 +142,7 @@
     .equ VAL_BATT,               (1 << 3)
     .equ VAL_WIFI,               (1 << 4)
     .equ VAL_ANY_PILLAR,         (VAL_AF | VAL_UI | VAL_BATT | VAL_WIFI)
+    .equ VAL_PARSE_OK,           (1 << 8)     /* strict ASCII + IEEE CRC-32 passed */
 
     .section .text.gr4_boot_gate, "ax", %progbits
     .p2align 2
@@ -169,20 +196,22 @@ gr4_boot_gate_entry:
 
     /* 2. Recovery-cone, physical bypass-key, hardware model-ID, and SD gates. */
     cmp     r4, #0
-    beq     .Lgate_exit
+    beq     .Lgate_exit                         /* NULL BootUtility -> magic stays 0 ("OFF") */
     ldrb    r0, [r4, #0x78]                     /* boot_mode */
     cmp     r0, #0
-    bne     .Lgate_exit
+    movne   r1, #BG_DIAG_NON_NORMAL_MODE
+    bne     .Lgate_exit_diag
 
     bl      stock_is_menu_power                 /* 0x53911478 (0x5080000c) */
     cmp     r0, #0
-    bne     .Lgate_exit
+    movne   r1, #BG_DIAG_NON_NORMAL_MODE
+    bne     .Lgate_exit_diag
 
     bl      stock_get_boot_reason               /* 0x53911450 (0x50800004) */
     cmp     r0, #8                              /* Remote FW Update */
-    beq     .Lgate_exit
-    cmp     r0, #9                              /* BLE Recovery */
-    beq     .Lgate_exit
+    cmpne   r0, #9                              /* BLE Recovery */
+    moveq   r1, #BG_DIAG_NON_NORMAL_MODE
+    beq     .Lgate_exit_diag
 
     /* Hardware body model-ID gate (GR4-02 / F5): fail-closed on NULL pointer,
      * 0x0289 (GR IV Monochrome), and any unknown ID; allow ONLY 0x027c / 0x028a.
@@ -191,52 +220,64 @@ gr4_boot_gate_entry:
     movt    r0, #:upper16:STOCK_SYSCONFIG_PTR_VA
     ldr     r0, [r0]
     cmp     r0, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_MODEL_BLOCK
+    beq     .Lgate_exit_diag
     ldr     r0, [r0, #0x04]                     /* SystemConfig.project_number */
     movw    r1, #MODEL_ID_GR4                   /* 0x027c */
     cmp     r0, r1
     beq     .Lgate_model_ok
     movw    r1, #MODEL_ID_GR4_HDF               /* 0x028a */
     cmp     r0, r1
-    bne     .Lgate_exit
+    movne   r1, #BG_DIAG_MODEL_BLOCK
+    bne     .Lgate_exit_diag
 .Lgate_model_ok:
 
     ldr     r0, [r4, #0x18]                     /* SystemControl* */
     cmp     r0, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_NO_CARD
+    beq     .Lgate_exit_diag
     ldr     r1, [r0, #0xbc]                     /* status ptr read by 0x53ab6088 */
     cmp     r1, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_NO_CARD
+    beq     .Lgate_exit_diag
     bl      stock_is_sd_present                 /* 0x53ab6088 */
     cmp     r0, #1
-    bne     .Lgate_exit
+    movne   r1, #BG_DIAG_NO_CARD
+    bne     .Lgate_exit_diag
 
-    /* Stock fast-path (F1): when [bu+0x7a] != 0, poll non-blocking (timeout=0)
-     * instead of blocking up to 5,000 ms on WaitToMountExternalDrive.
+    /* Cached-SD async-mount sync: reached ONLY when a physical microSD card is
+     * inserted (0 ms stall on no-card boots). When [bu+0x7a] != 0, stock
+     * MainTask skipped WaitToMountExternalDrive so mount runs asynchronously;
+     * wait up to BG_SD_MOUNT_WAIT_MS (1,000 ms, waking in <1 ms once mounted).
      */
     ldrb    r0, [r4, #0x7a]                     /* cached-SD async mount flag */
     cmp     r0, #0
     beq     .Lgate_sd_ready
     ldr     r0, [r4, #0x1c]                     /* StorageMgr* */
     cmp     r0, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_MOUNT_WAIT_FAIL
+    beq     .Lgate_exit_diag
     mov     r1, #1                              /* external microSD drive */
-    mov     r2, #0                              /* TMO_POL = 0 ms (no 5 s stall) */
+    movw    r2, #BG_SD_MOUNT_WAIT_MS            /* 1,000 ms bounded wait */
     bl      stock_storage_wait_mount            /* 0x53ab39e4 */
     cmp     r0, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_MOUNT_WAIT_FAIL
+    beq     .Lgate_exit_diag
 
 .Lgate_sd_ready:
     /* 3. Resolve FileSystem* = [[boot_util + 0x3c] + 0x38] and stat/read on stack. */
     ldr     r0, [r4, #0x3c]                     /* Resource* */
     cmp     r0, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_STAT_FAIL
+    beq     .Lgate_exit_diag
     ldr     r5, [r0, #0x38]                     /* FileSystem* */
     cmp     r5, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_STAT_FAIL
+    beq     .Lgate_exit_diag
     ldr     r6, [r5, #0x00]                     /* FileSystem vtable */
     cmp     r6, #0
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_STAT_FAIL
+    beq     .Lgate_exit_diag
 
     sub     sp, sp, #BG_STACK_FRAME_SIZE        /* 1,120 B bounded stack buffer */
     mov     r0, sp
@@ -251,7 +292,8 @@ gr4_boot_gate_entry:
 
     ldr     r12, [r6, #FS_VTBL_GET_FILE_INFO]
     cmp     r12, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_STAT_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
     mov     r0, r5
     movw    r1, #:lower16:.Lstr_cfg_path
     movt    r1, #:upper16:.Lstr_cfg_path
@@ -259,31 +301,39 @@ gr4_boot_gate_entry:
     add     r3, r2, #0x44                       /* &err */
     blx     r12
     cmp     r0, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_STAT_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
 
     /* Reject directory/volume label, >= 4 GiB exFAT, empty, or > 1024 B. */
     ldrb    r0, [r7, #(BG_INFO_OFF + 0x11)]     /* FileInfo.attr */
     tst     r0, #FS_ATTR_DIR_OR_VOL
-    bne     .Lgate_wipe_stack_exit
+    movne   r1, #BG_DIAG_ATTR_OR_SIZE
+    bne     .Lgate_wipe_stack_exit_diag
     ldr     r0, [r7, #(BG_INFO_OFF + 0x1c)]     /* FileInfo.size_hi */
     cmp     r0, #0
-    bne     .Lgate_wipe_stack_exit
+    movne   r1, #BG_DIAG_ATTR_OR_SIZE
+    bne     .Lgate_wipe_stack_exit_diag
     ldr     r8, [r7, #(BG_INFO_OFF + 0x18)]     /* FileInfo.size_lo */
     cmp     r8, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_ATTR_OR_SIZE
+    beq     .Lgate_wipe_stack_exit_diag
     cmp     r8, #ENABLE_CFG_MAX_BYTES
-    bhi     .Lgate_wipe_stack_exit
+    movhi   r1, #BG_DIAG_ATTR_OR_SIZE
+    bhi     .Lgate_wipe_stack_exit_diag
 
     /* Verify Open, Close, and Read slots are all non-NULL before opening. */
     ldr     r12, [r6, #FS_VTBL_OPEN]
     cmp     r12, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_OPEN_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
     ldr     r0, [r6, #FS_VTBL_CLOSE]
     cmp     r0, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_OPEN_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
     ldr     r0, [r6, #FS_VTBL_READ]
     cmp     r0, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_OPEN_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
 
     /* Open(fs, "C:\\GR\\ENABLE.CFG", mode=1 (RDONLY), &handle, &err). */
     add     r3, r7, #BG_INFO_OFF
@@ -296,10 +346,12 @@ gr4_boot_gate_entry:
     mov     r2, #FS_OPEN_MODE_RDONLY
     blx     r12
     cmp     r0, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_OPEN_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
     ldr     r9, [r7, #BG_HANDLE_OFF]
     cmp     r9, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_OPEN_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
 
     /* Read(fs, handle, buf, size_lo, &err). */
     add     r0, r7, #BG_INFO_OFF
@@ -322,24 +374,30 @@ gr4_boot_gate_entry:
     blx     r12
 
     cmp     r10, #0
-    beq     .Lgate_wipe_stack_exit
+    moveq   r1, #BG_DIAG_READ_FAIL
+    beq     .Lgate_wipe_stack_exit_diag
 
     /* 4. Strictly parse C:\GR\ENABLE.CFG and wipe stack frame immediately. */
     mov     r0, r7
     mov     r1, r8
     bl      bg_parse_enable_cfg
-    mov     r5, r0                              /* r5 = parsed VAL_* bitmask */
+    mov     r5, r0                              /* r5 = VAL_PARSE_OK | VAL_* bitmask */
 
     mov     r0, sp
     add     r1, sp, #BG_STACK_FRAME_SIZE
     bl      bg_zero_range
     add     sp, sp, #BG_STACK_FRAME_SIZE
 
-    /* Require enable == 1 AND at least one pillar enabled before any RAM wipe. */
+    /* Require valid CRC + enable == 1 + at least one pillar before any RAM wipe. */
+    tst     r5, #VAL_PARSE_OK
+    moveq   r1, #BG_DIAG_CRC_FAIL
+    beq     .Lgate_exit_diag
     tst     r5, #VAL_ENABLE
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_ENABLE_ZERO
+    beq     .Lgate_exit_diag
     tst     r5, #VAL_ANY_PILLAR
-    beq     .Lgate_exit
+    moveq   r1, #BG_DIAG_NO_PILLAR
+    beq     .Lgate_exit_diag
 
     /* 5. ONLY when arming: wipe RW state + IPC, populate pillars + G4LX, publish KILLSW. */
     movw    r0, #:lower16:RW_WIPE_START_VA
@@ -433,11 +491,22 @@ gr4_boot_gate_entry:
     dsb     sy
     b       .Lgate_exit
 
-.Lgate_wipe_stack_exit:
+.Lgate_wipe_stack_exit_diag:
+    mov     r5, r1                              /* preserve diag code across bg_zero_range */
     mov     r0, sp
     add     r1, sp, #BG_STACK_FRAME_SIZE
     bl      bg_zero_range
     add     sp, sp, #BG_STACK_FRAME_SIZE
+    mov     r1, r5
+
+.Lgate_exit_diag:
+    movw    r0, #:lower16:CFW_KILLSW_VA
+    movt    r0, #:upper16:CFW_KILLSW_VA
+    movw    r2, #:lower16:CFW_DIAG_PREFIX
+    movt    r2, #:upper16:CFW_DIAG_PREFIX
+    orr     r1, r2, r1
+    str     r1, [r0, #0x00]                     /* cfw_boot_magic = 0x47523400 | diag */
+    dsb     sy
 
 .Lgate_exit:
     mov     r0, r4
@@ -779,8 +848,8 @@ bg_parse_enable_cfg:
     cmp     r0, r1
     bne     .Lp_fail
     tst     r8, #VAL_ENABLE
-    moveq   r0, #0
-    movne   r0, r8
+    moveq   r0, #VAL_PARSE_OK                   /* valid CRC, enable=0 */
+    orrne   r0, r8, #VAL_PARSE_OK               /* valid CRC, enable=1 + pillar bits */
     add     sp, sp, #8
     pop     {r4, r5, r6, r7, r8, r9, r10, pc}
 
@@ -788,6 +857,152 @@ bg_parse_enable_cfg:
     mov     r0, #0
     add     sp, sp, #8
     pop     {r4, r5, r6, r7, r8, r9, r10, pc}
+
+/* Hook BG-02 @ 0x531feaf4 inside InformationController::UpdateView
+ * (MENU -> Setup -> About This Device, sole caller 0x531fecec, unreachable in
+ * Mode 6 / EXIF / USB / MTP). Replaces `bl 0x53590db8` (TextView::SetText).
+ *
+ * Builds a strictly bounded, NUL-terminated ASCII badge in a 32-byte stack
+ * buffer (max 15 chars + NUL = 16 B, zero heap/DRAM writes outside stack) and
+ * forwards (TextView*, badge_cstr) to stock TextView::SetText (0x53590db8):
+ *   - Armed (0 faults): "1.21 gr4 AUBW" (active pillar initials in A/U/B/W order)
+ *   - Armed (fault!=0): "1.21 FXXXXXXXX" (14 chars, full 32-bit sticky fault hex)
+ *   - Disarmed: "1.21 gr4 OFF"  (boot_gate never ran / magic == 0 / unknown)
+ *               "1.21 gr4 OFF:0"  (enable=0 or 0 pillars)
+ *               "1.21 gr4 OFF:SD" (no microSD card inserted)
+ *               "1.21 gr4 OFF:MT" (cached-SD mount wait failed)
+ *               "1.21 gr4 OFF:CF" (missing C:\GR\ENABLE.CFG)
+ *               "1.21 gr4 OFF:SZ" (invalid attr or size)
+ *               "1.21 gr4 OFF:OP" (FileSystem::Open failed)
+ *               "1.21 gr4 OFF:RD" (FileSystem::Read failed)
+ *               "1.21 gr4 OFF:CR" (strict parse or IEEE CRC-32 failed)
+ *               "1.21 gr4 OFF:MD" (blocked body model ID, e.g. Monochrome)
+ *               "1.21 gr4 OFF:PL" (PLAY+Power / non-normal boot mode)
+ *
+ * Preserves r4-r11, sp, lr; returns stock TextView::SetText's r0.
+ */
+    .global bg_about_ver_set_text
+    .type bg_about_ver_set_text, %function
+bg_about_ver_set_text:
+    push    {r4, r5, r6, lr}                    /* 16 B, 8-B aligned */
+    sub     sp, sp, #32                         /* 32 B bounded ASCII buffer */
+    mov     r4, r0                              /* save TextView* */
+
+    /* Pre-zero 32-byte stack buffer (strict NUL termination guarantee). */
+    mov     r0, sp
+    add     r1, sp, #32
+    bl      bg_zero_range
+
+    /* Copy 9-byte prefix "1.21 gr4 " into [sp..sp+9). */
+    movw    r1, #:lower16:.Lstr_ver_prefix
+    movt    r1, #:upper16:.Lstr_ver_prefix
+    mov     r5, sp
+    mov     r2, #9
+.Lver_pfx_loop:
+    ldrb    r3, [r1], #1
+    strb    r3, [r5], #1
+    subs    r2, r2, #1
+    bne     .Lver_pfx_loop
+
+    /* Inspect CFW_KILLSW (0x550584f4..0x55058500). */
+    movw    r0, #:lower16:CFW_KILLSW_VA
+    movt    r0, #:upper16:CFW_KILLSW_VA
+    ldr     r1, [r0, #0x00]                     /* cfw_boot_magic / diag */
+    movw    r2, #:lower16:CFW_BOOT_MAGIC
+    movt    r2, #:upper16:CFW_BOOT_MAGIC
+    cmp     r1, r2
+    bne     .Lver_disarmed
+    dmb     ish
+    ldr     r2, [r0, #0x04]                     /* cfw_enable_flags */
+    ldr     r3, [r0, #0x08]                     /* cfw_fault_flags */
+    cmp     r3, #0
+    bne     .Lver_fault                         /* sticky fault != 0 -> "1.21 F<8-hex>" */
+    tst     r2, #CFW_FLAG_MASTER
+    beq     .Lver_disarmed_plain
+
+    /* Append active pillar initials in A, U, B, W order. */
+    mov     r6, r5
+    movw    r3, #0xffff
+    movt    r3, #0x000f                         /* AF mask (b00..b19) */
+    tst     r2, r3
+    movne   r3, #0x41                           /* 'A' */
+    strbne  r3, [r5], #1
+    tst     r2, #0x00100000                     /* UI T1 (b20) */
+    movne   r3, #0x55                           /* 'U' */
+    strbne  r3, [r5], #1
+    tst     r2, #0x01000000                     /* BATT T1 (b24) */
+    movne   r3, #0x42                           /* 'B' */
+    strbne  r3, [r5], #1
+    tst     r2, #0x04000000                     /* WIFI T1 (b26) */
+    movne   r3, #0x57                           /* 'W' */
+    strbne  r3, [r5], #1
+    cmp     r5, r6                              /* if 0 pillar bits -> OFF */
+    bne     .Lver_call_set_text
+    b       .Lver_disarmed_plain
+
+.Lver_fault:
+    /* Overwrite "gr4 " at [sp+5..8] with 'F' + 8 uppercase hex nibbles of r3 (14 chars). */
+    mov     r0, #0x46                           /* 'F' */
+    strb    r0, [sp, #5]
+    add     r5, sp, #6
+    mov     r6, #28
+.Lver_hex_loop:
+    lsr     r0, r3, r6
+    and     r0, r0, #0xf
+    cmp     r0, #10
+    addlo   r0, r0, #0x30                       /* '0'..'9' */
+    addhs   r0, r0, #(0x41 - 10)                /* 'A'..'F' */
+    strb    r0, [r5], #1
+    subs    r6, r6, #4
+    bge     .Lver_hex_loop
+    b       .Lver_call_set_text
+
+.Lver_disarmed_plain:
+    mov     r1, #0                              /* suppress :diag on magic==GR41 */
+
+.Lver_disarmed:
+    mov     r3, #0x4f                           /* 'O' */
+    strb    r3, [r5], #1
+    mov     r3, #0x46                           /* 'F' */
+    strb    r3, [r5], #1
+    strb    r3, [r5], #1
+
+    /* Append ":<code1-2>" iff (magic & ~0xff) == CFW_DIAG_PREFIX and 1 <= diag <= 11. */
+    bic     r2, r1, #0xff
+    movw    r3, #:lower16:CFW_DIAG_PREFIX
+    movt    r3, #:upper16:CFW_DIAG_PREFIX
+    cmp     r2, r3
+    bne     .Lver_call_set_text
+    and     r1, r1, #0xff
+    cmp     r1, #1
+    blo     .Lver_call_set_text
+    cmp     r1, #BG_DIAG_MAX
+    bhi     .Lver_call_set_text
+    mov     r3, #0x3a                           /* ':' */
+    strb    r3, [r5], #1
+    sub     r1, r1, #1
+    movw    r2, #:lower16:.Ltbl_diag_codes
+    movt    r2, #:upper16:.Ltbl_diag_codes
+    add     r2, r2, r1, lsl #1
+    ldrb    r3, [r2, #0]
+    strb    r3, [r5], #1
+    ldrb    r3, [r2, #1]
+    cmp     r3, #0
+    strbne  r3, [r5], #1
+
+.Lver_call_set_text:
+    mov     r3, #0
+    strb    r3, [r5]                            /* explicit NUL terminator */
+    mov     r0, r4                              /* TextView* */
+    mov     r1, sp                              /* bounded badge ASCII string */
+    bl      stock_textview_set_text             /* 0x53590db8 */
+    mov     r4, r0                              /* preserve return value */
+    mov     r0, sp
+    add     r1, sp, #32
+    bl      bg_zero_range                       /* wipe stack buffer */
+    mov     r0, r4
+    add     sp, sp, #32
+    pop     {r4, r5, r6, pc}
 
     .global bg_code_end
 bg_code_end:
@@ -812,7 +1027,20 @@ bg_code_end:
     .ascii  "wifi="
 .Lstr_crc:
     .ascii  "crc32="
-    .byte   0, 0, 0                             /* explicit 4-B zero pad (no NOP fill) */
+.Lstr_ver_prefix:
+    .ascii  "1.21 gr4 "
+.Ltbl_diag_codes:
+    .ascii  "SD"                                /* 1: BG_DIAG_NO_CARD */
+    .ascii  "MT"                                /* 2: BG_DIAG_MOUNT_WAIT_FAIL */
+    .ascii  "CF"                                /* 3: BG_DIAG_STAT_FAIL */
+    .ascii  "SZ"                                /* 4: BG_DIAG_ATTR_OR_SIZE */
+    .ascii  "OP"                                /* 5: BG_DIAG_OPEN_FAIL */
+    .ascii  "RD"                                /* 6: BG_DIAG_READ_FAIL */
+    .ascii  "CR"                                /* 7: BG_DIAG_CRC_FAIL */
+    .byte   0x30, 0x00                          /* 8: BG_DIAG_ENABLE_ZERO ("0") */
+    .byte   0x30, 0x00                          /* 9: BG_DIAG_NO_PILLAR ("0") */
+    .ascii  "MD"                                /* 10: BG_DIAG_MODEL_BLOCK */
+    .ascii  "PL"                                /* 11: BG_DIAG_NON_NORMAL_MODE (128 B = 4-B aligned) */
 
     .global bg_cave_end
 bg_cave_end:

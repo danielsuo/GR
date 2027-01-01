@@ -40,25 +40,28 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
     WEBAPID_POLL_SITES,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
-    cfw_enable_flags_from_mask, encode_enable_cfg, encode_enable_cfg_with_wifi,
-    parse_enable_cfg_mask, CFW_BOOT_MAGIC, CFW_FLAG_AF_DEFAULT, CFW_FLAG_BATTERY,
+    cfw_diag_magic, cfw_enable_flags_from_mask, encode_enable_cfg, encode_enable_cfg_with_wifi,
+    parse_enable_cfg_mask, BG_DIAG_ATTR_OR_SIZE, BG_DIAG_CRC_FAIL, BG_DIAG_ENABLE_ZERO,
+    BG_DIAG_MODEL_BLOCK, BG_DIAG_MOUNT_WAIT_FAIL, BG_DIAG_NON_NORMAL_MODE, BG_DIAG_NO_CARD,
+    BG_DIAG_NO_PILLAR, BG_DIAG_OPEN_FAIL, BG_DIAG_READ_FAIL, BG_DIAG_STAT_FAIL,
+    BG_SD_MOUNT_WAIT_MS, CFW_BOOT_MAGIC, CFW_FLAG_AF_DEFAULT, CFW_FLAG_BATTERY,
     CFW_FLAG_BATTERY_DEFAULT, CFW_FLAG_BATTERY_T2, CFW_FLAG_INSTANT_UI_DEFAULT,
     CFW_FLAG_MASTER_ARMED, CFW_FLAG_WIFI_DEFAULT, CFW_KILLSW_FAULT_VA, CFW_KILLSW_FLAGS_VA,
     CFW_KILLSW_LEN, CFW_KILLSW_LMA_VA, CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH,
-    ENABLE_CFG_MAX_BYTES, FS_OPEN_MODE_RDONLY, GR4_BOOT_GATE_CAVE_BYTES, GR4_BOOT_GATE_HUNK,
-    GR4_BOOT_GATE_RO_EXT_VA, GR4_BOOT_GATE_SCRATCH_END_VA, GR4_BOOT_GATE_SCRATCH_VA,
-    GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC,
-    GR4_LINUX_IPC_VA, GR4_RECOVERY_VENEERS_BYTES, GR4_RECOVERY_VENEERS_VA, GR4_RW_WIPE_END_VA,
-    GR4_RW_WIPE_START_VA, GR4_UI_FLAGS_DEFAULT, GR4_UI_LPM_BL_ONLY_VA, GR4_UI_STATE_MAGIC,
-    GR4_UI_STATE_VA, GR4_V121_FULL_SHA256, GR4_V121_FWDC248B_SHA256, GR4_V121_RTOS_BASE_VA,
-    GR4_V121_RTOS_FULL_OFFSET, GR4_V121_RTOS_SHA256, GR4_V121_RTOS_SIZE, GR4_WIFI_STATE_END_VA,
-    GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
-    STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER, STOCK_VA_BOOT_GATE_CONT,
-    STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL, STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE,
-    STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN, STOCK_VA_FS_READ, STOCK_VA_GET_BOOT_REASON,
-    STOCK_VA_IS_MENU_POWER, STOCK_VA_IS_SD_PRESENT, STOCK_VA_NORMAL_BOOT,
-    STOCK_VA_STORAGE_WAIT_MOUNT, STOCK_VA_WAIT_SD_MOUNT, SYM_BG_CRC32_IEEE,
-    SYM_BG_PARSE_ENABLE_CFG,
+    ENABLE_CFG_MAX_BYTES, FS_OPEN_MODE_RDONLY, GR4_ABOUT_VER_BADGE_HUNK, GR4_BOOT_GATE_CAVE_BYTES,
+    GR4_BOOT_GATE_HUNK, GR4_BOOT_GATE_RO_EXT_VA, GR4_BOOT_GATE_SCRATCH_END_VA,
+    GR4_BOOT_GATE_SCRATCH_VA, GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA,
+    GR4_LINUX_IPC_MAGIC, GR4_LINUX_IPC_VA, GR4_RECOVERY_VENEERS_BYTES, GR4_RECOVERY_VENEERS_VA,
+    GR4_RW_WIPE_END_VA, GR4_RW_WIPE_START_VA, GR4_UI_FLAGS_DEFAULT, GR4_UI_LPM_BL_ONLY_VA,
+    GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_FULL_SHA256, GR4_V121_FWDC248B_SHA256,
+    GR4_V121_RTOS_BASE_VA, GR4_V121_RTOS_FULL_OFFSET, GR4_V121_RTOS_SHA256, GR4_V121_RTOS_SIZE,
+    GR4_WIFI_STATE_END_VA, GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA,
+    STOCK_MENU_POWER_FLAG_MAGIC, STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER,
+    STOCK_VA_BOOT_GATE_CONT, STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL,
+    STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE, STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN,
+    STOCK_VA_FS_READ, STOCK_VA_GET_BOOT_REASON, STOCK_VA_IS_MENU_POWER, STOCK_VA_IS_SD_PRESENT,
+    STOCK_VA_NORMAL_BOOT, STOCK_VA_STORAGE_WAIT_MOUNT, STOCK_VA_TEXTVIEW_SET_TEXT,
+    STOCK_VA_WAIT_SD_MOUNT, SYM_BG_CRC32_IEEE, SYM_BG_PARSE_ENABLE_CFG,
 };
 use gr_sim_cpu_rtos::harness::CALLEE_SAVED_GPR_SENTINELS;
 use gr_sim_cpu_rtos::{firmware_dir_from_env, sha256_hex, GR_FW_DIR_ENV};
@@ -620,6 +623,11 @@ fn install_synthetic_hunks(emu: &mut Emu<'_>) {
         emu.w32(h.va + 4, ARM_NOP);
     }
     emu.write_bytes(GR4_BOOT_GATE_HUNK.va, &GR4_BOOT_GATE_HUNK.replacement);
+    emu.write_bytes(
+        GR4_ABOUT_VER_BADGE_HUNK.va,
+        &GR4_ABOUT_VER_BADGE_HUNK.replacement,
+    );
+    emu.w32(GR4_ABOUT_VER_BADGE_HUNK.va + 4, ARM_NOP);
     emu.w32(STOCK_VA_BOOT_GATE_CONT, ARM_NOP);
     for va in [
         VA_GET_APP_MODELS,
@@ -670,6 +678,13 @@ fn apply_all_hunks(rtos: &mut [u8]) {
         "BG-01"
     );
     rtos[goff..goff + 4].copy_from_slice(&GR4_BOOT_GATE_HUNK.replacement);
+    let voff = GR4_ABOUT_VER_BADGE_HUNK.rtos_offset();
+    assert_eq!(
+        &rtos[voff..voff + 4],
+        &GR4_ABOUT_VER_BADGE_HUNK.expected_stock,
+        "BG-02"
+    );
+    rtos[voff..voff + 4].copy_from_slice(&GR4_ABOUT_VER_BADGE_HUNK.replacement);
 }
 
 fn verify_all_13_hooks_off_and_on(emu: &mut Emu<'_>) {
@@ -1503,8 +1518,9 @@ fn run_gate_case(
             STOCK_VA_STORAGE_WAIT_MOUNT => {
                 assert_eq!(e.reg(RegisterARM::R0), storage_mgr);
                 assert_eq!(e.reg(RegisterARM::R1), 1);
-                // R1: non-blocking timeout_ms=0 (eliminates 5,000 ms boot stall).
-                assert_eq!(e.reg(RegisterARM::R2), 0);
+                // Bounded 1,000 ms wait ONLY when SD card is physically present & [bu+0x7a]!=0
+                // (avoids both 5 s no-card stall and TMO_POL=0 async-mount race).
+                assert_eq!(e.reg(RegisterARM::R2), BG_SD_MOUNT_WAIT_MS);
                 counts.mounts += 1;
                 e.set_reg(RegisterARM::R0, u32::from(case.async_mount_ok));
             }
@@ -1660,8 +1676,81 @@ fn run_gate_case(
     (counts, emu.trace.borrow().events.clone())
 }
 
-fn assert_gate_disarmed(emu: &Emu<'_>, label: &str) {
-    assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), 0, "{label}");
+fn run_about_ver_badge(emu: &mut Emu<'_>, label: &str) -> String {
+    let widget = OBJ_BASE + 0x2400;
+    let stock_str = OBJ_BASE + 0x2440;
+    emu.write_bytes(stock_str, b"Ver.1.21\0");
+    // Poison stack frame below STACK_TOP to prove bg_about_ver_set_text zeroes and wipes cleanly.
+    emu.write_bytes(STACK_TOP - 64, &[0xee; 64]);
+    emu.clear_bps();
+    emu.set_bp(STOCK_VA_TEXTVIEW_SET_TEXT);
+    emu.seed_callee_saved();
+    emu.set_reg(RegisterARM::R0, widget);
+    emu.set_reg(RegisterARM::R1, stock_str);
+    emu.set_reg(RegisterARM::SP, STACK_TOP);
+    emu.set_reg(RegisterARM::LR, RETURN_VA);
+
+    let mut captured: Option<String> = None;
+    let stop = emu.run_until(
+        GR4_ABOUT_VER_BADGE_HUNK.va,
+        GR4_ABOUT_VER_BADGE_HUNK.va + 4,
+        5_000,
+        |e, bp| {
+            assert_eq!(bp, STOCK_VA_TEXTVIEW_SET_TEXT, "{label}");
+            assert_eq!(e.reg(RegisterARM::R0), widget, "{label}: widget ptr");
+            let str_ptr = e.reg(RegisterARM::R1);
+            assert!(
+                (STACK_TOP - 64..STACK_TOP).contains(&str_ptr),
+                "{label}: badge string must live on bounded 32-B stack buffer, got {str_ptr:#010x}"
+            );
+            let raw = e.read_bytes(str_ptr, 32);
+            let nul = raw
+                .iter()
+                .position(|&b| b == 0)
+                .expect("badge string must be NUL-terminated within 32 B");
+            assert!(nul <= 15, "{label}: badge len {nul} > 15");
+            assert!(
+                raw[nul..].iter().all(|&b| b == 0),
+                "{label}: trailing bytes after NUL must be zero"
+            );
+            let s = String::from_utf8(raw[..nul].to_vec()).expect("ASCII badge");
+            assert!(
+                s.bytes().all(|b| (0x20..=0x7e).contains(&b)),
+                "{label}: non-printable badge {s:?}"
+            );
+            captured = Some(s);
+            e.set_reg(RegisterARM::R0, 0x0000_0042);
+            Some(e.reg(RegisterARM::LR))
+        },
+    );
+    assert_eq!(stop, GR4_ABOUT_VER_BADGE_HUNK.va + 4, "{label}");
+    assert_eq!(emu.reg(RegisterARM::R0), 0x0000_0042, "{label}: ret val");
+    assert_eq!(emu.reg(RegisterARM::SP), STACK_TOP, "{label}: SP");
+    emu.assert_callee_saved(&format!("BG-02 {label}"));
+    // Stack buffer must be wiped back to 0 before returning.
+    assert!(
+        emu.read_bytes(STACK_TOP - 48, 32).iter().all(|&b| b == 0),
+        "{label}: BG-02 stack buffer not wiped"
+    );
+    captured.expect("TextView::SetText must be called once")
+}
+
+fn assert_gate_disarmed(emu: &mut Emu<'_>, expected_diag: u32, expected_badge: &str, label: &str) {
+    let want_magic = if expected_diag == 0 {
+        0
+    } else {
+        cfw_diag_magic(expected_diag)
+    };
+    assert_eq!(
+        emu.r32(CFW_KILLSW_MAGIC_VA),
+        want_magic,
+        "{label}: diag magic"
+    );
+    assert_ne!(
+        emu.r32(CFW_KILLSW_MAGIC_VA),
+        CFW_BOOT_MAGIC,
+        "{label}: must never equal GR41"
+    );
     assert_eq!(emu.r32(CFW_KILLSW_FLAGS_VA), 0, "{label}");
     assert_eq!(emu.r32(CFW_KILLSW_FAULT_VA), 0, "{label}");
     // Stale warm-reboot G4LX header (0x50ac_1000..0x50ac_1010) cleared to 0.
@@ -1689,6 +1778,9 @@ fn assert_gate_disarmed(emu: &Emu<'_>, label: &str) {
             .all(|&b| b == 0x5a),
         "{label}: R1/GR4-05 violation — disarmed boot modified 0x50ac_1010..0x50ac_1060!"
     );
+    // On-camera About This Device version badge must render exact disarmed status.
+    let badge = run_about_ver_badge(emu, label);
+    assert_eq!(badge, expected_badge, "{label}: About badge");
 }
 
 fn with_crc(body: &str) -> Vec<u8> {
@@ -1710,7 +1802,13 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!(c.stats, 0);
-    assert_gate_disarmed(emu, "null_boot_util");
+    assert_gate_disarmed(emu, 0, "1.21 gr4 OFF", "null_boot_util");
+
+    // Unrecognized/garbage magic also degrades cleanly to "1.21 gr4 OFF".
+    emu.set_killsw(0xdead_beef, 0, 0);
+    assert_eq!(run_about_ver_badge(emu, "garbage_magic"), "1.21 gr4 OFF");
+    emu.set_killsw(cfw_diag_magic(99), 0, 0);
+    assert_eq!(run_about_ver_badge(emu, "oob_diag"), "1.21 gr4 OFF");
 
     for mode in 1u8..=10 {
         let (c, _) = run_gate_case(
@@ -1723,7 +1821,12 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!(c.stats, 0, "boot_mode={mode}");
-        assert_gate_disarmed(emu, &format!("boot_mode={mode}"));
+        assert_gate_disarmed(
+            emu,
+            BG_DIAG_NON_NORMAL_MODE,
+            "1.21 gr4 OFF:PL",
+            &format!("boot_mode={mode}"),
+        );
     }
 
     let (c, _) = run_gate_case(
@@ -1736,7 +1839,12 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!(c.stats, 0);
-    assert_gate_disarmed(emu, "menu_power");
+    assert_gate_disarmed(
+        emu,
+        BG_DIAG_NON_NORMAL_MODE,
+        "1.21 gr4 OFF:PL",
+        "menu_power",
+    );
 
     for reason in [8u8, 9u8] {
         let (c, _) = run_gate_case(
@@ -1749,7 +1857,12 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!(c.stats, 0);
-        assert_gate_disarmed(emu, &format!("boot_reason={reason}"));
+        assert_gate_disarmed(
+            emu,
+            BG_DIAG_NON_NORMAL_MODE,
+            "1.21 gr4 OFF:PL",
+            &format!("boot_reason={reason}"),
+        );
     }
 
     // F4: Hardware body model-ID gate — GR IV (0x027c) and GR IV HDF (0x028a) arm;
@@ -1769,7 +1882,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!(c.stats, 0, "F4 model_id={label}");
-        assert_gate_disarmed(emu, label);
+        assert_gate_disarmed(emu, BG_DIAG_MODEL_BLOCK, "1.21 gr4 OFF:MD", label);
     }
     let (c_hdf, _) = run_gate_case(
         emu,
@@ -1786,6 +1899,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
     );
     assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC, "F4 HDF arms");
     assert_ne!(emu.r32(CFW_KILLSW_FLAGS_VA), 0, "F4 HDF arms");
+    assert_eq!(run_about_ver_badge(emu, "hdf_armed"), "1.21 gr4 AUBW");
 
     let (c, _) = run_gate_case(
         emu,
@@ -1797,17 +1911,17 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!(c.stats, 0);
-    assert_gate_disarmed(emu, "no_sd");
+    assert_gate_disarmed(emu, BG_DIAG_NO_CARD, "1.21 gr4 OFF:SD", "no_sd");
 
-    for field in [
-        "sysctrl",
-        "sd_status",
-        "storage_mgr",
-        "resource",
-        "fs",
-        "vtbl",
-        "vtbl_stat",
-        "vtbl_close",
+    for (field, exp_diag, exp_badge) in [
+        ("sysctrl", BG_DIAG_NO_CARD, "1.21 gr4 OFF:SD"),
+        ("sd_status", BG_DIAG_NO_CARD, "1.21 gr4 OFF:SD"),
+        ("storage_mgr", BG_DIAG_MOUNT_WAIT_FAIL, "1.21 gr4 OFF:MT"),
+        ("resource", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
+        ("fs", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
+        ("vtbl", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
+        ("vtbl_stat", BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF"),
+        ("vtbl_close", BG_DIAG_OPEN_FAIL, "1.21 gr4 OFF:OP"),
     ] {
         let (c, _) = run_gate_case(
             emu,
@@ -1820,7 +1934,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!(c.opens, 0, "null {field}");
-        assert_gate_disarmed(emu, field);
+        assert_gate_disarmed(emu, exp_diag, exp_badge, field);
     }
 
     // Async mount fail vs succeed.
@@ -1835,7 +1949,12 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!((c.mounts, c.stats), (1, 0));
-    assert_gate_disarmed(emu, "async_mount_fail");
+    assert_gate_disarmed(
+        emu,
+        BG_DIAG_MOUNT_WAIT_FAIL,
+        "1.21 gr4 OFF:MT",
+        "async_mount_fail",
+    );
 
     let (c, _) = run_gate_case(
         emu,
@@ -1852,12 +1971,13 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         (1, 1, 1, 1, 1)
     );
     assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
+    assert_eq!(run_about_ver_badge(emu, "async_mount_ok"), "1.21 gr4 AUBW");
 
     // Missing file fast path (single stat, 0 open, bounded instruction count).
     let (c, _) = run_gate_case(emu, &GateCase::default(), real_rtos);
     assert_eq!((c.stats, c.opens, c.reads, c.closes), (1, 0, 0, 0));
     assert!(emu.trace.borrow().cave_insns < 20_000);
-    assert_gate_disarmed(emu, "missing_cfg");
+    assert_gate_disarmed(emu, BG_DIAG_STAT_FAIL, "1.21 gr4 OFF:CF", "missing_cfg");
 
     // Stat rejection: dir, volume, >= 4 GiB, empty, 1025 B.
     for (label, case) in [
@@ -1902,7 +2022,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
     ] {
         let (c, _) = run_gate_case(emu, &case, real_rtos);
         assert_eq!((c.stats, c.opens, c.closes), (1, 0, 0), "{label}");
-        assert_gate_disarmed(emu, label);
+        assert_gate_disarmed(emu, BG_DIAG_ATTR_OR_SIZE, "1.21 gr4 OFF:SZ", label);
     }
 
     // Open/Read error paths & unconditional Close guarantee.
@@ -1916,7 +2036,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!((c.opens, c.reads, c.closes), (1, 0, 0));
-    assert_gate_disarmed(emu, "open_fail");
+    assert_gate_disarmed(emu, BG_DIAG_OPEN_FAIL, "1.21 gr4 OFF:OP", "open_fail");
 
     let (c, _) = run_gate_case(
         emu,
@@ -1928,9 +2048,24 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         real_rtos,
     );
     assert_eq!((c.opens, c.reads, c.closes), (1, 0, 0));
-    assert_gate_disarmed(emu, "open_null");
+    assert_gate_disarmed(emu, BG_DIAG_OPEN_FAIL, "1.21 gr4 OFF:OP", "open_null");
 
-    for (label, read_ok, short_read) in [("read_fail", false, false), ("short_read", true, true)] {
+    for (label, read_ok, short_read, exp_diag, exp_badge) in [
+        (
+            "read_fail",
+            false,
+            false,
+            BG_DIAG_READ_FAIL,
+            "1.21 gr4 OFF:RD",
+        ),
+        (
+            "short_read",
+            true,
+            true,
+            BG_DIAG_CRC_FAIL,
+            "1.21 gr4 OFF:CR",
+        ),
+    ] {
         let (c, _) = run_gate_case(
             emu,
             &GateCase {
@@ -1942,7 +2077,7 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!((c.opens, c.reads, c.closes), (1, 1, 1), "{label}");
-        assert_gate_disarmed(emu, label);
+        assert_gate_disarmed(emu, exp_diag, exp_badge, label);
     }
 
     // All 48 (enable, af, instant_ui, battery, wifi in {None, false, true}) subsets.
@@ -1966,12 +2101,39 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             let exp_flags = cfw_enable_flags_from_mask(mask);
             let any_pillar = af || ui || bt || wifi == Some(true);
             if !en || !any_pillar {
-                assert_gate_disarmed(emu, &format!("disarmed/{bits}/{wifi:?}"));
+                let diag = if !en {
+                    BG_DIAG_ENABLE_ZERO
+                } else {
+                    BG_DIAG_NO_PILLAR
+                };
+                assert_gate_disarmed(
+                    emu,
+                    diag,
+                    "1.21 gr4 OFF:0",
+                    &format!("disarmed/{bits}/{wifi:?}"),
+                );
                 continue;
             }
             assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC);
             assert_eq!(emu.r32(CFW_KILLSW_FLAGS_VA), exp_flags);
             assert_eq!(emu.r32(CFW_KILLSW_FAULT_VA), 0);
+            let mut want_badge = String::from("1.21 gr4 ");
+            if af {
+                want_badge.push('A');
+            }
+            if ui {
+                want_badge.push('U');
+            }
+            if bt {
+                want_badge.push('B');
+            }
+            if wifi == Some(true) {
+                want_badge.push('W');
+            }
+            assert_eq!(
+                run_about_ver_badge(emu, &format!("armed/{bits}/{wifi:?}")),
+                want_badge
+            );
             assert_eq!(emu.r32(GR4_LINUX_IPC_VA), GR4_LINUX_IPC_MAGIC);
             assert_eq!(emu.r32(GR4_LINUX_IPC_FLAGS_VA), exp_flags);
             assert_eq!(emu.r32(GR4_LINUX_IPC_VA + 8), !exp_flags);
@@ -2123,8 +2285,30 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
             real_rtos,
         );
         assert_eq!((c.opens, c.reads, c.closes), (1, 1, 1), "{label}");
-        assert_gate_disarmed(emu, label);
+        assert_gate_disarmed(emu, BG_DIAG_CRC_FAIL, "1.21 gr4 OFF:CR", label);
     }
+
+    // Sticky fault latch != 0 surfaces exact full 32-bit uppercase hex ("1.21 FXXXXXXXX")
+    // so any tripped AF/UI/BATT/WIFI/master fault is immediately visible on real silicon.
+    let all_flags = CFW_FLAG_MASTER_ARMED
+        | CFW_FLAG_AF_DEFAULT
+        | CFW_FLAG_INSTANT_UI_DEFAULT
+        | CFW_FLAG_BATTERY_DEFAULT
+        | CFW_FLAG_WIFI_DEFAULT;
+    emu.set_killsw(CFW_BOOT_MAGIC, all_flags, 0x0000_0001);
+    assert_eq!(run_about_ver_badge(emu, "af_fault_bit0"), "1.21 F00000001");
+    emu.set_killsw(CFW_BOOT_MAGIC, all_flags, CFW_FLAG_INSTANT_UI_DEFAULT);
+    assert_eq!(run_about_ver_badge(emu, "ui_faulted"), "1.21 F00300000");
+    emu.set_killsw(CFW_BOOT_MAGIC, all_flags, 0x8000_0000);
+    assert_eq!(run_about_ver_badge(emu, "master_fault"), "1.21 F80000000");
+    emu.set_killsw(CFW_BOOT_MAGIC, all_flags, 0xdead_beef);
+    assert_eq!(run_about_ver_badge(emu, "hex_af_digits"), "1.21 FDEADBEEF");
+    emu.set_killsw(CFW_BOOT_MAGIC, CFW_FLAG_MASTER_ARMED, 0);
+    assert_eq!(run_about_ver_badge(emu, "no_pillar_bits"), "1.21 gr4 OFF");
+    emu.set_killsw(CFW_BOOT_MAGIC, all_flags & !CFW_FLAG_MASTER_ARMED, 0);
+    assert_eq!(run_about_ver_badge(emu, "master_clear"), "1.21 gr4 OFF");
+    emu.set_killsw(0, 0, 0);
+    assert_eq!(run_about_ver_badge(emu, "uninit_zero"), "1.21 gr4 OFF");
 }
 
 #[test]
@@ -2871,7 +3055,7 @@ fn uc_bt_00_real_v121_image_fences_crt_and_mmu() {
             }
         }
     }
-    assert_eq!(changed_hook_words, 12);
+    assert_eq!(changed_hook_words, GR4_BATT_HUNKS.len() + 2);
     assert!(changed_rv_words > 0);
     // Explicitly verify Vectors/Reset (`0x5300_0000..0x5300_2000`) and L1 MMU
     // (`0x5300_4000..0x5300_8000`) remain 100% byte-identical to stock.

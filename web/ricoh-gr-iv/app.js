@@ -1,4 +1,4 @@
-// Main-thread UI controller for the Ricoh GR IV v1.21-gr4.2 WebAssembly patcher.
+// Main-thread UI controller for the Ricoh GR IV v1.21-gr4.3 WebAssembly patcher.
 // All cryptographic, firmware, and safety-gate logic runs inside `./worker.js`
 // (`ricoh-gr-iv-wasm`). Zero innerHTML, zero inline styles, zero uploads.
 
@@ -541,7 +541,7 @@ async function sha256OfFile(file) {
 
 function formatCfgMode(cfg) {
   if (!cfg.enable) {
-    return "Stage-0 stock dry-run (enable=0 — all 61 hooks off, 100% stock boot)";
+    return "Stage-0 stock dry-run (enable=0 — all 60 feature hooks off, About shows 1.21 gr4 OFF:0)";
   }
   const on = [];
   if (cfg.af) on.push("af");
@@ -996,7 +996,7 @@ async function handleStockFile(file) {
   $("sd-status").hidden = true;
   $("sd-verify-wrap").hidden = true;
   $("readback-status").textContent = "";
-  $("btn-build").textContent = `Build ${state.metadata ? state.metadata.release_version : "v1.21-gr4.2"} in WebAssembly`;
+  $("btn-build").textContent = `Build ${state.metadata ? state.metadata.release_version : "v1.21-gr4.3"} in WebAssembly`;
   setStateBadge($("state-step-1"), "Checking…", "warn");
   await refreshGatesAndUi();
 
@@ -1974,7 +1974,7 @@ async function handleRestoreWriteSd() {
         $("sd-status-msg"),
         "warn",
         "Stock v1.21 written from Restore tab",
-        "Your microSD card now holds unmodified stock v1.21 firmware. Click Select SD Card & Write if you want to stage v1.21-gr4.2 again.",
+        "Your microSD card now holds unmodified stock v1.21 firmware. Click Select SD Card & Write if you want to stage v1.21-gr4.3 again.",
       );
     }
 

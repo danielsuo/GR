@@ -40,8 +40,9 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_batt::{
     WEBAPID_POLL_SITES,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
-    cfw_enable_flags_from_mask, encode_enable_cfg_with_wifi, parse_enable_cfg_mask, CFW_BOOT_MAGIC,
-    CFW_FLAG_BATTERY_DEFAULT, CFW_FLAG_INSTANT_UI_DEFAULT, CFW_FLAG_MASTER_ARMED,
+    cfw_diag_magic, cfw_enable_flags_from_mask, encode_enable_cfg_with_wifi, parse_enable_cfg_mask,
+    BG_DIAG_CRC_FAIL, BG_DIAG_ENABLE_ZERO, BG_DIAG_NON_NORMAL_MODE, BG_DIAG_NO_PILLAR,
+    CFW_BOOT_MAGIC, CFW_FLAG_BATTERY_DEFAULT, CFW_FLAG_INSTANT_UI_DEFAULT, CFW_FLAG_MASTER_ARMED,
     CFW_FLAG_WIFI_DEFAULT, CFW_KILLSW_FAULT_VA, CFW_KILLSW_FLAGS_VA, CFW_KILLSW_LEN,
     CFW_KILLSW_LMA_VA, CFW_KILLSW_MAGIC_VA, ENABLE_CFG_CAMERA_PATH, ENABLE_CFG_MAX_BYTES,
     FS_OPEN_MODE_RDONLY, GR4_BOOT_GATE_CAVE_BYTES, GR4_BOOT_GATE_HUNK, GR4_BOOT_GATE_RO_EXT_VA,
@@ -1173,7 +1174,18 @@ fn verify_boot_gate_wifi_cases(emu: &mut Emu<'_>, real_rtos: bool) {
             magic: emu.r32(GR4_LINUX_IPC_VA),
             enable_flags: emu.r32(GR4_LINUX_IPC_FLAGS_VA),
         };
-        assert_eq!(got_rtos, cfg.to_rtos_slot());
+        if cfg.to_rtos_slot().boot_magic == CFW_BOOT_MAGIC {
+            assert_eq!(got_rtos, cfg.to_rtos_slot());
+        } else {
+            let want_diag = if !en {
+                BG_DIAG_ENABLE_ZERO
+            } else {
+                BG_DIAG_NO_PILLAR
+            };
+            assert_eq!(got_rtos.boot_magic, cfw_diag_magic(want_diag));
+            assert_eq!(got_rtos.enable_flags, 0);
+            assert_eq!(got_rtos.fault_latch, 0);
+        }
         assert_eq!(got_ipc, cfg.to_linux_ipc_slot());
         assert_eq!(got_rtos.decode_effective(), cfg.effective());
         assert_eq!(got_ipc.decode_effective(false), cfg.effective());
@@ -1183,7 +1195,10 @@ fn verify_boot_gate_wifi_cases(emu: &mut Emu<'_>, real_rtos: bool) {
     let valid_wifi = encode_enable_cfg_with_wifi(true, true, true, true, Some(true));
     for (mode, menu) in [(6u8, false), (10, false), (0, true)] {
         run_boot_gate(emu, Some(valid_wifi.as_bytes()), mode, menu, real_rtos);
-        assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), 0);
+        assert_eq!(
+            emu.r32(CFW_KILLSW_MAGIC_VA),
+            cfw_diag_magic(BG_DIAG_NON_NORMAL_MODE)
+        );
         assert_eq!(emu.r32(CFW_KILLSW_FLAGS_VA), 0);
         assert_eq!(emu.r32(GR4_LINUX_IPC_VA), 0);
     }
@@ -1193,7 +1208,10 @@ fn verify_boot_gate_wifi_cases(emu: &mut Emu<'_>, real_rtos: bool) {
     ] {
         let signed = format!("{bad}crc32={:08x}\n", crc32fast::hash(bad.as_bytes()));
         run_boot_gate(emu, Some(signed.as_bytes()), 0, false, real_rtos);
-        assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), 0);
+        assert_eq!(
+            emu.r32(CFW_KILLSW_MAGIC_VA),
+            cfw_diag_magic(BG_DIAG_CRC_FAIL)
+        );
         assert_eq!(emu.r32(GR4_LINUX_IPC_VA), 0);
     }
 }

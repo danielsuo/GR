@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# End-to-end deterministic release verifier for Ricoh GR IV v1.21-gr4.2:
+# End-to-end deterministic release verifier for Ricoh GR IV v1.21-gr4.3:
 #   [1/7] Reproducible GR4AFP1 rebuild check from source (rustc 1.93.0)
 #   [2/7] Native `ricoh-gr-iv` CLI full workflow on real fwdc248b.bin + independent C RELC decode
 #   [3/7] Unicorn ARM32 literal stock FwDecoder+RELC + BOOT dynamic sector-load +
-#         Mode-6 unmapped-tail recovery + unified 61-hook + 16-subset test (dumps INITFS)
+#         Mode-6 unmapped-tail recovery + unified 62-hook + 16-subset test (dumps INITFS)
 #   [4/7] Independent `unsquashfs` audit of the Unicorn-decoded INITFS
 #         (916 inodes, 18 overlays, 25/25 lib/firmware/*, 0 untouched diffs)
 #   [5/7] Live `qemu-arm -cpu cortex-a7` on the extracted repacked INITFS:
@@ -82,13 +82,13 @@ SKIP_OUT_DIR="${TMP_DIR}/cli_skip_out"
 cmp -s "${OUT_DIR}/fwdc248b.bin" "${SKIP_OUT_DIR}/fwdc248b.bin"
 [[ ! -e "${SKIP_OUT_DIR}/ricoh-gr-iv-v1.21-stock-backup.zip" ]]
 "${CLI}" verify --stock "${STOCK_FW}" --patched "${OUT_DIR}/fwdc248b.bin"
-"${CLI}" verify --patch-bundle "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.2.patch.json"
+"${CLI}" verify --patch-bundle "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.3.patch.json"
 "${CLI}" verify --enable-cfg "${OUT_DIR}/GR/ENABLE.CFG"
 "${CLI}" diff --stock "${STOCK_FW}" --patched "${OUT_DIR}/fwdc248b.bin" --json > "${TMP_DIR}/diff.json"
 "${CLI}" export-patch --out "${TMP_DIR}/exported.patch.json"
-cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.2.patch.json" "${TMP_DIR}/exported.patch.json"
-cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.2.patch.json" \
-  "fw/src/targets/ricoh-gr-iv/artifacts/ricoh-gr-iv-v1.21-gr4.2.patch.json"
+cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.3.patch.json" "${TMP_DIR}/exported.patch.json"
+cmp -s "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.3.patch.json" \
+  "fw/src/targets/ricoh-gr-iv/artifacts/ricoh-gr-iv-v1.21-gr4.3.patch.json"
 mkdir -p "${TMP_DIR}/sd/DCIM/100RICOH"
 printf 'photo-sentinel' > "${TMP_DIR}/sd/DCIM/100RICOH/R0000001.DNG"
 "${CLI}" stage-sd --sd "${TMP_DIR}/sd" --enable true --af true --instant-ui true --battery true --wifi true
@@ -228,12 +228,12 @@ C
 "${CLANG}" -O2 -Wall -Wextra -Werror "${TMP_DIR}/relc_check.c" -o "${TMP_DIR}/relc_check"
 "${TMP_DIR}/relc_check" "${OUT_DIR}/fwdc248b.bin" "${TMP_DIR}/c_decoded.bin"
 C_DEC_SHA="$(sha256sum "${TMP_DIR}/c_decoded.bin" | awk '{print $1}')"
-EXP_UNP_SHA="$(python3 -B -c "import json,sys; print(json.load(open(sys.argv[1]))['patched_unpacked_sha256'])" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.2.receipt.json")"
+EXP_UNP_SHA="$(python3 -B -c "import json,sys; print(json.load(open(sys.argv[1]))['patched_unpacked_sha256'])" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.3.receipt.json")"
 [[ "${C_DEC_SHA}" == "${EXP_UNP_SHA}" ]] || { echo "FAIL: C-RELC sha256 ${C_DEC_SHA} != ${EXP_UNP_SHA}" >&2; exit 1; }
 rm -f "${TMP_DIR}/c_decoded.bin"
 echo "PASS CLI: patched=${CLI_LEN} B sha256=${CLI_SHA}, C-RELC=${C_DEC_SHA:0:12}, F6 Stage-0 default, R6 same-dir refusal, backup+restore byte-identical"
 
-echo "=== [3/7] Unicorn ARM32 stock FwDecoder+RELC & unified 61-hook + Mode-6 unmapped-tail integration ==="
+echo "=== [3/7] Unicorn ARM32 stock FwDecoder+RELC & unified 62-hook + Mode-6 unmapped-tail integration ==="
 INITFS_IMG="${TMP_DIR}/initfs.sqfs"
 GR_FW_DIR="${FW_ROOT}" GR_REQUIRE_REAL_FW=1 \
   GR4_CFW_PATCHED_BIN="${OUT_DIR}/fwdc248b.bin" \
@@ -248,7 +248,7 @@ EXT_ROOT="${TMP_DIR}/patched_rootfs"
 # (device nodes are still listed and counted in `unsquashfs -ll -n` below).
 "${UNSQUASHFS}" -no-progress -q -f -d "${EXT_ROOT}" -excludes "${INITFS_IMG}" 'dev/*'
 "${UNSQUASHFS}" -ll -n "${INITFS_IMG}" > "${TMP_DIR}/sqfs_list.txt"
-python3 -B - "${EXT_ROOT}" "${STOCK_ROOTFS}" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.2.patch.json" "${TMP_DIR}/sqfs_stat.txt" <<'PY'
+python3 -B - "${EXT_ROOT}" "${STOCK_ROOTFS}" "${OUT_DIR}/ricoh-gr-iv-v1.21-gr4.3.patch.json" "${TMP_DIR}/sqfs_stat.txt" <<'PY'
 import hashlib, json, os, pathlib, re, sys
 ext, stock, pb_p, stat_p = map(pathlib.Path, sys.argv[1:5])
 pb = json.loads(pb_p.read_text())
@@ -410,7 +410,14 @@ with open(ipc_p, "r+b") as f, mmap.mmap(f.fileno(), 8192) as mm:
     st = run_camd("--exit-if-disabled", "--idle-sleep-ms", "10")
     assert st["inferences"] == 0 and st["hb_seq_final"] == 0, st
 
-    struct.pack_into("<2I", mm, 0x1000, 0x584C3447, 0x8F307FFF)
+    # Armed with mismatched 0x50ac1008 complement must fail closed (0 inferences).
+    struct.pack_into("<3I", mm, 0x1000, 0x584C3447, 0x8F307FFF, 0x00000000)
+    write_tx(mm, 4, 2, 1, 0x1111222233334444)
+    st = run_camd("--exit-if-disabled", "--idle-sleep-ms", "10")
+    assert st["inferences"] == 0 and st["hb_seq_final"] == 0, st
+
+    # Armed with valid G4LX magic + flags + ~flags complement.
+    struct.pack_into("<3I", mm, 0x1000, 0x584C3447, 0x8F307FFF, (~0x8F307FFF) & 0xFFFFFFFF)
     write_tx(mm, 4, 2, 0, 0x1111222233334444)
     st = run_camd("--max-runtime-ms", "80", "--idle-sleep-ms", "20")
     assert st["inferences"] == 0 and st["hb_seq_final"] == 0 and st["idle_sleeps"] >= 1, st
@@ -570,6 +577,7 @@ fake_dm2.write_text(
     "case \"$1\" in\n"
     "  0x50AC1000|0x50ac1000) [ -n \"$DM_M\" ] && echo \"$PREFIX 0x50AC1000 (0xb6f00000): $DM_M\" || exit 1 ;;\n"
     "  0x50AC1004|0x50ac1004) [ -n \"$DM_F\" ] && echo \"$PREFIX 0x50AC1004 (0xb6f00004): $DM_F\" || exit 1 ;;\n"
+    "  0x50AC1008|0x50ac1008) [ -n \"$DM_C\" ] && echo \"$PREFIX 0x50AC1008 (0xb6f00008): $DM_C\" || exit 1 ;;\n"
     "esac\n"
 )
 fake_dm2.chmod(0o755)
@@ -598,24 +606,26 @@ subprocess.run(
 )
 assert not log.exists(), "R2: missing /usr/bin/devmem2 MUST fail closed with 0 af-camd exec"
 
-for m, f, mode, prefix, expect in [
-    ("0x00000000", "0x8F307FFF", "normal", "Read at address ", False),
-    ("0x584C3447", "0x8F300000", "normal", "Read at address ", False),
-    ("0x584C3447", "0x00007FFF", "normal", "Read at address ", False),
-    ("0x584C3447", "0x80007FFF", "restrict", "Read at address ", False),
-    ("0x584C3447", "0x80007FFF", "normal", "Read at address ", True),
-    ("0x584C3447", "0x8F307FFF", "normal", "Value at address", True),
+for m, f, c_ovr, mode, prefix, expect in [
+    ("0x00000000", "0x8F307FFF", None, "normal", "Read at address ", False),
+    ("0x584C3447", "0x8F300000", None, "normal", "Read at address ", False),
+    ("0x584C3447", "0x00007FFF", None, "normal", "Read at address ", False),
+    ("0x584C3447", "0x80007FFF", "0x00000000", "normal", "Read at address ", False),
+    ("0x584C3447", "0x80007FFF", None, "restrict", "Read at address ", False),
+    ("0x584C3447", "0x80007FFF", None, "normal", "Read at address ", True),
+    ("0x584C3447", "0x8F307FFF", None, "normal", "Value at address", True),
 ]:
     if log.exists():
         log.unlink()
+    c_val = c_ovr if c_ovr is not None else f"0x{(~int(f, 16)) & 0xFFFFFFFF:08X}"
     (sb / "startup_mode").write_text(mode + "\n")
     subprocess.run(
         [qemu, "-cpu", "cortex-a7", "-L", str(ext),
-         "-E", f"PATH={sb_bin}", "-E", f"DM_M={m}", "-E", f"DM_F={f}", "-E", f"DM_PREFIX={prefix}",
+         "-E", f"PATH={sb_bin}", "-E", f"DM_M={m}", "-E", f"DM_F={f}", "-E", f"DM_C={c_val}", "-E", f"DM_PREFIX={prefix}",
          str(bb), "sh", str(lp)],
         check=True, timeout=10,
     )
-    assert log.exists() == expect, f"launcher G4LX={m}/{f}/{mode}/{prefix} expect={expect}"
+    assert log.exists() == expect, f"launcher G4LX={m}/{f}/{c_val}/{mode}/{prefix} expect={expect}"
 
 # Also execute the exact composed /tmp/mounted -> gr4-af-camd-start.sh snippet
 # from extracted etc/rc.local for both GR4_UI_T2=0 and GR4_UI_T2=1.
@@ -630,12 +640,12 @@ for ui_t2 in ("0", "1"):
     subprocess.run(
         [qemu, "-cpu", "cortex-a7", "-L", str(ext),
          "-E", f"PATH={sb_bin}", "-E", f"GR4_UI_T2={ui_t2}",
-         "-E", "DM_M=0x584C3447", "-E", "DM_F=0x80007FFF",
+         "-E", "DM_M=0x584C3447", "-E", "DM_F=0x80007FFF", "-E", "DM_C=0x7FFF8000",
          str(bb), "sh", "-c", snip],
         check=True, timeout=10,
     )
     assert log.exists(), f"rc.local snippet failed to launch af-camd for GR4_UI_T2={ui_t2}"
-print("  PASS QEMU busybox ash gr4-af-camd-start.sh R2 /usr/bin/devmem2 gate (6/6 + missing-devmem2) + rc.local UI_T2=0/1")
+print("  PASS QEMU busybox ash gr4-af-camd-start.sh R2 /usr/bin/devmem2 + ~flags gate (7/7 + missing-devmem2) + rc.local UI_T2=0/1")
 PY
 
 echo "=== [6/7] Build web/dist & run headless Chrome WebAssembly E2E ==="
@@ -653,4 +663,4 @@ python3 -B scripts/verify_gr4_cfw_web_e2e.py \
 
 echo "=== [7/7] Clean-room repository hygiene check ==="
 python3 -B scripts/check_clean.py
-echo "ALL GR4-CFW v1.21-gr4.2 RELEASE CHECKS PASSED"
+echo "ALL GR4-CFW v1.21-gr4.3 RELEASE CHECKS PASSED"

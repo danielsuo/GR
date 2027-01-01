@@ -1,14 +1,14 @@
-# Ricoh GR IV (`ricoh-gr-iv`) — `v1.21-gr4.2` Clean-Room Reference
+# Ricoh GR IV (`ricoh-gr-iv`) — `v1.21-gr4.3` Clean-Room Reference
 
 | Field | Value |
 |---|---|
 | **Canonical slug** | `ricoh-gr-iv` (legacy aliases: `ricoh-gr4`, `gr4`, `gr-iv`, `kb636`) |
 | **Target hardware** | Ricoh GR IV (`KB636`, `model_id = 0x027c`) and GR IV HDF (`0x028a`; **excludes & blocks** GR IV Monochrome `0x0289` in firmware) |
-| **Latest revision** | `v1.21-gr4.2` (`2026-12-31`, safety-hardened pre-hardware release) |
+| **Latest revision** | `v1.21-gr4.3` (`2026-12-31`, real-hardware anti-hunting & status-badge release) |
 | **Pinned stock base** | Official `v1.21` (`1.21.10.12`, `fwdc248b.bin`, `38,917,288` B / `37.11 MiB`, SHA-256 `bf4d6c35f6da1c16ed5f2943af570eab8fef326f7501a2b3ce5413fa55ec5c99`) |
 | **Official stock ZIP** | `gr4_v121.zip` (`34,697,047` B, SHA-256 `ace9fc65f6e4fa3b1096d590ba4bddad4f4814e075a4d85a973cb943f166da73`) |
-| **Patched `fwdc248b.bin`** | `41,264,508` B (`39.35 MiB` / `41.26 MB`, `comp_len = 41,263,971` B), SHA-256 `93b30c44be1cf649bbfa3fadcab8103206e2dae820992aba608a04bc265c79e4` |
-| **Patched unpacked stream** | `70,799,588` B, SHA-256 `ebee928ea6b2862d8aa655c26f50a2fd14c0eb25eb47b282934a68a5f479910b` |
+| **Patched `fwdc248b.bin`** | `41,267,884` B (`39.36 MiB` / `41.27 MB`, `comp_len = 41,267,348` B), SHA-256 `15c3c8b5613be0d35004d198197e899c400e1ae95e888a63e5038c3d2140f08f` |
+| **Patched unpacked stream** | `70,799,588` B, SHA-256 `c2ad936ab5bd2e091207578943a701b15c7c670bbfdc60e2d0bf3b2b414985fe` |
 | **Repository paths** | `fw/src/targets/ricoh-gr-iv/`, `fw/hooks/ricoh-gr-iv/`, `fw/hil/ricoh-gr-iv/`, `cli/ricoh-gr-iv/`, `wasm/ricoh-gr-iv/`, `web/ricoh-gr-iv/` |
 | **Web App (PWA)** | <https://libimg.github.io/camera/ricoh-gr-iv/> |
 | **Changelog** | [`changelogs/ricoh-gr-iv.md`](../changelogs/ricoh-gr-iv.md) (index: [`CHANGELOG.md`](../CHANGELOG.md)) |
@@ -17,12 +17,13 @@ No proprietary Ricoh firmware bytes are committed, hosted, uploaded, or redistri
 repository. Users supply their own official `fwdc248b.bin` (or `gr4_v121.zip`), which is verified
 and patched 100% locally in WebAssembly or via the native CLI to the exact same SHA-256.
 
-> **Pre-hardware status:** `v1.21-gr4.2` is verified by lossless round-trip, `I1`–`I6` safety audit,
+> **Pre-hardware status:** `v1.21-gr4.3` is verified by lossless round-trip, `I1`–`I6` safety audit,
 > stock `FwDecoder`/`Relc::Decode` ARM32 emulation (strict `RELC` Type-2 LZSS MMIO model),
 > independent `unsquashfs 4.7.5` audit, unified 4-pillar Unicorn ARM32 (testing all `22`
 > Mode-6-reachable sites through `20` in-stock-span recovery veneers with the appended `RTOS` tail
-> `[0x5440d000, 0x55000000)` unmapped, separately from the mapped `61`-hook disarmed off-path and
-> `16`-subset tests) and QEMU ARMv7 emulation (`af-camd` `strace` + `libgr4_wifi_sock.so` +
+> `[0x5440d000, 0x55000000)` unmapped, separately from the mapped `62`-hook disarmed off-path,
+> `BG-02` on-camera version badge, `FwUpdate::CheckVersion` stock-restore, and `16`-subset tests)
+> and QEMU ARMv7 emulation (`af-camd` `strace` + `libgr4_wifi_sock.so` +
 > real-rootfs-PATH launcher), and byte-exact browser-WASM vs. native-CLI SHA-256 parity. On-camera
 > Tier-0 silicon `SYS_relc` validation (`G3`) and physical-camera battery/latency measurements
 > remain pending; both CLI and browser PWA default to Stage-0 (`enable=0`) on first boot.
@@ -36,11 +37,11 @@ dispatcher (`fw/src/targets/ricoh-gr/`, `FLASH_INSTALL_ENABLED = false`):
   Single source of truth for deterministic silicon-`RELC`-safe Type-2 LZSS repacking (`repack.rs`,
   stock-matched `32,768`-byte first block), SquashFS 4.0 LZ4 `INITFS` overlay composition
   (`squashfs.rs`), `I1`–`I6` / `G1`–`G8` safety auditing (`safety.rs`), strict CRC-32-protected
-  `C:\GR\ENABLE.CFG` parsing/rendering (`killswitch.rs`), and the unified `v1.21-gr4.2` release
+  `C:\GR\ENABLE.CFG` parsing/rendering (`killswitch.rs`), and the unified `v1.21-gr4.3` release
   pipeline (`release_v1.rs`). Holds the inspectable zero-Ricoh-byte
-  `artifacts/ricoh-gr-iv-v1.21-gr4.2.patch.json` manifest and the reproducible clean-room
-  `GR4AFP1` bundle `artifacts/ricoh-gr-iv-v1.21-gr4.1.afpack` (`675,704` B, SHA-256
-  `a9b67c1455772aa2782917747d2b4d5cf8b7ed8970b2d774eee26f538aaf3647`, rebuilt/checked byte-for-byte
+  `artifacts/ricoh-gr-iv-v1.21-gr4.3.patch.json` manifest and the reproducible clean-room
+  `GR4AFP1` bundle `artifacts/ricoh-gr-iv-v1.21-gr4.1.afpack` (`676,007` B, SHA-256
+  `19e2e6602bf573e388658dea35e10b20aaf40d121a0e56b0b50af2a648fd2770`, rebuilt/checked byte-for-byte
   across independent checkout directories via `scripts/build_gr4_cfw_afpack.py`).
 - **`fw/hooks/ricoh-gr-iv/`** — Clean-room freestanding ARMv7 assembly, C/C++17, Rust shim, linker
   scripts, and deterministic builders for `boot_gate/` (including `gr4_recovery_veneers.S`), `af/`,
@@ -54,8 +55,9 @@ dispatcher (`fw/src/targets/ricoh-gr/`, `FLASH_INSTALL_ENABLED = false`):
   native CLI and the offline-ready, strict-CSP (`connect-src 'self'`) Web Worker PWA at
   **`web/ricoh-gr-iv/`**.
 
-Across `v1.21-gr4.2`, `RTOS` receives **61** pairwise-disjoint 4-byte hook hunks (`244` B
-`.text`/vtable span) and **8** clean-room cave blobs (`cave_b`, `cave_a`, `recovery_veneers`,
+Across `v1.21-gr4.3`, `RTOS` receives **62** pairwise-disjoint 4-byte hook hunks (`248` B
+`.text`/vtable span — including `BG-01` `boot_gate` and `BG-02` `MENU → Setup → About This Device`
+live status badge `1.21 gr4 AUBW` / `1.21 gr4 OFF:<code>`) and **8** clean-room cave blobs (`cave_b`, `cave_a`, `recovery_veneers`,
 `boot_gate`, `af_ro_ext`, `instant_ui`, `battery`, `wifi`), growing by `341,504` B
 (`21,024,256` → `21,365,760` B, 512-byte aligned). `INITFS` is composed in canonical
 `UI -> BATT -> AF -> WIFI` order (`18` overlays: `5` stock scripts replaced, `13` added files, `5`
@@ -120,7 +122,7 @@ the complete 13-partition diff table live in
   version/drive-format tables; all `22` Mode-6-reachable hunks (`9` UI + `10` BATT + `3` WIFI)
   route through `20` in-stock-span veneers at `0x53003db0..0x53003ff0` without ever touching the
   appended `RTOS` tail (`>= 0x5440ce00`, verified in Unicorn with `[0x5440d000, 0x55000000)`
-  unmapped; the remaining `39` non-Mode-6 hunks are exercised in the mapped `61`-hook disarmed
+  unmapped; the remaining `40` non-Mode-6 hunks are exercised in the mapped `62`-hook disarmed
   off-path test).
 - **Container & `RELC` envelope:** All 4 additive-zero checksums verified non-sentinel,
   `comp_len < uncomp_len`, stock-matched `32,768`-byte first `RELC` block, `raw_0x8000_count == 0`,
@@ -136,14 +138,17 @@ the complete 13-partition diff table live in
 
 ## 4. Three-Layer Kill-Switch, Single-Bank Caveats & One-Step Stock `v1.21` Restore
 
-The shared `boot_gate` (`1` `A7RTOS` hunk, `2,100` B cave + `576` B in-stock-span recovery veneers)
-relies on the stock CRT `.data` copy to zero the 12-byte kill-switch slot on every cold and warm
-boot before releasing Cores 1 and 2. It runs only when `boot_mode == 0` on GR IV (`0x027c`) or GR
-IV HDF (`0x028a`, via `SystemConfig.project_number` at `[[0x553a2558] + 0x04]`), refuses Monochrome
-(`0x0289`), `MENU`+Power, playback/special modes, and recovery modes (`{5, 6, 7, 8, 10}`), uses
-non-blocking `TMO_POL=0` polling on cached-SD boots (`[bu+0x7a] != 0`, failing closed to stock
-`enable=0` if async SD mount is still in flight), reads strictly `C:\GR\ENABLE.CFG` (`<= 1,024` B,
-read-only; never `I:\`, `H:\`, or `DCIM/`), verifies strict schema + IEEE CRC-32, and mirrors
+The shared `boot_gate` (`2` `A7RTOS` hunks `BG-01` + `BG-02`, `2,672` B cave + `576` B in-stock-span
+recovery veneers) relies on the stock CRT `.data` copy to zero the 12-byte kill-switch slot on every
+cold and warm boot before releasing Cores 1 and 2. It runs only when `boot_mode == 0` on GR IV
+(`0x027c`) or GR IV HDF (`0x028a`, via `SystemConfig.project_number` at `[[0x553a2558] + 0x04]`),
+refuses Monochrome (`0x0289`), `MENU`+Power, playback/special modes, and recovery modes
+(`{5, 6, 7, 8, 10}`), uses a bounded `1,000 ms` `WaitToMountExternalDrive` wait on cached-SD boots
+(`[bu+0x7a] != 0`) ONLY when `IsSdCardPresent == 1` (`0 ms` when no card is inserted — zero 5 s
+no-card stall), reads strictly `C:\GR\ENABLE.CFG` (`<= 1,024` B, read-only; never `I:\`, `H:\`, or
+`DCIM/`), verifies strict schema + IEEE CRC-32, records a disarmed diagnostic sentinel
+`0x47523400 | diag` (`!= 'GR41'`) in `CFW_KILLSW_MAGIC_VA` (`0x550584f4`) for the display-only
+`MENU → Setup → About This Device` badge (`BG-02`, zero `0x58fe*` state writes), and mirrors
 `G4LX` magic, `flags`, and bitwise complement `~flags` to Core 3 Linux over non-cached IPC (cleared
 on clean shutdown by `shutdown.sh`, on normal boot by `boot_gate`, and on `restrict` mode by
 `rc.local` after `camctld` starts).
@@ -185,8 +190,8 @@ on clean shutdown by `shutdown.sh`, on normal boot by `boot_gate`, and on `restr
 # Offline metadata, changelog & patch-manifest inspection
 cargo run --release -p ricoh-gr-iv-cli -- inspect --list-supported
 cargo run --release -p ricoh-gr-iv-cli -- changelog --summary
-cargo run --release -p ricoh-gr-iv-cli -- export-patch --out ricoh-gr-iv-v1.21-gr4.2.patch.json
-cargo run --release -p ricoh-gr-iv-cli -- verify --patch-bundle ricoh-gr-iv-v1.21-gr4.2.patch.json
+cargo run --release -p ricoh-gr-iv-cli -- export-patch --out ricoh-gr-iv-v1.21-gr4.3.patch.json
+cargo run --release -p ricoh-gr-iv-cli -- verify --patch-bundle ricoh-gr-iv-v1.21-gr4.3.patch.json
 
 # Verify stock v1.21 and build (Stage-0 enable=0 by default; pass --enable true to arm;
 # emits a verified stock backup ZIP by default, or pass --skip-backup to skip redundant ZIP copy)
