@@ -284,7 +284,7 @@ struct CfwAfExtState {
   uint32_t scan_prev_fv;           // +0x10 (previous tick real FV in current pass)
   uint32_t p02_frame_cntpct_lo;    // +0x14 (2 ms multi-area batch anchor for P02)
   uint8_t p02_any_pass;            // +0x18 (1 = any area passed MLP in batch)
-  uint8_t afc_hold_latched;        // +0x19 (1 = locked_fv/locked_y valid for AF-C)
+  uint8_t afc_hold_latched;        // +0x19 (0=unlatched, 1=holding, 2=released until P07 lock)
   uint8_t afc_oob_streak;          // +0x1A (consecutive out-of-band AF-C frames)
   uint8_t scan_has_start;          // +0x1B (1 = scan_start_pos initialized)
   uint32_t afc_locked_fv;          // +0x1C (latched CDAF FV on AF-C lock)
@@ -293,7 +293,8 @@ struct CfwAfExtState {
   uint32_t scan_last_idx;          // +0x28 (last [caf+0x85a0] to detect pass reset)
   uint32_t p06_last_fv;            // +0x2C (latest real CDAF FV from P06)
   uint32_t p06_last_y;             // +0x30 (latest real CDAF Y from P06)
-  uint8_t reserved[12];            // +0x34..+0x40
+  uint32_t scan_start_fv;          // +0x34 (first non-zero FV at pass start; guards climbed peaks)
+  uint8_t reserved[8];             // +0x38..+0x40
 };
 static_assert(sizeof(CfwAfExtState) == 64, "CfwAfExtState must be 64 B");
 

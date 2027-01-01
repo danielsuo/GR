@@ -937,6 +937,17 @@ bool should_suppress_afc_move(const uint8_t* caf, const uint8_t* lfc) {
     return af_cdaf_q16_should_retrigger(af_cdaf(), d->afc_err_q16_hint, &dp) == 0u;
   }
 
+  CfwAfExtState* ext = af_ext();
+  // 3-state hold machine: 0=unlatched, 1=holding, 2=released until next P07 lock.
+  // Once released (on large_change, 5-frame OOB, or P05 scan init), NEVER re-latch
+  // a blurry/out-of-focus FV mid-refocus — pass through until P07 locks (*next_state=128).
+  constexpr uint8_t kAfcHoldUnlatched = 0u;
+  constexpr uint8_t kAfcHoldActive = 1u;
+  constexpr uint8_t kAfcHoldReleased = 2u;
+  if (ext->afc_hold_latched == kAfcHoldReleased) {
+    return false;
+  }
+
   uint32_t cur_fv = d->cdaf_fv_hi_hint;
   uint32_t cur_y = 0u;
   if (cur_fv == 0u) {
@@ -945,8 +956,7 @@ bool should_suppress_afc_move(const uint8_t* caf, const uint8_t* lfc) {
     }
   }
 
-  CfwAfExtState* ext = af_ext();
-  if (ext->afc_hold_latched == 0u || ext->afc_locked_fv == 0u) {
+  if (ext->afc_hold_latched == kAfcHoldUnlatched || ext->afc_locked_fv == 0u) {
     ext->afc_locked_fv = cur_fv;
     ext->afc_locked_y = cur_y;
     ext->afc_locked_pos = (lfc != nullptr && is_aligned4(lfc) &&
@@ -954,7 +964,7 @@ bool should_suppress_afc_move(const uint8_t* caf, const uint8_t* lfc) {
                               ? rd_i32(lfc, 0xb8u)
                               : 0;
     ext->afc_oob_streak = 0u;
-    ext->afc_hold_latched = 1u;
+    ext->afc_hold_latched = kAfcHoldActive;
     return true;
   }
 
@@ -976,7 +986,7 @@ bool should_suppress_afc_move(const uint8_t* caf, const uint8_t* lfc) {
     }
   }
   if (large_change) {
-    ext->afc_hold_latched = 0u;
+    ext->afc_hold_latched = kAfcHoldReleased;
     ext->afc_oob_streak = 0u;
     return false;
   }
@@ -995,7 +1005,7 @@ bool should_suppress_afc_move(const uint8_t* caf, const uint8_t* lfc) {
   if (ext->afc_oob_streak < kAfcOobFramesRequired) {
     return true;
   }
-  ext->afc_hold_latched = 0u;
+  ext->afc_hold_latched = kAfcHoldReleased;
   ext->afc_oob_streak = 0u;
   return false;
 }
@@ -1063,10 +1073,34 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
     }
   }
 
+  // Active S-AF/C-AF P12/P13 moves MUST NEVER return 1 to CafProcess::MoveFocusRel
+  // (0x5361a108) or MoveFocusAbs (0x5361a1c4), which clear [caf+0x85d1]=0 and
+  // ignore r0 (leaving CafProcess frozen forever waiting on a move callback).
+  const bool active_caf_move =
+      (expected_cmd == kCmdMoveRel || expected_cmd == kCmdMoveAbs) &&
+      ((h->flags & kHdrPreS1InFlight) == 0u);
+
   // Serialize LFC snapshot, reversal-settle, and duty accounting across Cores 0-2.
   if (!try_lock_u8(&h->fence_lock)) {
-    h->fence_rejects += 1u;
-    return 1u;
+    if (!active_caf_move) {
+      h->fence_rejects += 1u;
+      return 1u;
+    }
+    bool got_lock = false;
+    for (uint32_t spin = 0u; spin < 65536u; ++spin) {
+      asm volatile("nop" ::: "memory");
+      if (try_lock_u8(&h->fence_lock)) {
+        got_lock = true;
+        break;
+      }
+    }
+    if (!got_lock) {
+      latch_fault(kCfwFlagFence, kCfwAfAllMask);
+      h->fence_clamps += 1u;
+      const uint32_t safe_pps =
+          (a5 > kThermalHotCapPps[2]) ? kThermalHotCapPps[2] : a5;
+      return stock_LensFocusControl_SubmitCmd(lfc, r1, cmd, r3, a4, safe_pps);
+    }
   }
 
   auto reject_locked = [&]() -> uint32_t {
@@ -1081,6 +1115,13 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
   const uint64_t now = gr4_cfw_read_cntpct();
   if (!read_valid_lfc(lfc, &b)) {
     latch_fault(kCfwFlagFence, kCfwAfAllMask);
+    if (active_caf_move) {
+      h->fence_clamps += 1u;
+      unlock_u8(&h->fence_lock);
+      const uint32_t safe_pps =
+          (a5 > kThermalHotCapPps[2]) ? kThermalHotCapPps[2] : a5;
+      return stock_LensFocusControl_SubmitCmd(lfc, r1, cmd, r3, a4, safe_pps);
+    }
     return reject_locked();
   }
 
@@ -1157,16 +1198,34 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
                       : (b.cur - static_cast<int32_t>(steps));
   } else if (expected_cmd == kCmdMoveAbs) {
     // P13 (0x5908): signed i32 abs pulse; CafProcess::MoveFocusAbs (0x5361a1c4)
-    // clears [caf+0x85d1]=0 and ignores r0, so clamp cleanly into [smin, smax]
-    // and [hmin+ov, smax] instead of rejecting!
+    // clears [caf+0x85d1]=0 and ignores r0, so clamp cleanly into [smin, smax],
+    // [hmin+ov, smax], and steps + ov <= kFenceMaxStepPls instead of rejecting!
     tgt = static_cast<int32_t>(a4);
     int32_t clamped_tgt = tgt;
     if (clamped_tgt < b.smin) clamped_tgt = b.smin;
     if (clamped_tgt > b.smax) clamped_tgt = b.smax;
-    if (clamped_tgt < b.cur && b.ov != 0u) {
-      const int32_t min_safe_tgt = b.hmin + static_cast<int32_t>(b.ov);
-      if (clamped_tgt < min_safe_tgt) {
-        clamped_tgt = (b.cur < min_safe_tgt) ? b.cur : min_safe_tgt;
+    if (clamped_tgt > b.cur) {
+      if (static_cast<uint32_t>(clamped_tgt - b.cur) > kFenceMaxStepPls) {
+        clamped_tgt = b.cur + static_cast<int32_t>(kFenceMaxStepPls);
+      }
+    } else if (clamped_tgt < b.cur) {
+      uint32_t max_far = kFenceMaxStepPls;
+      if (b.ov != 0u) {
+        if (static_cast<uint32_t>(b.ov) > kFenceMaxStepPls) {
+          max_far = 0u;
+        } else {
+          const int32_t min_safe_tgt = b.hmin + static_cast<int32_t>(b.ov);
+          if (clamped_tgt < min_safe_tgt) {
+            clamped_tgt = (b.cur < min_safe_tgt) ? b.cur : min_safe_tgt;
+          }
+          const uint32_t cap_minus_ov =
+              kFenceMaxStepPls - static_cast<uint32_t>(b.ov);
+          if (max_far > cap_minus_ov) max_far = cap_minus_ov;
+        }
+      }
+      if (clamped_tgt < b.cur &&
+          static_cast<uint32_t>(b.cur - clamped_tgt) > max_far) {
+        clamped_tgt = b.cur - static_cast<int32_t>(max_far);
       }
     }
     if (clamped_tgt != tgt) {
@@ -1203,7 +1262,7 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
   // of kHdrPreS1InFlight; inhibits custom overshoot-suppression overrides).
   const bool hot = is_thermal_hot(h, now);
   bool clamped = false;
-  const uint16_t pps = clamp_pps_for_lfc(h, b, a5, now, &clamped);
+  uint16_t pps = clamp_pps_for_lfc(h, b, a5, now, &clamped);
   if (clamped) h->fence_clamps += 1u;
 
   uint32_t fl = h->flags;
@@ -1285,27 +1344,45 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
       (h->pre_s1_duty_ms > pre_credit) ? (h->pre_s1_duty_ms - pre_credit) : 0u;
 
   const uint32_t now_ms = now_lo_ms(submit_now);
-  if (cur_act + drive_ms > kActiveDutyBudgetMs ||
+  const bool duty_over =
+      (cur_act + drive_ms > kActiveDutyBudgetMs) ||
       (is_pre_s1 && (cur_pre + drive_ms > kPreS1DutyBudgetMs)) ||
       (drive_ms > 0u &&
-       af_cdaf_q16_thermal_check(af_cdaf(), now_ms, drive_ms, 0u) == 0u)) {
-    return reject_locked();
+       af_cdaf_q16_thermal_check(af_cdaf(), now_ms, drive_ms, 0u) == 0u);
+  if (duty_over) {
+    if (is_pre_s1 || expected_cmd == kCmdMoveInvDist) {
+      return reject_locked();
+    }
+    // Active S-AF/C-AF P12/P13: pace pps instead of returning 1 so
+    // CafProcess::MoveFocusRel/Abs completion callback always fires!
+    const uint16_t pace_cap =
+        (b.quiet != 0u) ? kQuietCapPps : kThermalHotCapPps[b.idx];
+    if (pps > pace_cap) {
+      pps = pace_cap;
+    }
+    h->fence_clamps += 1u;
   }
 
+  const uint32_t eff_drive_ms =
+      (eff_steps == 0u)
+          ? 0u
+          : ((eff_steps * 1000u + pps - 1u) / static_cast<uint32_t>(pps));
   const uint32_t rc =
       stock_LensFocusControl_SubmitCmd(lfc, r1, cmd, r3, eff_a4, pps);
   if (rc == 0u) {
-    h->duty_used_ms = static_cast<uint16_t>(cur_act + drive_ms);
+    const uint32_t next_act = cur_act + eff_drive_ms;
+    h->duty_used_ms = static_cast<uint16_t>(
+        (next_act > kDutyWindowMs) ? kDutyWindowMs : next_act);
     h->pre_s1_duty_ms =
-        static_cast<uint16_t>(is_pre_s1 ? (cur_pre + drive_ms) : cur_pre);
+        static_cast<uint16_t>(is_pre_s1 ? (cur_pre + eff_drive_ms) : cur_pre);
     if (elapsed_ms >= kDutyWindowMs) {
       h->duty_last_cntpct = submit_now;
     } else if (elapsed_ms >= 5u) {
       h->duty_last_cntpct +=
           static_cast<uint64_t>(elapsed_ms - (elapsed_ms % 5u)) * kCntpctPerMs;
     }
-    if (drive_ms > 0u) {
-      (void)af_cdaf_q16_thermal_check(af_cdaf(), now_ms, drive_ms, 1u);
+    if (eff_drive_ms > 0u) {
+      (void)af_cdaf_q16_thermal_check(af_cdaf(), now_ms, eff_drive_ms, 1u);
     }
     if (steps > 0u) {
       h->last_drive_dir = static_cast<uint8_t>(dir);
@@ -1314,7 +1391,7 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
       // Record estimated earliest completion time so a reversal arriving >= 5 ms
       // after this move finishes incurs 0 settle wait in observe_lfc_busy_locked.
       h->rev_idle_cntpct =
-          submit_now + static_cast<uint64_t>(drive_ms) * kCntpctPerMs;
+          submit_now + static_cast<uint64_t>(eff_drive_ms) * kCntpctPerMs;
       dmb_ish();
       uint32_t set_fl = kHdrHasLastDir | kHdrLastWasBusy;
       uint32_t clr_fl = kHdrRevIdleAnchored;
@@ -1635,42 +1712,60 @@ AF_EXPORT uint32_t gr4_cfw_p04_zaf_preslew(uint8_t* caf) {
     }
   }
 
+  // Cold-verified at 0x53622dfc..0x53623094: stock stores
+  // [caf + 0x10f84 + 4*a] = cur - target (>0 = FAR dir=1, <0 = NEAR dir=0),
+  // with active area a = 0 when (mode - 6) <= 3 else [caf + 0x11028].
+  auto read_zaf_delta = [](uint8_t* caf_ptr) -> int32_t {
+    if (caf_ptr == nullptr || !is_aligned4(caf_ptr) ||
+        !is_mapped_dram(caf_ptr, 0x11030u)) {
+      return 0xffff;
+    }
+    const uint32_t mode = rd_u32(caf_ptr, 0x650cu);
+    uint32_t area = 0u;
+    if ((mode - 6u) > 3u) {
+      const int32_t sel = rd_i32(caf_ptr, 0x11028u);
+      if (sel >= 0 && static_cast<uint32_t>(sel) < kCafMaxAreas) {
+        area = static_cast<uint32_t>(sel);
+      }
+    }
+    return rd_i32(caf_ptr, 0x10f84u + 4u * area);
+  };
+
   uint8_t* lfc = lfc_from_alc(alc_from_owner(caf));
   LfcBounds b{};
   const bool lfc_ok = read_valid_lfc(lfc, &b);
-  int32_t pre_delta = 0xffff;
-  if (caf != nullptr && is_aligned4(caf) && is_mapped_dram(caf, 0x10f88u)) {
-    pre_delta = rd_i32(caf, 0x10f84u);
-  }
+  const int32_t pre_delta = read_zaf_delta(caf);
 
   const uint32_t ret = stock_CafProcess_ZafPreSlew(caf);
   CfwAfExtState* ext = af_ext();
   if (ret != 0u) {
-    int32_t target = lfc_ok ? b.cur : 0;
-    if (pre_delta != 0xffff && pre_delta >= -static_cast<int32_t>(kFenceMaxStepPls) &&
+    bool valid_target = false;
+    int32_t target = 0;
+    if (lfc_ok && pre_delta != 0xffff &&
+        pre_delta >= -static_cast<int32_t>(kFenceMaxStepPls) &&
         pre_delta <= static_cast<int32_t>(kFenceMaxStepPls)) {
-      target = (lfc_ok ? b.cur : 0) + pre_delta;
-    } else if (caf != nullptr && is_aligned4(caf) &&
-               is_mapped_dram(caf, 0x10f88u)) {
-      const int32_t post_delta = rd_i32(caf, 0x10f84u);
-      const int32_t post_cur =
-          (lfc != nullptr && is_aligned4(lfc) && is_mapped_dram(lfc, 0xbcu))
-              ? rd_i32(lfc, 0xb8u)
-              : target;
+      target = b.cur - pre_delta;
+      valid_target = true;
+    } else {
+      const int32_t post_delta = read_zaf_delta(caf);
       if (post_delta != 0xffff &&
           post_delta >= -static_cast<int32_t>(kFenceMaxStepPls) &&
-          post_delta <= static_cast<int32_t>(kFenceMaxStepPls)) {
-        target = post_cur + post_delta;
-      } else {
-        target = post_cur;
+          post_delta <= static_cast<int32_t>(kFenceMaxStepPls) &&
+          lfc != nullptr && is_aligned4(lfc) && is_mapped_dram(lfc, 0xbcu)) {
+        target = rd_i32(lfc, 0xb8u) - post_delta;
+        valid_target = true;
       }
     }
-    if (lfc_ok) {
-      if (target < b.smin) target = b.smin;
-      if (target > b.smax) target = b.smax;
+    if (valid_target) {
+      if (lfc_ok) {
+        if (target < b.smin) target = b.smin;
+        if (target > b.smax) target = b.smax;
+      }
+      ext->zaf_target_pls = target;
+      ext->zaf_bound_active = 1u;
+    } else {
+      ext->zaf_bound_active = 0u;
     }
-    ext->zaf_target_pls = target;
-    ext->zaf_bound_active = 1u;
   } else {
     ext->zaf_bound_active = 0u;
   }
@@ -1697,10 +1792,11 @@ AF_EXPORT void gr4_cfw_p05_caf_init(uint8_t* caf) {
     ext->scan_has_start = 0u;
     ext->scan_peak_fv = 0u;
     ext->scan_prev_fv = 0u;
+    ext->scan_start_fv = 0u;
     ext->scan_last_idx = 0u;
     ext->p06_last_fv = 0u;
     ext->p06_last_y = 0u;
-    ext->afc_hold_latched = 0u;
+    ext->afc_hold_latched = 2u;  // released until P07 locks (*next_state == 128)
     ext->afc_oob_streak = 0u;
     af_cdaf_q16_reset(af_cdaf(), hs->last_approach_dir, 40u);
     af_hdr()->last_frontier_cmd =
@@ -1760,11 +1856,15 @@ AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
       (idx > 0u && idx <= 1u && ext->scan_last_idx > 1u)) {
     ext->scan_start_pos = pos;
     ext->scan_has_start = 1u;
+    ext->scan_start_fv = fv_hi;
     ext->scan_peak_fv = fv_hi;
     ext->scan_prev_fv = fv_hi;
     ext->scan_drop_streak = 0u;
     ext->scan_rev_fired = 0u;
   } else if (fv_hi > 0u) {
+    if (ext->scan_start_fv == 0u) {
+      ext->scan_start_fv = fv_hi;
+    }
     if (fv_hi > ext->scan_peak_fv) {
       ext->scan_peak_fv = fv_hi;
       ext->scan_drop_streak = 0u;
@@ -1839,9 +1939,17 @@ AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
       (travel >= kEarlyRevMinTravelPls);
   const bool cdaf_early_rev =
       ((cflags & kEarlyRev) != 0u) && (travel >= kEarlyRevMinTravelPls);
+  // Gate early reversal on zero meaningful prior climb (allowing ~6% shot noise
+  // above scan_start_fv) so we NEVER abort the back flank of a genuine climbed peak!
+  const uint32_t climb_tol =
+      ((ext->scan_start_fv >> 4) > 16u) ? (ext->scan_start_fv >> 4) : 16u;
+  const bool no_prior_climb =
+      (ext->scan_start_fv > 0u) &&
+      (ext->scan_peak_fv <= ext->scan_start_fv + climb_tol);
 
   if (caf_valid && still_scanning && !stop_req && !already_reversed &&
-      ext->scan_rev_fired == 0u && (mono_drop_rev || cdaf_early_rev)) {
+      ext->scan_rev_fired == 0u && no_prior_climb &&
+      (mono_drop_rev || cdaf_early_rev)) {
     stock_CafProcess_StopScan(caf);
     ext->scan_rev_fired = 1u;
     d->early_reversals += 1u;
@@ -1930,7 +2038,10 @@ AF_EXPORT void gr4_cfw_p07_caf_peak_ret(uint8_t* caf, uint32_t r1,
                                 ? rd_i32(lfc, 0xb8u)
                                 : 0;
       ext->afc_oob_streak = 0u;
-      ext->afc_hold_latched = 1u;
+      ext->afc_hold_latched = 1u;  // armed: holding
+    } else {
+      ext->afc_oob_streak = 0u;
+      ext->afc_hold_latched = 0u;  // unlatched: latch first post-lock AF-C sample
     }
   }
 }
@@ -1970,8 +2081,17 @@ AF_EXPORT uint32_t gr4_cfw_p09_caf_wobble_step(uint8_t* caf, uint32_t r1) {
     return stock_CafProcess_WobbleStep(caf, r1);
   }
   StageDiag* d = af_diag();
-  if (is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct()) ||
-      should_suppress_afc_move(caf, lfc_from_alc(alc_from_owner(caf)))) {
+  if (is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
+    d->p09_suppressed += 1u;
+    return 0u;
+  }
+  // Never stall an already-in-flight wobble state machine (substates 1..4 at
+  // 0x5361f6fc..0x5361f734, or pending LFC move callback [caf+0x85d1] == 0).
+  if (caf != nullptr && is_aligned4(caf) && is_mapped_dram(caf, 0x85d8u) &&
+      (rd_u8(caf, 0x85d4u) != 0u || rd_u8(caf, 0x85d1u) == 0u)) {
+    return stock_CafProcess_WobbleStep(caf, r1);
+  }
+  if (should_suppress_afc_move(caf, lfc_from_alc(alc_from_owner(caf)))) {
     d->p09_suppressed += 1u;
     return 0u;
   }

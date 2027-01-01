@@ -1101,18 +1101,26 @@ fn u03_cdaf_wobble_afc_p04_to_p10_and_h11_deadman() {
     let (fl_d1, ns_d1, _) = run_scan(40, 200, 8);
     assert_ne!(fl_d1 & 8, 0, "flanks should be confirmed");
     assert_eq!(ns_d1, 8);
-    // 3rd consecutive strictly falling sample (300 -> 250 -> 200 -> 150, travel=45>=25)
-    // immediately fires stock CafStopScan (0x5361a368)!
+    // Back flank of a climbed peak (100 -> 300 -> 250 -> 200 -> 150) MUST NOT fire
+    // stock CafStopScan (0x5361a368), letting stock confirm the peak cleanly!
     st.borrow_mut().calls.clear();
     let _ = run_scan(45, 150, 4);
-    assert!(st
+    assert!(!st
         .borrow()
         .calls
         .iter()
         .any(|c| c.va == VA_CAF_STOP_SCAN && c.args[0] == caf));
     let (fl_d3, _, _) = run_scan(50, 100, 4);
-    assert_eq!(rd_u8(&uc, caf + 0x85d2), 1, "CafStopScan sets stop_req");
-    assert_ne!(fl_d3 & 4, 0, "cdaf_q16 early reversal flag should also set");
+    assert_eq!(
+        rd_u8(&uc, caf + 0x85d2),
+        0,
+        "climbed peak must not abort scan"
+    );
+    assert_ne!(
+        fl_d3 & 4,
+        0,
+        "cdaf_q16 early reversal flag still observes back flank"
+    );
     // 2.5 ms @ 600 MHz CPI 1.5 = 1,000,000 insns; 150 us @ 800 MHz CPI 1.5 = 80,000 insns.
     eprintln!("U03 P06 max dyn_insns={max_scan_insns}");
     assert!(max_scan_insns < 80_000, "P06 too slow: {max_scan_insns}");
@@ -1291,18 +1299,22 @@ fn u03_cdaf_wobble_afc_p04_to_p10_and_h11_deadman() {
     let fv_h_buf = SCRATCH_VA + 0x23000;
     let fv_v_buf = SCRATCH_VA + 0x23400;
     let fv_y_buf = SCRATCH_VA + 0x23800;
+    wr_u8(&mut uc, caf + 0x85d1, 1); // LFC move idle (not in-flight)
+    wr_u8(&mut uc, caf + 0x85d4, 0); // wobble substate 0 (idle)
     wr_u16(&mut uc, caf + 0x15e0, 1);
     wr_u32(&mut uc, caf + 0x1620, (-2i32) as u32);
     wr_u32(&mut uc, caf + 0x42e0, fv_h_buf);
     wr_u32(&mut uc, caf + 0x4358, fv_v_buf);
     wr_u32(&mut uc, caf + 0x43d0, fv_y_buf);
-    // Reset lock via P05, latch baseline FV = 10_000, Y = 5_000 on first P09 tick.
+    // Lock via P07 (*next_state = 128) to arm stationary-hold with FV = 10_000, Y = 5_000.
     let _ = call_fn(&mut uc, 0x5441_0080, &[caf]);
     wr_u32(&mut uc, fv_h_buf, 10_000);
     wr_u32(&mut uc, fv_v_buf, 9_000);
     wr_u32(&mut uc, fv_y_buf, 5_000);
+    st.borrow_mut().peak_next_state = Some(128);
+    let _ = call_fn(&mut uc, 0x5441_00c0, &[caf, 0x550b_695d, ns_va]);
     st.borrow_mut().calls.clear();
-    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 0); // latches & suppresses wobble
+    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 0); // suppresses wobble
     assert!(st.borrow().calls.is_empty());
     // Stationary indoor noise (+/- 15% < 18% deadband) stays suppressed in P09 & P10.
     wr_u32(&mut uc, fv_h_buf, 8_500);
@@ -1310,7 +1322,8 @@ fn u03_cdaf_wobble_afc_p04_to_p10_and_h11_deadman() {
     let _ = call_fn(&mut uc, 0x5441_0120, &p10_args);
     assert!(st.borrow().calls.is_empty());
     // Moderate out-of-band (22% drop: 10_000 -> 7_800): suppressed for 4 frames,
-    // forwards all 6 args to stock AfcRetrigger on 5th consecutive frame!
+    // forwards all 6 args to stock AfcRetrigger on 5th frame AND stays released
+    // on frame 6+ until a fresh P07 lock re-arms hold!
     wr_u32(&mut uc, fv_h_buf, 7_800);
     wr_u32(&mut uc, fv_v_buf, 7_000);
     for _ in 0..4 {
@@ -1320,14 +1333,21 @@ fn u03_cdaf_wobble_afc_p04_to_p10_and_h11_deadman() {
     let _ = call_fn(&mut uc, 0x5441_0120, &p10_args);
     assert_eq!(st.borrow().calls.len(), 1);
     assert_eq!(&st.borrow().calls[0].args[..6], &p10_args);
+    let _ = call_fn(&mut uc, 0x5441_0120, &p10_args);
+    assert_eq!(st.borrow().calls.len(), 2, "must stay released post-break");
 
-    // Large subject motion (>= 30% FV drop: 10_000 -> 6_800): breaks hold IMMEDIATELY!
+    // Re-lock via P07 at 10_000, then large subject motion (>= 30% FV drop: 6_800)
+    // breaks hold IMMEDIATELY and stays released on subsequent calls!
     wr_u32(&mut uc, fv_h_buf, 10_000);
+    st.borrow_mut().peak_next_state = Some(128);
+    let _ = call_fn(&mut uc, 0x5441_00c0, &[caf, 0x550b_695d, ns_va]);
     st.borrow_mut().calls.clear();
-    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 0); // re-latch 10_000
+    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 0); // holding
     wr_u32(&mut uc, fv_h_buf, 6_800);
     wr_u32(&mut uc, fv_v_buf, 6_500);
     assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 1);
+    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 1);
+    assert_eq!(st.borrow().calls.len(), 2);
     assert_eq!(st.borrow().calls[0].va, 0x5361_f6c8);
 
     // P06 zero-overshoot check: stock PEAK_RETURN (8) is NEVER held back to 4!
@@ -1810,7 +1830,8 @@ fn u05_actuator_fence_p12_to_p17_and_temp_mutex() {
         fl_now & !HDR_FL_PRE_S1_IN_FLIGHT,
     );
     // Active duty: 200 + 1000 = 1200 (OK); wait 2000 ms (active credit 400 -> 800,
-    // 2s thermal resets) + 1000 = 1800 (OK); + 300 = 2100 > 2000 (rejected!).
+    // 2s thermal resets) + 1000 = 1800 (OK); active P12 over budget PACES & submits
+    // (returns 0, never freezing CafProcess!), while P14 (0x5906) & pre-S1 still reject!
     assert_eq!(
         call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 1, 400, 400]),
         0
@@ -1820,21 +1841,25 @@ fn u05_actuator_fence_p12_to_p17_and_temp_mutex() {
         call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 1, 400, 400]),
         0
     );
+    let clamps_before_duty = rd_u32(&uc, AF_STATE_4K_VA + HDR_FENCE_CLAMPS);
     assert_eq!(
         call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 1, 120, 400]),
-        1
+        0
     );
-    assert!(rd_u32(&uc, AF_STATE_4K_VA + HDR_FENCE_CLAMPS) > 0);
+    assert!(rd_u32(&uc, AF_STATE_4K_VA + HDR_FENCE_CLAMPS) > clamps_before_duty);
     assert!(rd_u32(&uc, AF_STATE_4K_VA + HDR_FENCE_REJECTS) > 0);
     // With ov == 0, far-dir move seats on dir = 1 (P2.2).
     assert_eq!(rd_u8(&uc, AF_HOOK_STATE_VA + HS_LAST_APPROACH_DIR), 1);
 
-    // P1.4: (a) future duty_last_cntpct / rev_idle_cntpct saturate (no u64 underflow).
+    // P1.4: (a) future duty_last_cntpct / rev_idle_cntpct saturate (no u64 underflow):
+    // P14 (0x5906) rejects without crediting negative elapsed time.
     let future_ts = st.borrow().cntpct + 1_000 * CNTPCT_PER_MS;
     wr_u64(&mut uc, AF_STATE_4K_VA + HDR_DUTY_LAST_CNTPCT, future_ts);
     wr_u16(&mut uc, AF_STATE_4K_VA + HDR_DUTY_USED_MS, 1_900);
+    st.borrow_mut().rets.insert(VA_CALC_MODE, 0);
+    st.borrow_mut().rets.insert(VA_CALC_INV_TO_PLS, 100);
     assert_eq!(
-        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 1, 200, 1_000]),
+        call_fn(&mut uc, 0x5441_01a0, &[lfc, 0, 0x5906, 0, 5_000, 1_000]),
         1
     );
     assert_eq!(rd_u16(&uc, AF_STATE_4K_VA + HDR_DUTY_USED_MS), 1_900);
@@ -1907,23 +1932,27 @@ fn u05_actuator_fence_p12_to_p17_and_temp_mutex() {
     wr_u8(&mut uc, AF_STATE_4K_VA + HDR_FENCE_LOCK, 0);
 
     // P2.1: 2.0 s thermal bucket (1,500 ms) stays monotonic across 2^32 CNTPCT wrap!
+    // (P12 submits 1,000 ms; P14 rejects 600 ms across wrap because 970 + 600 > 1500 ms.)
     st.borrow_mut().cntpct = (1u64 << 32) - 20 * CNTPCT_PER_MS;
     assert_eq!(
         call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 1, 400, 400]),
         0
     ); // 1,000 ms
     st.borrow_mut().cntpct = (1u64 << 32) + 20 * CNTPCT_PER_MS; // +40 ms across wrap (30 ms credit)
+    st.borrow_mut().rets.insert(VA_CALC_MODE, 0);
+    st.borrow_mut().rets.insert(VA_CALC_INV_TO_PLS, 60); // cur=300 -> 60 (240 steps @ 400 = 600 ms)
     assert_eq!(
-        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 1, 240, 400]),
+        call_fn(&mut uc, 0x5441_01a0, &[lfc, 0, 0x5906, 0, 5_000, 400]),
         1,
-        "970 + 600 = 1570 > 1500 ms must reject across 2^32 CNTPCT wrap"
+        "970 + 600 = 1570 > 1500 ms must reject P14 across 2^32 CNTPCT wrap"
     );
 
-    // Corrupt lfc bounds (smin >= smax) -> returns 1, latches b11, clears b00..b19.
+    // Corrupt lfc bounds (smin >= smax) -> active P12 latches b11, clears b00..b19,
+    // and forwards safely to stock (returns 0, never wedging CafProcess!).
     init_lfc(&mut uc, lfc, 2, [-176, -160, 100, 100, 400, 416], 100);
     assert_eq!(
         call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 0, 1, 1_000]),
-        1
+        0
     );
     assert_eq!(rd_u32(&uc, CFW_KILLSW_FLAGS_VA) & CFW_FLAG_AF_ALL, 0);
     assert_ne!(rd_u32(&uc, CFW_KILLSW_FAULT_VA) & CFW_FLAG_AF_FENCE, 0);
@@ -3102,6 +3131,46 @@ fn u11_v43_eight_real_silicon_af_fixes() {
     assert_eq!(st.borrow().calls.last().unwrap().args[4], 0);
     assert_eq!(st.borrow().calls.last().unwrap().va, VA_LFC_SUBMIT);
 
+    // R2 Fix #1c: active P12/P13 NEVER returns 1 on slow/quiet 0x3fff sweep,
+    // high duty, far-dir P13 steps+ov > 692, or out-of-tolerance LFC bounds!
+    wr_u32(&mut uc, lfc + 0xb8, 100);
+    wr_u16(&mut uc, AF_STATE_4K_VA + HDR_DUTY_USED_MS, 1_950);
+    st.borrow_mut().calls.clear();
+    // Slow 500 pps 0x3fff sweep (drive_ms > MAX_SINGLE_SLEW_MS) & quiet 120 pps sweep:
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 0, 0x3fff, 500]),
+        0
+    );
+    assert_eq!(st.borrow().calls.last().unwrap().va, VA_LFC_SUBMIT);
+    wr_u8(&mut uc, lfc + 0x371, 1); // quiet mode (120 pps)
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 0, 0x3fff, 2_500]),
+        0
+    );
+    assert_eq!(st.borrow().calls.last().unwrap().args[5], 120);
+    wr_u8(&mut uc, lfc + 0x371, 0);
+    // P13 far-dir target -256 with ov=40 (steps+ov=696 > 692, tgt-ov=-296 < hmin=-276)
+    // clamps cleanly to tgt=-236 (steps=636, steps+ov=676 <= 692, tgt-ov=-276 == hmin)
+    // and submits (returns 0, never rejects MoveFocusAbs)!
+    init_lfc(&mut uc, lfc, 2, [-276, -256, -256, 400, 400, 416], 400);
+    wr_u16(&mut uc, lfc + 0x188, 40);
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(
+            &mut uc,
+            0x5441_0180,
+            &[lfc, 0, 0x5908, 0, (-256i32) as u32, 2_500]
+        ),
+        0
+    );
+    assert_eq!(
+        st.borrow().calls.last().unwrap().args[4] as i32,
+        -236,
+        "P13 far-dir must clamp to hmin+ov (-236) so steps+ov <= 692 instead of rejecting"
+    );
+    // Restore standard LFC bounds for remaining tests.
+    init_lfc(&mut uc, lfc, 2, [-176, -160, -160, 400, 400, 416], 80);
+
     // -------------------------------------------------------------------------
     // Fix #1b: Rule 3 reversal-settle NEVER returns 1 to active P12/P13 moves:
     // - Reversal arriving >= 5 ms after prior move's estimated completion incurs 0 wait.
@@ -3207,13 +3276,55 @@ fn u11_v43_eight_real_silicon_af_fixes() {
     );
     assert_eq!(rd_u8(&uc, caf + 0x85d2), 1);
 
+    // R2 Fix #2c: Climbing to a genuine peak then falling on the back flank MUST
+    // NOT fire early reversal (stock 0x5361fdac must confirm peak cleanly!).
+    wr_u8(&mut uc, caf + 0x85d2, 0);
+    let _ = call_fn(&mut uc, 0x5441_0080, &[caf]); // P05 reset
+    let climb_then_fall: [(i32, u32); 6] = [
+        (200, 1_000),
+        (215, 3_000),
+        (230, 8_000),
+        (245, 7_000),
+        (260, 5_500),
+        (275, 4_000),
+    ];
+    st.borrow_mut().calls.clear();
+    let rev_before = rd_u32(&uc, STAGE_DIAG_VA + 0x14);
+    for (i, &(pos, fv)) in climb_then_fall.iter().enumerate() {
+        let idx = i as u32;
+        wr_u32(&mut uc, fv_h0 + idx * 4, 100);
+        wr_u32(&mut uc, fv_v0 + idx * 4, 100);
+        wr_u32(&mut uc, fv_y0 + idx * 4, 4_000);
+        wr_u32(&mut uc, fv_h1 + idx * 4, fv);
+        wr_u32(&mut uc, fv_v1 + idx * 4, fv / 2);
+        wr_u32(&mut uc, fv_y1 + idx * 4, 4_000);
+        wr_u32(&mut uc, caf + 0x85a0, idx + 1);
+        wr_u32(&mut uc, caf + 0x85a4, pos as u32);
+        wr_u32(&mut uc, lfc + 0xb8, pos as u32);
+        st.borrow_mut().scan_next_state = Some(4);
+        let _ = call_fn(&mut uc, 0x5441_00a0, &[caf, 0x550b_695d, ns_va]);
+    }
+    assert!(
+        !st.borrow().calls.iter().any(|c| c.va == VA_CAF_STOP_SCAN),
+        "back flank of a climbed peak must NEVER fire early reversal!"
+    );
+    assert_eq!(rd_u32(&uc, STAGE_DIAG_VA + 0x14), rev_before);
+    assert_eq!(rd_u8(&uc, caf + 0x85d2), 0);
+
     // -------------------------------------------------------------------------
-    // Fix #2b: Bounded post-ZAF scan window: P04 records zaf_target_pls = 120
-    // (cur=80 + delta=40); subsequent P12 0x3fff sweep clamps to 120+96-80 = 136 pls!
+    // Fix #2b (R2 sign-verified): Stock stores [caf+0x10f84+4*a] = cur - target!
+    // (1) NEAR target: cur=200, mode=0, sel_area=1, delta=-60 => target=260;
+    //     P12 dir=0 0x3fff clamps to 260 + 96 - 200 = 156 pls (NOT 36 or 200)!
+    // (2) FAR target: cur=200, delta=+60 => target=140;
+    //     P12 dir=1 0x3fff clamps to 200 - (140 - 96) = 156 pls!
+    // (3) Sentinel delta=0xffff: leaves zaf_bound_active=0 (unbounded sweep).
     // -------------------------------------------------------------------------
     let _ = call_fn(&mut uc, 0x5441_0080, &[caf]); // P05 clears zaf_bound_active
-    wr_u32(&mut uc, lfc + 0xb8, 80);
-    wr_u32(&mut uc, caf + 0x10f84, 40); // signed ZAF delta = +40 -> target = 120
+    wr_u32(&mut uc, lfc + 0xb8, 200);
+    wr_u32(&mut uc, caf + 0x650c, 0); // mode not in 6..=9 -> uses [caf+0x11028]
+    wr_u32(&mut uc, caf + 0x11028, 1); // active ZAF area = 1
+    wr_u32(&mut uc, caf + 0x10f84, 0xffff); // area 0 invalid
+    wr_u32(&mut uc, caf + 0x10f88, (-60i32) as u32); // area 1: cur - target = -60 => target=260
     wr_u32(&mut uc, STAGE_SAD49_VA, 0); // clear old SAD
     assert_eq!(call_fn(&mut uc, 0x5441_0060, &[caf]), 1); // P04 succeeds & arms window
     st.borrow_mut().cntpct += 5_000 * CNTPCT_PER_MS;
@@ -3224,8 +3335,8 @@ fn u11_v43_eight_real_silicon_af_fixes() {
     );
     assert_eq!(
         st.borrow().calls.last().unwrap().args[4],
-        136,
-        "post-ZAF 0x3fff scan must clamp to zaf_target(120)+96-cur(80) = 136 pls, NOT 320!"
+        156,
+        "NEAR post-ZAF 0x3fff scan must clamp to target(260)+96-cur(200)=156 pls!"
     );
     // Reverse pass after post-ZAF sweep is unbounded (uses full [smin, smax]).
     st.borrow_mut().calls.clear();
@@ -3235,9 +3346,31 @@ fn u11_v43_eight_real_silicon_af_fixes() {
     );
     assert_eq!(
         st.borrow().calls.last().unwrap().args[4],
-        240,
-        "reverse pass must span cur(80)-smin(-160)=240 pls"
+        360,
+        "reverse pass must span cur(200)-smin(-160)=360 pls"
     );
+    // FAR target: cur=200, delta=+60 => target=140 -> dir=1 clamps to 200-(140-96)=156!
+    wr_u32(&mut uc, caf + 0x10f88, 60);
+    assert_eq!(call_fn(&mut uc, 0x5441_0060, &[caf]), 1);
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 1, 0x3fff, 2_500]),
+        0
+    );
+    assert_eq!(
+        st.borrow().calls.last().unwrap().args[4],
+        156,
+        "FAR post-ZAF 0x3fff scan must clamp to cur(200)-(target(140)-96)=156 pls!"
+    );
+    // Invalid sentinel 0xffff leaves zaf_bound_active=0 (full 200 pls to smax=400).
+    wr_u32(&mut uc, caf + 0x10f88, 0xffff);
+    assert_eq!(call_fn(&mut uc, 0x5441_0060, &[caf]), 1);
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 0, 0x3fff, 2_500]),
+        0
+    );
+    assert_eq!(st.borrow().calls.last().unwrap().args[4], 200);
 
     // -------------------------------------------------------------------------
     // Fix #3: P02 default noise_floor_per_px == 1 passes indoor low-light PDAF
@@ -3295,10 +3428,15 @@ fn u11_v43_eight_real_silicon_af_fixes() {
     assert_eq!(call_fn(&mut uc, 0x5441_0060, &[caf]), 0);
 
     // -------------------------------------------------------------------------
-    // Fix #4: Low-light (low FV < 4096) AF-C uses 24% deadband, latches on P07
-    // *next_state = 128, holds indoor breathing, and breaks on >= 25% brightness shift!
+    // Fix #4 (R2 3-state hold + mid-wobble pass-through):
+    // - Low-light (FV < 4096) AF-C uses 24% deadband, latches on P07 *next_state=128
+    // - Mid-wobble ([caf+0x85d4]!=0 or [caf+0x85d1]==0) ALWAYS passes through!
+    // - Break on >= 30% FV drop or >= 25% Y shift transitions to state 2 (released),
+    //   passing ALL subsequent P10 frames through until P07 re-locks!
     // -------------------------------------------------------------------------
     let _ = call_fn(&mut uc, 0x5441_0080, &[caf]);
+    wr_u8(&mut uc, caf + 0x85d1, 1); // LFC idle
+    wr_u8(&mut uc, caf + 0x85d4, 0); // wobble substate 0
     wr_u16(&mut uc, caf + 0x15e0, 1);
     wr_u32(&mut uc, caf + 0x1620, 0);
     wr_u32(&mut uc, fv_h0, 2_000); // low FV (< 4096 -> 24% band)
@@ -3311,10 +3449,36 @@ fn u11_v43_eight_real_silicon_af_fixes() {
     st.borrow_mut().calls.clear();
     assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 0);
     assert!(st.borrow().calls.is_empty());
-    // 28% brightness shift (>= 25%) breaks AF-C hold immediately!
-    wr_u32(&mut uc, fv_y0, 1_280);
+    // Mid-wobble substate 2 OR pending move ([caf+0x85d1]==0) MUST pass through!
+    wr_u8(&mut uc, caf + 0x85d4, 2);
     assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 1);
-    assert_eq!(st.borrow().calls[0].va, 0x5361_f6c8);
+    assert_eq!(st.borrow().calls.last().unwrap().va, 0x5361_f6c8);
+    wr_u8(&mut uc, caf + 0x85d4, 0);
+    wr_u8(&mut uc, caf + 0x85d1, 0);
+    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 1);
+    assert_eq!(st.borrow().calls.last().unwrap().va, 0x5361_f6c8);
+    wr_u8(&mut uc, caf + 0x85d1, 1);
+    // 28% brightness shift (>= 25%) breaks AF-C hold immediately AND stays
+    // released across 3 consecutive P10 calls (never re-latches blurry FV)!
+    wr_u32(&mut uc, fv_y0, 1_280);
+    st.borrow_mut().calls.clear();
+    let p10_args = [caf, 1, 2, 3, 4, 5];
+    for _ in 0..3 {
+        let _ = call_fn(&mut uc, 0x5441_0120, &p10_args);
+    }
+    assert_eq!(
+        st.borrow().calls.len(),
+        3,
+        "post-break P10 must pass ALL subsequent ticks through until P07 re-locks!"
+    );
+    // Re-lock via P07 re-arms stationary hold!
+    wr_u32(&mut uc, fv_h0, 5_000);
+    wr_u32(&mut uc, fv_y0, 1_280);
+    st.borrow_mut().peak_next_state = Some(128);
+    let _ = call_fn(&mut uc, 0x5441_00c0, &[caf, 0x550b_695d, ns_va]);
+    st.borrow_mut().calls.clear();
+    assert_eq!(call_fn(&mut uc, 0x5441_0100, &[caf, 1]), 0);
+    assert!(st.borrow().calls.is_empty());
 
     // -------------------------------------------------------------------------
     // Fix #5c: SnapTgtCache.valid cleared on thermal-hot (>= 42.0 C) refresh.
@@ -3342,5 +3506,16 @@ fn u11_v43_eight_real_silicon_af_fixes() {
         0,
         "SnapTgtCache.valid must clear on thermal-hot transition"
     );
+    // R2 Fix #1d: active P12 with out-of-tolerance LFC bounds latches fault and
+    // forwards safely to stock (returns 0, pps <= 1200) instead of freezing AF!
+    wr_u32(&mut uc, lfc + 0x8c, 500); // smin > smax (invalid LFC bounds)
+    st.borrow_mut().calls.clear();
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0160, &[lfc, 0, 0x8900, 0, 10, 2_500]),
+        0
+    );
+    assert_eq!(st.borrow().calls.last().unwrap().va, VA_LFC_SUBMIT);
+    assert_eq!(st.borrow().calls.last().unwrap().args[5], 1_200);
+    assert_ne!(rd_u32(&uc, CFW_KILLSW_FAULT_VA) & CFW_FLAG_AF_FENCE, 0);
     assert_task_stack_guards(&uc);
 }
