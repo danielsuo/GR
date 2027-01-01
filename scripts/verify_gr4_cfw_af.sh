@@ -135,12 +135,12 @@ q7 = str(out / "person_head_nano_v1.q7")
 ipc_p = tmp / "ipc.shm"
 ycc_p = tmp / "ycc.shm"
 ipc_p.write_bytes(b"\x00" * 8192)
-# 128x96 UYVY synthetic frame (neutral chroma 128, crisp luma box)
+# 128x96 planar 8-bit Y synthetic frame (1 B/px, crisp luma box)
 w, h = 128, 96
-ycc = bytearray([128] * (w * h * 2))
+ycc = bytearray([64] * (w * h))
 for y in range(20, 76):
     for x in range(40, 88):
-        ycc[(y * w + x) * 2 + 1] = 210
+        ycc[y * w + x] = 210
 ycc_p.write_bytes(ycc)
 
 def write_tx(mm, seq, frame_id, flags, cntpct):
@@ -165,8 +165,13 @@ with open(ipc_p, "r+b") as f, mmap.mmap(f.fileno(), 8192) as mm:
     st = run_camd("--exit-if-disabled", "--idle-sleep-ms", "10")
     assert st["inferences"] == 0 and st["hb_seq_final"] == 0, st
 
-    # (b) G4LX enabled (0x584C3447, b31|b0), wake_demand=0 -> 0 inferences, hb_seq == 0.
-    struct.pack_into("<2I", mm, 0x1000, 0x584C3447, 0x80007FFF)
+    # (a2) G4LX valid magic+flags, WRONG 0x50ac1008 (~flags) guard -> fail closed!
+    struct.pack_into("<3I", mm, 0x1000, 0x584C3447, 0x80007FFF, 0x00000000)
+    st = run_camd("--exit-if-disabled", "--idle-sleep-ms", "10")
+    assert st["inferences"] == 0 and st["hb_seq_final"] == 0, st
+
+    # (b) G4LX enabled (0x584C3447, b31|b0, 0x50ac1008 == ~flags), wake_demand=0 -> 0 inf, hb=0.
+    struct.pack_into("<3I", mm, 0x1000, 0x584C3447, 0x80007FFF, (~0x80007FFF) & 0xFFFFFFFF)
     write_tx(mm, 4, 2, 0, 0x1111222233334444)
     st = run_camd("--max-runtime-ms", "80", "--idle-sleep-ms", "20")
     assert st["inferences"] == 0 and st["hb_seq_final"] == 0 and st["idle_sleeps"] >= 1, st

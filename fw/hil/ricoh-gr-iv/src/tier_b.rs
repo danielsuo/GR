@@ -4,13 +4,14 @@
 //!
 //! Reads the `A7RTOS` -> Core 3 `SmallYcc` seqlock (`IPC_H11_TX`, `0x50AC_0000`),
 //! checks the Core 3 Linux non-cached opt-in gate (`0x50AC_1000` `"G4LX"`
-//! `0x584C_3447`, `0x50AC_1004` `b31 | b0`), sleeps with zero NEON compute and
-//! paused heartbeat when disabled or `kCore3TxFlagWakeDemand == 0`, runs
-//! `PersonHead-Nano` Q7 (ARMv7 NEON) when active, and writes `IPC_H11_RX`
-//! (`0x50AC_0100`, `slot[0..22]`) with **mandatory** `kCore3FlagHasCrc32` and
-//! IEEE CRC-32 over `slot[1..21]` (`84 B`), plus a monotonic `hb_seq` liveness
-//! counter at `0x50AC_0180` (`slot[32]`) bumped by a separate `2 ms` thread
-//! while `wake_demand == 1`.
+//! `0x584C_3447`, `0x50AC_1004` `b31 | b0`, `0x50AC_1008` `~flags` guard), sleeps
+//! with zero NEON compute and paused heartbeat when disabled or
+//! `kCore3TxFlagWakeDemand == 0`, decodes planar 8-bit Y (`1 B/px`) `SmallYcc`
+//! luminance into `PersonHead-Nano` Q7 (ARMv7 NEON) when active, and writes
+//! `IPC_H11_RX` (`0x50AC_0100`, `slot[0..22]`) with **mandatory**
+//! `kCore3FlagHasCrc32` and IEEE CRC-32 over `slot[1..21]` (`84 B`), plus a
+//! monotonic `hb_seq` liveness counter at `0x50AC_0180` (`slot[32]`) bumped by
+//! a separate `2 ms` thread while `wake_demand == 1`.
 //!
 //! **Zero PL0 `CNTPCT`:** Core 3 Linux clears `CNTKCTL.PL0PCTEN`, so this module
 //! never reads `CNTPCT` (nor subtracts `CNTVCT` from `CNTPCT`). `A7RTOS` latches
@@ -79,13 +80,13 @@ pub trait TierBIpcBus: Send + Sync {
     fn read_ipc_u32(&self, word_idx: usize) -> u32;
     /// Writes one 32-bit aligned word to the `0x50AC_0000` page (`word_idx < 1024`).
     fn write_ipc_u32(&self, word_idx: usize, val: u32);
-    /// Reads `(magic, flags)` from `0x50AC_1000..0x50AC_1008` (`G4LX` opt-in gate).
-    fn read_g4lx_gate(&self) -> (u32, u32);
+    /// Reads `(magic, flags, inv_flags)` from `0x50AC_1000..0x50AC_100C` (`G4LX` opt-in gate).
+    fn read_g4lx_gate(&self) -> (u32, u32, u32);
     /// Full-system data memory barrier (`dmb sy` on ARMv7).
     fn dmb_sy(&self);
     /// Full-system data synchronization barrier (`dsb sy` on ARMv7).
     fn dsb_sy(&self);
-    /// Copies a validated `IMAGE1` `SmallYcc` UYVY buffer (`len <= 736*512*2`) into `dst`.
+    /// Copies a validated `IMAGE1` `SmallYcc` planar 8-bit Y buffer (`len <= 736*512`) into `dst`.
     fn read_small_ycc(&self, ycc_pa: u32, dst: &mut [u8]) -> Result<(), TetherError>;
     /// Optional hook to raise the heartbeat thread to `SCHED_FIFO` (best-effort).
     fn boost_heartbeat_thread(&self) {}
@@ -112,10 +113,12 @@ impl H11TxFrame {
     }
 }
 
-/// Returns `true` iff `0x50AC_1000..0x50AC_1008` authorizes `af-camd` Tier B.
-pub const fn g4lx_af_enabled(magic: u32, flags: u32) -> bool {
+/// Returns `true` iff `0x50AC_1000..0x50AC_100C` authorizes `af-camd` Tier B
+/// (magic == `"G4LX"`, `b31 | b0` set in `flags`, and `inv_flags == !flags`).
+pub const fn g4lx_af_enabled(magic: u32, flags: u32, inv_flags: u32) -> bool {
     magic == GR4_LINUX_IPC_MAGIC
         && (flags & GR4_LINUX_AF_REQUIRED_MASK) == GR4_LINUX_AF_REQUIRED_MASK
+        && inv_flags == !flags
 }
 
 /// Validates that a `SmallYcc` physical address + byte length stays inside `IMAGE1`.
@@ -246,30 +249,29 @@ pub fn publish_h11_rx(bus: &dyn TierBIpcBus, src_frame_id: u32, detections: &[De
     next_even
 }
 
-/// Deterministic integer-only box-downsampled UYVY (`[U0, Y0, V0, Y1]`) ->
-/// `128x96` letterboxed `YCbCr` `i8` (`-128` shifted, neutral gray `(0,0,0)` pad).
-pub fn letterbox_uyvy_to_ycbcr_i8(
-    uyvy: &[u8],
+/// Deterministic integer-only box-downsampled planar 8-bit Y (`1 B/px`,
+/// cold-verified at GR IV `v1.21` `0x538e8c78..0x538e8c88`) -> `128x96`
+/// letterboxed `YCbCr` `i8` (`Y = avg - 128`, neutral chroma `Cb = Cr = 0`,
+/// neutral gray `(0, 0, 0)` letterbox pad).
+pub fn letterbox_planar_y_to_ycbcr_i8(
+    luma: &[u8],
     src_w: usize,
     src_h: usize,
-    stride_px: usize,
+    stride_bytes: usize,
     out: &mut [i8; INPUT_BYTES],
 ) -> Result<Letterbox, TetherError> {
-    if src_w < 2 || src_h == 0 || stride_px < src_w || !stride_px.is_multiple_of(2) {
+    if src_w == 0 || src_h == 0 || stride_bytes < src_w {
         return Err(TetherError::InvalidArgument(format!(
-            "invalid UYVY geometry {src_w}x{src_h} stride={stride_px}"
+            "invalid planar-Y geometry {src_w}x{src_h} stride={stride_bytes}"
         )));
     }
-    let row_bytes = stride_px
-        .checked_mul(2)
-        .ok_or_else(|| TetherError::InvalidArgument("UYVY stride overflow".into()))?;
-    let need = row_bytes
+    let need = stride_bytes
         .checked_mul(src_h)
-        .ok_or_else(|| TetherError::InvalidArgument("UYVY size overflow".into()))?;
-    if uyvy.len() < need {
+        .ok_or_else(|| TetherError::InvalidArgument("planar-Y size overflow".into()))?;
+    if luma.len() < need {
         return Err(TetherError::InvalidArgument(format!(
-            "UYVY buffer too small: {} < {need}",
-            uyvy.len()
+            "planar-Y buffer too small: {} < {need}",
+            luma.len()
         )));
     }
     let lb = Letterbox::compute(src_w, src_h)
@@ -287,30 +289,20 @@ pub fn letterbox_uyvy_to_ycbcr_i8(
             let x0 = (dx * src_w) / nw;
             let x1 = ((dx + 1) * src_w).div_ceil(nw).max(x0 + 1).min(src_w);
             let mut sy_acc = 0u32;
-            let mut su_acc = 0u32;
-            let mut sv_acc = 0u32;
             let mut cnt = 0u32;
             for sy in y0..y1 {
-                let row = sy * row_bytes;
-                for sx in x0..x1 {
-                    let pair = row + (sx & !1) * 2;
-                    let u = uyvy[pair];
-                    let v = uyvy[pair + 2];
-                    let y = uyvy[pair + 1 + (sx & 1) * 2];
+                let row = sy * stride_bytes;
+                for &y in &luma[row + x0..row + x1] {
                     sy_acc += u32::from(y);
-                    su_acc += u32::from(u);
-                    sv_acc += u32::from(v);
                     cnt += 1;
                 }
             }
             let half = cnt >> 1;
             let y = ((sy_acc + half) / cnt) as i32 - 128;
-            let cb = ((su_acc + half) / cnt) as i32 - 128;
-            let cr = ((sv_acc + half) / cnt) as i32 - 128;
             let o = out_row + (px + dx) * 3;
             out[o] = y as i8;
-            out[o + 1] = cb as i8;
-            out[o + 2] = cr as i8;
+            out[o + 1] = 0;
+            out[o + 2] = 0;
         }
     }
     Ok(lb)
@@ -370,8 +362,8 @@ pub fn run_tier_b_loop(
     // Fail-closed gate check BEFORE parsing weights, allocating inference
     // arenas, or spawning the heartbeat thread.
     if cfg.exit_if_disabled {
-        let (magic, flags) = bus.read_g4lx_gate();
-        if !g4lx_af_enabled(magic, flags) {
+        let (magic, flags, inv_flags) = bus.read_g4lx_gate();
+        if !g4lx_af_enabled(magic, flags, inv_flags) {
             return Ok(TierBStats::default());
         }
     }
@@ -443,8 +435,8 @@ pub fn run_tier_b_loop(
             }
         }
 
-        let (magic, flags) = bus.read_g4lx_gate();
-        if !g4lx_af_enabled(magic, flags) {
+        let (magic, flags, inv_flags) = bus.read_g4lx_gate();
+        if !g4lx_af_enabled(magic, flags, inv_flags) {
             set_hb(false);
             if cfg.exit_if_disabled {
                 break;
@@ -479,16 +471,12 @@ pub fn run_tier_b_loop(
         let w = usize::from(tx.width);
         let h = usize::from(tx.height);
         let stride = usize::from(tx.stride_px);
-        let Some(need) = stride.checked_mul(2).and_then(|r| r.checked_mul(h)) else {
+        // Planar 8-bit Y (1 B/px, cold-verified at 0x538e8c78): halves O_SYNC copy.
+        let Some(need) = stride.checked_mul(h) else {
             stats.rejected_frames += 1;
             continue;
         };
-        if w < 2
-            || h == 0
-            || stride < w
-            || !stride.is_multiple_of(2)
-            || !is_valid_image1_ycc(tx.ycc_pa, need)
-        {
+        if w == 0 || h == 0 || stride < w || !is_valid_image1_ycc(tx.ycc_pa, need) {
             stats.rejected_frames += 1;
             continue;
         }
@@ -498,7 +486,7 @@ pub fn run_tier_b_loop(
             stats.rejected_frames += 1;
             continue;
         }
-        let Ok(lb) = letterbox_uyvy_to_ycbcr_i8(slice, w, h, stride, &mut input) else {
+        let Ok(lb) = letterbox_planar_y_to_ycbcr_i8(slice, w, h, stride, &mut input) else {
             stats.rejected_frames += 1;
             continue;
         };
@@ -572,13 +560,41 @@ mod tests {
     }
 
     #[test]
-    fn g4lx_gate_requires_magic_master_and_af_bit() {
-        assert!(g4lx_af_enabled(0x584C_3447, (1 << 31) | 1));
-        assert!(g4lx_af_enabled(0x584C_3447, (1 << 31) | 0x0000_7fff));
-        assert!(!g4lx_af_enabled(0, (1 << 31) | 1));
-        assert!(!g4lx_af_enabled(0x4734_4C58, (1 << 31) | 1));
-        assert!(!g4lx_af_enabled(0x584C_3447, 1 << 31));
-        assert!(!g4lx_af_enabled(0x584C_3447, 1));
+    fn g4lx_gate_requires_magic_master_af_bit_and_complement_guard() {
+        let f1 = (1 << 31) | 1;
+        let f2 = (1 << 31) | 0x0000_7fff;
+        assert!(g4lx_af_enabled(0x584C_3447, f1, !f1));
+        assert!(g4lx_af_enabled(0x584C_3447, f2, !f2));
+        // Wrong/missing 0x50ac1008 complement guard must fail closed!
+        assert!(!g4lx_af_enabled(0x584C_3447, f1, 0));
+        assert!(!g4lx_af_enabled(0x584C_3447, f1, f1));
+        assert!(!g4lx_af_enabled(0x584C_3447, f2, (!f2) ^ 1));
+        assert!(!g4lx_af_enabled(0, f1, !f1));
+        assert!(!g4lx_af_enabled(0x4734_4C58, f1, !f1));
+        assert!(!g4lx_af_enabled(0x584C_3447, 1 << 31, !(1u32 << 31)));
+        assert!(!g4lx_af_enabled(0x584C_3447, 1, !1u32));
+    }
+
+    #[test]
+    fn planar_y_letterbox_uses_1_byte_per_pixel_and_neutral_chroma() {
+        // 128x96 exact-ratio planar Y buffer (12,288 B, NOT 24,576 B UYVY).
+        let (w, h) = (128usize, 96usize);
+        let mut luma = vec![40u8; w * h];
+        for y in 20..76 {
+            for x in 40..88 {
+                luma[y * w + x] = 220;
+            }
+        }
+        let mut out = [99i8; INPUT_BYTES];
+        let lb = letterbox_planar_y_to_ycbcr_i8(&luma, w, h, w, &mut out).unwrap();
+        assert_eq!((lb.new_w, lb.new_h, lb.pad_x, lb.pad_y), (128, 96, 0, 0));
+        // Background pixel (0, 0): Y = 40 - 128 = -88, Cb = 0, Cr = 0.
+        assert_eq!(&out[0..3], &[-88, 0, 0]);
+        // Foreground pixel (50, 40): Y = 220 - 128 = 92, Cb = 0, Cr = 0.
+        let o = (40 * INPUT_W + 50) * 3;
+        assert_eq!(&out[o..o + 3], &[92, 0, 0]);
+        // Reject undersized buffer.
+        assert!(letterbox_planar_y_to_ycbcr_i8(&luma[..w * h - 1], w, h, w, &mut out).is_err());
     }
 
     #[test]
@@ -591,8 +607,8 @@ mod tests {
             fn write_ipc_u32(&self, _word_idx: usize, _val: u32) {
                 panic!("disabled gate must not write IPC page");
             }
-            fn read_g4lx_gate(&self) -> (u32, u32) {
-                (0, 0)
+            fn read_g4lx_gate(&self) -> (u32, u32, u32) {
+                (0, 0, 0)
             }
             fn dmb_sy(&self) {}
             fn dsb_sy(&self) {}

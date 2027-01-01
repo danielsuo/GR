@@ -1510,7 +1510,7 @@ exit 0
         // 6. Valid magic, missing master or AF bit -> 0 exec.
         for bad_flags in ["0x00000001", "0x80000000", "0x80007FFE", "0x7FFFFFFF"] {
             let body = format!(
-                "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): {bad_flags}' ;;\nesac\n"
+                "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): {bad_flags}' ;;\n  0x50ac1008) echo 'Read at address  0x50AC1008 (0xb6f00008): 0x7FFFFFFE' ;;\nesac\n"
             );
             assert_eq!(
                 run_case(&bin_with_dm, Some(&body)),
@@ -1519,20 +1519,32 @@ exit 0
             );
         }
 
-        // 7. Valid magic + flags (stock `Read at address` format), but restrict mode -> 0 exec.
-        let valid_stock = "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): 0x80000001' ;;\nesac\n";
+        // 6b. Valid magic + flags, missing or mismatched 0x50ac1008 (~flags) guard -> 0 exec.
+        for bad_guard in ["0x00000000", "0x80000001", "0x7FFFFFFF", "garbage"] {
+            let body = format!(
+                "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): 0x80000001' ;;\n  0x50ac1008) echo 'Read at address  0x50AC1008 (0xb6f00008): {bad_guard}' ;;\nesac\n"
+            );
+            assert_eq!(
+                run_case(&bin_with_dm, Some(&body)),
+                0,
+                "bad_guard={bad_guard}"
+            );
+        }
+
+        // 7. Valid magic + flags + ~flags guard (stock `Read at address` format), but restrict mode -> 0 exec.
+        let valid_stock = "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): 0x80000001' ;;\n  0x50ac1008) echo 'Read at address  0x50AC1008 (0xb6f00008): 0x7FFFFFFE' ;;\nesac\n";
         std::fs::write(&startup_mode, b"restrict\n").unwrap();
         assert_eq!(run_case(&bin_with_dm, Some(valid_stock)), 0);
 
-        // 8. Normal mode + valid `0x584C3447` & `0x80000001` -> launches af-camd once!
+        // 8. Normal mode + valid `0x584C3447`, `0x80000001`, `~flags=0x7FFFFFFE` -> launches af-camd once!
         std::fs::write(&startup_mode, b"normal\n").unwrap();
         assert_eq!(run_case(&bin_with_dm, Some(valid_stock)), 1);
         let cmdline = std::fs::read_to_string(&hits).unwrap();
         assert!(cmdline.contains("--tier-b"));
         assert!(cmdline.contains("--exit-if-disabled"));
 
-        // 9. Also works with `Value at address` format + lowercase hex.
-        let valid_val = "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Value at address 0x50AC1000 (0xb6f00000): 0x584c3447' ;;\n  0x50ac1004) echo 'Value at address 0x50AC1004 (0xb6f00004): 0x80007fff' ;;\nesac\n";
+        // 9. Also works with `Value at address` format + lowercase hex + matching ~flags.
+        let valid_val = "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Value at address 0x50AC1000 (0xb6f00000): 0x584c3447' ;;\n  0x50ac1004) echo 'Value at address 0x50AC1004 (0xb6f00004): 0x80007fff' ;;\n  0x50ac1008) echo 'Value at address 0x50AC1008 (0xb6f00008): 0x7fff8000' ;;\nesac\n";
         assert_eq!(run_case(&bin_with_dm, Some(valid_val)), 1);
     }
 }

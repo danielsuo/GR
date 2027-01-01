@@ -4,10 +4,11 @@
 #
 # Strictly fail-closed: refuses to run in restrict/updater mode, requires
 # /usr/bin/devmem2 (stock GR IV rootfs utility), and reads the non-cached G4LX
-# opt-in gate at 0x50AC1000..0x50AC1008 (magic = 0x584C3447 "G4LX" LE, flags
-# must have b31 master | b0 AF set). If /usr/bin/devmem2 is missing, returns
-# non-zero, prints malformed output, or shows the gate disarmed, exits 0
-# immediately without spawning af-camd. Zero flash writes.
+# opt-in gate at 0x50AC1000..0x50AC100C (magic = 0x584C3447 "G4LX" LE, flags
+# must have b31 master | b0 AF set, and guard word 0x50AC1008 == ~flags). If
+# /usr/bin/devmem2 is missing, returns non-zero, prints malformed output, or
+# shows the gate disarmed/corrupt, exits 0 immediately without spawning af-camd.
+# Zero flash writes.
 
 [ -e /tmp/mounted ] || exit 0
 
@@ -43,6 +44,19 @@ FLAGS="$(printf '%s\n' "$RAW_FLAGS" | sed -n 's/.*: \(0x[0-9A-Fa-f]\{8\}\)$/\1/p
 # Check b31 (0x80000000) and b0 (0x1) via hex digits (avoids 32-bit signed sh overflow).
 case "$FLAGS" in
     0x[89a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][13579bdfBDF]) ;;
+    *) exit 0 ;;
+esac
+
+RAW_GUARD="$("$DEVMEM2" 0x50ac1008 w 2>/dev/null)" || exit 0
+GUARD="$(printf '%s\n' "$RAW_GUARD" | sed -n 's/.*: \(0x[0-9A-Fa-f]\{8\}\)$/\1/p')"
+case "$GUARD" in
+    0x[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f])
+        _fh="0x${FLAGS#0x}"; _fh="${_fh%????}"; _fl="0x${FLAGS#0x????}"
+        _gh="0x${GUARD#0x}"; _gh="${_gh%????}"; _gl="0x${GUARD#0x????}"
+        if [ $((_fh ^ _gh)) -ne 65535 ] || [ $((_fl ^ _gl)) -ne 65535 ]; then
+            exit 0
+        fi
+        ;;
     *) exit 0 ;;
 esac
 

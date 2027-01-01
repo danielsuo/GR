@@ -20,6 +20,7 @@ STOCK_ARM_FN stock_ZafCorrelation_Run,               0x53634e04
 STOCK_ARM_FN stock_CafProcess_ZafPreSlew,            0x53622bc0
 STOCK_ARM_FN stock_CafProcess_SearchContrastAfInit,  0x53623098
 STOCK_ARM_FN stock_CafProcess_Scanning,              0x5362175c
+STOCK_ARM_FN stock_CafProcess_StopScan,              0x5361a368
 STOCK_ARM_FN stock_CafProcess_PeakReturn,            0x5362646c
 STOCK_ARM_FN stock_CafProcess_WobbleGate,            0x536269f0
 STOCK_ARM_FN stock_CafProcess_WobbleStep,            0x5361f6c8

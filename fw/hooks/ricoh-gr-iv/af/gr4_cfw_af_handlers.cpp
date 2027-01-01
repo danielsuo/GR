@@ -25,6 +25,7 @@ void stock_ZafCorrelation_Run(uint8_t* zaf_corr, const uint16_t* wave_l,
 uint32_t stock_CafProcess_ZafPreSlew(uint8_t* caf);
 void stock_CafProcess_SearchContrastAfInit(uint8_t* caf);
 void stock_CafProcess_Scanning(uint8_t* caf, uint32_t r1, uint16_t* next_state);
+void stock_CafProcess_StopScan(uint8_t* caf);
 void stock_CafProcess_PeakReturn(uint8_t* caf, uint32_t r1,
                                  uint16_t* next_state);
 uint32_t stock_CafProcess_WobbleGate(uint8_t* caf);
@@ -615,9 +616,13 @@ void refresh_temp_dc_if_due(const uint8_t* lfc, uint64_t now) {
       atomic_or_u32(&h->flags, kHdrTempValid);
       if (dc >= kThermalCutoutDc) {
         atomic_or_u32(&h->flags, kHdrThermalLatched);
-        // Clear any staged snap cache immediately on hot transition.
-        reinterpret_cast<SnapTgtCache*>(kStageSnapCacheVa + sizeof(StageHdr))
-            ->valid = 0u;
+        // Clear any staged snap cache immediately on hot transition with full
+        // release/acquire ordering (matches clear_snap_cache()).
+        SnapTgtCache* sc =
+            reinterpret_cast<SnapTgtCache*>(kStageSnapCacheVa + sizeof(StageHdr));
+        dmb_ish();
+        sc->valid = 0u;
+        dmb_ish();
       } else if (dc <= kThermalReleaseDc) {
         atomic_bic_u32(&h->flags, kHdrThermalLatched);
       }
@@ -631,9 +636,11 @@ void refresh_temp_dc_if_due(const uint8_t* lfc, uint64_t now) {
 }
 
 // Caller MUST hold `h->fence_lock`. Anchors reversal-settle on the first
-// observed `[lfc+0xCC] == 0`, drains any deferred `SetNoOvershoot(0)` once
-// the async LFC worker is idle (preserving true `hs->last_approach_dir`),
-// and returns the single sampled `[lfc+0xCC]` byte (1 on invalid `lfc`).
+// observed `[lfc+0xCC] == 0`, preserving an already-expired estimated move-done
+// timestamp so a reversal arriving seconds later proceeds with 0 ms wait.
+// Drains any deferred `SetNoOvershoot(0)` once the async LFC worker is idle
+// (preserving true `hs->last_approach_dir`), and returns the single sampled
+// `[lfc+0xCC]` byte (1 on invalid `lfc`).
 __attribute__((noinline))
 uint8_t observe_lfc_busy_locked(uint8_t* lfc, uint64_t now) {
   if (lfc == nullptr || !is_aligned4(lfc) || !is_mapped_dram(lfc, 0xd0u)) {
@@ -642,12 +649,22 @@ uint8_t observe_lfc_busy_locked(uint8_t* lfc, uint64_t now) {
   CfwAfHeader* h = af_hdr();
   const uint8_t busy = rd_u8(lfc, 0xccu);
   if (busy != 0u) {
+    h->rev_idle_cntpct = now;
+    dmb_ish();
     atomic_or_u32(&h->flags, kHdrLastWasBusy);
     atomic_bic_u32(&h->flags, kHdrRevIdleAnchored);
   } else {
     const uint32_t fl = h->flags;
     if ((fl & kHdrLastWasBusy) != 0u && (fl & kHdrRevIdleAnchored) == 0u) {
-      h->rev_idle_cntpct = now;
+      const uint8_t idx = rd_u8(lfc, 0x78u);
+      const uint32_t settle = kRevSettleTicks[(idx <= 3u) ? idx : 2u];
+      // Only re-anchor to `now` when the prior move could still have finished
+      // within `< settle` ticks; if `now` is already `>= est_done + settle`,
+      // keep the prior `rev_idle_cntpct` so idle moves incur 0 wait.
+      if (h->rev_idle_cntpct == 0u || now < h->rev_idle_cntpct ||
+          sat_sub_u64(now, h->rev_idle_cntpct) < static_cast<uint64_t>(settle)) {
+        h->rev_idle_cntpct = now;
+      }
       dmb_ish();
       atomic_or_u32(&h->flags, kHdrRevIdleAnchored);
       atomic_bic_u32(&h->flags, kHdrLastWasBusy);
@@ -822,38 +839,165 @@ DeadbandQ16Params make_deadband_params(const uint8_t* lfc, bool tracking) {
   return p;
 }
 
-// Shared live AF-C error gate for P09/P10. NEVER uses stale `old_peak - cur`
-// and NEVER suppresses when `lfc == nullptr` or no fresh confident live ZAF
-// defocus is available (returns false => pass through to stock).
-__attribute__((noinline))
-bool should_suppress_afc_move(const uint8_t* lfc) {
+// Cold-verified stock GR IV v1.21 CafProcess CDAF stats reader
+// (`0x53616938..0x53616ac0`, `0x53620650`, `0x53622928`):
+//   - [caf + 0x15e0] (u16): active area count (1..30)
+//   - [caf + 0x1620] (i32): peak decision status (-2 scanning, -1 invalid, >=0 winning area)
+//   - [caf + 0x42e0 + 4*a]: pointer to u32[] H-contrast FV (`m_ardwContrastDataH[a]`)
+//   - [caf + 0x4358 + 4*a]: pointer to u32[] V-contrast FV (`m_ardwContrastDataV[a]`)
+//   - [caf + 0x43d0 + 4*a]: pointer to u32[] brightness Y  (`m_ardwContrastY[a]`)
+// Every pointer is NULL-, alignment-, and DRAM-range-checked to guarantee zero
+// data aborts on real silicon.
+__attribute__((noinline, section(".tracker_text.caf_cdaf")))
+bool read_real_caf_cdaf_sample(const uint8_t* caf, uint32_t sample_idx,
+                               uint32_t* out_fv, uint32_t* out_y) {
+  if (out_fv != nullptr) *out_fv = 0u;
+  if (out_y != nullptr) *out_y = 0u;
+  if (caf == nullptr || !is_aligned4(caf) || !is_mapped_dram(caf, 0x4450u) ||
+      sample_idx >= kCafMaxScanSamples) {
+    return false;
+  }
+  const uint32_t byte_off = sample_idx * 4u;
+  auto read_area = [&](uint32_t a, uint32_t* fv, uint32_t* y) -> bool {
+    const uint8_t* ph =
+        reinterpret_cast<const uint8_t*>(rd_u32(caf, 0x42e0u + 4u * a));
+    const uint8_t* pv =
+        reinterpret_cast<const uint8_t*>(rd_u32(caf, 0x4358u + 4u * a));
+    const uint8_t* py =
+        reinterpret_cast<const uint8_t*>(rd_u32(caf, 0x43d0u + 4u * a));
+    uint32_t fv_h = 0u;
+    uint32_t fv_v = 0u;
+    uint32_t luma = 0u;
+    bool ok = false;
+    if (ph != nullptr && is_aligned4(ph) && is_mapped_dram(ph, byte_off + 4u)) {
+      fv_h = rd_u32(ph, byte_off);
+      ok = true;
+    }
+    if (pv != nullptr && is_aligned4(pv) && is_mapped_dram(pv, byte_off + 4u)) {
+      fv_v = rd_u32(pv, byte_off);
+      ok = true;
+    }
+    if (py != nullptr && is_aligned4(py) && is_mapped_dram(py, byte_off + 4u)) {
+      luma = rd_u32(py, byte_off);
+    }
+    *fv = (fv_h >= fv_v) ? fv_h : fv_v;
+    *y = luma;
+    return ok;
+  };
+
+  const int32_t win = rd_i32(caf, 0x1620u);
+  if (win >= 0 && static_cast<uint32_t>(win) < kCafMaxAreas) {
+    uint32_t fv = 0u;
+    uint32_t y = 0u;
+    if (read_area(static_cast<uint32_t>(win), &fv, &y)) {
+      if (out_fv != nullptr) *out_fv = fv;
+      if (out_y != nullptr) *out_y = y;
+      return true;
+    }
+  }
+
+  uint32_t n_areas = rd_u16(caf, 0x15e0u);
+  if (n_areas == 0u) n_areas = 1u;
+  if (n_areas > kCafMaxAreas) n_areas = kCafMaxAreas;
+  bool any = false;
+  uint32_t best_fv = 0u;
+  uint32_t best_y = 0u;
+  for (uint32_t a = 0u; a < n_areas; ++a) {
+    uint32_t fv = 0u;
+    uint32_t y = 0u;
+    if (read_area(a, &fv, &y)) {
+      if (!any || fv > best_fv) {
+        best_fv = fv;
+        best_y = y;
+      }
+      any = true;
+    }
+  }
+  if (any) {
+    if (out_fv != nullptr) *out_fv = best_fv;
+    if (out_y != nullptr) *out_y = best_y;
+  }
+  return any;
+}
+
+// Shared live AF-C stationary-hold hysteresis gate for P09 (`WobbleStep`) and
+// P10 (`AfcRetrigger`). Directly reads real live CDAF FV & brightness Y at
+// index 0 (`0x53622928..0x53622930`) — zero dependency on `kStageZaf49Va`!
+//   - Relative FV delta < 18% (or < 24% in low light / low FV < 4096): hold.
+//   - Moderate out-of-band (18%/24%..30%): require >= 5 consecutive frames.
+//   - Large scene/subject change (>= 30% FV or >= 25% Y): immediate break.
+//   - Missing/uninitialized CDAF pointers: fail-open (pass through to stock).
+__attribute__((noinline, section(".tracker_text.afc_hold")))
+bool should_suppress_afc_move(const uint8_t* caf, const uint8_t* lfc) {
   CfwAfHeader* h = af_hdr();
   StageDiag* d = af_diag();
-  int32_t err_q16 = d->afc_err_q16_hint;
-  if (err_q16 == 0) {
-    if (lfc == nullptr || !is_mapped_dram(lfc, 0xbcu)) return false;
-    uint32_t mflags = 0u;
-    if (seq_read_slot(kStageMlpTelVa, nullptr, 0u, &mflags) && mflags == 0u) {
-      return false;
-    }
-    uint32_t zflags = 0u;
-    // Reuse CafProcess-local kStageSadSnapVa (256 B; never aliased by fr->zaf).
-    auto* zs = reinterpret_cast<Zaf49Stamped*>(kStageSadSnapVa);
-    if (!seq_read_slot(kStageZaf49Va, zs, sizeof(*zs), &zflags) ||
-        zflags == 0u || zs->cntpct == 0u || zs->zaf.pooled_c_q6 == 0u) {
-      return false;
-    }
-    if (sat_sub_u64(gr4_cfw_read_cntpct(), zs->cntpct) >
-        static_cast<uint64_t>(kRxTimeout30HzTicks)) {
-      return false;
-    }
-    // pooled_dz_q2 is quarter-um (Q2); convert to Q16 steps at verified GR IV
-    // nominal 9.09 um/step: round(16384 / 9.09) = 1802 (no i32 overflow).
-    err_q16 = static_cast<int32_t>(zs->zaf.pooled_dz_q2) * 1802;
+  if (d->afc_err_q16_hint != 0) {
+    const DeadbandQ16Params dp =
+        make_deadband_params(lfc, (h->flags & kHdrTrackingActive) != 0u);
+    return af_cdaf_q16_should_retrigger(af_cdaf(), d->afc_err_q16_hint, &dp) == 0u;
   }
-  const DeadbandQ16Params dp =
-      make_deadband_params(lfc, (h->flags & kHdrTrackingActive) != 0u);
-  return af_cdaf_q16_should_retrigger(af_cdaf(), err_q16, &dp) == 0u;
+
+  uint32_t cur_fv = d->cdaf_fv_hi_hint;
+  uint32_t cur_y = 0u;
+  if (cur_fv == 0u) {
+    if (!read_real_caf_cdaf_sample(caf, 0u, &cur_fv, &cur_y) || cur_fv == 0u) {
+      return false;  // fail-open when live CDAF sample unavailable
+    }
+  }
+
+  CfwAfExtState* ext = af_ext();
+  if (ext->afc_hold_latched == 0u || ext->afc_locked_fv == 0u) {
+    ext->afc_locked_fv = cur_fv;
+    ext->afc_locked_y = cur_y;
+    ext->afc_locked_pos = (lfc != nullptr && is_aligned4(lfc) &&
+                           is_mapped_dram(lfc, 0xbcu))
+                              ? rd_i32(lfc, 0xb8u)
+                              : 0;
+    ext->afc_oob_streak = 0u;
+    ext->afc_hold_latched = 1u;
+    return true;
+  }
+
+  const uint32_t base_fv = ext->afc_locked_fv;
+  const uint32_t fv_diff =
+      (cur_fv >= base_fv) ? (cur_fv - base_fv) : (base_fv - cur_fv);
+  const uint64_t fv_diff_100 = static_cast<uint64_t>(fv_diff) * 100ull;
+
+  // Immediate break on large scene / subject change (>= 30% FV or >= 25% Y).
+  bool large_change =
+      fv_diff_100 >= static_cast<uint64_t>(base_fv) * kAfcBreakImmediatePct;
+  if (!large_change && ext->afc_locked_y > 0u && cur_y > 0u) {
+    const uint32_t base_y = ext->afc_locked_y;
+    const uint32_t y_diff =
+        (cur_y >= base_y) ? (cur_y - base_y) : (base_y - cur_y);
+    if (static_cast<uint64_t>(y_diff) * 100ull >=
+        static_cast<uint64_t>(base_y) * kAfcBreakYChangePct) {
+      large_change = true;
+    }
+  }
+  if (large_change) {
+    ext->afc_hold_latched = 0u;
+    ext->afc_oob_streak = 0u;
+    return false;
+  }
+
+  const uint32_t band_pct = (base_fv < kAfcLowFvThreshold)
+                                ? kAfcDeadbandPctLowFv
+                                : kAfcDeadbandPctNormal;
+  if (fv_diff_100 < static_cast<uint64_t>(base_fv) * band_pct) {
+    ext->afc_oob_streak = 0u;
+    return true;
+  }
+
+  if (ext->afc_oob_streak < 255u) {
+    ext->afc_oob_streak += 1u;
+  }
+  if (ext->afc_oob_streak < kAfcOobFramesRequired) {
+    return true;
+  }
+  ext->afc_hold_latched = 0u;
+  ext->afc_oob_streak = 0u;
+  return false;
 }
 
 // Common opcode-split actuator fence for P12 (0x8900), P13 (0x5908), P14 (0x5906).
@@ -950,28 +1094,99 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
   int32_t tgt = b.cur;
   uint32_t dir = 0u;
   uint32_t steps = 0u;
+  uint32_t eff_a4 = a4;
+  CfwAfExtState* ext = af_ext();
   if (expected_cmd == kCmdMoveRel) {
     // P12 (0x8900): relative steps, r3 in {0, 1}.
-    if (r3 > 1u || a4 > kFenceMaxStepPls) return reject_locked();
+    // Stock CafProcess issues steps = 0x3fff (16,383) at 5 sites and relies on
+    // LensFocusControl (0x53957858..0x53957884) to clamp into [smin, smax].
+    // CafProcess::MoveFocusRel (0x5361a108) clears [caf+0x85d1]=0 and ignores
+    // r0, so we MUST clamp cleanly into [smin, smax] & [hmin+ov, hmax] instead
+    // of rejecting (forwarding steps=0 when already at soft stop so completion
+    // callback still fires).
+    if (r3 > 1u) return reject_locked();
     dir = r3;
-    steps = a4;
+    uint32_t max_steps =
+        (dir == 0u)
+            ? ((b.smax > b.cur) ? static_cast<uint32_t>(b.smax - b.cur) : 0u)
+            : ((b.cur > b.smin) ? static_cast<uint32_t>(b.cur - b.smin) : 0u);
+    if (dir == 1u && b.ov != 0u) {
+      if (static_cast<uint32_t>(b.ov) > kFenceMaxStepPls) {
+        max_steps = 0u;
+      } else {
+        const int32_t min_safe_tgt = b.hmin + static_cast<int32_t>(b.ov);
+        const uint32_t ov_safe =
+            (b.cur > min_safe_tgt) ? static_cast<uint32_t>(b.cur - min_safe_tgt)
+                                   : 0u;
+        if (max_steps > ov_safe) max_steps = ov_safe;
+        const uint32_t cap_minus_ov =
+            kFenceMaxStepPls - static_cast<uint32_t>(b.ov);
+        if (max_steps > cap_minus_ov) max_steps = cap_minus_ov;
+      }
+    }
+    if (max_steps > kFenceMaxStepPls) max_steps = kFenceMaxStepPls;
+
+    // Bounded post-ZAF scan window: when ZafPreSlew succeeded, clamp the
+    // subsequent 0x3fff scan sweep to <= 96 pulses past zaf_target_pls so soft
+    // indoor scenes reverse near the ZAF estimate instead of racking full-barrel.
+    if (ext->zaf_bound_active != 0u && a4 == 0x3fffu) {
+      if (dir == 0u) {
+        int32_t zend = ext->zaf_target_pls + kPostZafScanMarginPls;
+        if (zend > b.smax) zend = b.smax;
+        if (zend > b.cur) {
+          const uint32_t zmax = static_cast<uint32_t>(zend - b.cur);
+          if (zmax < max_steps) max_steps = zmax;
+        }
+      } else {
+        int32_t zend = ext->zaf_target_pls - kPostZafScanMarginPls;
+        if (zend < b.smin) zend = b.smin;
+        if (b.cur > zend) {
+          const uint32_t zmax = static_cast<uint32_t>(b.cur - zend);
+          if (zmax < max_steps) max_steps = zmax;
+        }
+      }
+      ext->zaf_bound_active = 0u;
+    }
+
+    if (eff_a4 > max_steps) {
+      eff_a4 = max_steps;
+      h->fence_clamps += 1u;
+    }
+    steps = eff_a4;
     tgt = (dir == 0u) ? (b.cur + static_cast<int32_t>(steps))
                       : (b.cur - static_cast<int32_t>(steps));
-    if (tgt < b.smin || tgt > b.smax) return reject_locked();
+  } else if (expected_cmd == kCmdMoveAbs) {
+    // P13 (0x5908): signed i32 abs pulse; CafProcess::MoveFocusAbs (0x5361a1c4)
+    // clears [caf+0x85d1]=0 and ignores r0, so clamp cleanly into [smin, smax]
+    // and [hmin+ov, smax] instead of rejecting!
+    tgt = static_cast<int32_t>(a4);
+    int32_t clamped_tgt = tgt;
+    if (clamped_tgt < b.smin) clamped_tgt = b.smin;
+    if (clamped_tgt > b.smax) clamped_tgt = b.smax;
+    if (clamped_tgt < b.cur && b.ov != 0u) {
+      const int32_t min_safe_tgt = b.hmin + static_cast<int32_t>(b.ov);
+      if (clamped_tgt < min_safe_tgt) {
+        clamped_tgt = (b.cur < min_safe_tgt) ? b.cur : min_safe_tgt;
+      }
+    }
+    if (clamped_tgt != tgt) {
+      tgt = clamped_tgt;
+      eff_a4 = static_cast<uint32_t>(tgt);
+      h->fence_clamps += 1u;
+    }
+    dir = (tgt < b.cur) ? 1u : 0u;
+    steps = static_cast<uint32_t>((tgt < b.cur) ? (b.cur - tgt) : (tgt - b.cur));
   } else {
-    // P13 (0x5908) / P14 (0x5906): signed i32 abs pulse; NEVER read r3 (0).
-    tgt = (expected_cmd == kCmdMoveAbs) ? static_cast<int32_t>(a4)
-                                        : resolved_tgt;
+    // P14 (0x5906): inv_dist -> signed i32 abs pulse; NEVER read r3 (0).
+    tgt = resolved_tgt;
     if (tgt < b.smin || tgt > b.smax) return reject_locked();
     dir = (tgt < b.cur) ? 1u : 0u;
     steps = static_cast<uint32_t>((tgt < b.cur) ? (b.cur - tgt) : (tgt - b.cur));
   }
 
   // Common bounds & conservative far-direction overshoot check against hmin.
-  // Because `LFC_SubmitCmd` is async and `0x590a` can clear `[lfc+0x269]`
-  // before the LFC worker reads it at `0x539578c4`, always fence `hmin` and
-  // `2 * b.ov` duty when `dir == 1 && steps > 0 && b.ov != 0` (even if
-  // `b.no_ov == 1`). Track `actual_ov` separately for seated-flank direction.
+  // For P12/P13, `steps` and `tgt` are already clamped into safe bounds above.
+  // For P14, enforce hard-stop rejection on out-of-range resolved targets.
   if (steps > kFenceMaxStepPls) return reject_locked();
   const bool fence_ov = (dir == 1u && steps > 0u && b.ov != 0u);
   bool actual_ov = fence_ov && (b.no_ov == 0u);
@@ -1011,15 +1226,40 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
     return reject_locked();
   }
 
-  // Rule 3: reversal settle anchored on first observed [lfc+0xCC] == 0.
-  // If the prior far-dir move ran overshoot (primary leg 1, return leg 0),
-  // require settle for either next direction (covers completed & aborted legs).
+  // Rule 3: reversal settle. NEVER reject active S-AF/C-AF moves (returning 1
+  // to CafProcess::MoveFocusRel 0x5361a108 or MoveFocusAbs 0x5361a1c4 freezes
+  // AF with [caf+0x85d1] == 0!). Speculative pre-S1 may still reject while busy
+  // or unsettled; real moves settle-wait <= 5 ms via CNTPCT if idle < 5 ms and
+  // ALWAYS submit to stock 0x539526d4.
+  uint64_t submit_now = now;
   if (steps > 0u && (fl & kHdrHasLastDir) != 0u &&
       (dir != h->last_drive_dir || (fl & kHdrLastHadOv) != 0u)) {
-    if (b.busy != 0u || (fl & kHdrRevIdleAnchored) == 0u ||
-        sat_sub_u64(now, h->rev_idle_cntpct) <
-            static_cast<uint64_t>(kRevSettleTicks[b.idx])) {
-      return reject_locked();
+    const uint64_t settle_ticks = static_cast<uint64_t>(kRevSettleTicks[b.idx]);
+    if (is_pre_s1) {
+      if (b.busy != 0u || (fl & kHdrRevIdleAnchored) == 0u ||
+          sat_sub_u64(now, h->rev_idle_cntpct) < settle_ticks) {
+        return reject_locked();
+      }
+    } else if (b.busy == 0u &&
+               sat_sub_u64(now, h->rev_idle_cntpct) < settle_ticks) {
+      const uint64_t deadline = h->rev_idle_cntpct + settle_ticks;
+      uint64_t prev_t = now;
+      uint32_t same_cnt = 0u;
+      for (uint32_t spin = 0u; spin < 4000000u; ++spin) {
+        const uint64_t t = gr4_cfw_read_cntpct();
+        submit_now = t;
+        if (t >= deadline || t < now) break;
+        // Deterministic frozen-clock escape for synthetic emulators where
+        // CNTPCT does not advance during a single call (real 40 MHz CNTPCT
+        // advances every ~20 Cortex-A7 cycles, well below 64 reads).
+        if (t == prev_t) {
+          if (++same_cnt >= 64u) break;
+        } else {
+          prev_t = t;
+          same_cnt = 0u;
+        }
+        asm volatile("nop" ::: "memory");
+      }
     }
   }
 
@@ -1032,7 +1272,7 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
           ? 0u
           : ((eff_steps * 1000u + pps - 1u) / static_cast<uint32_t>(pps));
 
-  const uint64_t dt = sat_sub_u64(now, h->duty_last_cntpct);
+  const uint64_t dt = sat_sub_u64(submit_now, h->duty_last_cntpct);
   const uint32_t elapsed_ms =
       ticks_to_ms_capped(dt, kDutyWindowMs, kDutyWindowTicks);
   const uint32_t act_credit =
@@ -1044,7 +1284,7 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
   const uint32_t cur_pre =
       (h->pre_s1_duty_ms > pre_credit) ? (h->pre_s1_duty_ms - pre_credit) : 0u;
 
-  const uint32_t now_ms = now_lo_ms(now);
+  const uint32_t now_ms = now_lo_ms(submit_now);
   if (cur_act + drive_ms > kActiveDutyBudgetMs ||
       (is_pre_s1 && (cur_pre + drive_ms > kPreS1DutyBudgetMs)) ||
       (drive_ms > 0u &&
@@ -1053,13 +1293,13 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
   }
 
   const uint32_t rc =
-      stock_LensFocusControl_SubmitCmd(lfc, r1, cmd, r3, a4, pps);
+      stock_LensFocusControl_SubmitCmd(lfc, r1, cmd, r3, eff_a4, pps);
   if (rc == 0u) {
     h->duty_used_ms = static_cast<uint16_t>(cur_act + drive_ms);
     h->pre_s1_duty_ms =
         static_cast<uint16_t>(is_pre_s1 ? (cur_pre + drive_ms) : cur_pre);
     if (elapsed_ms >= kDutyWindowMs) {
-      h->duty_last_cntpct = now;
+      h->duty_last_cntpct = submit_now;
     } else if (elapsed_ms >= 5u) {
       h->duty_last_cntpct +=
           static_cast<uint64_t>(elapsed_ms - (elapsed_ms % 5u)) * kCntpctPerMs;
@@ -1071,6 +1311,11 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
       h->last_drive_dir = static_cast<uint8_t>(dir);
       // Far-dir move with overshoot finishes seated from the near-return leg (0).
       af_hs()->last_approach_dir = actual_ov ? 0u : static_cast<uint8_t>(dir);
+      // Record estimated earliest completion time so a reversal arriving >= 5 ms
+      // after this move finishes incurs 0 settle wait in observe_lfc_busy_locked.
+      h->rev_idle_cntpct =
+          submit_now + static_cast<uint64_t>(drive_ms) * kCntpctPerMs;
+      dmb_ish();
       uint32_t set_fl = kHdrHasLastDir | kHdrLastWasBusy;
       uint32_t clr_fl = kHdrRevIdleAnchored;
       if (actual_ov) {
@@ -1086,7 +1331,7 @@ uint32_t fence_submit_move(uint8_t* lfc, uint32_t r1, uint32_t cmd, uint32_t r3,
       atomic_bic_u32(&h->flags, kHdrNoOvArmed);
     }
     if (is_pre_s1 && steps > 0u) {
-      h->pre_s1_last_cntpct = now;
+      h->pre_s1_last_cntpct = submit_now;
     }
   }
   unlock_u8(&h->fence_lock);
@@ -1198,13 +1443,17 @@ AF_EXPORT uint32_t gr4_cfw_gate_enter(uint32_t bit) {
 }
 
 // --- P01: ZafWaveData::SelectStackCount (b00) ---
+// Cold-verified at 0x536402c4..0x53640434: stock returns boolean 0/1 and writes
+// the selected stack count (1 or 2) into u16 [zwd + 0xa08bc]. Preserve 2-frame
+// stacking in low light (exp_key >= 32768) for indoor PDAF SNR; only cap to 1
+// in bright light (exp_key < 32768) during active S1.
 AF_EXPORT uint32_t gr4_cfw_p01_zaf_stack(uint8_t* zwd, uint32_t allow_stall) {
   if (!gr4_cfw_gate_enter(kBitP01ZafStack) ||
       is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct())) {
     return stock_ZafWaveData_SelectStackCount(zwd, allow_stall);
   }
   uint8_t valid_cnt = 0u;
-  if (zwd != nullptr && is_aligned4(zwd)) {
+  if (zwd != nullptr && is_aligned4(zwd) && is_mapped_dram(zwd, 0xa08c0u)) {
     StageHdr* sh = reinterpret_cast<StageHdr*>(kStageH1RingVa);
     auto* out = reinterpret_cast<Gr4H1RingSummary*>(kStageH1RingVa + sizeof(StageHdr));
     const uint32_t ne = seq_begin(sh);
@@ -1213,13 +1462,21 @@ AF_EXPORT uint32_t gr4_cfw_p01_zaf_stack(uint8_t* zwd, uint32_t allow_stall) {
     seq_end(sh, ne, static_cast<uint32_t>(gr4_cfw_read_cntpct()));
   }
   const uint32_t ret = stock_ZafWaveData_SelectStackCount(zwd, allow_stall);
-  if (af_hs()->s1_active != 0u && valid_cnt >= 1u && ret > 1u) {
-    return 1u;
+  if (ret != 0u && af_hs()->s1_active != 0u && valid_cnt >= 1u &&
+      zwd != nullptr && is_aligned4(zwd) && is_mapped_dram(zwd, 0xa08c0u)) {
+    const uint32_t head = static_cast<uint32_t>(rd_u8(zwd, 0xa08b8u) & 7u);
+    const uint32_t exp_key = rd_u32(zwd, head * 0x14114u + 0x30u);
+    if (exp_key < 32768u && rd_u16(zwd, 0xa08bcu) > 1u) {
+      wr_u16(zwd, 0xa08bcu, 1u);
+    }
   }
   return ret;
 }
 
 // --- P02: ZafContrast::EvaluateContrastGate (b01) ---
+// Stock calls P02 inside a multi-area loop (0x5363de90..0x5363e1f8). Aggregate
+// per-batch pass across a 2 ms window so a dark trailing edge area never
+// clobbers a good center/subject area to mflags = 0.
 AF_EXPORT uint32_t gr4_cfw_p02_zaf_conf(uint8_t* self, const uint16_t* wave_l,
                                         const uint16_t* wave_r, uint32_t count) {
   if (!gr4_cfw_gate_enter(kBitP02ZafConf) ||
@@ -1241,16 +1498,26 @@ AF_EXPORT uint32_t gr4_cfw_p02_zaf_conf(uint8_t* self, const uint16_t* wave_l,
       kStageMlpTelVa + sizeof(StageHdr));
   auto* tel = reinterpret_cast<gr::hooks::ZafConfTelemetry*>(
       kStageMlpTelVa + sizeof(StageHdr) + 16u);
+  const uint32_t now_lo = static_cast<uint32_t>(gr4_cfw_read_cntpct());
+  CfwAfExtState* ext = af_ext();
   const uint32_t ne = seq_begin(sh);
   const uint32_t mlp_ok =
       gr4_cfw_phase_conf_eval(wave_l, wave_r, n, left_diff, right_diff, cfg, tel);
-  sh->flags = mlp_ok;
-  seq_end(sh, ne, static_cast<uint32_t>(gr4_cfw_read_cntpct()));
+  if ((now_lo - ext->p02_frame_cntpct_lo) > kP02BatchWindowTicks) {
+    ext->p02_frame_cntpct_lo = now_lo;
+    ext->p02_any_pass = 0u;
+  }
+  if (mlp_ok != 0u) {
+    ext->p02_any_pass = 1u;
+  }
+  sh->flags = static_cast<uint32_t>(ext->p02_any_pass);
+  seq_end(sh, ne, now_lo);
   return (stock_ok != 0u && mlp_ok == 0u) ? 0u : stock_ok;
 }
 
 // Runs on 96 KiB PYR_PIVOT_STK (0x58ED_0000..0x58EE_8000) when b18 (+F7) is set.
-AF_EXPORT uint32_t gr4_cfw_p03_pyr_on_pivot(const uint16_t* wave_l,
+AF_EXPORT __attribute__((section(".tracker_text.p03_pyr")))
+uint32_t gr4_cfw_p03_pyr_on_pivot(const uint16_t* wave_l,
                                             const uint16_t* wave_r,
                                             uint32_t len,
                                             const uint8_t* zaf_corr) {
@@ -1343,6 +1610,10 @@ AF_EXPORT void gr4_cfw_p03_zaf_corr(uint8_t* zaf_corr, const uint16_t* wave_l,
 }
 
 // --- P04: CafProcess::ZafPreSlew (b03) ---
+// Preserve indoor PDAF pre-slew: NEVER reject on mflags == 0; ONLY reject on
+// confirmed multi-bottom periodic/fake-bottom ambiguity. When ZafPreSlew
+// succeeds, latch zaf_target_pls so the subsequent P12 0x3fff scan sweep is
+// bounded to <= 96 pulses past the ZAF estimate.
 AF_EXPORT uint32_t gr4_cfw_p04_zaf_preslew(uint8_t* caf) {
   if (!gr4_cfw_gate_enter(kBitP04ZafPreSlew)) {
     return stock_CafProcess_ZafPreSlew(caf);
@@ -1354,26 +1625,56 @@ AF_EXPORT uint32_t gr4_cfw_p04_zaf_preslew(uint8_t* caf) {
   StageDiag* d = af_diag();
   d->last_p04_rejected = 0u;
 
-  uint32_t mflags = 0u;
-  if (seq_read_slot(kStageMlpTelVa, nullptr, 0u, &mflags) && mflags == 0u) {
-    d->last_p04_rejected = 1u;
-    return 0u;
-  }
   uint32_t sflags = 0u;
   auto* sad = reinterpret_cast<Gr4H3SadExport*>(kStageSadSnapVa);
   if (seq_read_slot(kStageSad49Va, sad, sizeof(*sad), &sflags) && sflags != 0u) {
-    const bool has_prior =
-        is_tier_b_fresh(af_hdr(), now) ||
-        (af_hdr()->flags & kHdrTrackingActive) != 0u;
-    // Background-grab suppression: reject periodic/fake secondary peaks and
-    // far-jump bimodal peaks behind an active subject/mask prior.
-    if ((sad->bottom_count >= 2u && (sad->repetition != 0u || sad->fake_bottom != 0u)) ||
-        (has_prior && sad->bottom_count >= 2u && sad->min_idx < 10u)) {
+    if (sad->bottom_count >= 2u &&
+        (sad->repetition != 0u || sad->fake_bottom != 0u)) {
       d->last_p04_rejected = 1u;
       return 0u;
     }
   }
-  return stock_CafProcess_ZafPreSlew(caf);
+
+  uint8_t* lfc = lfc_from_alc(alc_from_owner(caf));
+  LfcBounds b{};
+  const bool lfc_ok = read_valid_lfc(lfc, &b);
+  int32_t pre_delta = 0xffff;
+  if (caf != nullptr && is_aligned4(caf) && is_mapped_dram(caf, 0x10f88u)) {
+    pre_delta = rd_i32(caf, 0x10f84u);
+  }
+
+  const uint32_t ret = stock_CafProcess_ZafPreSlew(caf);
+  CfwAfExtState* ext = af_ext();
+  if (ret != 0u) {
+    int32_t target = lfc_ok ? b.cur : 0;
+    if (pre_delta != 0xffff && pre_delta >= -static_cast<int32_t>(kFenceMaxStepPls) &&
+        pre_delta <= static_cast<int32_t>(kFenceMaxStepPls)) {
+      target = (lfc_ok ? b.cur : 0) + pre_delta;
+    } else if (caf != nullptr && is_aligned4(caf) &&
+               is_mapped_dram(caf, 0x10f88u)) {
+      const int32_t post_delta = rd_i32(caf, 0x10f84u);
+      const int32_t post_cur =
+          (lfc != nullptr && is_aligned4(lfc) && is_mapped_dram(lfc, 0xbcu))
+              ? rd_i32(lfc, 0xb8u)
+              : target;
+      if (post_delta != 0xffff &&
+          post_delta >= -static_cast<int32_t>(kFenceMaxStepPls) &&
+          post_delta <= static_cast<int32_t>(kFenceMaxStepPls)) {
+        target = post_cur + post_delta;
+      } else {
+        target = post_cur;
+      }
+    }
+    if (lfc_ok) {
+      if (target < b.smin) target = b.smin;
+      if (target > b.smax) target = b.smax;
+    }
+    ext->zaf_target_pls = target;
+    ext->zaf_bound_active = 1u;
+  } else {
+    ext->zaf_bound_active = 0u;
+  }
+  return ret;
 }
 
 // --- P05: CafProcess::SearchContrastAfInit (b04) ---
@@ -1389,7 +1690,18 @@ AF_EXPORT void gr4_cfw_p05_caf_init(uint8_t* caf) {
   if (!is_thermal_hot(af_hdr(), now)) {
     Gr4HookState* hs = af_hs();
     hs->s1_active = 1u;
-    af_ext()->p06_flank_holds = 0u;
+    CfwAfExtState* ext = af_ext();
+    ext->zaf_bound_active = 0u;
+    ext->scan_drop_streak = 0u;
+    ext->scan_rev_fired = 0u;
+    ext->scan_has_start = 0u;
+    ext->scan_peak_fv = 0u;
+    ext->scan_prev_fv = 0u;
+    ext->scan_last_idx = 0u;
+    ext->p06_last_fv = 0u;
+    ext->p06_last_y = 0u;
+    ext->afc_hold_latched = 0u;
+    ext->afc_oob_streak = 0u;
     af_cdaf_q16_reset(af_cdaf(), hs->last_approach_dir, 40u);
     af_hdr()->last_frontier_cmd =
         gr4_hook_on_s1(hs, af_ctrl(), nullptr, now_lo_us(now));
@@ -1398,6 +1710,12 @@ AF_EXPORT void gr4_cfw_p05_caf_init(uint8_t* caf) {
 }
 
 // --- P06: CafProcess::SCANNING (b05) ---
+// Calls stock Scanning FIRST so 0x53620650 populates the live hardware sample
+// at `idx - 1` (`m_ardwContrastDataH/V/Y`), then reads real NULL/bounds-checked
+// CDAF FV, updates `af_cdaf()` peak tracking for P07 (0 forced overshoot ticks:
+// buggy `*next_state = 4` flank-hold loop deleted!), and triggers stock's own
+// clean stop-and-reverse (`0x5361a368`) on 3-sample monotonic wrong-direction
+// FV drop (`>= 25` pulses travel).
 AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
                                     uint16_t* next_state) {
   if (!gr4_cfw_gate_enter(kBitP06CafScan)) {
@@ -1409,23 +1727,59 @@ AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
     stock_CafProcess_Scanning(caf, r1, next_state);
     return;
   }
+
+  stock_CafProcess_Scanning(caf, r1, next_state);
+
   uint8_t* alc = alc_from_owner(caf);
   uint8_t* lfc = lfc_from_alc(alc);
   StageDiag* d = af_diag();
+  CfwAfExtState* ext = af_ext();
 
   int32_t pos = 0;
-  uint32_t fv_hi = d->cdaf_fv_hi_hint;
-  if (caf != nullptr && is_aligned4(caf)) {
+  uint32_t idx = 0u;
+  const bool caf_valid =
+      (caf != nullptr && is_aligned4(caf) && is_mapped_dram(caf, 0x8640u));
+  if (caf_valid) {
     pos = rd_i32(caf, 0x85a4u);
-    if (fv_hi == 0u) {
-      const int32_t raw_fv = rd_i32(caf, 0x1620u);
-      fv_hi = (raw_fv > 0) ? static_cast<uint32_t>(raw_fv) : 0u;
-    }
+    idx = rd_u32(caf, 0x85a0u);
   }
-  if (lfc != nullptr && is_mapped_dram(lfc, 0xbcu)) {
+  if (lfc != nullptr && is_aligned4(lfc) && is_mapped_dram(lfc, 0xbcu)) {
     pos = rd_i32(lfc, 0xb8u);
   }
-  const uint32_t fv_sd = (d->cdaf_sd_hint > 0u) ? d->cdaf_sd_hint : 10u;
+
+  uint32_t fv_hi = d->cdaf_fv_hi_hint;
+  uint32_t luma_y = 0u;
+  if (fv_hi == 0u && caf_valid && idx > 0u) {
+    (void)read_real_caf_cdaf_sample(caf, idx - 1u, &fv_hi, &luma_y);
+  }
+  const uint32_t adapt_sd = ((fv_hi >> 5) > 10u) ? (fv_hi >> 5) : 10u;
+  const uint32_t fv_sd = (d->cdaf_sd_hint > 0u) ? d->cdaf_sd_hint : adapt_sd;
+
+  // Detect fresh scan pass (first sample or post-reversal buffer reset at 0x5361c550).
+  if (ext->scan_has_start == 0u ||
+      (idx > 0u && idx <= 1u && ext->scan_last_idx > 1u)) {
+    ext->scan_start_pos = pos;
+    ext->scan_has_start = 1u;
+    ext->scan_peak_fv = fv_hi;
+    ext->scan_prev_fv = fv_hi;
+    ext->scan_drop_streak = 0u;
+    ext->scan_rev_fired = 0u;
+  } else if (fv_hi > 0u) {
+    if (fv_hi > ext->scan_peak_fv) {
+      ext->scan_peak_fv = fv_hi;
+      ext->scan_drop_streak = 0u;
+    } else if (fv_hi < ext->scan_prev_fv) {
+      if (ext->scan_drop_streak < 255u) ext->scan_drop_streak += 1u;
+    } else {
+      ext->scan_drop_streak = 0u;
+    }
+    ext->scan_prev_fv = fv_hi;
+  }
+  ext->scan_last_idx = idx;
+  if (fv_hi > 0u) {
+    ext->p06_last_fv = fv_hi;
+    ext->p06_last_y = luma_y;
+  }
 
   // Stage Gr4FrontierFrame in AF_STAGE_4K (off the 4 KiB CafProcess stack).
   StageHdr* fh = reinterpret_cast<StageHdr*>(kStageFrameVa);
@@ -1462,28 +1816,35 @@ AF_EXPORT void gr4_cfw_p06_caf_scan(uint8_t* caf, uint32_t r1,
   const uint32_t cflags = af_cdaf_q16_observe(af_cdaf(), &s);
   d->last_cdaf_flags = cflags;
 
-  stock_CafProcess_Scanning(caf, r1, next_state);
-
+  // Real S-AF anti-hunting #1 (wrong-direction early reversal):
+  // If real FV drops strictly across 3 consecutive samples with cumulative drop
+  // exceeding adaptive noise floor max(16, peak_fv >> 4) and travel >= 25 pls
+  // (or cdaf_q16 signals kEarlyRev after >= 25 pls travel), invoke stock's own
+  // CafStopScan (0x5361a368: sets [caf+0x85d2]=1, SetNoOvershoot(0), StopFocus)
+  // so stock CafScanning (0x536219d8..0x53621a94) cleanly reverses on next tick.
   constexpr uint32_t kEarlyRev = 1u << 2;
-  constexpr uint32_t kFlanksOk = 1u << 3;
-  if ((cflags & kEarlyRev) != 0u && alc != nullptr) {
-    (void)AfLensControl_StopFocus(alc, 2u);
+  const bool still_scanning =
+      (next_state == nullptr || !is_aligned2(next_state) || *next_state == 4u);
+  const bool stop_req = caf_valid && (rd_u8(caf, 0x85d2u) != 0u);
+  const bool already_reversed = caf_valid && (rd_u8(caf, 0x8629u) != 0u);
+  const uint32_t travel = static_cast<uint32_t>(
+      (pos >= ext->scan_start_pos) ? (pos - ext->scan_start_pos)
+                                   : (ext->scan_start_pos - pos));
+  const uint32_t drop_floor =
+      ((ext->scan_peak_fv >> 4) > 16u) ? (ext->scan_peak_fv >> 4) : 16u;
+  const bool mono_drop_rev =
+      (ext->scan_drop_streak >= kEarlyRevDropStreak) &&
+      (ext->scan_peak_fv > fv_hi) &&
+      ((ext->scan_peak_fv - fv_hi) > drop_floor) &&
+      (travel >= kEarlyRevMinTravelPls);
+  const bool cdaf_early_rev =
+      ((cflags & kEarlyRev) != 0u) && (travel >= kEarlyRevMinTravelPls);
+
+  if (caf_valid && still_scanning && !stop_req && !already_reversed &&
+      ext->scan_rev_fired == 0u && (mono_drop_rev || cdaf_early_rev)) {
+    stock_CafProcess_StopScan(caf);
+    ext->scan_rev_fired = 1u;
     d->early_reversals += 1u;
-  }
-  const uint8_t sample_cnt =
-      rd_u8(reinterpret_cast<const uint8_t*>(af_cdaf()), 56u);
-  // Stock Scanning (0x5362175c) transitions to 8 (PEAK_RETURN) at 0x53621854,
-  // 0x53621914, 0x53621b38, 0x53621c78 (never directly to 128). Hold at 4 up to
-  // kP06MaxFlankHolds ticks per scan (unless stop_req [caf+0x85D2] is set) so
-  // a flat/low-contrast scene can never loop indefinitely.
-  const bool stop_req =
-      (caf != nullptr && is_aligned4(caf) && rd_u8(caf, 0x85d2u) != 0u);
-  CfwAfExtState* ext = af_ext();
-  if (next_state != nullptr && is_aligned2(next_state) && *next_state == 8u &&
-      !stop_req && sample_cnt >= 3u && (cflags & kFlanksOk) == 0u &&
-      (cflags & kEarlyRev) == 0u && ext->p06_flank_holds < kP06MaxFlankHolds) {
-    ext->p06_flank_holds += 1u;
-    *next_state = 4u;
   }
 }
 
@@ -1551,6 +1912,27 @@ AF_EXPORT void gr4_cfw_p07_caf_peak_ret(uint8_t* caf, uint32_t r1,
   if (set_no_ov) {
     finish_no_ov_scope(alc, lfc);
   }
+  // On lock (*next_state == 128), latch baseline CDAF FV & brightness Y for
+  // P09/P10 AF-C stationary-hold hysteresis.
+  if (next_state != nullptr && is_aligned2(next_state) && *next_state == 128u) {
+    CfwAfExtState* ext = af_ext();
+    uint32_t fv = 0u;
+    uint32_t y = 0u;
+    if (!read_real_caf_cdaf_sample(caf, 0u, &fv, &y) || fv == 0u) {
+      fv = (ext->scan_peak_fv > 0u) ? ext->scan_peak_fv : ext->p06_last_fv;
+      y = ext->p06_last_y;
+    }
+    if (fv > 0u) {
+      ext->afc_locked_fv = fv;
+      ext->afc_locked_y = y;
+      ext->afc_locked_pos = (lfc != nullptr && is_aligned4(lfc) &&
+                             is_mapped_dram(lfc, 0xbcu))
+                                ? rd_i32(lfc, 0xb8u)
+                                : 0;
+      ext->afc_oob_streak = 0u;
+      ext->afc_hold_latched = 1u;
+    }
+  }
 }
 
 // --- P08: CafProcess::WobbleGate (b07, watchdog + H11 + <=10 Hz temp + F6) ---
@@ -1581,13 +1963,15 @@ AF_EXPORT uint32_t gr4_cfw_p08_caf_wobble_tick(uint8_t* caf) {
 }
 
 // --- P09: CafProcess::WobbleStep (b08) ---
+// Cold-verified at 0x53626a44..0x53626a54: returning 0 keeps AF-C cleanly in
+// stationary hold with zero lens motion and zero stall.
 AF_EXPORT uint32_t gr4_cfw_p09_caf_wobble_step(uint8_t* caf, uint32_t r1) {
   if (!gr4_cfw_gate_enter(kBitP09CafWobbleStep)) {
     return stock_CafProcess_WobbleStep(caf, r1);
   }
   StageDiag* d = af_diag();
   if (is_thermal_hot(af_hdr(), gr4_cfw_read_cntpct()) ||
-      should_suppress_afc_move(lfc_from_alc(alc_from_owner(caf)))) {
+      should_suppress_afc_move(caf, lfc_from_alc(alc_from_owner(caf)))) {
     d->p09_suppressed += 1u;
     return 0u;
   }
@@ -1602,7 +1986,7 @@ AF_EXPORT void gr4_cfw_p10_afc_retrig(uint8_t* caf, uint32_t r1, uint32_t r2,
     stock_CafProcess_AfcRetrigger(caf, r1, r2, r3, a4, a5);
     return;
   }
-  if (should_suppress_afc_move(lfc_from_alc(alc_from_owner(caf)))) {
+  if (should_suppress_afc_move(caf, lfc_from_alc(alc_from_owner(caf)))) {
     af_diag()->p10_suppressed += 1u;
     return;
   }
@@ -1610,7 +1994,8 @@ AF_EXPORT void gr4_cfw_p10_afc_retrig(uint8_t* caf, uint32_t r1, uint32_t r2,
 }
 
 // --- P11: OtherafProcess::Snap (b10; clears SnapTgtCache.valid on ALL exits) ---
-AF_EXPORT uint32_t gr4_cfw_p11_snap(uint8_t* oaf) {
+AF_EXPORT __attribute__((section(".tracker_text.p11")))
+uint32_t gr4_cfw_p11_snap(uint8_t* oaf) {
   if (!gr4_cfw_gate_enter(kBitP11Snap)) {
     if (af_hdr()->init_state == 2u) {
       clear_snap_cache();
@@ -1959,13 +2344,19 @@ uint32_t gr4_cfw_p19_on_pivot(uint8_t* self, uint8_t* req) {
     // kill-switch hits stock's 1 -> 0 template init (writing [self+0x4C/+0x50]).
     *reinterpret_cast<volatile uint32_t*>(self + 0x34u) = 1u;
   }
-  atomic_or_u32(&h->flags, kHdrTrackingActive);
+  if (rc == 0u) {
+    atomic_or_u32(&h->flags, kHdrTrackingActive);
+  } else {
+    atomic_bic_u32(&h->flags, kHdrTrackingActive);
+  }
 
   const uint16_t ox = q16_to_coord(treq.out_x_q16, w);
   const uint16_t oy = q16_to_coord(treq.out_y_q16, ht);
   wr_u16(req, 0x1cu, ox);
   wr_u16(req, 0x1eu, oy);
-  wr_u8(req, 0x20u, (rc == 0u) ? 1u : 0u);
+  // Cold-verified at 0x538e9004..0x538e9114 & 0x536730b0..0x536730d0:
+  // [req + 0x20] == 0 means TRACKING OK; 1 means LOST (cancel tracking).
+  wr_u8(req, 0x20u, (rc == 0u) ? 0u : 1u);
 
   StageDiag* d = af_diag();
   d->trk_runs += 1u;

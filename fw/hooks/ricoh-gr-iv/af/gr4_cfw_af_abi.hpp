@@ -127,7 +127,18 @@ inline constexpr uint32_t kCmdStopFocus = 0x8010u;
 inline constexpr uint32_t kCmdSetNoOvershoot = 0x590au;
 inline constexpr uint32_t kCmdSetCtrlMode = 0x5928u;
 inline constexpr uint32_t kCmdChangeSpeed = 0x8916u;
-inline constexpr uint8_t kP06MaxFlankHolds = 4u;
+inline constexpr int32_t kPostZafScanMarginPls = 96;
+inline constexpr uint32_t kP02BatchWindowTicks = 2u * kCntpctPerMs;  // 2.0 ms multi-area loop window
+inline constexpr uint32_t kAfcDeadbandPctNormal = 18u;
+inline constexpr uint32_t kAfcDeadbandPctLowFv = 24u;
+inline constexpr uint32_t kAfcBreakImmediatePct = 30u;
+inline constexpr uint32_t kAfcBreakYChangePct = 25u;
+inline constexpr uint8_t kAfcOobFramesRequired = 5u;
+inline constexpr uint32_t kAfcLowFvThreshold = 4096u;
+inline constexpr uint32_t kEarlyRevMinTravelPls = 25u;
+inline constexpr uint8_t kEarlyRevDropStreak = 3u;
+inline constexpr uint32_t kCafMaxAreas = 30u;
+inline constexpr uint32_t kCafMaxScanSamples = 512u;
 
 inline constexpr uint32_t kInvDistMax = 0x000f4240u;       // 1,000,000
 inline constexpr uint32_t kInvDistSentLo = 0x1ffffe00u;
@@ -143,10 +154,11 @@ inline constexpr int16_t kThermalReleaseDc = 400;          // <= 40.0 C (2.0 C h
 inline constexpr int16_t kThermalCutoutDc = 420;           // >= 42.0 C
 inline constexpr uint16_t kQuietCapPps = 120u;
 
-// PhaseConf-MLP operating_gr4 thresholds (fw/hooks/weights/phase_conf_mlp_v1.json).
+// PhaseConf-MLP operating_gr4 thresholds; noise_floor_per_px = 1 matches stock
+// ZafContrast low-light scaling (0.55..0.96/px at 0x53ee3100/0x53ee3150).
 inline constexpr uint8_t kMlpDefaultMinConfQ8 = 126u;
 inline constexpr uint8_t kMlpDefaultMaxFlipQ7 = 32u;
-inline constexpr uint16_t kMlpDefaultNoiseFloorPerPx = 6u;
+inline constexpr uint16_t kMlpDefaultNoiseFloorPerPx = 1u;
 
 // CfwAfHeader.flags bits.
 enum HdrFlags : uint32_t {
@@ -258,21 +270,39 @@ struct FaceCandEntry {
 };
 static_assert(sizeof(FaceCandEntry) == 96, "FaceCandEntry must be 96 B");
 
-// Auxiliary locks/counters in AF_STATE_4K spare (0x58FE_0F00..0x58FE_0F10),
-// auto-zeroed by boot_gate; preserves CfwAfHeader's 128 B ABI.
+// Auxiliary locks/counters in AF_STATE_4K spare (0x58FE_0F00..0x58FE_0F40),
+// auto-zeroed by boot_gate; preserves CfwAfHeader's 128 B ABI and leaves 176 B
+// spare before kAfTailCanaryVa (0x58FE_0FF0).
 struct CfwAfExtState {
   volatile uint8_t h11_poll_lock;  // +0x00 (serializes P08/P19 poll_h11_tier_b)
-  uint8_t p06_flank_holds;         // +0x01 (per-scan cap, reset in P05)
-  uint8_t reserved[14];            // +0x02..+0x10
+  uint8_t zaf_bound_active;        // +0x01 (1 = bounded post-ZAF scan window armed)
+  uint8_t scan_drop_streak;        // +0x02 (consecutive strictly falling FV samples)
+  uint8_t scan_rev_fired;          // +0x03 (1 = early reversal fired this pass)
+  int32_t zaf_target_pls;          // +0x04 (ZAF estimated target pulse from P04)
+  int32_t scan_start_pos;          // +0x08 (focus pulse at scan pass start)
+  uint32_t scan_peak_fv;           // +0x0C (max real FV observed in current pass)
+  uint32_t scan_prev_fv;           // +0x10 (previous tick real FV in current pass)
+  uint32_t p02_frame_cntpct_lo;    // +0x14 (2 ms multi-area batch anchor for P02)
+  uint8_t p02_any_pass;            // +0x18 (1 = any area passed MLP in batch)
+  uint8_t afc_hold_latched;        // +0x19 (1 = locked_fv/locked_y valid for AF-C)
+  uint8_t afc_oob_streak;          // +0x1A (consecutive out-of-band AF-C frames)
+  uint8_t scan_has_start;          // +0x1B (1 = scan_start_pos initialized)
+  uint32_t afc_locked_fv;          // +0x1C (latched CDAF FV on AF-C lock)
+  uint32_t afc_locked_y;           // +0x20 (latched CDAF brightness Y on AF-C lock)
+  int32_t afc_locked_pos;          // +0x24 (latched lens pulse on AF-C lock)
+  uint32_t scan_last_idx;          // +0x28 (last [caf+0x85a0] to detect pass reset)
+  uint32_t p06_last_fv;            // +0x2C (latest real CDAF FV from P06)
+  uint32_t p06_last_y;             // +0x30 (latest real CDAF Y from P06)
+  uint8_t reserved[12];            // +0x34..+0x40
 };
-static_assert(sizeof(CfwAfExtState) == 16, "CfwAfExtState must be 16 B");
+static_assert(sizeof(CfwAfExtState) == 64, "CfwAfExtState must be 64 B");
 
 struct StageDiag {
   uint32_t last_cdaf_flags;     // +0x00
-  uint32_t cdaf_fv_hi_hint;     // +0x04 (test/HIL-only; 0 in prod => [caf+0x1620])
+  uint32_t cdaf_fv_hi_hint;     // +0x04 (test/HIL-only; 0 in prod => real m_ardwContrastDataH/V)
   uint32_t cdaf_fv_lo_hint;     // +0x08 (test/HIL-only; 0 in prod)
-  uint32_t cdaf_sd_hint;        // +0x0C (test/HIL-only; 0 in prod => 10)
-  int32_t afc_err_q16_hint;     // +0x10 (test/HIL-only; 0 in prod => fresh Zaf49)
+  uint32_t cdaf_sd_hint;        // +0x0C (test/HIL-only; 0 in prod => adaptive max(10, fv>>5))
+  int32_t afc_err_q16_hint;     // +0x10 (test/HIL-only; 0 in prod => live CDAF FV hold)
   uint32_t early_reversals;     // +0x14
   uint32_t snap_skips;          // +0x18
   uint32_t snap_cache_hits;     // +0x1C

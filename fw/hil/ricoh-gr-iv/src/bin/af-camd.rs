@@ -323,11 +323,11 @@ fn run_tier_b_cli(args: &Args) -> Result<(), TetherError> {
     // is set — before reading `.q7` weights, opening `/dev/mem` `O_RDWR`,
     // allocating inference arenas, or spawning any thread.
     if args.exit_if_disabled {
-        let (magic, flags) = match shm_pair {
+        let (magic, flags, inv_flags) = match shm_pair {
             Some((ipc, _)) => devmem_bus::probe_g4lx_shm_ro(ipc)?,
             None => devmem_bus::probe_g4lx_devmem_ro()?,
         };
-        if !g4lx_af_enabled(magic, flags) {
+        if !g4lx_af_enabled(magic, flags, inv_flags) {
             let json = serde_json::to_string_pretty(&TierBStats::default())
                 .map_err(|e| TetherError::Protocol(format!("tier-b stats JSON: {e}")))?;
             println!("{json}");
@@ -457,18 +457,20 @@ mod devmem_bus {
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn read_g4lx_region(g4lx: &MappedRegion) -> (u32, u32) {
+    fn read_g4lx_region(g4lx: &MappedRegion) -> (u32, u32, u32) {
         let base = g4lx.ptr.as_ptr().cast::<u32>();
-        // SAFETY: `g4lx.ptr` is page-aligned (4 KiB, PROT_READ); words 0 and 1 are in bounds.
+        // SAFETY: `g4lx.ptr` is page-aligned (4 KiB, PROT_READ); words 0..=2 are in bounds.
         let magic = unsafe { ptr::read_volatile(base) };
         dmb_sy_barrier();
         let flags = unsafe { ptr::read_volatile(base.add(1)) };
-        (magic, flags)
+        dmb_sy_barrier();
+        let inv_flags = unsafe { ptr::read_volatile(base.add(2)) };
+        (magic, flags, inv_flags)
     }
 
     /// Opens `/dev/mem` strictly `O_RDONLY | O_SYNC` and maps only the 4 KiB
-    /// `G4LX` gate page (`0x50AC_1000`, `PROT_READ`) to read `(magic, flags)`.
-    pub fn probe_g4lx_devmem_ro() -> Result<(u32, u32), TetherError> {
+    /// `G4LX` gate page (`0x50AC_1000`, `PROT_READ`) to read `(magic, flags, inv_flags)`.
+    pub fn probe_g4lx_devmem_ro() -> Result<(u32, u32, u32), TetherError> {
         let ro = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_SYNC)
@@ -484,8 +486,8 @@ mod devmem_bus {
     }
 
     /// Opens `--shm-ipc` strictly `O_RDONLY` and maps only the 4 KiB `G4LX`
-    /// gate page (`offset = 0x1000`, `PROT_READ`) to read `(magic, flags)`.
-    pub fn probe_g4lx_shm_ro(ipc_path: &Path) -> Result<(u32, u32), TetherError> {
+    /// gate page (`offset = 0x1000`, `PROT_READ`) to read `(magic, flags, inv_flags)`.
+    pub fn probe_g4lx_shm_ro(ipc_path: &Path) -> Result<(u32, u32, u32), TetherError> {
         let ro = File::open(ipc_path)
             .map_err(|e| TetherError::Io(format!("open `{}`: {e}", ipc_path.display())))?;
         let meta = ro
@@ -585,7 +587,7 @@ mod devmem_bus {
             }
         }
 
-        fn read_g4lx_gate(&self) -> (u32, u32) {
+        fn read_g4lx_gate(&self) -> (u32, u32, u32) {
             read_g4lx_region(&self.g4lx)
         }
 
