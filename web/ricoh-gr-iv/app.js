@@ -26,6 +26,7 @@ const state = {
   build: null,
   sdDirHandle: null,
   sdVerified: false,
+  sdCleanedAfterFlash: false,
   sdReadbackSha256: null,
   pinnedBundle: null,
   pinnedBundleJson: null,
@@ -195,6 +196,7 @@ function selectView(name, updateHash = false) {
   if (updateHash && window.location.hash !== `#${target}`) {
     window.history.replaceState(null, "", target === "patcher" ? window.location.pathname : `#${target}`);
   }
+  syncBootWireframeTimer();
 }
 
 function initTabs() {
@@ -491,7 +493,13 @@ function canReachStep(stepNum) {
   if (stepNum === 1) return true;
   if (stepNum === 2) return isStep1Complete();
   if (stepNum === 3) return isStep1Complete() && isStep2Complete();
-  if (stepNum === 4) return isStep1Complete() && isStep2Complete() && isStep3Complete();
+  if (stepNum === 4) {
+    return (
+      isStep1Complete() &&
+      isStep2Complete() &&
+      (isStep3Complete() || Boolean(state.build && state.sdCleanedAfterFlash))
+    );
+  }
   return false;
 }
 
@@ -611,18 +619,230 @@ function updateWizardChrome() {
     setHint($("step-3-hint"), "Build locally in WebAssembly, then write and verify your microSD card.");
   }
 
-  // Step 4 footer
+  // Step 4 footer & context-aware post-update instructions
   $("btn-step-4-back").disabled = state.busy;
   $("btn-step-4-toggles").disabled = state.busy;
+  const fsAvail = supportsDirectoryPicker();
+  const rmBtn = $("btn-step-4-remove-fw");
+  if (rmBtn) {
+    rmBtn.disabled = !state.ready || state.busy || !fsAvail;
+    rmBtn.hidden = !fsAvail;
+  }
+  syncStep4AfterUpdateMode();
 
   // Toggles & Restore tab SD buttons
-  const fsAvail = supportsDirectoryPicker();
   $("btn-solo-write-sd").disabled = !state.ready || state.busy || !state.soloCfg || !fsAvail;
   $("btn-solo-change-sd").hidden = !state.sdDirHandle || !fsAvail;
   $("btn-solo-change-sd").disabled = !state.ready || state.busy || !state.soloCfg || !fsAvail;
   const canRestore = Boolean(state.restoreBlob || step1Ok);
   $("btn-restore-write-sd").disabled = !state.ready || state.busy || !canRestore || !fsAvail;
   $("btn-dl-restore-zip").disabled = !state.ready || state.busy || !canRestore;
+  syncBootWireframeTimer();
+}
+
+// --- Step 4 Animated Camera Wireframe Boot Guide ---
+const BOOT_WF_PHASE_MS = 2400;
+const BOOT_WF_MODES = {
+  flash: {
+    ariaLabel:
+      "Animated Ricoh GR IV top and rear camera wireframe showing the four-step firmware updater boot sequence: insert microSD, hold MENU, press Power until the green LED lights, and confirm YES on the updater screen.",
+    phases: [
+      {
+        label: "Insert µSD",
+        caption:
+          "Phase 1 of 4 — Insert your verified microSD card (fwdc248b.bin at root) with the camera powered off and DB-120 ≥ 80%.",
+      },
+      {
+        label: "Hold MENU",
+        caption:
+          "Phase 2 of 4 — Press and hold the center MENU/OK button inside the rear control dial.",
+      },
+      {
+        label: "Press Power",
+        caption:
+          "Phase 3 of 4 — While still holding MENU/OK, press the recessed top Power button until the green LED ring lights.",
+      },
+      {
+        label: "Confirm YES",
+        caption:
+          "Phase 4 of 4 — Release both buttons when 1.21 → 1.21 appears (intentional for 1-step stock rollback), select YES, wait for COMPLETE (≥ 80% battery), then Power Off.",
+      },
+    ],
+  },
+  bypass: {
+    ariaLabel:
+      "Animated Ricoh GR IV top and rear camera wireframe showing the four-step stock bypass boot sequence: power off, hold PLAY, press Power until the green LED lights, and boot 100% stock v1.21.",
+    phases: [
+      {
+        label: "Power Off",
+        caption:
+          "Phase 1 of 4 — Start with your GR IV powered off (microSD card and GR/ENABLE.CFG can stay inserted).",
+      },
+      {
+        label: "Hold PLAY ▶",
+        caption:
+          "Phase 2 of 4 — Press and hold the upper-right rear PLAY ▶ button above the control dial.",
+      },
+      {
+        label: "Press Power",
+        caption:
+          "Phase 3 of 4 — While still holding PLAY ▶, press the recessed top Power button until the green LED ring lights.",
+      },
+      {
+        label: "Stock Boot",
+        caption:
+          "Phase 4 of 4 — Release PLAY ▶ as the camera wakes into 100% stock v1.21 with all CFW hooks bypassed for this session.",
+      },
+    ],
+  },
+};
+
+const bootWf = {
+  mode: "flash",
+  phase: 1,
+  paused: false,
+  userPaused: false,
+  reducedMotion: false,
+  timer: null,
+};
+
+function isBootWireframeVisible() {
+  const panel = $("panel-patcher");
+  const step4 = $("step-4");
+  return Boolean(panel && !panel.hidden && step4 && !step4.hidden && state.currentStep === 4 && !document.hidden);
+}
+
+function renderBootWireframe() {
+  const card = $("boot-wireframe");
+  if (!card) return;
+  const spec = BOOT_WF_MODES[bootWf.mode] || BOOT_WF_MODES.flash;
+  const phaseIdx = Math.max(0, Math.min(spec.phases.length - 1, bootWf.phase - 1));
+  const phaseSpec = spec.phases[phaseIdx];
+
+  card.dataset.mode = bootWf.mode;
+  card.dataset.phase = String(bootWf.phase);
+  card.dataset.paused = bootWf.paused ? "true" : "false";
+
+  const svg = $("wf-svg");
+  if (svg) svg.setAttribute("aria-label", spec.ariaLabel);
+
+  for (const btn of card.querySelectorAll(".wf-mode-btn")) {
+    const active = btn.dataset.wfMode === bootWf.mode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  const pills = card.querySelectorAll(".wf-phase-pill");
+  pills.forEach((pill, i) => {
+    const pNum = i + 1;
+    const active = pNum === bootWf.phase;
+    pill.classList.toggle("is-active", active);
+    pill.setAttribute("aria-pressed", active ? "true" : "false");
+    const lbl = pill.querySelector(".wf-phase-label");
+    if (lbl && spec.phases[i]) lbl.textContent = spec.phases[i].label;
+  });
+
+  const toggleBtn = $("wf-btn-toggle");
+  if (toggleBtn) {
+    toggleBtn.textContent = bootWf.paused ? "Play" : "Pause";
+    toggleBtn.setAttribute("aria-pressed", bootWf.paused ? "true" : "false");
+    toggleBtn.setAttribute("aria-label", bootWf.paused ? "Play boot animation" : "Pause boot animation");
+  }
+
+  const caption = $("wf-caption");
+  if (caption) caption.textContent = phaseSpec.caption;
+}
+
+function stopBootWireframeTimer() {
+  if (bootWf.timer !== null) {
+    window.clearInterval(bootWf.timer);
+    bootWf.timer = null;
+  }
+  const card = $("boot-wireframe");
+  if (card) card.dataset.running = "false";
+}
+
+function syncBootWireframeTimer() {
+  const card = $("boot-wireframe");
+  if (!card) return;
+  const shouldRun = isBootWireframeVisible() && !bootWf.paused;
+  if (!shouldRun) {
+    stopBootWireframeTimer();
+    return;
+  }
+  if (bootWf.timer === null) {
+    bootWf.timer = window.setInterval(() => {
+      if (!isBootWireframeVisible() || bootWf.paused) {
+        stopBootWireframeTimer();
+        return;
+      }
+      bootWf.phase = (bootWf.phase % 4) + 1;
+      renderBootWireframe();
+    }, BOOT_WF_PHASE_MS);
+  }
+  card.dataset.running = "true";
+}
+
+function setBootWireframePhase(phaseNum, { resetTimer = true } = {}) {
+  bootWf.phase = Math.max(1, Math.min(4, Number(phaseNum) || 1));
+  renderBootWireframe();
+  if (resetTimer && bootWf.timer !== null) {
+    stopBootWireframeTimer();
+    syncBootWireframeTimer();
+  }
+}
+
+function initBootWireframe() {
+  const card = $("boot-wireframe");
+  if (!card) return;
+
+  const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  bootWf.reducedMotion = mq.matches;
+  bootWf.paused = bootWf.reducedMotion;
+  mq.addEventListener("change", (ev) => {
+    bootWf.reducedMotion = ev.matches;
+    if (ev.matches) {
+      bootWf.paused = true;
+    } else if (!bootWf.userPaused) {
+      bootWf.paused = false;
+    }
+    renderBootWireframe();
+    syncBootWireframeTimer();
+  });
+
+  for (const btn of card.querySelectorAll(".wf-mode-btn")) {
+    btn.addEventListener("click", () => {
+      const nextMode = btn.dataset.wfMode;
+      if (!BOOT_WF_MODES[nextMode]) return;
+      bootWf.mode = nextMode;
+      bootWf.phase = 1;
+      renderBootWireframe();
+      if (bootWf.timer !== null) {
+        stopBootWireframeTimer();
+        syncBootWireframeTimer();
+      }
+    });
+  }
+
+  for (const pill of card.querySelectorAll(".wf-phase-pill")) {
+    pill.addEventListener("click", () => {
+      setBootWireframePhase(pill.dataset.wfPhase, { resetTimer: true });
+    });
+  }
+
+  const toggleBtn = $("wf-btn-toggle");
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", () => {
+      bootWf.paused = !bootWf.paused;
+      bootWf.userPaused = bootWf.paused;
+      renderBootWireframe();
+      syncBootWireframeTimer();
+    });
+  }
+
+  document.addEventListener("visibilitychange", () => syncBootWireframeTimer());
+  renderBootWireframe();
+  syncBootWireframeTimer();
 }
 
 async function syncBuildEnableCfgIfNeeded() {
@@ -766,7 +986,11 @@ async function handleStockFile(file) {
   state.stockInfo = null;
   state.build = null;
   state.sdVerified = false;
+  state.sdCleanedAfterFlash = false;
   state.sdReadbackSha256 = null;
+  $("step-4-remove-status").hidden = true;
+  $("step-4-sd-verify-wrap").hidden = true;
+  setStateBadge($("state-step-4"), "SD verified", "ok");
   $("build-error").hidden = true;
   $("step-3-ready").hidden = true;
   $("sd-status").hidden = true;
@@ -882,7 +1106,11 @@ async function handleBuild() {
       configKey: JSON.stringify(cfg),
     };
     state.sdVerified = false;
+    state.sdCleanedAfterFlash = false;
     state.sdReadbackSha256 = null;
+    $("step-4-remove-status").hidden = true;
+    $("step-4-sd-verify-wrap").hidden = true;
+    setStateBadge($("state-step-4"), "SD verified", "ok");
     $("sd-status").hidden = true;
     $("sd-verify-wrap").hidden = true;
     $("readback-status").textContent = "";
@@ -1084,7 +1312,11 @@ async function handleWriteSdCard() {
 
   state.busy = true;
   state.sdVerified = false;
+  state.sdCleanedAfterFlash = false;
   state.sdReadbackSha256 = null;
+  $("step-4-remove-status").hidden = true;
+  $("step-4-sd-verify-wrap").hidden = true;
+  setStateBadge($("state-step-4"), "SD verified", "ok");
   await refreshGatesAndUi();
 
   try {
@@ -1245,6 +1477,260 @@ async function handleVerifyCfgFile(file) {
       "Invalid ENABLE.CFG (camera boots 100% stock)",
       err.message,
     );
+  }
+}
+
+function syncStep4AfterUpdateMode() {
+  const box = $("after-update-box");
+  if (!box) return;
+  const cfg = readWizardConfig();
+  const isArmed = Boolean(cfg.enable);
+  box.dataset.cfwMode = isArmed ? "armed" : "dry-run";
+
+  const badge = $("after-update-mode-badge");
+  if (badge) {
+    badge.textContent = isArmed ? "Armed (enable=1)" : "Stage-0 Dry-Run (enable=0)";
+    badge.className = isArmed ? "badge is-ok" : "badge is-warn";
+  }
+
+  const dryRunEl = $("after-update-dry-run");
+  const armedEl = $("after-update-armed");
+  if (dryRunEl) dryRunEl.hidden = isArmed;
+  if (armedEl) armedEl.hidden = !isArmed;
+
+  const fsAvail = supportsDirectoryPicker();
+  const rmBtn = $("btn-step-4-remove-fw");
+  if (rmBtn) {
+    rmBtn.textContent = isArmed ? "Remove fwdc248b.bin from SD" : "Remove fwdc248b.bin (Dry-Run boot)";
+    rmBtn.className = isArmed ? "btn btn-primary btn-sm" : "btn btn-sm";
+    rmBtn.hidden = !fsAvail;
+    rmBtn.disabled = !state.ready || state.busy || !fsAvail;
+  }
+  const armBtn = $("btn-step-4-arm-sd");
+  if (armBtn) {
+    armBtn.hidden = isArmed || !fsAvail;
+    armBtn.disabled = !state.ready || state.busy || !fsAvail;
+  }
+
+  const cuesEl = $("after-update-armed-cues");
+  if (cuesEl) {
+    const cues = [];
+    if (cfg.instant_ui) {
+      cues.push("Instant UI (no 1 s goodbye hold, faster standby wake, zero slide transitions)");
+    }
+    if (cfg.af) {
+      cues.push("Updated Autofocus (subject tracking & Snap)");
+    }
+    if (cfg.battery) {
+      cues.push("Extended Battery Life (adaptive idle governor)");
+    }
+    if (cfg.wifi) {
+      cues.push("Wi-Fi & GR World Fixes");
+    }
+    cuesEl.textContent =
+      cues.length > 0
+        ? `Your selected pillars are active immediately: ${cues.join("; ")}.`
+        : "enable=1 is set with no pillars checked — use the Toggles tab to select pillars (e.g. Instant UI to immediately see the 1 s goodbye hold disappear).";
+  }
+}
+
+async function acquireValidSdHandle() {
+  let dirHandle = state.sdDirHandle;
+  if (dirHandle) {
+    try {
+      await assertSafeSdRoot(dirHandle);
+      return dirHandle;
+    } catch (cachedErr) {
+      if (String(cachedErr?.message || "").includes("operating-system root")) {
+        throw cachedErr;
+      }
+      state.sdDirHandle = null;
+      dirHandle = null;
+    }
+  }
+  try {
+    dirHandle = await pickSdDirectory("readwrite");
+  } catch (err) {
+    if (isUserPickerCancel(err)) return null;
+    throw err;
+  }
+  await assertSafeSdRoot(dirHandle);
+  state.sdDirHandle = dirHandle;
+  return dirHandle;
+}
+
+async function handleStep4SdAction({ armFeatures = false } = {}) {
+  if (!state.ready || state.busy || !supportsDirectoryPicker()) return;
+  const fwName = (state.metadata && state.metadata.stock_filename) || "fwdc248b.bin";
+
+  state.busy = true;
+  updateWizardChrome();
+  try {
+    const dirHandle = await acquireValidSdHandle();
+    if (!dirHandle) return;
+
+    const removed = await removeOptionalFileAtRelPath(dirHandle, fwName);
+    const stillThere = await getOptionalFileAtRelPath(dirHandle, fwName);
+    const rows = [
+      {
+        file: fwName,
+        bytesLabel: stillThere ? `${fmtInt(stillThere.size)} B` : "removed",
+        shaShort: "—",
+        ok: !stillThere,
+        statusLabel: stillThere ? "STILL PRESENT" : removed ? "REMOVED" : "ABSENT",
+      },
+    ];
+    let allOk = !stillThere;
+
+    if (armFeatures) {
+      const baseCfg = readWizardConfig();
+      const armedCfg = {
+        enable: true,
+        af: Boolean(baseCfg.af),
+        instant_ui: Boolean(baseCfg.instant_ui),
+        battery: Boolean(baseCfg.battery),
+        wifi: Boolean(baseCfg.wifi),
+      };
+      const bundle = await callWorker("generate_enable_cfg", armedCfg);
+      const cfgBytes = textEncoder.encode(bundle.enable_cfg);
+      const readmeBytes = textEncoder.encode(bundle.readme);
+      const [expectedCfg, expectedReadme] = await Promise.all([
+        sha256OfBytes(cfgBytes),
+        sha256OfBytes(readmeBytes),
+      ]);
+
+      await writeBytesChunked(dirHandle, "GR/ENABLE.CFG", cfgBytes);
+      await writeBytesChunked(dirHandle, "GR/README.txt", readmeBytes);
+
+      const cfgFile = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+      if (!cfgFile) {
+        allOk = false;
+        rows.push({ file: "GR/ENABLE.CFG", bytesLabel: "missing", shaShort: "—", ok: false, statusLabel: "MISSING" });
+      } else {
+        const buf = await cfgFile.arrayBuffer();
+        const c1 = new Uint8Array(buf).slice();
+        const c2 = new Uint8Array(buf).slice();
+        const rb = await callWorker("sha256", { buffer: c1.buffer }, [c1.buffer]);
+        let crcOk = false;
+        try {
+          const v = await callWorker("verify_enable_cfg", { buffer: c2.buffer }, [c2.buffer]);
+          crcOk = Boolean(v && v.enable === true);
+        } catch {
+          crcOk = false;
+        }
+        const ok = rb.byteLen === cfgBytes.byteLength && rb.sha256 === expectedCfg.sha256 && crcOk;
+        if (!ok) allOk = false;
+        rows.push({
+          file: "GR/ENABLE.CFG",
+          bytesLabel: fmtInt(rb.byteLen),
+          shaShort: `${rb.sha256.slice(0, 16)}…`,
+          shaFull: rb.sha256,
+          ok,
+          statusLabel: ok ? "VERIFIED (enable=1)" : "MISMATCH",
+        });
+      }
+
+      const readmeFile = await getOptionalFileAtRelPath(dirHandle, "GR/README.txt");
+      if (!readmeFile) {
+        allOk = false;
+        rows.push({ file: "GR/README.txt", bytesLabel: "missing", shaShort: "—", ok: false, statusLabel: "MISSING" });
+      } else {
+        const rb = await sha256OfFile(readmeFile);
+        const ok = rb.byteLen === readmeBytes.byteLength && rb.sha256 === expectedReadme.sha256;
+        if (!ok) allOk = false;
+        rows.push({
+          file: "GR/README.txt",
+          bytesLabel: fmtInt(rb.byteLen),
+          shaShort: `${rb.sha256.slice(0, 16)}…`,
+          shaFull: rb.sha256,
+          ok,
+          statusLabel: ok ? "VERIFIED" : "MISMATCH",
+        });
+      }
+
+      if (allOk) {
+        $("cfg-dry-run").checked = false;
+        $("solo-af").checked = armedCfg.af;
+        $("solo-ui").checked = armedCfg.instant_ui;
+        $("solo-batt").checked = armedCfg.battery;
+        $("solo-wifi").checked = armedCfg.wifi;
+        $("solo-dry-run").checked = false;
+        if (state.build) {
+          state.build.enableCfg = bundle.enable_cfg;
+          state.build.readme = bundle.readme;
+          state.build.configKey = JSON.stringify(armedCfg);
+          $("out-cfg-mode").textContent = formatCfgMode(armedCfg);
+        }
+        await refreshSoloCfg();
+      }
+    } else {
+      const cfgFile = await getOptionalFileAtRelPath(dirHandle, "GR/ENABLE.CFG");
+      if (cfgFile) {
+        const buf = await cfgFile.arrayBuffer();
+        const c1 = new Uint8Array(buf).slice();
+        const rb = await callWorker("sha256", { buffer: c1.buffer }, [c1.buffer]);
+        rows.push({
+          file: "GR/ENABLE.CFG",
+          bytesLabel: fmtInt(rb.byteLen),
+          shaShort: `${rb.sha256.slice(0, 16)}…`,
+          shaFull: rb.sha256,
+          ok: true,
+          statusLabel: "KEPT",
+        });
+      }
+    }
+
+    renderVerifyRows($("step-4-sd-verify-tbody"), $("step-4-sd-verify-wrap"), rows);
+
+    if (!allOk) {
+      setCallout(
+        $("step-4-remove-status"),
+        $("step-4-remove-status-title"),
+        $("step-4-remove-status-msg"),
+        "err",
+        "microSD update check failed",
+        "One or more files did not match after updating the microSD card. Check the write-protect switch and try again.",
+      );
+      return;
+    }
+
+    state.sdVerified = false;
+    state.sdReadbackSha256 = null;
+    state.sdCleanedAfterFlash = true;
+    setStateBadge($("state-step-4"), armFeatures ? "Armed & cleaned" : "SD cleaned", "ok");
+    setCallout(
+      $("sd-status"),
+      $("sd-status-title"),
+      $("sd-status-msg"),
+      "warn",
+      `${fwName} removed after flashing`,
+      `Updated microSD in Step 4 (${armFeatures ? "removed updater & armed enable=1" : "removed updater"}). Re-run Select SD Card & Write in Step 3 only if you ever need to stage the updater again.`,
+    );
+
+    setCallout(
+      $("step-4-remove-status"),
+      $("step-4-remove-status-title"),
+      $("step-4-remove-status-msg"),
+      "ok",
+      armFeatures
+        ? `Removed ${fwName} & enabled features (enable=1) on microSD`
+        : removed
+          ? `Removed ${fwName} from microSD`
+          : `${fwName} already absent from microSD`,
+      `DCIM/ was left untouched. ${safeEjectInstruction()}`,
+    );
+  } catch (err) {
+    setCallout(
+      $("step-4-remove-status"),
+      $("step-4-remove-status-title"),
+      $("step-4-remove-status-msg"),
+      "err",
+      armFeatures ? "Failed to enable features on microSD" : `Failed to remove ${fwName}`,
+      err.message,
+    );
+  } finally {
+    state.busy = false;
+    await refreshGatesAndUi();
   }
 }
 
@@ -1629,6 +2115,7 @@ function initServiceWorker() {
 async function main() {
   initTheme();
   initTabs();
+  initBootWireframe();
   initServiceWorker();
 
   $("footer-build").textContent = `${SITE_CONFIG.appVersion} (${SITE_CONFIG.gitCommit})`;
@@ -1655,6 +2142,8 @@ async function main() {
   $("btn-step-3-next").addEventListener("click", () => goToStep(4));
   $("btn-step-4-back").addEventListener("click", () => goToStep(3));
   $("btn-step-4-toggles").addEventListener("click", () => selectView("toggles", true));
+  $("btn-step-4-remove-fw").addEventListener("click", () => handleStep4SdAction({ armFeatures: false }));
+  $("btn-step-4-arm-sd").addEventListener("click", () => handleStep4SdAction({ armFeatures: true }));
   $("btn-open-full-audit").addEventListener("click", () => selectView("audit", true));
 
   $("btn-build").addEventListener("click", handleBuild);

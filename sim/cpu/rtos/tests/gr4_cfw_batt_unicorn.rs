@@ -49,11 +49,10 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
     GR4_BOOT_GATE_RO_EXT_VA, GR4_BOOT_GATE_SCRATCH_END_VA, GR4_BOOT_GATE_SCRATCH_VA,
     GR4_IPC_WIPE_END_VA, GR4_IPC_WIPE_START_VA, GR4_LINUX_IPC_FLAGS_VA, GR4_LINUX_IPC_MAGIC,
     GR4_LINUX_IPC_VA, GR4_RECOVERY_VENEERS_BYTES, GR4_RECOVERY_VENEERS_VA, GR4_RW_WIPE_END_VA,
-    GR4_RW_WIPE_START_VA, GR4_UI_FLAGS_DEFAULT,
-    GR4_UI_LPM_BL_ONLY_VA, GR4_UI_STATE_MAGIC, GR4_UI_STATE_VA, GR4_V121_FULL_SHA256,
-    GR4_V121_FWDC248B_SHA256, GR4_V121_RTOS_BASE_VA, GR4_V121_RTOS_FULL_OFFSET,
-    GR4_V121_RTOS_SHA256, GR4_V121_RTOS_SIZE, GR4_WIFI_STATE_END_VA, GR4_WIFI_STATE_VA,
-    STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
+    GR4_RW_WIPE_START_VA, GR4_UI_FLAGS_DEFAULT, GR4_UI_LPM_BL_ONLY_VA, GR4_UI_STATE_MAGIC,
+    GR4_UI_STATE_VA, GR4_V121_FULL_SHA256, GR4_V121_FWDC248B_SHA256, GR4_V121_RTOS_BASE_VA,
+    GR4_V121_RTOS_FULL_OFFSET, GR4_V121_RTOS_SHA256, GR4_V121_RTOS_SIZE, GR4_WIFI_STATE_END_VA,
+    GR4_WIFI_STATE_VA, STOCK_BOOT_MAILBOX_VA, STOCK_BOOT_REASON_VA, STOCK_MENU_POWER_FLAG_MAGIC,
     STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER, STOCK_VA_BOOT_GATE_CONT,
     STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL, STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE,
     STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN, STOCK_VA_FS_READ, STOCK_VA_GET_BOOT_REASON,
@@ -1234,8 +1233,12 @@ fn verify_all_13_hooks_off_and_on(emu: &mut Emu<'_>) {
     // are intentionally removed in v1.21-gr4.2 so stock WFE and stock RTOS logging
     // remain 100% untouched.
     assert_eq!(GR4_BATT_HUNKS.len(), 11);
-    assert!(GR4_BATT_HUNKS.iter().all(|h| h.id != "BT-T2-01" && h.id != "BT-T2-02"));
-    assert!(GR4_BATT_HUNKS.iter().all(|h| h.va != VA_IDLE_LOOP && h.va != 0x5391_5020));
+    assert!(GR4_BATT_HUNKS
+        .iter()
+        .all(|h| h.id != "BT-T2-01" && h.id != "BT-T2-02"));
+    assert!(GR4_BATT_HUNKS
+        .iter()
+        .all(|h| h.va != VA_IDLE_LOOP && h.va != 0x5391_5020));
 
     // BT-T2-03: SetBlePower(0) then Init(this, 0)
     let ht3 = hunk("BT-T2-03");
@@ -1663,9 +1666,7 @@ fn assert_gate_disarmed(emu: &Emu<'_>, label: &str) {
     assert_eq!(emu.r32(CFW_KILLSW_FAULT_VA), 0, "{label}");
     // Stale warm-reboot G4LX header (0x50ac_1000..0x50ac_1010) cleared to 0.
     assert!(
-        emu.read_bytes(GR4_LINUX_IPC_VA, 16)
-            .iter()
-            .all(|&b| b == 0),
+        emu.read_bytes(GR4_LINUX_IPC_VA, 16).iter().all(|&b| b == 0),
         "{label}: G4LX header not cleared"
     );
     // R1/GR4-05: ZERO Stage-0 RAM writes to stock DRAM 0x58fe_0000..0x58fe_3000,
@@ -1779,7 +1780,10 @@ fn verify_boot_gate_matrix(emu: &mut Emu<'_>, real_rtos: bool) {
         },
         real_rtos,
     );
-    assert_eq!((c_hdf.stats, c_hdf.opens, c_hdf.reads, c_hdf.closes), (1, 1, 1, 1));
+    assert_eq!(
+        (c_hdf.stats, c_hdf.opens, c_hdf.reads, c_hdf.closes),
+        (1, 1, 1, 1)
+    );
     assert_eq!(emu.r32(CFW_KILLSW_MAGIC_VA), CFW_BOOT_MAGIC, "F4 HDF arms");
     assert_ne!(emu.r32(CFW_KILLSW_FLAGS_VA), 0, "F4 HDF arms");
 

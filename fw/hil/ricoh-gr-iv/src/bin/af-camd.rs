@@ -499,8 +499,7 @@ mod devmem_bus {
                 meta.len()
             )));
         }
-        let g4lx =
-            MappedRegion::map(&ro, H11_IPC_PAGE_BYTES as u64, PAGE_SIZE, libc::PROT_READ)?;
+        let g4lx = MappedRegion::map(&ro, H11_IPC_PAGE_BYTES as u64, PAGE_SIZE, libc::PROT_READ)?;
         Ok(read_g4lx_region(&g4lx))
     }
 

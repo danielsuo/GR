@@ -254,7 +254,8 @@ fn f6_stage0_default_and_r6_same_dir_overlap_rejection() {
         def_text.contains("enable=0\n"),
         "F6: default ENABLE.CFG must emit enable=0, got:\n{def_text}"
     );
-    let def_readme = fs::read_to_string(def_dir.join("README.txt")).expect("read default README.txt");
+    let def_readme =
+        fs::read_to_string(def_dir.join("README.txt")).expect("read default README.txt");
     assert!(
         def_readme.contains("STAGE-0 DISARMED DRY-RUN (enable=0"),
         "default README.txt must clearly state Stage-0 disarmed state, got:\n{def_readme}"
@@ -271,7 +272,8 @@ fn f6_stage0_default_and_r6_same_dir_overlap_rejection() {
         .output()
         .expect("armed enable-cfg");
     assert!(armed_out.status.success());
-    let armed_readme = fs::read_to_string(armed_dir.join("README.txt")).expect("read armed README.txt");
+    let armed_readme =
+        fs::read_to_string(armed_dir.join("README.txt")).expect("read armed README.txt");
     assert!(
         armed_readme.contains("Mode: ARMED (enable=1)"),
         "armed README.txt must report ARMED mode, got:\n{armed_readme}"

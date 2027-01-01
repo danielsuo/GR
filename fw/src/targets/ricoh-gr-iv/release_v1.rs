@@ -793,9 +793,8 @@ fn require_utf8<'a>(path: &str, bytes: &'a [u8]) -> Result<&'a str> {
 fn verify_embedded_pillar_caves() -> Result<()> {
     gate::verify_pinned_boot_gate_cave()
         .map_err(|e| Gr4CfwError::PatchSetInvalid(format!("boot_gate cave invalid: {e}")))?;
-    gate::verify_pinned_recovery_veneers_cave().map_err(|e| {
-        Gr4CfwError::PatchSetInvalid(format!("recovery_veneers cave invalid: {e}"))
-    })?;
+    gate::verify_pinned_recovery_veneers_cave()
+        .map_err(|e| Gr4CfwError::PatchSetInvalid(format!("recovery_veneers cave invalid: {e}")))?;
     if !ui::verify_cave_bytes_sha256() {
         return Err(Gr4CfwError::PatchSetInvalid(
             "instant_ui cave SHA-256 mismatch".to_owned(),
@@ -2357,10 +2356,7 @@ pub fn restore_stock_to_dir(
         Err(e) => return Err(Gr4CfwError::io("stat restore target", e)),
     }
 
-    let tmp_dest = sd_root.join(format!(
-        ".{GR4_PACKED_FILENAME}.tmp.{}",
-        std::process::id()
-    ));
+    let tmp_dest = sd_root.join(format!(".{GR4_PACKED_FILENAME}.tmp.{}", std::process::id()));
     let write_res = (|| -> Result<String> {
         {
             let mut f = OpenOptions::new()

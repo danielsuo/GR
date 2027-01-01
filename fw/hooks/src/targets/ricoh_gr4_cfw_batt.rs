@@ -1871,7 +1871,9 @@ mod tests {
         // F3: disabled else-branch preserves synchronous stock mlan.ko + iw reg set
         // before camctld (never backgrounds gr4_load_iw612.sh).
         assert!(!t2.rc_local.contains("/usr/bin/gr4_load_iw612.sh &"));
-        assert!(t2.rc_local.contains("insmod /lib/modules/$KERNEL_VERSION/extra/mlan.ko"));
+        assert!(t2
+            .rc_local
+            .contains("insmod /lib/modules/$KERNEL_VERSION/extra/mlan.ko"));
 
         let mut fake_sysmgrd = vec![0u8; 0x20000];
         for s in SYSMGRD_POLL_SITES.iter().chain(&SYSMGRD_BLE_ADV_SITES) {

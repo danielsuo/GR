@@ -2609,9 +2609,9 @@ fn synthetic_f1_mode6_recovery_veneers_execute_with_ro_ext_unmapped() {
             UiHunkKind::Branch => p.stock_target,
             UiHunkKind::BranchLink | UiHunkKind::VtableWord => h.va + 4,
         };
-        let stop = emu
-            .run_until(h.va, until, 8)
-            .unwrap_or_else(|e| panic!("F1 Mode-6 veneer failed for {id} with RO_EXT unmapped: {e:?}"));
+        let stop = emu.run_until(h.va, until, 8).unwrap_or_else(|e| {
+            panic!("F1 Mode-6 veneer failed for {id} with RO_EXT unmapped: {e:?}")
+        });
         assert_eq!(stop, until, "F1 Mode-6 veneer {id}");
         emu.assert_callee_saved(id);
     }

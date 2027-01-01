@@ -57,8 +57,7 @@ use gr_fw_hooks::targets::ricoh_gr4_cfw_gate::{
     STOCK_MENU_POWER_FLAG_MAGIC, STOCK_MENU_POWER_FLAG_VA, STOCK_VA_BOOT_GATE_CALLER,
     STOCK_VA_BOOT_GATE_CONT, STOCK_VA_BOOT_MODE_FORK, STOCK_VA_FILESYSTEM_VTBL,
     STOCK_VA_FILE_INFO_VTBL, STOCK_VA_FS_CLOSE, STOCK_VA_FS_GET_FILE_INFO, STOCK_VA_FS_OPEN,
-    STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT,
-    STOCK_VA_STORAGE_WAIT_MOUNT,
+    STOCK_VA_FS_READ, STOCK_VA_NORMAL_BOOT, STOCK_VA_STORAGE_WAIT_MOUNT,
 };
 use gr_fw_hooks::targets::ricoh_gr4_cfw_ui::{self as ui_hook, UiHunkKind, GR4_UI_HUNKS};
 use gr_fw_hooks::targets::ricoh_gr4_cfw_wifi::{self as wifi_hook, GR4_WIFI_HUNKS};
@@ -1037,7 +1036,11 @@ impl<'a> RtosEmu<'a> {
                     set_reg(&mut self.uc, RegisterARM::SP, STACK_TOP);
                     set_reg(&mut self.uc, RegisterARM::LR, RETURN_VA);
                     self.set_bps(&[], false);
-                    let cont = if h.id == "UI-T2-02" { h.va + 8 } else { h.va + 4 };
+                    let cont = if h.id == "UI-T2-02" {
+                        h.va + 8
+                    } else {
+                        h.va + 4
+                    };
                     let stop = self.run_until(h.va, cont, 256, |_, _| None);
                     assert_eq!(stop, cont, "R1 unmapped-tail {}", h.id);
                     assert_eq!(reg(&self.uc, RegisterARM::SP), STACK_TOP, "SP {}", h.id);
@@ -1288,7 +1291,9 @@ fn uc_rel_01_stock_fwdecoder_relc_and_unified_61_hooks() {
         boot_uc
             .mem_map(0x50b0_0000, 0x10_000, Prot::READ | Prot::EXEC)
             .expect("map BOOT");
-        boot_uc.mem_write(0x50b0_0000, boot_bytes).expect("write BOOT");
+        boot_uc
+            .mem_write(0x50b0_0000, boot_bytes)
+            .expect("write BOOT");
         boot_uc
             .mem_map(0x5800_0000, 0x10_000, Prot::READ | Prot::WRITE)
             .expect("map BOOT scratch");

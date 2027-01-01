@@ -267,8 +267,7 @@ pub const GR4_RECOVERY_VENEERS_VA: u32 = 0x5300_3db0;
 /// Reserved byte budget for recovery veneers (`592 B`, `0x5300_3db0..0x5300_4000`).
 pub const GR4_RECOVERY_VENEERS_MAX: u32 = 0x0250;
 /// Exclusive end VA of the reserved recovery veneer window (`< L1 MMU 0x5300_4000`).
-pub const GR4_RECOVERY_VENEERS_END_VA: u32 =
-    GR4_RECOVERY_VENEERS_VA + GR4_RECOVERY_VENEERS_MAX;
+pub const GR4_RECOVERY_VENEERS_END_VA: u32 = GR4_RECOVERY_VENEERS_VA + GR4_RECOVERY_VENEERS_MAX;
 /// Pinned SHA-256 of [`GR4_RECOVERY_VENEERS_BYTES`].
 pub const GR4_RECOVERY_VENEERS_SHA256: &str =
     "c7c3985f6627403576b1b5e7e867a437943fe36452588f6510ec544e2f74c2a0";
@@ -1060,12 +1059,9 @@ mod tests {
             GR4_RECOVERY_VENEERS_BYTES.len() as u32,
             SYM_RV_CAVE_END - GR4_RECOVERY_VENEERS_VA
         );
-        assert!(SYM_RV_CAVE_END <= 0x5300_4000);
-        let rv = build_gr4_recovery_veneers_cave(&tc, tmp.path())
-            .expect("rebuild recovery veneers");
-        assert_eq!(
-            rv.bytes.as_slice(),
-            GR4_RECOVERY_VENEERS_BYTES.as_slice()
-        );
+        const { assert!(SYM_RV_CAVE_END <= 0x5300_4000) };
+        let rv =
+            build_gr4_recovery_veneers_cave(&tc, tmp.path()).expect("rebuild recovery veneers");
+        assert_eq!(rv.bytes.as_slice(), GR4_RECOVERY_VENEERS_BYTES.as_slice());
     }
 }

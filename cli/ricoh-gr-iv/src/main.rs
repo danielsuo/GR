@@ -374,8 +374,7 @@ fn refuse_overwrite_existing_stock(dest: &Path) -> Result<()> {
 fn write_synced_verified(path: &Path, bytes: &[u8]) -> Result<String> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(dir) = parent {
-        fs::create_dir_all(dir)
-            .with_context(|| format!("create directory {}", dir.display()))?;
+        fs::create_dir_all(dir).with_context(|| format!("create directory {}", dir.display()))?;
     }
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -415,8 +414,13 @@ fn write_synced_verified(path: &Path, bytes: &[u8]) -> Result<String> {
                 tmp_path.display()
             );
         }
-        fs::rename(&tmp_path, path)
-            .with_context(|| format!("atomically rename {} -> {}", tmp_path.display(), path.display()))?;
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "atomically rename {} -> {}",
+                tmp_path.display(),
+                path.display()
+            )
+        })?;
         #[cfg(unix)]
         if let Some(dir) = parent {
             if let Ok(df) = fs::File::open(dir) {
@@ -613,7 +617,8 @@ fn run() -> Result<()> {
                 None
             } else {
                 Some(backup_out.unwrap_or_else(|| {
-                    out_dir.join(gr_fw::targets::ricoh_gr4_cfw::release_v1::STOCK_BACKUP_ZIP_FILENAME)
+                    out_dir
+                        .join(gr_fw::targets::ricoh_gr4_cfw::release_v1::STOCK_BACKUP_ZIP_FILENAME)
                 }))
             };
 

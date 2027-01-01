@@ -656,10 +656,299 @@ function updateChrome() {
     }
   }
 
+  // Post-update FPUPDATE.DAT cleanup button
+  const readyRemoveBtn = $("btn-ready-remove-fw");
+  if (readyRemoveBtn) {
+    readyRemoveBtn.hidden = !state.fsAccessAvailable;
+    readyRemoveBtn.disabled = !state.fsAccessAvailable;
+  }
+
   // Platform banners
   $("windows-banner").hidden = !state.isWindows;
   $("browser-banner").hidden =
     state.isWindows || state.webusbAvailable || state.activeDrawer === "convert";
+  syncAllBootWireframeTimers();
+}
+
+// =============================================================================
+// Animated inline SVG camera wireframe boot guide (Step 3 + Restore drawer)
+// =============================================================================
+const X5_WF_PHASE_MS = 2400;
+const X5_WF_MODES = {
+  updater: {
+    ariaLabel:
+      "Animated Fujifilm X half top and rear camera wireframe showing the four-step firmware updater and restore boot sequence: insert SD card, hold PLAY, switch Power ON, and confirm 2.00 to 2.00 update.",
+    phases: [
+      {
+        label: "Insert SD",
+        caption:
+          "Phase 1 of 4 — Insert the verified SD card (FPUPDATE.DAT at root) with battery ≥ 80%, STILL/MOVIE → STILL, and FLASH → OFF.",
+      },
+      {
+        label: "Hold PLAY ▶",
+        caption:
+          "Phase 2 of 4 — Press and hold the upper-right rear PLAY ▶ button before switching power on.",
+      },
+      {
+        label: "Power ON",
+        caption:
+          "Phase 3 of 4 — While still holding PLAY ▶, switch the top Power lever ON until the screen wakes.",
+      },
+      {
+        label: "Confirm Update",
+        caption:
+          "Phase 4 of 4 — Release PLAY ▶ when 2.00 → 2.00 appears (expected), confirm update (~2 min, battery ≥ 80%), then Power Off and remove FPUPDATE.DAT.",
+      },
+    ],
+  },
+  path2b: {
+    ariaLabel:
+      "Animated Fujifilm X half top and rear camera wireframe showing the Tier-0 and Path 2B sequence: fresh cold boot without opening MENU, connect USB-C, run RAM unlock, then open MENU to FIRMWARE.",
+    phases: [
+      {
+        label: "Cold Boot",
+        caption:
+          "Phase 1 of 4 — Switch Power ON into a fresh cold boot (Live View). Do not open MENU before connecting USB.",
+      },
+      {
+        label: "Connect USB-C",
+        caption:
+          "Phase 2 of 4 — Plug the USB-C data cable into the left-edge port so WebUSB can connect in Step 2.",
+      },
+      {
+        label: "RAM Unlock",
+        caption:
+          "Phase 3 of 4 — Run the Step 2 backup & Tier-0 RAM unlock (active in RAM only; zero flash writes).",
+      },
+      {
+        label: "MENU → FW",
+        caption:
+          "Phase 4 of 4 — Press rear MENU/OK, open FIRMWARE UPDATE, confirm 2.00 → 2.00, wait ~2 min, then Power Off and remove FPUPDATE.DAT.",
+      },
+    ],
+  },
+};
+
+const x5WfInstances = [];
+
+function isWfCardVisible(card) {
+  if (!card || document.hidden) return false;
+  const setupPanel = $("view-panel-setup");
+  const toolsPanel = $("view-panel-tools");
+  const readyPanel = $("panel-ready");
+  const restoreDrawer = $("drawer-restore");
+  if (card.dataset.wfInstance === "ready") {
+    return Boolean(setupPanel && !setupPanel.hidden && readyPanel && !readyPanel.hidden);
+  }
+  if (card.dataset.wfInstance === "restore") {
+    return Boolean(toolsPanel && !toolsPanel.hidden && restoreDrawer && restoreDrawer.open);
+  }
+  return false;
+}
+
+function renderWfInstance(inst) {
+  const { card } = inst;
+  const spec = X5_WF_MODES[inst.mode] || X5_WF_MODES.updater;
+  const idx = Math.max(0, Math.min(spec.phases.length - 1, inst.phase - 1));
+  const phaseSpec = spec.phases[idx];
+
+  card.dataset.mode = inst.mode;
+  card.dataset.phase = String(inst.phase);
+  card.dataset.paused = inst.paused ? "true" : "false";
+
+  const svg = card.querySelector(".wf-svg");
+  if (svg) svg.setAttribute("aria-label", spec.ariaLabel);
+
+  for (const btn of card.querySelectorAll(".wf-mode-btn")) {
+    const active = btn.dataset.wfMode === inst.mode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  const pills = card.querySelectorAll(".wf-phase-pill");
+  pills.forEach((pill, i) => {
+    const active = i + 1 === inst.phase;
+    pill.classList.toggle("is-active", active);
+    pill.setAttribute("aria-pressed", active ? "true" : "false");
+    const lbl = pill.querySelector(".wf-phase-label");
+    if (lbl && spec.phases[i]) lbl.textContent = spec.phases[i].label;
+  });
+
+  const toggleBtn = card.querySelector(".wf-play-btn");
+  if (toggleBtn) {
+    toggleBtn.textContent = inst.paused ? "Play" : "Pause";
+    toggleBtn.setAttribute("aria-pressed", inst.paused ? "true" : "false");
+    toggleBtn.setAttribute("aria-label", inst.paused ? "Play boot animation" : "Pause boot animation");
+  }
+
+  const caption = card.querySelector(".wf-caption");
+  if (caption) caption.textContent = phaseSpec.caption;
+}
+
+function stopWfInstanceTimer(inst) {
+  if (inst.timer !== null) {
+    window.clearInterval(inst.timer);
+    inst.timer = null;
+  }
+  inst.card.dataset.running = "false";
+}
+
+function syncWfInstanceTimer(inst) {
+  const shouldRun = isWfCardVisible(inst.card) && !inst.paused;
+  if (!shouldRun) {
+    stopWfInstanceTimer(inst);
+    return;
+  }
+  if (inst.timer === null) {
+    inst.timer = window.setInterval(() => {
+      if (!isWfCardVisible(inst.card) || inst.paused) {
+        stopWfInstanceTimer(inst);
+        return;
+      }
+      inst.phase = (inst.phase % 4) + 1;
+      renderWfInstance(inst);
+    }, X5_WF_PHASE_MS);
+  }
+  inst.card.dataset.running = "true";
+}
+
+function syncAllBootWireframeTimers() {
+  for (const inst of x5WfInstances) {
+    syncWfInstanceTimer(inst);
+  }
+}
+
+function bindWfCard(card, initialMode = "updater") {
+  const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const inst = {
+    card,
+    mode: initialMode,
+    phase: 1,
+    paused: mq.matches,
+    userPaused: false,
+    timer: null,
+  };
+  x5WfInstances.push(inst);
+
+  for (const btn of card.querySelectorAll(".wf-mode-btn")) {
+    btn.addEventListener("click", () => {
+      const nextMode = btn.dataset.wfMode;
+      if (!X5_WF_MODES[nextMode]) return;
+      inst.mode = nextMode;
+      inst.phase = 1;
+      renderWfInstance(inst);
+      if (inst.timer !== null) {
+        stopWfInstanceTimer(inst);
+        syncWfInstanceTimer(inst);
+      }
+    });
+  }
+
+  for (const pill of card.querySelectorAll(".wf-phase-pill")) {
+    pill.addEventListener("click", () => {
+      inst.phase = Math.max(1, Math.min(4, Number(pill.dataset.wfPhase) || 1));
+      renderWfInstance(inst);
+      if (inst.timer !== null) {
+        stopWfInstanceTimer(inst);
+        syncWfInstanceTimer(inst);
+      }
+    });
+  }
+
+  const toggleBtn = card.querySelector(".wf-play-btn");
+  if (toggleBtn) {
+    toggleBtn.addEventListener("click", () => {
+      inst.paused = !inst.paused;
+      inst.userPaused = inst.paused;
+      renderWfInstance(inst);
+      syncWfInstanceTimer(inst);
+    });
+  }
+
+  renderWfInstance(inst);
+  syncWfInstanceTimer(inst);
+}
+
+function initBootWireframes() {
+  const primary = $("boot-wireframe");
+  if (!primary) return;
+  bindWfCard(primary, "updater");
+
+  // Clone once into #drawer-restore (single SVG source of truth, unique IDs, zero innerHTML).
+  const mount = $("restore-wf-mount");
+  if (mount && mount.childElementCount === 0) {
+    const clone = primary.cloneNode(true);
+    clone.id = "restore-boot-wireframe";
+    clone.dataset.wfInstance = "restore";
+    clone.setAttribute("aria-labelledby", "wf-caption-restore");
+    for (const node of clone.querySelectorAll("[id]")) {
+      if (node.id === "wf-caption-ready") {
+        node.id = "wf-caption-restore";
+      } else {
+        node.id = `restore-${node.id}`;
+      }
+    }
+    mount.appendChild(clone);
+    bindWfCard(clone, "updater");
+  }
+
+  const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+  mq.addEventListener("change", (ev) => {
+    for (const inst of x5WfInstances) {
+      if (ev.matches) {
+        inst.paused = true;
+      } else if (!inst.userPaused) {
+        inst.paused = false;
+      }
+      renderWfInstance(inst);
+      syncWfInstanceTimer(inst);
+    }
+  });
+
+  $("drawer-restore")?.addEventListener("toggle", () => syncAllBootWireframeTimers());
+  document.addEventListener("visibilitychange", () => syncAllBootWireframeTimers());
+}
+
+async function handleRemoveFpupdateFromSd() {
+  if (!state.fsAccessAvailable) return;
+  let dirHandle = state.sdDirHandle;
+  const statusBox = $("ready-remove-status");
+  const statusTitle = $("ready-remove-status-title");
+  const statusBody = $("ready-remove-status-body");
+  try {
+    if (dirHandle) {
+      try {
+        await listRootEntryNames(dirHandle);
+      } catch {
+        state.sdDirHandle = null;
+        dirHandle = null;
+      }
+    }
+    if (!dirHandle) {
+      dirHandle = await pickSdDirectory("readwrite");
+      state.sdDirHandle = dirHandle;
+    }
+    const removed = await removeRootFilesCaseInsensitive(dirHandle, ["FPUPDATE.DAT"]);
+    const stillThere = await fileExistsInDirectory(dirHandle, "FPUPDATE.DAT");
+    if (stillThere) {
+      statusBox.className = "callout callout-err";
+      statusTitle.textContent = "Could not remove FPUPDATE.DAT";
+      statusBody.textContent = "FPUPDATE.DAT is still on the SD card. Check the write-protect switch or delete it manually.";
+      statusBox.hidden = false;
+      return;
+    }
+    statusBox.className = "callout callout-ok";
+    statusTitle.textContent =
+      removed.length > 0 ? "Removed FPUPDATE.DAT from SD card" : "FPUPDATE.DAT already absent from SD card";
+    statusBody.textContent = `DCIM/ photos were left untouched. ${safeEjectInstruction(state.env?.os_family)}`;
+    statusBox.hidden = false;
+  } catch (err) {
+    if (err && (err.name === "AbortError" || err.name === "NotAllowedError")) return;
+    statusBox.className = "callout callout-err";
+    statusTitle.textContent = "Failed to remove FPUPDATE.DAT";
+    statusBody.textContent = err?.message || String(err);
+    statusBox.hidden = false;
+  }
 }
 
 function selectView(view, { updateHash = true } = {}) {
@@ -3513,7 +3802,9 @@ async function boot() {
   $("footer-version").textContent = `x.5 ${displayVer}${commitSuffix}`;
 
   applyReadyModeConfig();
+  initBootWireframes();
   bindUiEvents();
+  $("btn-ready-remove-fw")?.addEventListener("click", handleRemoveFpupdateFromSd);
   registerServiceWorker();
 
   try {

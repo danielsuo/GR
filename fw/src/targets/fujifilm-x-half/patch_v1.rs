@@ -842,14 +842,12 @@ mod arm_emu_tests {
         }
         fn read_cstr(&self, va: u32) -> String {
             let mut out = Vec::new();
-            let mut cur = va;
-            for _ in 0..256 {
+            for cur in (va..).take(256) {
                 let b = self.read_u8(cur);
                 if b == 0 {
                     break;
                 }
                 out.push(b);
-                cur += 1;
             }
             String::from_utf8_lossy(&out).into_owned()
         }

@@ -943,8 +943,349 @@
         <div class="sheet">
           <div class="sheet-section">
             <div class="section-head">
-              <h2 id="heading-ready" tabindex="-1">Shooting with x.5</h2>
+              <h2 id="heading-ready" tabindex="-1">Boot on camera &amp; shoot with x.5</h2>
               <span id="ready-mode-tag" class="section-state">v2.0.0-x.5.2 · Native DNG</span>
+            </div>
+
+            <figure
+              id="boot-wireframe"
+              class="wf-card"
+              data-wf-instance="ready"
+              data-mode="updater"
+              data-phase="1"
+              data-paused="false"
+              data-running="false"
+              aria-labelledby="wf-caption-ready"
+            >
+              <div class="wf-toolbar">
+                <div class="wf-mode-group" role="group" aria-label="X half boot sequence mode">
+                  <button
+                    id="wf-mode-updater"
+                    class="wf-mode-btn is-active"
+                    type="button"
+                    data-wf-mode="updater"
+                    aria-pressed="true"
+                  >
+                    Firmware Update / Restore (PLAY + Power)
+                  </button>
+                  <button
+                    id="wf-mode-path2b"
+                    class="wf-mode-btn"
+                    type="button"
+                    data-wf-mode="path2b"
+                    aria-pressed="false"
+                  >
+                    Tier-0 / Path 2B Cold Boot
+                  </button>
+                </div>
+                <button
+                  id="wf-btn-toggle"
+                  class="wf-play-btn"
+                  type="button"
+                  aria-pressed="false"
+                  aria-label="Pause boot animation"
+                >
+                  Pause
+                </button>
+              </div>
+
+              <div class="wf-stage">
+                <svg
+                  id="wf-svg"
+                  class="wf-svg"
+                  viewBox="0 0 560 322"
+                  fill="none"
+                  role="img"
+                  aria-label="Animated Fujifilm X half top and rear camera wireframe showing the four-step firmware updater boot sequence: insert SD card, hold PLAY, switch Power ON, and confirm update on the 3:4 portrait LCD."
+                >
+                  <text x="12" y="36" class="wf-view-label">TOP PLATE</text>
+                  <text x="12" y="130" class="wf-view-label">REAR PLATE</text>
+
+                  <!-- ==================== TOP PLATE ==================== -->
+                  <g class="wf-top-plate">
+                    <path d="M244 22V16a4 4 0 0 1 4-4h64a4 4 0 0 1 4 4v6" class="wf-detail" />
+                    <rect x="116" y="51" width="4" height="14" rx="1.5" class="wf-detail" />
+                    <rect x="440" y="51" width="4" height="14" rx="1.5" class="wf-detail" />
+                    <rect x="120" y="22" width="320" height="72" rx="10" class="wf-body" />
+                    <!-- OVF top window -->
+                    <rect x="136" y="29" width="32" height="58" rx="4" class="wf-detail" />
+                    <path d="M142 36H162M142 80H162" class="wf-detail-faint" />
+                    <text x="178" y="79" class="wf-engraving">X half</text>
+                    <!-- Cold shoe -->
+                    <rect x="212" y="35" width="42" height="36" rx="3" class="wf-detail" />
+                    <path d="M218 35V64H248V35" class="wf-detail-faint" />
+                    <!-- Exposure compensation dial -->
+                    <circle cx="304" cy="57" r="14.5" class="wf-dial" />
+                    <circle cx="304" cy="57" r="10" class="wf-detail-faint" />
+                    <path d="M304 42.5V45M304 69V71.5M289.5 57H292M316 57H318.5" class="wf-detail-faint" />
+                    <!-- Power lever + Shutter button -->
+                    <circle class="wf-pulse wf-pulse-power" cx="364" cy="49" r="16" />
+                    <circle class="wf-power-collar" cx="364" cy="49" r="13.5" />
+                    <path d="M373 58L383 67" class="wf-power-lever" />
+                    <circle class="wf-btn wf-btn-power" cx="364" cy="49" r="8.5" />
+                    <circle class="wf-power-led" cx="364" cy="77" r="3.2" />
+                    <!-- Half-frame film advance lever -->
+                    <path d="M398 63C413 63 423 69 431 80" class="wf-advance-lever" />
+                    <circle cx="398" cy="63" r="4.5" class="wf-detail" />
+                  </g>
+
+                  <!-- ==================== REAR PLATE ==================== -->
+                  <g class="wf-rear-plate">
+                    <!-- Left-edge USB-C port -->
+                    <rect x="116" y="185" width="4" height="22" rx="1.5" class="wf-usb-port" />
+                    <rect x="120" y="114" width="320" height="166" rx="12" class="wf-body" />
+                    <rect x="125" y="119" width="310" height="156" rx="9" class="wf-bevel" />
+
+                    <!-- Optical Viewfinder (OVF) eyepiece -->
+                    <rect x="136" y="125" width="32" height="22" rx="4" class="wf-detail" />
+                    <ellipse cx="152" cy="136" rx="8.5" ry="5.5" class="wf-detail-faint" />
+
+                    <!-- Film-simulation vertical sub-LCD -->
+                    <rect x="136" y="156" width="32" height="108" rx="4" class="wf-sublcd-frame" />
+                    <rect x="140" y="160" width="24" height="100" rx="2" class="wf-sublcd-screen" />
+                    <path d="M142 167H144M142 175H144M142 183H144M142 237H144M142 245H144M142 253H144M160 167H162M160 175H162M160 183H162M160 237H162M160 245H162M160 253H162" class="wf-detail-faint" />
+                    <text x="152" y="205" text-anchor="middle" class="wf-sublcd-text">FILM</text>
+                    <text x="152" y="218" text-anchor="middle" class="wf-sublcd-sub">STD</text>
+
+                    <!-- Vertical 3:4 Portrait Rear LCD -->
+                    <rect x="180" y="126" width="118" height="144" rx="4" class="wf-lcd-frame" />
+                    <rect x="184" y="130" width="110" height="136" rx="2" class="wf-lcd-screen" />
+
+                    <!-- LCD state: OFF (updater Phases 1-2) -->
+                    <g class="wf-lcd-state wf-lcd-off">
+                      <text x="239" y="182" text-anchor="middle" class="wf-lcd-muted">POWER OFF</text>
+                      <text x="239" y="200" text-anchor="middle" class="wf-lcd-sub">Battery ≥ 80%</text>
+                      <text x="239" y="215" text-anchor="middle" class="wf-lcd-sub">STILL · FLASH OFF</text>
+                      <text x="239" y="238" text-anchor="middle" class="wf-lcd-hold wf-lcd-hold-play">Holding PLAY ▶…</text>
+                    </g>
+
+                    <!-- LCD state: Wake (updater Phase 3) -->
+                    <g class="wf-lcd-state wf-lcd-wake">
+                      <rect x="192" y="152" width="94" height="90" rx="3" class="wf-lcd-glow" />
+                      <text x="239" y="191" text-anchor="middle" class="wf-lcd-title">FUJIFILM</text>
+                      <text x="239" y="209" text-anchor="middle" class="wf-lcd-sub">Power ON</text>
+                      <text x="239" y="224" text-anchor="middle" class="wf-lcd-sub">Keep holding PLAY</text>
+                    </g>
+
+                    <!-- LCD state: Updater confirm (updater Phase 4) -->
+                    <g class="wf-lcd-state wf-lcd-updater">
+                      <rect x="184" y="130" width="110" height="22" class="wf-lcd-header" />
+                      <text x="239" y="144.5" text-anchor="middle" class="wf-lcd-header-text">FIRMWARE</text>
+                      <text x="239" y="170" text-anchor="middle" class="wf-lcd-body">2.00 → 2.00</text>
+                      <rect x="205" y="182" width="68" height="22" rx="4" class="wf-lcd-yes" />
+                      <text x="239" y="196.5" text-anchor="middle" class="wf-lcd-yes-text">OK · UPDATE</text>
+                      <rect x="196" y="218" width="86" height="7" rx="3.5" class="wf-progress-track" />
+                      <rect x="196" y="218" width="86" height="7" rx="3.5" class="wf-progress-fill" />
+                      <text x="239" y="246" text-anchor="middle" class="wf-lcd-warn">~2 min · ≥ 80%</text>
+                    </g>
+
+                    <!-- LCD state: Path 2B Phase 1 (Fresh Cold Boot) -->
+                    <g class="wf-lcd-state wf-lcd-p2b-1">
+                      <rect x="195" y="148" width="88" height="20" rx="10" class="wf-lcd-ok-pill" />
+                      <text x="239" y="161.5" text-anchor="middle" class="wf-lcd-ok-text">COLD BOOT</text>
+                      <text x="239" y="194" text-anchor="middle" class="wf-lcd-title">Live View</text>
+                      <text x="239" y="212" text-anchor="middle" class="wf-lcd-sub">Clean RAM state</text>
+                      <text x="239" y="236" text-anchor="middle" class="wf-lcd-warn">Do not open MENU</text>
+                    </g>
+
+                    <!-- LCD state: Path 2B Phase 2 (Connect USB-C) -->
+                    <g class="wf-lcd-state wf-lcd-p2b-2">
+                      <text x="239" y="176" text-anchor="middle" class="wf-lcd-title">USB-C</text>
+                      <text x="239" y="195" text-anchor="middle" class="wf-lcd-body">PTP / WebUSB</text>
+                      <text x="239" y="216" text-anchor="middle" class="wf-lcd-sub">Camera ready</text>
+                      <text x="239" y="238" text-anchor="middle" class="wf-lcd-sub">for Step 2 connect</text>
+                    </g>
+
+                    <!-- LCD state: Path 2B Phase 3 (RAM Unlock) -->
+                    <g class="wf-lcd-state wf-lcd-p2b-3">
+                      <rect x="192" y="150" width="94" height="22" rx="11" class="wf-lcd-ok-pill" />
+                      <text x="239" y="164.5" text-anchor="middle" class="wf-lcd-ok-text">RAM UNLOCK</text>
+                      <text x="239" y="197" text-anchor="middle" class="wf-lcd-title">Unlocked</text>
+                      <text x="239" y="215" text-anchor="middle" class="wf-lcd-sub">Tier-0 in RAM</text>
+                      <text x="239" y="238" text-anchor="middle" class="wf-lcd-sub">Ready for update</text>
+                    </g>
+
+                    <!-- LCD state: Path 2B Phase 4 (MENU -> FIRMWARE) -->
+                    <g class="wf-lcd-state wf-lcd-p2b-4">
+                      <rect x="184" y="130" width="110" height="22" class="wf-lcd-header" />
+                      <text x="239" y="144.5" text-anchor="middle" class="wf-lcd-header-text">MENU</text>
+                      <text x="239" y="171" text-anchor="middle" class="wf-lcd-body">→ FIRMWARE</text>
+                      <rect x="202" y="183" width="74" height="22" rx="4" class="wf-lcd-yes" />
+                      <text x="239" y="197.5" text-anchor="middle" class="wf-lcd-yes-text">CONFIRM</text>
+                      <rect x="196" y="218" width="86" height="7" rx="3.5" class="wf-progress-track" />
+                      <rect x="196" y="218" width="86" height="7" rx="3.5" class="wf-progress-fill" />
+                      <text x="239" y="246" text-anchor="middle" class="wf-lcd-warn">Keep battery ≥ 80%</text>
+                    </g>
+
+                    <!-- PLAY button (upper-right) -->
+                    <circle class="wf-pulse wf-pulse-play" cx="348" cy="150" r="14.5" />
+                    <circle class="wf-btn wf-btn-play" cx="348" cy="150" r="12" />
+                    <path d="M345 145.6L353.5 150L345 154.4Z" class="wf-btn-glyph wf-glyph-play" />
+
+                    <!-- Rear control pad + MENU/OK center -->
+                    <circle cx="368" cy="206" r="26" class="wf-dial" />
+                    <path d="M368 183L365.8 187H370.2Z" class="wf-dial-tick" />
+                    <path d="M368 229L365.8 225H370.2Z" class="wf-dial-tick" />
+                    <path d="M345 206L349 203.8V208.2Z" class="wf-dial-tick" />
+                    <path d="M391 206L387 203.8V208.2Z" class="wf-dial-tick" />
+                    <circle class="wf-pulse wf-pulse-menu" cx="368" cy="206" r="16" />
+                    <circle class="wf-btn wf-btn-menu" cx="368" cy="206" r="13" />
+                    <text x="368" y="208.8" text-anchor="middle" class="wf-btn-micro wf-glyph-menu">MENU</text>
+
+                    <!-- DISP/BACK button (lower-right, below control pad) -->
+                    <circle cx="340" cy="254" r="11" class="wf-btn-idle" />
+                    <text x="340" y="256.6" text-anchor="middle" class="wf-btn-micro-idle">BACK</text>
+
+                    <!-- Rear status LED -->
+                    <circle cx="416" cy="254" r="3.2" class="wf-rear-led" />
+
+                    <!-- Bottom SD slot cutout -->
+                    <rect x="250" y="277" width="60" height="5" rx="2" class="wf-slot" />
+                  </g>
+
+                  <!-- ==================== ANIMATED SD CARD ==================== -->
+                  <g class="wf-sd-group">
+                    <path d="M245 309V290M241 294L245 290L249 294" class="wf-sd-arrow" />
+                    <g class="wf-sd-card">
+                      <path
+                        d="M262 287H292L298 293V313A2 2 0 0 1 296 315H262A2 2 0 0 1 260 313V289A2 2 0 0 1 262 287Z"
+                        class="wf-sd-body"
+                      />
+                      <path d="M266 290V294M272 290V294M278 290V294M284 290V294" class="wf-sd-pins" />
+                      <text x="279" y="308" text-anchor="middle" class="wf-sd-text">SD</text>
+                    </g>
+                  </g>
+
+                  <!-- ==================== ANIMATED USB-C PLUG (Path 2B) ==================== -->
+                  <g class="wf-usb-group">
+                    <g class="wf-usb-plug">
+                      <path d="M32 196H74" class="wf-usb-cable" />
+                      <rect x="74" y="189" width="28" height="14" rx="3" class="wf-usb-body" />
+                      <rect x="102" y="192" width="10" height="8" rx="1.5" class="wf-usb-tip" />
+                    </g>
+                  </g>
+
+                  <!-- ==================== BLUEPRINT CALLOUT BADGES ==================== -->
+                  <!-- Right: POWER -->
+                  <g class="wf-callout wf-callout-power">
+                    <path d="M379 49H452" class="wf-leader" />
+                    <circle cx="379" cy="49" r="2.2" class="wf-leader-dot" />
+                    <rect x="452" y="32" width="100" height="34" rx="6" class="wf-pill" />
+                    <text x="502" y="46.5" text-anchor="middle" class="wf-pill-title">POWER</text>
+                    <text x="502" y="59.5" text-anchor="middle" class="wf-pill-sub">SWITCH ON</text>
+                  </g>
+
+                  <!-- Right: PLAY -->
+                  <g class="wf-callout wf-callout-play">
+                    <path d="M360 150H452" class="wf-leader" />
+                    <circle cx="360" cy="150" r="2.2" class="wf-leader-dot" />
+                    <rect x="452" y="133" width="100" height="34" rx="6" class="wf-pill" />
+                    <text x="502" y="147.5" text-anchor="middle" class="wf-pill-title">PLAY ▶</text>
+                    <text x="502" y="160.5" text-anchor="middle" class="wf-pill-sub">HOLD</text>
+                  </g>
+
+                  <!-- Right: MENU/OK -->
+                  <g class="wf-callout wf-callout-menu">
+                    <path d="M381 206H452" class="wf-leader" />
+                    <circle cx="381" cy="206" r="2.2" class="wf-leader-dot" />
+                    <rect x="452" y="189" width="100" height="34" rx="6" class="wf-pill" />
+                    <text x="502" y="203.5" text-anchor="middle" class="wf-pill-title">MENU / OK</text>
+                    <text x="502" y="216.5" text-anchor="middle" class="wf-pill-sub">→ FIRMWARE</text>
+                  </g>
+
+                  <!-- Left: USB-C (Path 2B) -->
+                  <g class="wf-callout wf-callout-usb">
+                    <rect x="10" y="148" width="96" height="32" rx="6" class="wf-pill" />
+                    <text x="58" y="162" text-anchor="middle" class="wf-pill-title">USB-C</text>
+                    <text x="58" y="174" text-anchor="middle" class="wf-pill-sub">CONNECT</text>
+                  </g>
+
+                  <!-- Bottom-left: Confirm Update (updater Phase 4) -->
+                  <g class="wf-callout wf-callout-confirm">
+                    <path d="M210 270V288" class="wf-leader" />
+                    <circle cx="210" cy="270" r="2.2" class="wf-leader-dot" />
+                    <rect x="122" y="288" width="116" height="24" rx="5" class="wf-pill" />
+                    <text x="180" y="303.5" text-anchor="middle" class="wf-pill-title">CONFIRM UPDATE</text>
+                  </g>
+
+                  <!-- Bottom-right: Insert SD (updater Phase 1) -->
+                  <g class="wf-callout wf-callout-sd">
+                    <rect x="318" y="288" width="116" height="24" rx="5" class="wf-pill" />
+                    <text x="376" y="303.5" text-anchor="middle" class="wf-pill-title">INSERT SD</text>
+                  </g>
+                </svg>
+              </div>
+
+              <div class="wf-phases" role="group" aria-label="Boot sequence phases">
+                <button class="wf-phase-pill is-active" type="button" data-wf-phase="1" aria-pressed="true">
+                  <span class="wf-phase-num">1</span>
+                  <span class="wf-phase-label">Insert SD</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="2" aria-pressed="false">
+                  <span class="wf-phase-num">2</span>
+                  <span class="wf-phase-label">Hold PLAY ▶</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="3" aria-pressed="false">
+                  <span class="wf-phase-num">3</span>
+                  <span class="wf-phase-label">Power ON</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="4" aria-pressed="false">
+                  <span class="wf-phase-num">4</span>
+                  <span class="wf-phase-label">Confirm Update</span>
+                </button>
+              </div>
+
+              <figcaption id="wf-caption-ready" class="wf-caption" aria-live="polite">
+                Phase 1 of 4 — Insert the verified SD card (FPUPDATE.DAT at root) with battery ≥ 80%, STILL/MOVIE → STILL, and FLASH → OFF.
+              </figcaption>
+            </figure>
+
+            <div id="after-update-box" class="after-update-card" role="region" aria-labelledby="after-update-heading">
+              <div class="after-update-head">
+                <h3 id="after-update-heading">After update completes</h3>
+                <span class="after-update-badge">2.00 → 2.00 is expected</span>
+              </div>
+              <ol class="steps-compact after-update-list">
+                <li>
+                  <span>
+                    <strong>Expect <code>2.00 → 2.00</code> on screen:</strong> The default build keeps the
+                    display version at <code>2.00</code> so official Fujifilm Ver.&nbsp;2.00 restores anytime with
+                    no USB cable.
+                  </span>
+                </li>
+                <li>
+                  <span>
+                    <strong>Wait for completion (~2&nbsp;minutes), then Power Off:</strong> Do not remove the
+                    battery or SD card while the updater progress bar is running.
+                  </span>
+                </li>
+                <li>
+                  <span>
+                    <strong>Remove <code>FPUPDATE.DAT</code> from the SD root</strong> so holding
+                    <code>PLAY</code> + Power later does not re-open the updater.
+                  </span>
+                </li>
+                <li>
+                  <span>
+                    <strong>Confirm x.5 is active:</strong> Power on normally and open
+                    <strong><code>IMAGE SIZE</code></strong> — you will now see
+                    <strong><code>L + RAW</code></strong> (and a live-view <strong><code>RAW</code></strong> badge
+                    when selected).
+                  </span>
+                </li>
+              </ol>
+              <div class="btn-row after-update-actions">
+                <button id="btn-ready-remove-fw" class="btn btn-sm" type="button">
+                  Remove FPUPDATE.DAT from SD Card
+                </button>
+                <span class="field-hint">
+                  Re-insert your SD card after flashing to delete only <code>FPUPDATE.DAT</code> (keeps <code>DCIM/</code>).
+                </span>
+              </div>
+              <div id="ready-remove-status" class="callout" role="status" hidden>
+                <p class="callout-title" id="ready-remove-status-title"></p>
+                <p id="ready-remove-status-body"></p>
+              </div>
             </div>
 
             <!-- Minimalist paired diagram: X half shooting UI + non-destructive DNG 1.4 stack -->
@@ -1489,6 +1830,8 @@
                   </button>
                 </div>
               </div>
+
+              <div id="restore-wf-mount" class="wf-restore-mount"></div>
 
               <ol class="steps-compact">
                 <li>

@@ -701,7 +701,12 @@ fn u01_killswitch_off_and_fault_bypass_all_23_hooks() {
     for h in &GR4_CFW_AF_HUNKS {
         let all = CFW_FLAG_MASTER_ARMED | CFW_FLAG_AF_ALL;
         for (label, magic, flags, fault) in [
-            ("master_clear", CFW_BOOT_MAGIC, all & !CFW_FLAG_MASTER_ARMED, 0u32),
+            (
+                "master_clear",
+                CFW_BOOT_MAGIC,
+                all & !CFW_FLAG_MASTER_ARMED,
+                0u32,
+            ),
             ("hook_fault", CFW_BOOT_MAGIC, all, 1u32 << h.enable_bit),
             ("sibling_ui_fault", CFW_BOOT_MAGIC, all, 1u32 << 20),
             ("wrong_magic_swap", 0x3134_5247, all, 0),
@@ -734,7 +739,8 @@ fn u01_killswitch_off_and_fault_bypass_all_23_hooks() {
             {
                 uc.reg_write(*r, u64::from(val)).unwrap();
             }
-            uc.reg_write(RegisterARM::SP, u64::from(STACK_TOP_VA)).unwrap();
+            uc.reg_write(RegisterARM::SP, u64::from(STACK_TOP_VA))
+                .unwrap();
             for (i, r) in [
                 RegisterARM::R0,
                 RegisterARM::R1,
@@ -760,9 +766,23 @@ fn u01_killswitch_off_and_fault_bypass_all_23_hooks() {
             assert_eq!(c.regs_r4_r11, want_r4_r11, "{} ({label})", h.id);
             assert_eq!(c.sp, STACK_TOP_VA, "{} ({label})", h.id);
             assert_eq!(c.lr, h.va + 4, "{} ({label})", h.id);
-            assert_eq!(b.min_sp_task, STACK_TOP_VA, "{} ({label}) must not touch stack", h.id);
-            assert_eq!(rd_u32(&uc, CFW_KILLSW_FLAGS_VA), flags, "{} ({label})", h.id);
-            assert_eq!(rd_u32(&uc, CFW_KILLSW_FAULT_VA), fault, "{} ({label})", h.id);
+            assert_eq!(
+                b.min_sp_task, STACK_TOP_VA,
+                "{} ({label}) must not touch stack",
+                h.id
+            );
+            assert_eq!(
+                rd_u32(&uc, CFW_KILLSW_FLAGS_VA),
+                flags,
+                "{} ({label})",
+                h.id
+            );
+            assert_eq!(
+                rd_u32(&uc, CFW_KILLSW_FAULT_VA),
+                fault,
+                "{} ({label})",
+                h.id
+            );
             assert_eq!(uc.reg_read(RegisterARM::FPSCR).unwrap(), fpscr_before);
         }
     }
@@ -2709,7 +2729,11 @@ fn u09_r4_watchdog_exact_boundary_wrap_and_contention() {
     st.borrow_mut().cntpct = cont_base + 199_999;
     st.borrow_mut().rets.insert(0x5362_2bc0, 1); // stock_CafProcess_ZafPreSlew returns 1 if called
     st.borrow_mut().calls.clear();
-    assert_eq!(call_fn(&mut uc, 0x5441_0060, &[caf]), 0, "P04 must see fresh prior at 199,999");
+    assert_eq!(
+        call_fn(&mut uc, 0x5441_0060, &[caf]),
+        0,
+        "P04 must see fresh prior at 199,999"
+    );
     let _ = call_fn(&mut uc, 0x5441_00a0, &[caf, 0, next_st]); // P06
     assert_eq!(
         rd_u16(&uc, stage_frame_va + 16 + 36),
@@ -2887,21 +2911,37 @@ fn u10_r3_thermal_hot_hysteresis_and_stale_across_opcodes() {
     let snap_valid_va = AF_STAGE_4K_VA + 0x6c0 + 16 + 12; // kStageSnapCacheVa + StageHdr + valid
     wr_u32(&mut uc, snap_valid_va, 1);
     let _ = call_fn(&mut uc, 0x5441_0140, &[oaf]); // P11 while hot
-    assert_eq!(rd_u32(&uc, snap_valid_va), 0, "P11 must clear snap cache when hot");
+    assert_eq!(
+        rd_u32(&uc, snap_valid_va),
+        0,
+        "P11 must clear snap cache when hot"
+    );
     let p11_va = p.symbol_va("gr4_cfw_p11_snap").unwrap() | 1;
     let saved_ks = rd_u32(&uc, CFW_KILLSW_FLAGS_VA);
     wr_u32(&mut uc, snap_valid_va, 1);
     wr_u32(&mut uc, CFW_KILLSW_FLAGS_VA, saved_ks & !(1 << 10)); // disarm P11
     let _ = call_fn(&mut uc, p11_va, &[oaf]);
-    assert_eq!(rd_u32(&uc, snap_valid_va), 0, "P11 must clear snap cache when unarmed");
+    assert_eq!(
+        rd_u32(&uc, snap_valid_va),
+        0,
+        "P11 must clear snap cache when unarmed"
+    );
     wr_u32(&mut uc, CFW_KILLSW_FLAGS_VA, saved_ks);
 
     // 8b. Fresh cached_temp_dc == 420 dC WITHOUT kHdrThermalLatched bit STILL clamps to 1,200 pps!
     let saved_hdr_fl = rd_u32(&uc, AF_STATE_4K_VA + HDR_FLAGS);
-    wr_u32(&mut uc, AF_STATE_4K_VA + HDR_FLAGS, saved_hdr_fl & !HDR_FL_THERMAL_LATCHED);
+    wr_u32(
+        &mut uc,
+        AF_STATE_4K_VA + HDR_FLAGS,
+        saved_hdr_fl & !HDR_FL_THERMAL_LATCHED,
+    );
     st.borrow_mut().calls.clear();
     let _ = call_fn(&mut uc, 0x5441_0200, &[lfc, 0x8916, 0, 0, 2_500]);
-    assert_eq!(st.borrow().calls[0].args[4], 1_200, "fresh >= 420 dC must clamp even unlatched");
+    assert_eq!(
+        st.borrow().calls[0].args[4],
+        1_200,
+        "fresh >= 420 dC must clamp even unlatched"
+    );
     wr_u32(&mut uc, AF_STATE_4K_VA + HDR_FLAGS, saved_hdr_fl);
 
     // 9. Cooling hysteresis: 410 dC stays latched (1,200 pps); 400 dC releases (2,500 pps)!

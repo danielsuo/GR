@@ -981,12 +981,13 @@ fi";
             }
             let rel_words = ((b_chk & 0x00ff_ffff) as i32) << 8 >> 8;
             let chk_va = (h.trampoline_va + 0x1c + 8).wrapping_add((rel_words * 4) as u32);
-            let chk_off = chk_va
-                .checked_sub(AF_HOOKS_RO_VA)
-                .ok_or_else(|| CaveBuildError::AuditFailed {
-                    artifact: "af_ro_ext.bin".into(),
-                    reason: format!("{} _chk VA out of range: {chk_va:#010x}", h.id),
-                })? as usize;
+            let chk_off =
+                chk_va
+                    .checked_sub(AF_HOOKS_RO_VA)
+                    .ok_or_else(|| CaveBuildError::AuditFailed {
+                        artifact: "af_ro_ext.bin".into(),
+                        reason: format!("{} _chk VA out of range: {chk_va:#010x}", h.id),
+                    })? as usize;
             if chk_off + 17 * 4 > af_ro_ext.len() {
                 return Err(CaveBuildError::AuditFailed {
                     artifact: "af_ro_ext.bin".into(),
@@ -1391,11 +1392,18 @@ exit 0
         let raw = std::fs::read_to_string(&src_path).unwrap();
         // Zero legacy `devmem` fallback (only `devmem2` exists in stock GR IV rootfs).
         for tok in raw.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-            assert_ne!(tok, "devmem", "af_camd_rc_local.sh must not reference devmem");
+            assert_ne!(
+                tok, "devmem",
+                "af_camd_rc_local.sh must not reference devmem"
+            );
         }
         assert!(raw.contains("/usr/bin/devmem2"));
         assert!(raw.contains("/tmp/startup_mode"));
-        let syn = Command::new("sh").arg("-n").arg(&src_path).status().unwrap();
+        let syn = Command::new("sh")
+            .arg("-n")
+            .arg(&src_path)
+            .status()
+            .unwrap();
         assert!(syn.success(), "sh -n failed on af_camd_rc_local.sh");
 
         let td = tempfile::tempdir().unwrap();
@@ -1447,8 +1455,7 @@ exit 0
             let _ = std::fs::remove_file(&hits);
             if let Some(body) = dm_body {
                 std::fs::write(&mock_dm, body).unwrap();
-                std::fs::set_permissions(&mock_dm, std::fs::Permissions::from_mode(0o755))
-                    .unwrap();
+                std::fs::set_permissions(&mock_dm, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
             let st = Command::new("/bin/sh")
                 .arg(&script)
@@ -1505,7 +1512,11 @@ exit 0
             let body = format!(
                 "#!/bin/sh\ncase \"$1\" in\n  0x50ac1000) echo 'Read at address  0x50AC1000 (0xb6f00000): 0x584C3447' ;;\n  0x50ac1004) echo 'Read at address  0x50AC1004 (0xb6f00004): {bad_flags}' ;;\nesac\n"
             );
-            assert_eq!(run_case(&bin_with_dm, Some(&body)), 0, "bad_flags={bad_flags}");
+            assert_eq!(
+                run_case(&bin_with_dm, Some(&body)),
+                0,
+                "bad_flags={bad_flags}"
+            );
         }
 
         // 7. Valid magic + flags (stock `Read at address` format), but restrict mode -> 0 exec.

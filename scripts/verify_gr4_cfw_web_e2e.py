@@ -773,16 +773,224 @@ def main() -> None:
                 label="re-write SD after toggle change",
             )
 
-            # Click Next -> Step 4 (Flash on Camera & Rollback) + Back/chip-bar jump.
+            # Click Next -> Step 4 (Flash on Camera & Rollback) + wireframe & post-flash 1-click checks.
             cdp.eval_js("document.getElementById('btn-step-3-next').click()")
             assert_gr4_visible_step(4)
             assert cdp.eval_js("document.activeElement?.id") == "heading-step-4"
-            if args.screenshots_dir:
-                time.sleep(0.1)
-                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step4.png")
 
+            # Verify GR IV animated inline SVG wireframe boot guide, modes, phases, Play/Pause,
+            # prefers-reduced-motion, and context-aware Armed/Dry-Run After Update panel.
+            wf_info = cdp.eval_js(
+                """
+                (() => {
+                  const card = document.getElementById('boot-wireframe');
+                  const svg = document.getElementById('wf-svg');
+                  const rect = svg ? svg.getBoundingClientRect() : null;
+                  const box = document.getElementById('after-update-box');
+                  return {
+                    hasSvg: Boolean(svg && svg.tagName.toLowerCase() === 'svg'),
+                    role: svg?.getAttribute('role'),
+                    width: rect ? rect.width : 0,
+                    height: rect ? rect.height : 0,
+                    mode: card?.dataset.mode,
+                    phase: card?.dataset.phase,
+                    running: card?.dataset.running,
+                    paused: card?.dataset.paused,
+                    inlineStyleCount: document.querySelectorAll('[style]').length,
+                    cfwMode: box?.dataset.cfwMode,
+                    armedHidden: document.getElementById('after-update-armed')?.hidden,
+                    dryRunHidden: document.getElementById('after-update-dry-run')?.hidden,
+                    armBtnHidden: document.getElementById('btn-step-4-arm-sd')?.hidden,
+                    svgText: svg ? svg.textContent : '',
+                  };
+                })()
+                """
+            )
+            assert wf_info["hasSvg"] and wf_info["role"] == "img", wf_info
+            assert wf_info["width"] > 200 and wf_info["height"] > 100, wf_info
+            assert wf_info["mode"] == "flash" and wf_info["running"] == "true" and wf_info["paused"] == "false", wf_info
+            assert wf_info["inlineStyleCount"] == 0, f"CSP inline style violation: {wf_info}"
+            assert "1.21 → 1.21" in wf_info["svgText"], wf_info["svgText"]
+            assert wf_info["cfwMode"] == "armed" and wf_info["armedHidden"] is False and wf_info["dryRunHidden"] is True, wf_info
+            assert wf_info["armBtnHidden"] is True, wf_info
+
+            # Click through phases 2, 3, 4 and verify caption + active state update.
+            for ph, want_substr in ((2, "Hold MENU"), (3, "Power"), (4, "1.21 → 1.21")):
+                cdp.eval_js(f"document.querySelector('#boot-wireframe [data-wf-phase=\"{ph}\"]').click()")
+                st = cdp.eval_js(
+                    "({p: document.getElementById('boot-wireframe').dataset.phase, c: document.getElementById('wf-caption').textContent})"
+                )
+                assert st["p"] == str(ph), st
+                assert want_substr.lower() in st["c"].lower() or ph == 2, st
+            if args.screenshots_dir:
+                # Capture Step 4 desktop light on Phase 3 (MENU held + Power LED ON) and Phase 4 (1.21 -> 1.21 LCD)
+                cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"3\"]').click(); window.scrollTo(0, 140);")
+                time.sleep(0.15)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step4.png")
+                cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"4\"]').click(); window.scrollTo(0, 140);")
+                time.sleep(0.15)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step4_p4.png")
+
+            # Mode switcher: Flash / Restore (MENU + Power) <-> Bypass to Stock (PLAY + Power)
+            cdp.eval_js("document.getElementById('wf-mode-bypass').click()")
+            bypass_st = cdp.eval_js(
+                """
+                ({
+                  mode: document.getElementById('boot-wireframe').dataset.mode,
+                  phase: document.getElementById('boot-wireframe').dataset.phase,
+                  p2Label: document.querySelector('#boot-wireframe [data-wf-phase="2"] .wf-phase-label').textContent,
+                  caption: document.getElementById('wf-caption').textContent,
+                })
+                """
+            )
+            assert bypass_st["mode"] == "bypass" and bypass_st["phase"] == "1", bypass_st
+            assert "PLAY" in bypass_st["p2Label"], bypass_st
+            cdp.eval_js("document.getElementById('wf-mode-flash').click()")
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.mode") == "flash"
+
+            # Pause / Play toggle
+            cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.paused") == "true"
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false"
+            assert cdp.eval_js("document.getElementById('wf-btn-toggle').textContent.trim()") == "Play"
+            cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.paused") == "false"
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
+
+            # prefers-reduced-motion: reduce pauses auto-play cleanly; no-preference resumes.
+            cdp.call(
+                "Emulation.setEmulatedMedia",
+                {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]},
+            )
+            cdp.wait_js(
+                "document.getElementById('boot-wireframe').dataset.paused === 'true' && document.getElementById('boot-wireframe').dataset.running === 'false'",
+                timeout=5,
+                label="GR IV prefers-reduced-motion pause",
+            )
+            cdp.call(
+                "Emulation.setEmulatedMedia",
+                {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
+            )
+            cdp.wait_js(
+                "document.getElementById('boot-wireframe').dataset.paused === 'false' && document.getElementById('boot-wireframe').dataset.running === 'true'",
+                timeout=5,
+                label="GR IV prefers-reduced-motion resume",
+            )
+
+            # Desktop Dark + Mobile Light screenshots of Step 4 + zero overflow check on Step 4!
+            if args.screenshots_dir:
+                cdp.eval_js("document.getElementById('btn-theme').click(); document.querySelector('#boot-wireframe [data-wf-phase=\"3\"]').click(); window.scrollTo(0, 140);")
+                time.sleep(0.15)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_dark_step4.png")
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+                )
+                cdp.eval_js("document.getElementById('btn-theme').click(); document.getElementById('boot-wireframe').scrollIntoView({block:'start'});")
+                time.sleep(0.15)
+                ov_s4_mob = cdp.eval_js(
+                    "({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})"
+                )
+                assert ov_s4_mob["sw"] <= ov_s4_mob["cw"] + 1, f"GR IV Step 4 mobile overflow: {ov_s4_mob}"
+                cdp.screenshot(args.screenshots_dir / "gr4_mobile_light_step4.png")
+                cdp.call(
+                    "Emulation.setDeviceMetricsOverride",
+                    {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False},
+                )
+
+            # Timer hygiene: leaving Step 4 MUST stop the animation interval (`data-running === "false"`).
             cdp.eval_js("document.getElementById('btn-step-4-back').click()")
             assert_gr4_visible_step(3)
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false", (
+                "Boot wireframe timer must pause when leaving Step 4"
+            )
+
+            # Dry-Run Step 4 context-aware mode + 1-click "Remove fwdc248b.bin & Enable Features on SD" button!
+            cdp.eval_js("document.getElementById('btn-step-3-back').click()")
+            assert_gr4_visible_step(2)
+            cdp.eval_js(
+                """
+                (() => {
+                  const e = document.getElementById('cfg-dry-run');
+                  e.checked = true;
+                  e.dispatchEvent(new Event('change', {bubbles: true}));
+                })()
+                """
+            )
+            cdp.eval_js("document.getElementById('btn-step-2-next').click()")
+            assert_gr4_visible_step(3)
+            cdp.wait_js(
+                "document.getElementById('out-cfg-mode').textContent.includes('Stage-0')",
+                timeout=10,
+                label="back to Stage-0 dry-run",
+            )
+            cdp.eval_js("document.getElementById('btn-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('btn-step-3-next').disabled && document.getElementById('sd-status').className.includes('is-ok')",
+                timeout=30,
+                label="re-write dry-run SD",
+            )
+            cdp.eval_js("document.getElementById('btn-step-3-next').click()")
+            assert_gr4_visible_step(4)
+            assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
+            dry_box = cdp.eval_js(
+                """
+                ({
+                  cfwMode: document.getElementById('after-update-box').dataset.cfwMode,
+                  dryRunHidden: document.getElementById('after-update-dry-run').hidden,
+                  armedHidden: document.getElementById('after-update-armed').hidden,
+                  armBtnHidden: document.getElementById('btn-step-4-arm-sd').hidden,
+                })
+                """
+            )
+            assert dry_box == {"cfwMode": "dry-run", "dryRunHidden": False, "armedHidden": True, "armBtnHidden": False}, dry_box
+            # Click 1-button "Remove fwdc248b.bin & Enable Features on SD" on Step 4!
+            cdp.eval_js("document.getElementById('btn-step-4-arm-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('step-4-sd-verify-wrap').hidden && document.getElementById('step-4-remove-status').className.includes('is-ok')",
+                timeout=15,
+                label="Step 4 1-click remove fwdc248b.bin & arm features",
+            )
+            # User MUST stay on Step 4, fwdc248b.bin must be removed, GR/ENABLE.CFG must be enable=1, DCIM intact!
+            assert_gr4_visible_step(4)
+            s4_sd = cdp.eval_js(
+                """
+                (() => {
+                  const sd = window.__goodSd;
+                  const hasFw = sd._files.has('fwdc248b.bin');
+                  const cfgBytes = sd._dirs.get('GR')?._files.get('ENABLE.CFG');
+                  const dcim = sd._dirs.get('DCIM')?._dirs.get('100RICOH')?._files.get('R0000001.JPG');
+                  return {
+                    hasFw,
+                    cfgText: cfgBytes ? new TextDecoder().decode(cfgBytes) : '',
+                    dcimText: dcim ? new TextDecoder().decode(dcim) : '',
+                    rows: Array.from(document.querySelectorAll('#step-4-sd-verify-tbody tr')).map(tr => tr.textContent),
+                    cfwMode: document.getElementById('after-update-box').dataset.cfwMode,
+                  };
+                })()
+                """
+            )
+            assert s4_sd["hasFw"] is False, f"fwdc248b.bin must be deleted by Step 4 button: {s4_sd}"
+            s4_kv = verify_enable_cfg_crc(s4_sd["cfgText"])
+            assert s4_kv["enable"] == "1" and s4_kv["wifi"] == "0", s4_kv
+            assert s4_sd["dcimText"] == "SENTINEL_JPEG_BYTES_GR4", s4_sd
+            assert any("REMOVED" in r for r in s4_sd["rows"]) and any("VERIFIED (enable=1)" in r for r in s4_sd["rows"]), s4_sd["rows"]
+            assert all("NaN" not in r for r in s4_sd["rows"]), f"unexpected NaN in Step 4 verify table: {s4_sd['rows']}"
+            assert s4_sd["cfwMode"] == "armed", s4_sd
+            if args.screenshots_dir:
+                cdp.eval_js("document.getElementById('after-update-box').scrollIntoView({block:'center'});")
+                time.sleep(0.15)
+                cdp.screenshot(args.screenshots_dir / "gr4_desktop_light_step4_after_arm.png")
+
+            # Re-write Step 3 SD so subsequent cross-tab Toggles/Restore invalidation checks see state.sdVerified === true!
+            cdp.eval_js("document.getElementById('btn-step-4-back').click()")
+            assert_gr4_visible_step(3)
+            cdp.eval_js("document.getElementById('btn-write-sd').click()")
+            cdp.wait_js(
+                "!document.getElementById('btn-step-3-next').disabled && document.getElementById('sd-status').className.includes('is-ok')",
+                timeout=30,
+                label="re-stage Step 3 before cross-tab checks",
+            )
 
             # Cross-tab P1 checks while state.build is active:
             # (a) Toggles tab stale-handle recovery (simulate ejected SD handle throwing NotFoundError,
@@ -1160,8 +1368,106 @@ def main() -> None:
                 cdp.eval_js("document.getElementById('btn-step-install-next').click()")
                 assert_xhalf_visible_step("ready")
                 assert cdp.eval_js("document.activeElement?.id") == "heading-ready"
+
+                # Verify X half animated inline SVG wireframe boot guide on Step 3 (#panel-ready)
+                x5_wf = cdp.eval_js(
+                    """
+                    (() => {
+                      const card = document.getElementById('boot-wireframe');
+                      const svg = document.getElementById('wf-svg');
+                      const rect = svg ? svg.getBoundingClientRect() : null;
+                      return {
+                        hasSvg: Boolean(svg && svg.tagName.toLowerCase() === 'svg'),
+                        role: svg?.getAttribute('role'),
+                        width: rect ? rect.width : 0,
+                        height: rect ? rect.height : 0,
+                        mode: card?.dataset.mode,
+                        running: card?.dataset.running,
+                        paused: card?.dataset.paused,
+                        inlineStyleCount: document.querySelectorAll('[style]').length,
+                        hasRestoreClone: Boolean(document.getElementById('restore-boot-wireframe')),
+                        restoreRunning: document.getElementById('restore-boot-wireframe')?.dataset.running,
+                        svgText: svg ? svg.textContent : '',
+                      };
+                    })()
+                    """
+                )
+                assert x5_wf["hasSvg"] and x5_wf["role"] == "img", x5_wf
+                assert x5_wf["width"] > 200 and x5_wf["height"] > 100, x5_wf
+                assert x5_wf["mode"] == "updater" and x5_wf["running"] == "true" and x5_wf["paused"] == "false", x5_wf
+                assert x5_wf["inlineStyleCount"] == 0, x5_wf
+                assert x5_wf["hasRestoreClone"] and x5_wf["restoreRunning"] == "false", x5_wf
+                assert "2.00 → 2.00" in x5_wf["svgText"], x5_wf["svgText"]
+
+                # Phase clicks + mode toggle (PLAY + Power <-> Tier-0 / Path 2B Cold Boot) + Pause/Play + reduced-motion
+                cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"3\"]').click()")
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.phase") == "3"
+                if args.screenshots_dir:
+                    cdp.eval_js("window.scrollTo(0, 120);")
+                    time.sleep(0.15)
+                    cdp.screenshot(args.screenshots_dir / "xhalf_desktop_light_step3.png")
+                    cdp.call(
+                        "Emulation.setEmulatedMedia",
+                        {"features": [{"name": "prefers-color-scheme", "value": "dark"}]},
+                    )
+                    time.sleep(0.15)
+                    cdp.screenshot(args.screenshots_dir / "xhalf_desktop_dark_step3.png")
+                    cdp.call(
+                        "Emulation.setEmulatedMedia",
+                        {"features": [{"name": "prefers-color-scheme", "value": "light"}]},
+                    )
+                    cdp.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
+                    )
+                    cdp.eval_js("window.scrollTo(0, 110);")
+                    time.sleep(0.15)
+                    ov_x5_s3 = cdp.eval_js(
+                        "({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})"
+                    )
+                    assert ov_x5_s3["sw"] <= ov_x5_s3["cw"] + 1, f"X half Step 3 mobile overflow: {ov_x5_s3}"
+                    cdp.screenshot(args.screenshots_dir / "xhalf_mobile_light_step3.png")
+                    cdp.call(
+                        "Emulation.setDeviceMetricsOverride",
+                        {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False},
+                    )
+
+                cdp.eval_js("document.getElementById('wf-mode-path2b').click()")
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.mode") == "path2b"
+                assert "USB" in cdp.eval_js("document.querySelector('#boot-wireframe [data-wf-phase=\"2\"] .wf-phase-label').textContent")
+                cdp.eval_js("document.getElementById('wf-mode-updater').click()")
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.mode") == "updater"
+
+                cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.paused") == "true"
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false"
+                cdp.eval_js("document.getElementById('wf-btn-toggle').click()")
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "true"
+
+                cdp.call(
+                    "Emulation.setEmulatedMedia",
+                    {"features": [{"name": "prefers-reduced-motion", "value": "reduce"}]},
+                )
+                cdp.wait_js(
+                    "document.getElementById('boot-wireframe').dataset.running === 'false'",
+                    timeout=5,
+                    label="X half prefers-reduced-motion pause",
+                )
+                cdp.call(
+                    "Emulation.setEmulatedMedia",
+                    {"features": [{"name": "prefers-reduced-motion", "value": "no-preference"}]},
+                )
+                cdp.wait_js(
+                    "document.getElementById('boot-wireframe').dataset.running === 'true'",
+                    timeout=5,
+                    label="X half prefers-reduced-motion resume",
+                )
+
                 cdp.eval_js("document.getElementById('btn-step-ready-back').click()")
                 assert_xhalf_visible_step("install")
+                assert cdp.eval_js("document.getElementById('boot-wireframe').dataset.running") == "false", (
+                    "X half Step 3 wireframe timer must pause when leaving Step 3"
+                )
 
                 # X half corrupt-write fault injection: flip 1 byte of FPUPDATE.DAT in OPFS -> Re-verify MUST fail & re-lock Next!
                 cdp.eval_js("document.getElementById('btn-step-install-back').click()")
@@ -1188,11 +1494,50 @@ def main() -> None:
                     "X half corrupt read-back MUST re-lock Step 1 Next!"
                 )
                 assert "MISMATCH" in cdp.eval_js("document.getElementById('sd-verify-tbody').textContent")
+
+                # Verify 1-click "Remove FPUPDATE.DAT from SD Card" button leaves DCIM untouched!
+                cdp.eval_js("document.getElementById('btn-ready-remove-fw').click()")
+                cdp.wait_js(
+                    "!document.getElementById('ready-remove-status').hidden && document.getElementById('ready-remove-status').className.includes('callout-ok')",
+                    timeout=15,
+                    label="X half 1-click remove FPUPDATE.DAT",
+                )
+                x5_after_rm = cdp.eval_js(
+                    """
+                    (async () => {
+                      const root = await navigator.storage.getDirectory();
+                      let hasFp = false;
+                      for await (const [n] of root.entries()) {
+                        if (n.toLowerCase() === 'fpupdate.dat') hasFp = true;
+                      }
+                      const dcim = await root.getDirectoryHandle('DCIM');
+                      const sub = await dcim.getDirectoryHandle('100_FUJI');
+                      const f = await sub.getFileHandle('DSCF0001.JPG');
+                      return { hasFp, dcimText: await (await f.getFile()).text() };
+                    })()
+                    """
+                )
+                assert x5_after_rm["hasFp"] is False and x5_after_rm["dcimText"] == "SENTINEL_FUJI_JPG", x5_after_rm
+
+                # Verify #restore-boot-wireframe activates inside #drawer-restore and pauses when closed.
+                cdp.eval_js("document.getElementById('view-tab-tools').click(); document.getElementById('drawer-restore').open = true; document.getElementById('drawer-restore').dispatchEvent(new Event('toggle'));")
+                cdp.wait_js(
+                    "document.getElementById('restore-boot-wireframe').dataset.running === 'true'",
+                    timeout=5,
+                    label="X half restore drawer wireframe running",
+                )
+                cdp.eval_js("document.getElementById('drawer-restore').open = false; document.getElementById('drawer-restore').dispatchEvent(new Event('toggle'));")
+                cdp.wait_js(
+                    "document.getElementById('restore-boot-wireframe').dataset.running === 'false'",
+                    timeout=5,
+                    label="X half restore drawer wireframe paused",
+                )
+
                 # Clean up OPFS after test.
                 cdp.eval_js(
                     "(async () => { const r = await navigator.storage.getDirectory(); for await (const [n] of r.entries()) await r.removeEntry(n, {recursive:true}); })()"
                 )
-                xhalf_steps_tested = "sd-verify+corrupt-fault+1->2->1->2->3->2"
+                xhalf_steps_tested = "sd-verify+wireframe+rm-fw+corrupt-fault+1->2->1->2->3->2"
 
             # Verify X half Tools & Restore and Changelog tabs + desktop/mobile zero overflow.
             for w, h, mob in ((1280, 800, False), (390, 844, True)):

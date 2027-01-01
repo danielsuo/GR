@@ -1347,6 +1347,897 @@ td.hash {
   color: var(--ink);
 }
 
+/* --- Step 4 Animated Camera Wireframe Boot Guide --- */
+.step-4-eject-compact {
+  padding: 10px 14px;
+  margin-bottom: 14px;
+}
+
+.step-4-eject-compact .callout-title {
+  margin-bottom: 2px;
+}
+
+.steps-ol-compact {
+  margin: 14px 0 16px;
+}
+
+.steps-ol-compact li + li {
+  margin-top: 6px;
+}
+
+.after-update-card {
+  margin: 0 0 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+}
+
+.after-update-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.after-update-head h3 {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 680;
+  color: var(--ink);
+}
+
+.after-update-note {
+  margin: 0 0 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--warn-border);
+  border-radius: var(--radius-sm);
+  background: var(--warn-soft);
+  color: var(--ink);
+  font-size: 0.82rem;
+  line-height: 1.48;
+}
+
+.after-update-flow-title {
+  margin: 0 0 6px;
+  font-size: 0.83rem;
+  font-weight: 680;
+  color: var(--ink);
+}
+
+.after-update-list {
+  margin: 0 0 10px;
+}
+
+.after-update-actions {
+  margin-top: 8px;
+}
+
+.after-update-card .callout {
+  margin-top: 10px;
+  margin-bottom: 0;
+}
+
+.after-update-reflash {
+  margin: 10px 0 0;
+  padding-top: 9px;
+  border-top: 1px solid var(--border);
+  font-size: 0.8rem;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+.after-update-reflash strong {
+  color: var(--ink);
+}
+
+.wf-card {
+  margin: 0 0 14px;
+  padding: 12px 14px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-raised);
+}
+
+.wf-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.wf-mode-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.wf-mode-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 550;
+  line-height: 1.25;
+  padding: 5px 10px;
+  border-radius: calc(var(--radius-md) - 2px);
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.wf-mode-btn:hover {
+  color: var(--ink);
+}
+
+.wf-mode-btn.is-active {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--border-strong);
+  font-weight: 620;
+}
+
+.wf-mode-btn:focus-visible,
+.wf-play-btn:focus-visible,
+.wf-phase-pill:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.wf-play-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  min-width: 66px;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.wf-play-btn:hover {
+  background: var(--surface-subtle);
+}
+
+.wf-stage {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  padding: 8px 6px 6px;
+}
+
+.wf-svg {
+  display: block;
+  width: 100%;
+  max-width: 560px;
+  height: auto;
+  margin: 0 auto;
+  font-family: var(--font-sans);
+}
+
+/* Base architectural blueprint strokes & fills */
+.wf-body {
+  fill: var(--surface-raised);
+  stroke: var(--ink);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.wf-bevel {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 0.95;
+}
+
+.wf-detail {
+  fill: var(--surface-subtle);
+  stroke: var(--ink-secondary);
+  stroke-width: 1.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.wf-detail-faint {
+  fill: none;
+  stroke: var(--ink-muted);
+  stroke-width: 0.95;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.75;
+}
+
+.wf-dial {
+  fill: var(--surface-subtle);
+  stroke: var(--ink-secondary);
+  stroke-width: 1.35;
+}
+
+.wf-dial-tick {
+  fill: var(--ink-muted);
+  opacity: 0.72;
+}
+
+.wf-dot {
+  fill: var(--ink-muted);
+  opacity: 0.65;
+}
+
+.wf-engraving {
+  fill: var(--ink-muted);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.wf-view-label {
+  fill: var(--ink-muted);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.wf-slot {
+  fill: var(--bg-subtle);
+  stroke: var(--ink-secondary);
+  stroke-width: 1.1;
+}
+
+/* Buttons & LEDs */
+.wf-btn-idle,
+.wf-btn {
+  fill: var(--surface);
+  stroke: var(--ink);
+  stroke-width: 1.35;
+  transition: fill 180ms ease, stroke 180ms ease;
+}
+
+.wf-btn-glyph {
+  fill: var(--ink);
+  transition: fill 180ms ease;
+}
+
+.wf-btn-glyph-stroke {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  transition: stroke 180ms ease;
+}
+
+.wf-btn-micro {
+  fill: var(--ink);
+  font-size: 7.2px;
+  font-weight: 750;
+  letter-spacing: 0.02em;
+  transition: fill 180ms ease;
+}
+
+.wf-btn-micro-idle {
+  fill: var(--ink-secondary);
+  font-size: 7px;
+  font-weight: 700;
+}
+
+.wf-power-led {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.6;
+  transition: stroke 180ms ease, stroke-width 180ms ease;
+}
+
+.wf-rear-led {
+  fill: var(--border-strong);
+  transition: fill 180ms ease;
+}
+
+.wf-pulse {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.8;
+  opacity: 0;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+/* LCD screen & states */
+.wf-lcd-frame {
+  fill: var(--bg-subtle);
+  stroke: var(--ink);
+  stroke-width: 1.4;
+}
+
+.wf-lcd-screen {
+  fill: var(--surface-subtle);
+  stroke: var(--border);
+  stroke-width: 0.9;
+  transition: fill 200ms ease, stroke 200ms ease;
+}
+
+.wf-lcd-state {
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.wf-lcd-muted {
+  fill: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.wf-lcd-title {
+  fill: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.wf-lcd-body {
+  fill: var(--ink);
+  font-size: 10.2px;
+  font-weight: 620;
+  font-family: var(--font-mono);
+}
+
+.wf-lcd-sub {
+  fill: var(--ink-secondary);
+  font-size: 9.2px;
+  font-weight: 550;
+}
+
+.wf-lcd-hold {
+  fill: var(--accent);
+  font-size: 9.5px;
+  font-weight: 700;
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.wf-lcd-glow {
+  fill: var(--ok-soft);
+  stroke: var(--ok-border);
+  stroke-width: 1.1;
+}
+
+.wf-lcd-header {
+  fill: var(--ink);
+}
+
+.wf-lcd-header-text {
+  fill: var(--btn-primary-fg);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.wf-lcd-yes {
+  fill: var(--accent);
+  stroke: var(--accent);
+  stroke-width: 1.2;
+}
+
+.wf-lcd-yes-text {
+  fill: var(--btn-primary-fg);
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+}
+
+.wf-lcd-no {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.1;
+}
+
+.wf-lcd-no-text {
+  fill: var(--ink-muted);
+  font-size: 10px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+}
+
+.wf-progress-track {
+  fill: var(--bg-subtle);
+  stroke: var(--border-strong);
+  stroke-width: 0.9;
+}
+
+.wf-progress-fill {
+  fill: var(--ok);
+  transform-box: fill-box;
+  transform-origin: left center;
+  transform: scaleX(0.15);
+}
+
+.wf-lcd-warn {
+  fill: var(--warn);
+  font-size: 9px;
+  font-weight: 700;
+}
+
+.wf-lcd-ok-pill {
+  fill: var(--ok-soft);
+  stroke: var(--ok-border);
+  stroke-width: 1.2;
+}
+
+.wf-lcd-ok-text {
+  fill: var(--ok);
+  font-size: 9.8px;
+  font-weight: 750;
+  letter-spacing: 0.06em;
+}
+
+/* microSD card */
+.wf-sd-group {
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.wf-sd-card {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.wf-sd-body {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+  stroke-width: 1.4;
+  stroke-linejoin: round;
+}
+
+.wf-sd-pins {
+  stroke: var(--accent);
+  stroke-width: 1.1;
+  stroke-linecap: round;
+}
+
+.wf-sd-text {
+  fill: var(--accent);
+  font-size: 8.5px;
+  font-weight: 750;
+}
+
+.wf-sd-arrow {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* Blueprint callout badges */
+.wf-callout {
+  opacity: 0.34;
+  transition: opacity 180ms ease;
+}
+
+.wf-leader {
+  stroke: var(--border-strong);
+  stroke-width: 1.15;
+  stroke-dasharray: 3 2.5;
+  transition: stroke 180ms ease;
+}
+
+.wf-leader-dot {
+  fill: var(--border-strong);
+  transition: fill 180ms ease;
+}
+
+.wf-pill {
+  fill: var(--surface-raised);
+  stroke: var(--border-strong);
+  stroke-width: 1.15;
+  transition: fill 180ms ease, stroke 180ms ease;
+}
+
+.wf-pill-title {
+  fill: var(--ink);
+  font-size: 9.4px;
+  font-weight: 750;
+  letter-spacing: 0.04em;
+  transition: fill 180ms ease;
+}
+
+.wf-pill-sub {
+  fill: var(--ink-muted);
+  font-size: 8px;
+  font-weight: 650;
+  letter-spacing: 0.05em;
+  transition: fill 180ms ease;
+}
+
+/* Mode-specific visibility of irrelevant callouts */
+.wf-card[data-mode="flash"] .wf-callout-play,
+.wf-card[data-mode="flash"] .wf-callout-stock,
+.wf-card[data-mode="flash"] .wf-callout-off {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.wf-card[data-mode="bypass"] .wf-callout-menu,
+.wf-card[data-mode="bypass"] .wf-callout-confirm,
+.wf-card[data-mode="bypass"] .wf-callout-sd {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* ---- Phase 1 ---- */
+.wf-card[data-phase="1"] .wf-lcd-off {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="1"] .wf-sd-group {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="1"] .wf-sd-card {
+  animation: wf-sd-insert 1.8s ease-in-out infinite;
+}
+
+.wf-card[data-mode="flash"][data-phase="1"] .wf-slot {
+  stroke: var(--accent);
+  fill: var(--accent-soft);
+}
+
+.wf-card[data-mode="flash"][data-phase="1"] .wf-callout-sd,
+.wf-card[data-mode="bypass"][data-phase="1"] .wf-callout-off {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="1"] .wf-callout-sd .wf-pill,
+.wf-card[data-mode="bypass"][data-phase="1"] .wf-callout-off .wf-pill {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+}
+
+.wf-card[data-mode="flash"][data-phase="1"] .wf-callout-sd .wf-pill-title,
+.wf-card[data-mode="bypass"][data-phase="1"] .wf-callout-off .wf-pill-title {
+  fill: var(--accent);
+}
+
+/* ---- Phase 2 (Hold MENU in flash / Hold PLAY in bypass) ---- */
+.wf-card[data-phase="2"] .wf-lcd-off {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-lcd-hold-menu,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-lcd-hold-play {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-btn-menu,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-btn-menu,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-btn-play,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-btn-play {
+  fill: var(--accent);
+  stroke: var(--accent);
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-glyph-menu,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-glyph-menu,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-glyph-play,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-glyph-play {
+  fill: var(--btn-primary-fg);
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-pulse-menu,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-pulse-play {
+  animation: wf-pulse 1.35s ease-out infinite;
+}
+
+.wf-card[data-mode="flash"][data-phase="3"] .wf-pulse-menu,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-pulse-play {
+  opacity: 0.55;
+  transform: scale(1.18);
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-callout-menu,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-callout-menu,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-callout-play,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-callout-play {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-callout-menu .wf-leader,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-callout-menu .wf-leader,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-callout-play .wf-leader,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-callout-play .wf-leader {
+  stroke: var(--accent);
+  stroke-dasharray: none;
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-callout-menu .wf-leader-dot,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-callout-menu .wf-leader-dot,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-callout-play .wf-leader-dot,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-callout-play .wf-leader-dot {
+  fill: var(--accent);
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-callout-menu .wf-pill,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-callout-menu .wf-pill,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-callout-play .wf-pill,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-callout-play .wf-pill {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+}
+
+.wf-card[data-mode="flash"][data-phase="2"] .wf-callout-menu .wf-pill-title,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-callout-menu .wf-pill-title,
+.wf-card[data-mode="flash"][data-phase="2"] .wf-callout-menu .wf-pill-sub,
+.wf-card[data-mode="flash"][data-phase="3"] .wf-callout-menu .wf-pill-sub,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-callout-play .wf-pill-title,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-callout-play .wf-pill-title,
+.wf-card[data-mode="bypass"][data-phase="2"] .wf-callout-play .wf-pill-sub,
+.wf-card[data-mode="bypass"][data-phase="3"] .wf-callout-play .wf-pill-sub {
+  fill: var(--accent);
+}
+
+/* ---- Phase 3 (While holding, press POWER -> green LED lights) ---- */
+.wf-card[data-phase="3"] .wf-lcd-wake {
+  opacity: 1;
+}
+
+.wf-card[data-phase="3"] .wf-lcd-screen,
+.wf-card[data-phase="4"] .wf-lcd-screen {
+  fill: var(--surface);
+}
+
+.wf-card[data-phase="3"] .wf-btn-power {
+  fill: var(--ok);
+  stroke: var(--ok);
+}
+
+.wf-card[data-phase="3"] .wf-glyph-power {
+  stroke: var(--btn-primary-fg);
+}
+
+.wf-card[data-phase="3"] .wf-power-led,
+.wf-card[data-phase="4"] .wf-power-led {
+  stroke: var(--ok);
+  stroke-width: 2.3;
+}
+
+.wf-card[data-phase="3"] .wf-rear-led,
+.wf-card[data-phase="4"] .wf-rear-led {
+  fill: var(--ok);
+}
+
+.wf-card[data-phase="3"] .wf-pulse-power {
+  stroke: var(--ok);
+  animation: wf-pulse 1.25s ease-out infinite;
+}
+
+.wf-card[data-phase="3"] .wf-callout-power {
+  opacity: 1;
+}
+
+.wf-card[data-phase="3"] .wf-callout-power .wf-leader {
+  stroke: var(--ok);
+  stroke-dasharray: none;
+}
+
+.wf-card[data-phase="3"] .wf-callout-power .wf-leader-dot {
+  fill: var(--ok);
+}
+
+.wf-card[data-phase="3"] .wf-callout-power .wf-pill {
+  fill: var(--ok-soft);
+  stroke: var(--ok);
+}
+
+.wf-card[data-phase="3"] .wf-callout-power .wf-pill-title,
+.wf-card[data-phase="3"] .wf-callout-power .wf-pill-sub {
+  fill: var(--ok);
+}
+
+/* ---- Phase 4 (Release & Confirm YES / Stock Boot) ---- */
+.wf-card[data-mode="flash"][data-phase="4"] .wf-lcd-flash,
+.wf-card[data-mode="bypass"][data-phase="4"] .wf-lcd-bypass {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="4"] .wf-progress-fill {
+  animation: wf-progress 2.1s ease-in-out infinite;
+}
+
+.wf-card[data-mode="flash"][data-phase="4"] .wf-callout-confirm {
+  opacity: 1;
+}
+
+.wf-card[data-mode="flash"][data-phase="4"] .wf-callout-confirm .wf-leader {
+  stroke: var(--accent);
+  stroke-dasharray: none;
+}
+
+.wf-card[data-mode="flash"][data-phase="4"] .wf-callout-confirm .wf-leader-dot {
+  fill: var(--accent);
+}
+
+.wf-card[data-mode="flash"][data-phase="4"] .wf-callout-confirm .wf-pill {
+  fill: var(--accent-soft);
+  stroke: var(--accent);
+}
+
+.wf-card[data-mode="flash"][data-phase="4"] .wf-callout-confirm .wf-pill-title,
+.wf-card[data-mode="flash"][data-phase="4"] .wf-callout-confirm .wf-pill-sub {
+  fill: var(--accent);
+}
+
+.wf-card[data-mode="bypass"][data-phase="4"] .wf-callout-stock {
+  opacity: 1;
+}
+
+.wf-card[data-mode="bypass"][data-phase="4"] .wf-callout-stock .wf-leader {
+  stroke: var(--ok);
+  stroke-dasharray: none;
+}
+
+.wf-card[data-mode="bypass"][data-phase="4"] .wf-callout-stock .wf-leader-dot {
+  fill: var(--ok);
+}
+
+.wf-card[data-mode="bypass"][data-phase="4"] .wf-callout-stock .wf-pill {
+  fill: var(--ok-soft);
+  stroke: var(--ok);
+}
+
+.wf-card[data-mode="bypass"][data-phase="4"] .wf-callout-stock .wf-pill-title,
+.wf-card[data-mode="bypass"][data-phase="4"] .wf-callout-stock .wf-pill-sub {
+  fill: var(--ok);
+}
+
+/* Phase selector pills */
+.wf-phases {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.wf-phase-pill {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.77rem;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.wf-phase-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--ink);
+}
+
+.wf-phase-pill.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-weight: 640;
+}
+
+.wf-phase-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.wf-phase-pill.is-active .wf-phase-num {
+  background: var(--accent);
+  color: var(--btn-primary-fg);
+}
+
+.wf-phase-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wf-caption {
+  margin: 8px 2px 0;
+  font-size: 0.81rem;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+}
+
+/* Pause state */
+.wf-card[data-paused="true"] .wf-pulse,
+.wf-card[data-paused="true"] .wf-sd-card,
+.wf-card[data-paused="true"] .wf-progress-fill {
+  animation-play-state: paused;
+}
+
+@keyframes wf-pulse {
+  0% {
+    opacity: 0.85;
+    transform: scale(0.95);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+@keyframes wf-sd-insert {
+  0%,
+  15% {
+    transform: translateY(8px);
+  }
+  65%,
+  85% {
+    transform: translateY(-6px);
+  }
+  100% {
+    transform: translateY(8px);
+  }
+}
+
+@keyframes wf-progress {
+  0% {
+    transform: scaleX(0.12);
+  }
+  75%,
+  100% {
+    transform: scaleX(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wf-pulse,
+  .wf-sd-card,
+  .wf-progress-fill {
+    animation: none !important;
+  }
+
+  .wf-card[data-mode="flash"][data-phase="2"] .wf-pulse-menu,
+  .wf-card[data-mode="bypass"][data-phase="2"] .wf-pulse-play,
+  .wf-card[data-phase="3"] .wf-pulse-power {
+    opacity: 0.55;
+    transform: scale(1.18);
+  }
+
+  .wf-card[data-mode="flash"][data-phase="1"] .wf-sd-card {
+    transform: translateY(-3px);
+  }
+
+  .wf-card[data-mode="flash"][data-phase="4"] .wf-progress-fill {
+    transform: scaleX(0.76);
+  }
+}
+
 /* Footer */
 .site-footer {
   border-top: 1px solid var(--border);
@@ -1429,6 +2320,38 @@ td.hash {
   .view-tab {
     padding: 9px 10px;
     font-size: 0.83rem;
+  }
+
+  .wf-card {
+    padding: 10px 10px 10px;
+  }
+
+  .wf-toolbar {
+    align-items: stretch;
+  }
+
+  .wf-mode-group {
+    width: 100%;
+    display: grid;
+    grid-template-columns: 1fr;
+  }
+
+  .wf-mode-btn {
+    text-align: center;
+    padding: 7px 8px;
+  }
+
+  .wf-play-btn {
+    width: 100%;
+    padding: 7px 10px;
+  }
+
+  .wf-stage {
+    padding: 6px 2px 4px;
+  }
+
+  .wf-phases {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
   .footer-inner {

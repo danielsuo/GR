@@ -533,16 +533,382 @@
               flash on-camera, verify a clean Stage-0 stock boot, then remove <code>fwdc248b.bin</code>.
             </p>
 
-            <div id="step-4-eject-callout" class="callout is-ok">
+            <div id="step-4-eject-callout" class="callout is-ok step-4-eject-compact">
               <p class="callout-title">Safely eject your microSD card first</p>
               <p id="step-4-eject-msg">Always Eject / Safely Remove your microSD card in your system's file manager before removing it.</p>
             </div>
 
-            <ol class="steps-ol">
-              <li>Insert the verified microSD card into your GR IV / GR IV HDF with DB-120 ≥ 80%, power on while holding <code>MENU</code> + Power, and confirm the update. Do not power off or eject the card while flashing.</li>
-              <li>Power on normally once to verify a clean Stage-0 stock boot (<code>GR/ENABLE.CFG</code> defaults to <code>enable=0</code> so all 61 hooks remain 100% stock until you arm them).</li>
-              <li>Delete <code>fwdc248b.bin</code> from the microSD root so the camera does not prompt to re-flash if you hold <code>MENU</code> + Power later. Use the <strong>Toggles</strong> tab anytime to arm or switch pillars directly on your SD card.</li>
-            </ol>
+            <figure
+              id="boot-wireframe"
+              class="wf-card"
+              data-mode="flash"
+              data-phase="1"
+              data-paused="false"
+              data-running="false"
+              aria-labelledby="wf-caption"
+            >
+              <div class="wf-toolbar">
+                <div class="wf-mode-group" role="group" aria-label="Boot sequence mode">
+                  <button
+                    id="wf-mode-flash"
+                    class="wf-mode-btn is-active"
+                    type="button"
+                    data-wf-mode="flash"
+                    aria-pressed="true"
+                  >
+                    Flash / Restore (MENU + Power)
+                  </button>
+                  <button
+                    id="wf-mode-bypass"
+                    class="wf-mode-btn"
+                    type="button"
+                    data-wf-mode="bypass"
+                    aria-pressed="false"
+                  >
+                    Bypass to Stock (PLAY + Power)
+                  </button>
+                </div>
+                <button
+                  id="wf-btn-toggle"
+                  class="wf-play-btn"
+                  type="button"
+                  aria-pressed="false"
+                  aria-label="Pause boot animation"
+                >
+                  Pause
+                </button>
+              </div>
+
+              <div class="wf-stage">
+                <svg
+                  id="wf-svg"
+                  class="wf-svg"
+                  viewBox="0 0 560 314"
+                  fill="none"
+                  role="img"
+                  aria-label="Animated Ricoh GR IV top and rear camera wireframe showing the four-step boot sequence: insert microSD, hold MENU, press Power until the green LED lights, and confirm YES on the firmware updater screen."
+                >
+                  <!-- Section labels -->
+                  <text x="12" y="38" class="wf-view-label">TOP PLATE</text>
+                  <text x="12" y="132" class="wf-view-label">REAR PLATE</text>
+
+                  <!-- ==================== TOP PLATE ==================== -->
+                  <g class="wf-top-plate">
+                    <!-- Subtle front lens housing -->
+                    <path d="M236 24V18a4 4 0 0 1 4-4h80a4 4 0 0 1 4 4v6" class="wf-detail" />
+                    <!-- Strap lugs -->
+                    <rect x="116" y="54" width="4" height="14" rx="1.5" class="wf-detail" />
+                    <rect x="440" y="54" width="4" height="14" rx="1.5" class="wf-detail" />
+                    <!-- Top body outline with right-hand grip contour -->
+                    <path
+                      d="M130 24H382C398 24 406 19 422 19H430A10 10 0 0 1 440 29V84A10 10 0 0 1 430 94H130A10 10 0 0 1 120 84V34A10 10 0 0 1 130 24Z"
+                      class="wf-body"
+                    />
+                    <!-- GR IV engraving -->
+                    <text x="136" y="79" class="wf-engraving">GR IV</text>
+                    <!-- Speaker holes -->
+                    <circle cx="176" cy="54" r="1.4" class="wf-dot" />
+                    <circle cx="184" cy="54" r="1.4" class="wf-dot" />
+                    <circle cx="192" cy="54" r="1.4" class="wf-dot" />
+                    <circle cx="176" cy="62" r="1.4" class="wf-dot" />
+                    <circle cx="184" cy="62" r="1.4" class="wf-dot" />
+                    <circle cx="192" cy="62" r="1.4" class="wf-dot" />
+                    <!-- Hot shoe -->
+                    <rect x="244" y="36" width="54" height="44" rx="3" class="wf-detail" />
+                    <path d="M251 36V72H291V36" class="wf-detail-faint" />
+                    <circle cx="271" cy="57" r="4.5" class="wf-detail-faint" />
+                    <!-- Mode dial -->
+                    <circle cx="332" cy="60" r="18" class="wf-dial" />
+                    <circle cx="332" cy="60" r="13.5" class="wf-detail-faint" />
+                    <circle cx="332" cy="60" r="4.5" class="wf-detail" />
+                    <path
+                      d="M332 42V45M332 75V78M314 60H317M347 60H350M319.3 47.3L321.4 49.4M342.6 70.6L344.7 72.7M344.7 47.3L342.6 49.4M321.4 70.6L319.3 72.7"
+                      class="wf-detail-faint"
+                    />
+                    <!-- Shutter button -->
+                    <circle cx="414" cy="42" r="11.5" class="wf-detail" />
+                    <circle cx="414" cy="42" r="7" class="wf-btn-idle" />
+                    <!-- Recessed Power button with green LED ring -->
+                    <circle class="wf-pulse wf-pulse-power" cx="378" cy="67" r="14" />
+                    <circle class="wf-power-led" cx="378" cy="67" r="12" />
+                    <circle class="wf-btn wf-btn-power" cx="378" cy="67" r="8.5" />
+                    <path d="M378 62.6V66.8" class="wf-btn-glyph-stroke wf-glyph-power" />
+                    <path d="M375.2 64.5A3.6 3.6 0 1 0 380.8 64.5" class="wf-btn-glyph-stroke wf-glyph-power" />
+                  </g>
+
+                  <!-- ==================== REAR PLATE ==================== -->
+                  <g class="wf-rear-plate">
+                    <rect x="120" y="114" width="320" height="160" rx="12" class="wf-body" />
+                    <rect x="125" y="119" width="310" height="150" rx="9" class="wf-bevel" />
+
+                    <!-- 3:2 Rear LCD -->
+                    <rect x="134" y="130" width="200" height="130" rx="4" class="wf-lcd-frame" />
+                    <rect x="138" y="134" width="192" height="122" rx="2" class="wf-lcd-screen" />
+
+                    <!-- LCD state: OFF / Standby (Phases 1-2) -->
+                    <g class="wf-lcd-state wf-lcd-off">
+                      <text x="234" y="186" text-anchor="middle" class="wf-lcd-muted">POWER OFF</text>
+                      <text x="234" y="204" text-anchor="middle" class="wf-lcd-sub">DB-120 ≥ 80%</text>
+                      <text x="234" y="226" text-anchor="middle" class="wf-lcd-hold wf-lcd-hold-menu">Holding MENU…</text>
+                      <text x="234" y="226" text-anchor="middle" class="wf-lcd-hold wf-lcd-hold-play">Holding PLAY ▶…</text>
+                    </g>
+
+                    <!-- LCD state: Waking / Booting (Phase 3) -->
+                    <g class="wf-lcd-state wf-lcd-wake">
+                      <rect x="150" y="146" width="168" height="98" rx="3" class="wf-lcd-glow" />
+                      <text x="234" y="191" text-anchor="middle" class="wf-lcd-title">RICOH GR IV</text>
+                      <text x="234" y="210" text-anchor="middle" class="wf-lcd-sub">Power LED ON · keep holding</text>
+                    </g>
+
+                    <!-- LCD state: Firmware Update screen (Phase 4, flash mode) -->
+                    <g class="wf-lcd-state wf-lcd-flash">
+                      <rect x="138" y="134" width="192" height="22" class="wf-lcd-header" />
+                      <text x="148" y="149" class="wf-lcd-header-text">Firmware Update</text>
+                      <text x="234" y="173" text-anchor="middle" class="wf-lcd-body">1.21 → 1.21 (expected)</text>
+                      <rect x="172" y="182" width="56" height="22" rx="4" class="wf-lcd-yes" />
+                      <text x="200" y="197" text-anchor="middle" class="wf-lcd-yes-text">YES</text>
+                      <rect x="240" y="182" width="56" height="22" rx="4" class="wf-lcd-no" />
+                      <text x="268" y="197" text-anchor="middle" class="wf-lcd-no-text">NO</text>
+                      <rect x="154" y="216" width="160" height="7" rx="3.5" class="wf-progress-track" />
+                      <rect x="154" y="216" width="160" height="7" rx="3.5" class="wf-progress-fill" />
+                      <text x="234" y="243" text-anchor="middle" class="wf-lcd-warn">Wait for COMPLETE · ≥ 80%</text>
+                    </g>
+
+                    <!-- LCD state: Stock Bypass Boot (Phase 4, bypass mode) -->
+                    <g class="wf-lcd-state wf-lcd-bypass">
+                      <rect x="172" y="152" width="124" height="22" rx="11" class="wf-lcd-ok-pill" />
+                      <text x="234" y="167" text-anchor="middle" class="wf-lcd-ok-text">STOCK v1.21</text>
+                      <text x="234" y="199" text-anchor="middle" class="wf-lcd-title">100% Stock Boot</text>
+                      <text x="234" y="217" text-anchor="middle" class="wf-lcd-sub">All CFW hooks bypassed</text>
+                      <text x="234" y="242" text-anchor="middle" class="wf-lcd-sub">Playback / normal session</text>
+                    </g>
+
+                    <!-- ADJ rocker + thumb grip -->
+                    <rect x="384" y="126" width="36" height="9" rx="4.5" class="wf-detail" />
+                    <circle cx="424" cy="146" r="1.3" class="wf-dot" />
+                    <circle cx="429" cy="146" r="1.3" class="wf-dot" />
+                    <circle cx="424" cy="153" r="1.3" class="wf-dot" />
+                    <circle cx="429" cy="153" r="1.3" class="wf-dot" />
+                    <circle cx="424" cy="160" r="1.3" class="wf-dot" />
+                    <circle cx="429" cy="160" r="1.3" class="wf-dot" />
+                    <circle cx="424" cy="167" r="1.3" class="wf-dot" />
+                    <circle cx="429" cy="167" r="1.3" class="wf-dot" />
+
+                    <!-- PLAY button (upper-right) -->
+                    <circle class="wf-pulse wf-pulse-play" cx="362" cy="156" r="14" />
+                    <circle class="wf-btn wf-btn-play" cx="362" cy="156" r="11.5" />
+                    <path d="M359 151.6L367.5 156L359 160.4Z" class="wf-btn-glyph wf-glyph-play" />
+
+                    <!-- Rear 4-way dial + center MENU/OK button -->
+                    <circle cx="384" cy="208" r="29" class="wf-dial" />
+                    <path d="M384 182L381.5 186.5H386.5Z" class="wf-dial-tick" />
+                    <path d="M384 234L381.5 229.5H386.5Z" class="wf-dial-tick" />
+                    <path d="M358 208L362.5 205.5V210.5Z" class="wf-dial-tick" />
+                    <path d="M410 208L405.5 205.5V210.5Z" class="wf-dial-tick" />
+                    <circle class="wf-pulse wf-pulse-menu" cx="384" cy="208" r="15.5" />
+                    <circle class="wf-btn wf-btn-menu" cx="384" cy="208" r="13" />
+                    <text x="384" y="210.8" text-anchor="middle" class="wf-btn-micro wf-glyph-menu">MENU</text>
+
+                    <!-- Fn button + rear status LED -->
+                    <circle cx="358" cy="254" r="9" class="wf-btn-idle" />
+                    <text x="358" y="256.8" text-anchor="middle" class="wf-btn-micro-idle">Fn</text>
+                    <circle cx="416" cy="254" r="3" class="wf-rear-led" />
+
+                    <!-- Bottom microSD slot cutout -->
+                    <rect x="254" y="271" width="52" height="5" rx="2" class="wf-slot" />
+                  </g>
+
+                  <!-- ==================== ANIMATED microSD CARD ==================== -->
+                  <g class="wf-sd-group">
+                    <path d="M249 302V283M245 287L249 283L253 287" class="wf-sd-arrow" />
+                    <g class="wf-sd-card">
+                      <path
+                        d="M266 280H294V292L291 295V306A2 2 0 0 1 289 308H266A2 2 0 0 1 264 306V282A2 2 0 0 1 266 280Z"
+                        class="wf-sd-body"
+                      />
+                      <path d="M269 283V287M274 283V287M279 283V287M284 283V287M289 283V287" class="wf-sd-pins" />
+                      <text x="279" y="301" text-anchor="middle" class="wf-sd-text">µSD</text>
+                    </g>
+                  </g>
+
+                  <!-- ==================== BLUEPRINT CALLOUT BADGES ==================== -->
+                  <!-- Right: POWER -->
+                  <g class="wf-callout wf-callout-power">
+                    <path d="M392 67H452" class="wf-leader" />
+                    <circle cx="392" cy="67" r="2.2" class="wf-leader-dot" />
+                    <rect x="452" y="50" width="100" height="34" rx="6" class="wf-pill" />
+                    <text x="502" y="64.5" text-anchor="middle" class="wf-pill-title">POWER</text>
+                    <text x="502" y="77.5" text-anchor="middle" class="wf-pill-sub">PRESS · LED ON</text>
+                  </g>
+
+                  <!-- Right: PLAY -->
+                  <g class="wf-callout wf-callout-play">
+                    <path d="M374 156H452" class="wf-leader" />
+                    <circle cx="374" cy="156" r="2.2" class="wf-leader-dot" />
+                    <rect x="452" y="139" width="100" height="34" rx="6" class="wf-pill" />
+                    <text x="502" y="153.5" text-anchor="middle" class="wf-pill-title">PLAY ▶</text>
+                    <text x="502" y="166.5" text-anchor="middle" class="wf-pill-sub">HOLD</text>
+                  </g>
+
+                  <!-- Right: MENU -->
+                  <g class="wf-callout wf-callout-menu">
+                    <path d="M397 208H452" class="wf-leader" />
+                    <circle cx="397" cy="208" r="2.2" class="wf-leader-dot" />
+                    <rect x="452" y="191" width="100" height="34" rx="6" class="wf-pill" />
+                    <text x="502" y="205.5" text-anchor="middle" class="wf-pill-title">MENU / OK</text>
+                    <text x="502" y="218.5" text-anchor="middle" class="wf-pill-sub">HOLD</text>
+                  </g>
+
+                  <!-- Left: Phase 4 LCD Confirm (flash mode) -->
+                  <g class="wf-callout wf-callout-confirm">
+                    <path d="M106 204H136" class="wf-leader" />
+                    <circle cx="136" cy="204" r="2.2" class="wf-leader-dot" />
+                    <rect x="10" y="187" width="96" height="34" rx="6" class="wf-pill" />
+                    <text x="58" y="201.5" text-anchor="middle" class="wf-pill-title">RELEASE</text>
+                    <text x="58" y="214.5" text-anchor="middle" class="wf-pill-sub">SELECT YES</text>
+                  </g>
+
+                  <!-- Left: Phase 4 Stock Boot (bypass mode) -->
+                  <g class="wf-callout wf-callout-stock">
+                    <path d="M106 204H136" class="wf-leader" />
+                    <circle cx="136" cy="204" r="2.2" class="wf-leader-dot" />
+                    <rect x="10" y="187" width="96" height="34" rx="6" class="wf-pill" />
+                    <text x="58" y="201.5" text-anchor="middle" class="wf-pill-title">STOCK v1.21</text>
+                    <text x="58" y="214.5" text-anchor="middle" class="wf-pill-sub">BYPASS OK</text>
+                  </g>
+
+                  <!-- Bottom: Phase 1 microSD / Power Off -->
+                  <g class="wf-callout wf-callout-sd">
+                    <rect x="312" y="282" width="122" height="24" rx="5" class="wf-pill" />
+                    <text x="373" y="297.5" text-anchor="middle" class="wf-pill-title">INSERT microSD</text>
+                  </g>
+                  <g class="wf-callout wf-callout-off">
+                    <rect x="219" y="282" width="122" height="24" rx="5" class="wf-pill" />
+                    <text x="280" y="297.5" text-anchor="middle" class="wf-pill-title">CAMERA OFF</text>
+                  </g>
+                </svg>
+              </div>
+
+              <div class="wf-phases" role="group" aria-label="Boot sequence phases">
+                <button class="wf-phase-pill is-active" type="button" data-wf-phase="1" aria-pressed="true">
+                  <span class="wf-phase-num">1</span>
+                  <span class="wf-phase-label">Insert µSD</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="2" aria-pressed="false">
+                  <span class="wf-phase-num">2</span>
+                  <span class="wf-phase-label">Hold MENU</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="3" aria-pressed="false">
+                  <span class="wf-phase-num">3</span>
+                  <span class="wf-phase-label">Press Power</span>
+                </button>
+                <button class="wf-phase-pill" type="button" data-wf-phase="4" aria-pressed="false">
+                  <span class="wf-phase-num">4</span>
+                  <span class="wf-phase-label">Confirm YES</span>
+                </button>
+              </div>
+
+              <figcaption id="wf-caption" class="wf-caption" aria-live="polite">
+                Phase 1 of 4 — Insert your verified microSD card (fwdc248b.bin at root) with the camera powered off and DB-120 ≥ 80%.
+              </figcaption>
+            </figure>
+
+            <div
+              id="after-update-box"
+              class="after-update-card"
+              data-cfw-mode="dry-run"
+              role="region"
+              aria-labelledby="after-update-heading"
+            >
+              <div class="after-update-head">
+                <h3 id="after-update-heading">After update completes</h3>
+                <span id="after-update-mode-badge" class="badge is-warn">Stage-0 Dry-Run (enable=0)</span>
+              </div>
+              <p class="after-update-note">
+                <strong><code>1.21 → 1.21</code> on screen is expected</strong> (we keep version <code>1.21</code> so
+                official stock <code>v1.21</code> restores in 1 step anytime without a downgrade hack).
+                <strong>You do NOT need to re-flash <code>fwdc248b.bin</code> to turn features on or off later</strong>
+                — flashing is one-time; all feature changes only update the ~100&nbsp;B <code>GR/ENABLE.CFG</code> on
+                your microSD card.
+              </p>
+
+              <div id="after-update-dry-run" class="after-update-flow">
+                <p class="after-update-flow-title">After Dry-Run Completes (Zero Manual File Editing · No Re-Flash)</p>
+                <ol class="steps-ol steps-ol-compact after-update-list">
+                  <li>
+                    Wait for <strong><code>COMPLETE</code></strong> on the camera LCD, then <strong>Power Off</strong>
+                    (keep the battery inserted until off).
+                  </li>
+                  <li>
+                    <strong>Optional Stage-0 check:</strong> Put the microSD back in your computer, click
+                    <strong>Remove <code>fwdc248b.bin</code> (Dry-Run boot)</strong> below, eject, and
+                    <strong>Power On normally</strong> to confirm a clean stock-identical boot.
+                  </li>
+                  <li>
+                    <strong>Enable features in 1 click (NO re-flash):</strong> Put the microSD back in your computer
+                    and click <strong>Remove <code>fwdc248b.bin</code> &amp; Enable Features on SD</strong> below — it
+                    deletes <code>fwdc248b.bin</code>, writes armed <code>GR/ENABLE.CFG</code> (<code>enable=1</code>)
+                    with your Step&nbsp;2 pillars, and auto-verifies SHA-256 &amp; CRC-32.
+                  </li>
+                  <li>
+                    Eject, insert into your GR IV, and <strong>Power On normally</strong> — features are immediately
+                    active (with <strong>Instant UI</strong> on, the 1&nbsp;s goodbye hold disappears and standby wake
+                    speeds up; hold <code>PLAY</code> + Power anytime to bypass straight to stock).
+                  </li>
+                </ol>
+              </div>
+
+              <div id="after-update-armed" class="after-update-flow" hidden>
+                <p class="after-update-flow-title">After Armed Flash Completes (Features Active Immediately)</p>
+                <ol class="steps-ol steps-ol-compact after-update-list">
+                  <li>
+                    Wait for <strong><code>COMPLETE</code></strong> on the camera LCD, then <strong>Power Off</strong>
+                    (keep the battery inserted until off).
+                  </li>
+                  <li>
+                    Put the microSD back in your computer and click <strong>Remove <code>fwdc248b.bin</code> from SD</strong>
+                    below (keeps <code>GR/ENABLE.CFG</code> &amp; <code>DCIM/</code> intact), eject, and
+                    <strong>Power On normally</strong>.
+                  </li>
+                  <li>
+                    <strong>Confirm it's active:</strong>
+                    <span id="after-update-armed-cues">
+                      With <strong>Instant UI</strong> on, the 1&nbsp;s goodbye hold disappears and standby wake speeds
+                      up.
+                    </span>
+                    Switch pillars anytime later with 1 click in the <strong>Toggles</strong> tab (no re-flash); hold
+                    <code>PLAY</code> + Power or eject the microSD card to boot 100% stock.
+                  </li>
+                </ol>
+              </div>
+
+              <div class="btn-row after-update-actions">
+                <button id="btn-step-4-remove-fw" class="btn btn-sm" type="button">
+                  Remove fwdc248b.bin (Dry-Run boot)
+                </button>
+                <button id="btn-step-4-arm-sd" class="btn btn-primary btn-sm" type="button">
+                  Remove fwdc248b.bin &amp; Enable Features on SD
+                </button>
+              </div>
+              <div id="step-4-remove-status" class="callout" hidden aria-live="polite">
+                <p id="step-4-remove-status-title" class="callout-title"></p>
+                <p id="step-4-remove-status-msg"></p>
+              </div>
+              <div id="step-4-sd-verify-wrap" class="table-wrap sd-verify-table" hidden>
+                <table>
+                  <thead>
+                    <tr><th>File</th><th>Bytes</th><th>Read-back SHA-256</th><th>Status</th></tr>
+                  </thead>
+                  <tbody id="step-4-sd-verify-tbody"></tbody>
+                </table>
+              </div>
+              <p class="after-update-reflash">
+                <strong>When to re-flash:</strong> You only ever re-flash (<code>MENU</code> + Power with
+                <code>fwdc248b.bin</code> on SD) to <strong>return permanently to stock <code>v1.21</code></strong> (use
+                the <strong>Restore</strong> tab — writes unmodified <code>v1.21</code> <code>fwdc248b.bin</code>,
+                removes <code>GR/ENABLE.CFG</code>, and verifies SHA-256) or to install a future firmware version.
+              </p>
+            </div>
 
             <div class="subhead-row">
               <h3>Three-layer rollback (version un-bumped at <code>1.21.10.12</code>)</h3>
@@ -584,9 +950,9 @@
               <span id="solo-cfg-state" class="section-state is-ok">CRC-32 signed</span>
             </div>
             <p class="section-copy">
-              Already running <code>v1.21-gr4.2</code>? Generate a fresh CRC-32-protected
-              <code>GR/ENABLE.CFG</code> and drop it into <code>GR/</code> on your removable microSD
-              card. Any edited or corrupted file fails closed to 100% stock <code>v1.21</code>.
+              Already running <code>v1.21-gr4.2</code>? Toggle your pillars below and click
+              <strong>Write GR/ENABLE.CFG to SD &amp; Verify</strong> — zero manual file editing and no re-flash
+              required. Any corrupted config automatically fails closed to 100% stock <code>v1.21</code>.
             </p>
             <div class="toggle-grid">
               <label class="toggle-card">
